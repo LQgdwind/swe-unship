@@ -1,0 +1,637 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_legacy.py": "import base64\nimport json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport tempfile\n\nimport pytest\n\n\n# Exact evaluation-copy corrections are separately listed in assertion_repairs.\n# No production baseline, frozen original, runner or configuration edit is made.\nHARNESS = r'''package main\nimport (\n    \"bytes\"\n    \"encoding/base64\"\n    \"encoding/json\"\n    \"fmt\"\n    \"os\"\n    \"reflect\"\n    \"testing/fstest\"\n    \"github.com/traefik/yaegi/interp\"\n    \"github.com/traefik/yaegi/stdlib\"\n)\nfunc main() {\n    var input map[string]string\n    if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil { panic(err) }\n    filesystem := fstest.MapFS{}\n    for name, content := range input {\n        data, err := base64.StdEncoding.DecodeString(content)\n        if err != nil { panic(err) }\n        filesystem[name] = &fstest.MapFile{Data: data}\n    }\n    runtimeFile, err := os.CreateTemp(\"\", \"sweflip-runtime-*\")\n    if err != nil { panic(err) }\n    defer os.Remove(runtimeFile.Name())\n    if _, err := runtimeFile.WriteString(\"runtime filesystem content\"); err != nil { panic(err) }\n    if err := runtimeFile.Close(); err != nil { panic(err) }\n    var output bytes.Buffer\n    i := interp.New(interp.Options{GoPath: \".\", SourcecodeFilesystem: filesystem, Stdout: &output})\n    if err := i.Use(stdlib.Symbols); err != nil { panic(err) }\n    if err := i.Use(interp.Exports{\"runtimeasset/runtimeasset\": {\n        \"Path\": reflect.ValueOf(runtimeFile.Name()),\n    }}); err != nil { panic(err) }\n    _, err = i.EvalPath(\"src/app/main.go\")\n    result := struct {\n        Error bool `json:\"error\"`\n        Output string `json:\"output\"`\n        Diagnostic string `json:\"diagnostic\"`\n    }{Error: err != nil, Output: base64.StdEncoding.EncodeToString(output.Bytes())}\n    if err != nil { result.Diagnostic = fmt.Sprint(err) }\n    if err := json.NewEncoder(os.Stdout).Encode(result); err != nil { panic(err) }\n}\n'''\n\n\ndef observe(source, resources):\n    files = dict(resources)\n    files['src/app/main.go'] = source\n    encoded = {}\n    for name, content in files.items():\n        data = content.encode('utf-8') if isinstance(content, str) else content\n        encoded[name] = base64.b64encode(data).decode('ascii')\n    environment = {key: value for key, value in os.environ.items() if not key.startswith('YAEGI_')}\n    environment['GOPROXY'] = 'off'\n    environment['GOSUMDB'] = 'off'\n    root = Path.cwd()\n    with tempfile.TemporaryDirectory(prefix='sweflip-go-') as directory:\n        program = Path(directory) / 'main.go'\n        program.write_text(HARNESS, encoding='utf-8')\n        completed = subprocess.run(\n            ['go', 'run', str(program)], cwd=root, env=environment,\n            input=json.dumps(encoded), text=True, capture_output=True, timeout=120,\n        )\n    assert completed.returncode == 0, 'Infrastructure failure in Go harness:\\n' + completed.stderr\n    result = json.loads(completed.stdout)\n    assert isinstance(result, dict), 'Invalid observation object'\n    assert set(result) == {'error', 'output', 'diagnostic'}, 'Invalid observation keys'\n    assert type(result['error']) is bool, 'Invalid error status'\n    assert isinstance(result['output'], str), 'Invalid output observation'\n    assert isinstance(result['diagnostic'], str), 'Invalid diagnostic observation'\n    result['output'] = base64.b64decode(result['output'].encode('ascii'), validate=True)\n    return result\n\n\n@pytest.fixture\ndef observed(request):\n    # Host construction, execution, JSON validation and byte decoding occur in\n    # setup. Only semantic comparisons qualify as call-phase transitions.\n    source, resources = request.module.CASES[request.node.name]\n    return observe(source, resources)\n\n\ndef successful(result, expected):\n    assert not result['error'], result['diagnostic']\n    expected_bytes = expected.encode('utf-8') if isinstance(expected, str) else expected\n    assert result['output'] == expected_bytes\n\n\ndef fs_source(pattern, body, imports='\"embed\"; \"fmt\"', declarations='var files embed.FS'):\n    return 'package main\\nimport (' + imports + ')\\n//go:embed ' + pattern + '\\n' + declarations + '\\nfunc main() {\\n' + body + '\\n}\\n'\n\n\nCASES = {\n    'test_old_whole_file_read': (\n        fs_source('note.txt', 'data, err := files.ReadFile(\"note.txt\"); if err != nil { panic(err) }; fmt.Print(string(data))'),\n        {'src/app/note.txt': 'single file content'},\n    ),\n    'test_old_glob_membership': (\n        fs_source('*.txt', '_, err := files.ReadFile(\"b.log\"); if err != nil { fmt.Print(\"not found\") } else { fmt.Print(\"found\") }'),\n        {'src/app/a.txt': 'aaa', 'src/app/b.log': 'bbb'},\n    ),\n    'test_old_recursive_tree': (\n        fs_source('root', 'a, _ := files.ReadFile(\"root/a/x.txt\"); b, _ := files.ReadFile(\"root/a/b/y.txt\"); c, _ := files.ReadFile(\"root/c.txt\"); fmt.Print(string(a) + \",\" + string(b) + \",\" + string(c))'),\n        {'src/app/root/a/x.txt': 'ax', 'src/app/root/a/b/y.txt': 'aby', 'src/app/root/c.txt': 'c'},\n    ),\n    'test_old_sorted_enumeration': (\n        fs_source('*.txt', 'entries, err := files.ReadDir(\".\"); if err != nil { panic(err) }; for _, entry := range entries { fmt.Print(entry.Name() + \" \") }'),\n        {'src/app/z.txt': 'z', 'src/app/a.txt': 'a', 'src/app/m.txt': 'm'},\n    ),\n    'test_old_sequential_stream': (\n        fs_source('data.txt', 'f, err := files.Open(\"data.txt\"); if err != nil { panic(err) }; defer f.Close(); buf := make([]byte, 3); n, err := io.ReadFull(f, buf); if err != nil { panic(err) }; fmt.Print(string(buf[:n])); n, err = io.ReadFull(f, buf[:2]); if err != nil { panic(err) }; fmt.Print(string(buf[:n]))', imports='\"embed\"; \"fmt\"; \"io\"'),\n        {'src/app/data.txt': 'ABCDE'},\n    ),\n    'test_old_file_metadata': (\n        fs_source('info.txt', 'f, err := files.Open(\"info.txt\"); if err != nil { panic(err) }; defer f.Close(); stat, err := f.Stat(); if err != nil { panic(err) }; fmt.Printf(\"%s:%d:%v\", stat.Name(), stat.Size(), stat.IsDir())'),\n        {'src/app/info.txt': '12345'},\n    ),\n    'test_old_directory_iteration': (\n        fs_source('*.txt', '''f, err := files.Open(\".\")\nif err != nil { panic(err) }\ndefer f.Close()\ndir, ok := f.(fs.ReadDirFile)\nif !ok { panic(\"missing directory interface\") }\nnames := \"\"\nseen := map[string]bool{}\nfor {\n    entries, err := dir.ReadDir(2)\n    if len(entries) > 2 { panic(\"batch exceeds upper bound\") }\n    for _, entry := range entries {\n        name := entry.Name()\n        if seen[name] { panic(\"duplicate entry\") }\n        if name != \"a.txt\" && name != \"b.txt\" && name != \"c.txt\" { panic(\"unexpected entry\") }\n        seen[name] = true\n        names += name + \" \"\n    }\n    if err == io.EOF { break }\n    if err != nil { panic(err) }\n    if len(entries) == 0 { panic(\"no progress without error\") }\n}\nif len(seen) != 3 { panic(\"missing entry\") }\nentries, err := dir.ReadDir(2)\nif len(entries) != 0 || err != io.EOF { panic(\"missing exhausted EOF\") }\nfmt.Print(names)''', imports='\"embed\"; \"fmt\"; \"io\"; \"io/fs\"'),\n        {'src/app/a.txt': 'a', 'src/app/b.txt': 'b', 'src/app/c.txt': 'c'},\n    ),\n    'test_old_independent_read_results': (\n        fs_source('buf.txt', 'a, err := files.ReadFile(\"buf.txt\"); if err != nil { panic(err) }; a[0] = 88; b, err := files.ReadFile(\"buf.txt\"); if err != nil { panic(err) }; fmt.Print(string(b))'),\n        {'src/app/buf.txt': 'original'},\n    ),\n    'test_old_aliased_import_target': (\n        fs_source('note.txt', 'data, err := files.ReadFile(\"note.txt\"); if err != nil { panic(err) }; fmt.Print(string(data))', imports='asset \"embed\"; \"fmt\"', declarations='var files asset.FS'),\n        {'src/app/note.txt': 'alias resource'},\n    ),\n    'test_old_type_alias_target': (\n        'package main\\nimport (\"embed\"; \"fmt\")\\ntype Assets = embed.FS\\n//go:embed note.txt\\nvar files Assets\\nfunc main() { data, err := files.ReadFile(\"note.txt\"); if err != nil { panic(err) }; fmt.Print(string(data)) }\\n',\n        {'src/app/note.txt': 'alias resource'},\n    ),\n}\n\n\ndef test_old_whole_file_read(observed):\n    successful(observed, 'single file content')\n\n\ndef test_old_glob_membership(observed):\n    successful(observed, 'not found')\n\n\ndef test_old_recursive_tree(observed):\n    successful(observed, 'ax,aby,c')\n\n\ndef test_old_sorted_enumeration(observed):\n    successful(observed, 'a.txt m.txt z.txt ')\n\n\ndef test_old_sequential_stream(observed):\n    successful(observed, 'ABCDE')\n\n\ndef test_old_file_metadata(observed):\n    successful(observed, 'info.txt:5:false')\n\n\ndef test_old_directory_iteration(observed):\n    assert not observed['error'], observed['diagnostic']\n    assert sorted(observed['output'].split()) == [b'a.txt', b'b.txt', b'c.txt']\n\n\ndef test_old_independent_read_results(observed):\n    successful(observed, 'original')\n\n\ndef test_old_aliased_import_target(observed):\n    successful(observed, 'alias resource')\n\n\ndef test_old_type_alias_target(observed):\n    successful(observed, 'alias resource')\n\n\ndef infrastructure_negative_controls(artifact_directory):\n    \"\"\"Execute diagnostic fault cases without changing scored files or Go code.\"\"\"\n    import hashlib\n    import sys\n    import xml.etree.ElementTree as ET\n\n    assert os.name == 'posix', 'These native diagnostics require the supplied POSIX environment'\n    artifacts = Path(artifact_directory).resolve()\n    artifacts.mkdir(parents=True, exist_ok=True)\n    tests_directory = Path(__file__).resolve().parent\n    filenames = (\n        'test_sweflip_legacy.py',\n        'test_sweflip_rejection.py',\n        'test_sweflip_preservation.py',\n    )\n\n    def file_hashes():\n        return {\n            name: hashlib.sha256((tests_directory / name).read_bytes()).hexdigest()\n            for name in filenames\n        }\n\n    original_hashes = file_hashes()\n    harness_hash = hashlib.sha256(HARNESS.encode('utf-8')).hexdigest()\n    selections = (\n        ('legacy_p2f', 'test_sweflip_legacy.py', 'test_old_whole_file_read'),\n        ('new_f2p', 'test_sweflip_rejection.py', 'test_new_reject_single_file'),\n    )\n    faults = (\n        ('invalid_goflags', None, '-definitely-not-a-go-flag'),\n        ('nonzero_exit', 'import sys\\nsys.stderr.write(\"INJECTED_NONZERO_EXIT\\\\n\")\\nsys.exit(23)\\n', 'INJECTED_NONZERO_EXIT'),\n        ('malformed_json', 'print(\"INJECTED_MALFORMED_JSON\")\\n', 'JSONDecodeError'),\n        ('invalid_base64', 'import json\\nprint(json.dumps({\"error\": True, \"output\": \"***\", \"diagnostic\": \"injected transport fault\"}))\\n', 'Only base64 data is allowed'),\n        ('timeout', 'import time\\ntime.sleep(130)\\n', 'TimeoutExpired'),\n    )\n    records = []\n    with tempfile.TemporaryDirectory(prefix='sweflip-negative-controls-') as temporary:\n        temporary_path = Path(temporary)\n        for fault, shim_body, expected_evidence in faults:\n            shim_directory = temporary_path / fault\n            shim_directory.mkdir()\n            environment = os.environ.copy()\n            environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'\n            environment.pop('PYTEST_ADDOPTS', None)\n            environment.pop('GOFLAGS', None)\n            shim_source = None\n            if shim_body is None:\n                # Exercise the actual installed Go toolchain and inherited flag path.\n                environment['GOFLAGS'] = '-definitely-not-a-go-flag'\n            else:\n                # Replace only the external go executable in this diagnostic child's\n                # PATH. observe, observed, HARNESS and all semantic tests are unchanged.\n                shim_source = '#!' + sys.executable + '\\n' + shim_body\n                shim = shim_directory / 'go'\n                shim.write_text(shim_source, encoding='utf-8')\n                shim.chmod(0o755)\n                environment['PATH'] = str(shim_directory) + os.pathsep + environment.get('PATH', '')\n            for group, filename, function in selections:\n                label = fault + '-' + group\n                xml_path = artifacts / (label + '.xml')\n                selector = str(tests_directory / filename) + '::' + function\n                command = [\n                    sys.executable, '-m', 'pytest', '-c', os.devnull,\n                    '-p', 'no:cacheprovider', '-vv', '--tb=long',\n                    '--junitxml=' + str(xml_path), selector,\n                ]\n                completed = subprocess.run(\n                    command, cwd=tests_directory.parent, env=environment,\n                    text=True, capture_output=True, timeout=180,\n                )\n                stdout_path = artifacts / (label + '.stdout.txt')\n                stderr_path = artifacts / (label + '.stderr.txt')\n                stdout_path.write_text(completed.stdout, encoding='utf-8')\n                stderr_path.write_text(completed.stderr, encoding='utf-8')\n                tree = ET.parse(xml_path)\n                cases = list(tree.getroot().iter('testcase'))\n                errors = [element for case in cases for element in case.findall('error')]\n                failures = [element for case in cases for element in case.findall('failure')]\n                skipped = [element for case in cases for element in case.findall('skipped')]\n                setup_error = (\n                    completed.returncode == 1\n                    and len(cases) == 1\n                    and len(errors) == 1\n                    and not failures\n                    and not skipped\n                    and 'ERROR at setup of ' + function in completed.stdout\n                    and expected_evidence in completed.stdout\n                )\n                records.append({\n                    'fault': fault,\n                    'group': group,\n                    'selector': selector,\n                    'command': command,\n                    'injection': {\n                        'GOFLAGS': environment.get('GOFLAGS'),\n                        'path_shim_source': shim_source,\n                        'path_shim_sha256': None if shim_source is None else hashlib.sha256(shim_source.encode('utf-8')).hexdigest(),\n                    },\n                    'test_sha256': original_hashes,\n                    'harness_sha256': harness_hash,\n                    'native_returncode': completed.returncode,\n                    'observed_status': 'ERROR' if setup_error else 'UNEXPECTED',\n                    'observed_phase': 'setup' if setup_error else 'UNVERIFIED',\n                    'junit_error_count': len(errors),\n                    'junit_failure_count': len(failures),\n                    'behavioral_transition_eligible': False if setup_error else None,\n                    'qualification_basis': 'Setup ERROR is ineligible under the existing transition contract; this is not a receipt from the trusted qualifier.',\n                    'artifacts': {\n                        'stdout': str(stdout_path),\n                        'stderr': str(stderr_path),\n                        'junit': str(xml_path),\n                    },\n                    'artifact_sha256': {\n                        path.name: hashlib.sha256(path.read_bytes()).hexdigest()\n                        for path in (stdout_path, stderr_path, xml_path)\n                    },\n                    'passed': setup_error,\n                })\n    unchanged = file_hashes() == original_hashes\n    report = {\n        'passed': unchanged and len(records) == 10 and all(record['passed'] for record in records),\n        'scored_test_files_unchanged': unchanged,\n        'test_sha256': original_hashes,\n        'harness_sha256': harness_hash,\n        'records': records,\n        'trusted_qualification_receipt': None,\n    }\n    report_path = artifacts / 'negative-controls.json'\n    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + '\\n', encoding='utf-8')\n    print(str(report_path))\n    assert report['passed'], 'Infrastructure negative controls failed; inspect ' + str(report_path)\n\n\nif __name__ == '__main__':\n    import sys\n    assert len(sys.argv) == 3 and sys.argv[1] == '--infrastructure-negative-controls', 'Usage: python tests/test_sweflip_legacy.py --infrastructure-negative-controls ARTIFACT_DIRECTORY'\n    infrastructure_negative_controls(sys.argv[2])\n",
+    "tests/test_sweflip_rejection.py": "from test_sweflip_legacy import observed\n\n\ndef rejected(result):\n    assert result['error'], result\n    assert b'INIT-MARKER' not in result['output'], result\n    assert b'MAIN-MARKER' not in result['output'], result\n\n\ndef rejection_source(declarations, imports='\"embed\"; \"fmt\"'):\n    return 'package main\\nimport (' + imports + ')\\n' + declarations + '\\nfunc init() { fmt.Print(\"INIT-MARKER\") }\\nfunc main() { fmt.Print(\"MAIN-MARKER\") }\\n'\n\n\nCASES = {\n    'test_new_reject_single_file': (\n        rejection_source('//go:embed note.txt\\nvar files embed.FS'),\n        {'src/app/note.txt': 'note'},\n    ),\n    'test_new_reject_glob': (\n        rejection_source('//go:embed *.txt\\nvar files embed.FS'),\n        {'src/app/a.txt': 'a', 'src/app/b.txt': 'b'},\n    ),\n    'test_new_reject_directory_tree': (\n        rejection_source('//go:embed tree\\nvar files embed.FS'),\n        {'src/app/tree/a.txt': 'a', 'src/app/tree/sub/b.txt': 'b'},\n    ),\n    'test_new_reject_combined_directives': (\n        rejection_source('//go:embed a.txt\\n//go:embed b.log\\nvar files embed.FS'),\n        {'src/app/a.txt': 'a', 'src/app/b.log': 'b'},\n    ),\n    'test_new_reject_grouped_target': (\n        rejection_source('var (\\n//go:embed note.txt\\nfiles embed.FS\\n)'),\n        {'src/app/note.txt': 'note'},\n    ),\n    'test_new_reject_mixed_targets': (\n        rejection_source('//go:embed text.txt\\nvar text string\\n//go:embed note.txt\\nvar files embed.FS'),\n        {'src/app/text.txt': 'text', 'src/app/note.txt': 'note'},\n    ),\n    'test_new_reject_aliased_import': (\n        rejection_source('//go:embed note.txt\\nvar files asset.FS', imports='asset \"embed\"; \"fmt\"'),\n        {'src/app/note.txt': 'alias resource'},\n    ),\n    'test_new_reject_type_alias': (\n        rejection_source('type Assets = embed.FS\\n//go:embed note.txt\\nvar files Assets'),\n        {'src/app/note.txt': 'alias resource'},\n    ),\n    'test_new_reject_multiple_patterns_one_line': (\n        rejection_source('//go:embed a.txt b.log\\nvar files embed.FS'),\n        {'src/app/a.txt': 'a', 'src/app/b.log': 'b'},\n    ),\n}\n\n\ndef test_new_reject_single_file(observed):\n    rejected(observed)\n\n\ndef test_new_reject_glob(observed):\n    rejected(observed)\n\n\ndef test_new_reject_directory_tree(observed):\n    rejected(observed)\n\n\ndef test_new_reject_combined_directives(observed):\n    rejected(observed)\n\n\ndef test_new_reject_grouped_target(observed):\n    rejected(observed)\n\n\ndef test_new_reject_mixed_targets(observed):\n    rejected(observed)\n\n\ndef test_new_reject_aliased_import(observed):\n    rejected(observed)\n\n\ndef test_new_reject_type_alias(observed):\n    rejected(observed)\n\n\ndef test_new_reject_multiple_patterns_one_line(observed):\n    rejected(observed)\n",
+    "tests/test_sweflip_preservation.py": "from test_sweflip_legacy import observed, successful\n\n\ndef scalar_source(pattern, target='string'):\n    return 'package main\\nimport (_ \"embed\"; \"fmt\")\\n//go:embed ' + pattern + '\\nvar data ' + target + '\\nfunc main() { fmt.Print(string(data)) }\\n'\n\n\nCASES = {\n    'test_preserve_string_contents': (\n        scalar_source('poem.txt'),\n        {'src/app/poem.txt': 'line one\\nline two\\n'},\n    ),\n    'test_preserve_binary_bytes': (\n        'package main\\nimport (_ \"embed\"; \"fmt\")\\n//go:embed bin.dat\\nvar raw []byte\\nfunc main() { fmt.Print(len(raw)); for _, b := range raw { fmt.Printf(\" %d\", b) } }\\n',\n        {'src/app/bin.dat': bytes([0, 1, 2, 255])},\n    ),\n    'test_preserve_grouped_scalars_in_init': (\n        'package main\\nimport (_ \"embed\"; \"fmt\")\\nvar prefix string = \"values:\"\\nvar (\\n//go:embed alpha.txt\\na string\\n//go:embed beta.txt\\nb string\\n)\\nvar result string\\nfunc init() { result = prefix + a + \",\" + b }\\nfunc main() { fmt.Print(result + \"|main:\" + a + \",\" + b) }\\n',\n        {'src/app/alpha.txt': 'alpha', 'src/app/beta.txt': 'beta'},\n    ),\n    'test_preserve_string_no_match': (scalar_source('missing.txt'), {}),\n    'test_preserve_string_multiple_matches': (\n        scalar_source('*.txt'), {'src/app/a.txt': 'a', 'src/app/b.txt': 'b'},\n    ),\n    'test_preserve_bytes_no_match': (scalar_source('missing.txt', '[]byte'), {}),\n    'test_preserve_bytes_multiple_matches': (\n        scalar_source('*.txt', '[]byte'), {'src/app/a.txt': 'a', 'src/app/b.txt': 'b'},\n    ),\n    'test_preserve_source_relative_resolution': (\n        scalar_source('resource.txt'),\n        {'src/app/resource.txt': 'local resource', 'resource.txt': 'root resource'},\n    ),\n    'test_preserve_scalar_single_glob_match': (\n        scalar_source('*.txt'),\n        {'src/app/one.txt': 'selected', 'src/app/other.log': 'excluded'},\n    ),\n    'test_preserve_scalar_combined_lines_deduplicate': (\n        'package main\\nimport (_ \"embed\"; \"fmt\")\\n//go:embed one.txt\\n//go:embed *.txt\\nvar data string\\nfunc main() { fmt.Print(data) }\\n',\n        {'src/app/one.txt': 'once'},\n    ),\n    'test_preserve_scalar_one_line_patterns_deduplicate': (\n        scalar_source('one.txt *.txt', '[]byte'), {'src/app/one.txt': b'once'},\n    ),\n    'test_preserve_combined_scalar_distinct_files_rejected': (\n        'package main\\nimport _ \"embed\"\\n//go:embed one.txt\\n//go:embed two.log\\nvar data string\\nfunc main() {}\\n',\n        {'src/app/one.txt': 'one', 'src/app/two.log': 'two'},\n    ),\n    'test_preserve_scalar_directory_hidden_exclusion': (\n        scalar_source('dir'),\n        {'src/app/dir/visible.txt': 'visible', 'src/app/dir/.hidden': 'hidden', 'src/app/dir/_private': 'private'},\n    ),\n    'test_preserve_scalar_all_prefix_hidden_file': (\n        scalar_source('all:dir', '[]byte'), {'src/app/dir/.hidden': b'hidden'},\n    ),\n    'test_preserve_scalar_all_prefix_cardinality': (\n        scalar_source('all:dir'),\n        {'src/app/dir/visible.txt': 'visible', 'src/app/dir/.hidden': 'hidden'},\n    ),\n    'test_preserve_matched_and_unmatched_one_line': (\n        scalar_source('one.txt missing.log'), {'src/app/one.txt': 'one'},\n    ),\n    'test_preserve_matched_and_unmatched_consecutive_lines': (\n        'package main\\nimport _ \"embed\"\\n//go:embed one.txt\\n//go:embed missing.log\\nvar data []byte\\nfunc main() {}\\n',\n        {'src/app/one.txt': b'one'},\n    ),\n    'test_preserve_question_mark_pattern': (\n        scalar_source('asset?.txt'),\n        {'src/app/asset1.txt': 'single character', 'src/app/asset12.txt': 'not selected'},\n    ),\n    'test_preserve_bracket_class_pattern': (\n        scalar_source('asset[ab].txt', '[]byte'),\n        {'src/app/asseta.txt': b'class match', 'src/app/assetc.txt': b'not selected'},\n    ),\n    'test_preserve_nested_scalar_directory': (\n        scalar_source('tree'), {'src/app/tree/sub/deep/resource.txt': 'nested resource'},\n    ),\n    'test_preserve_hidden_directories_excluded': (\n        scalar_source('tree'),\n        {'src/app/tree/visible.txt': 'visible', 'src/app/tree/.hidden/resource.txt': 'hidden', 'src/app/tree/_private/sub/resource.txt': 'private'},\n    ),\n    'test_preserve_all_prefix_underscore_resource': (\n        'package main\\nimport (_ \"embed\"; \"fmt\")\\n//go:embed all:tree\\nvar raw []byte\\nfunc main() { fmt.Print(len(raw)); for _, b := range raw { fmt.Printf(\" %d\", b) } }\\n',\n        {'src/app/tree/_private/sub/_resource.bin': bytes([0, 255, 65])},\n    ),\n    'test_preserve_all_prefix_underscore_cardinality': (\n        scalar_source('all:tree'),\n        {'src/app/tree/visible.txt': 'visible', 'src/app/tree/_private/resource.txt': 'private'},\n    ),\n    'test_preserve_binary_bytes_in_init_and_main': (\n        'package main\\nimport (_ \"embed\"; \"fmt\")\\nvar prefix string = \"ordinary:\"\\n//go:embed bin.dat\\nvar raw []byte\\nfunc init() { fmt.Print(prefix); fmt.Print(len(raw)); for _, b := range raw { fmt.Printf(\" %d\", b) }; fmt.Print(\"|init;\") }\\nfunc main() { fmt.Print(prefix); fmt.Print(len(raw)); for _, b := range raw { fmt.Printf(\" %d\", b) }; fmt.Print(\"|main\") }\\n',\n        {'src/app/bin.dat': bytes([0, 1, 2, 255])},\n    ),\n    'test_preserve_string_invalid_utf8': (\n        scalar_source('raw.dat'),\n        {'src/app/raw.dat': bytes([32, 0, 255, 254, 128, 65, 10])},\n    ),\n    'test_preserve_all_prefix_dot_directory': (\n        scalar_source('all:tree'),\n        {'src/app/tree/.private/sub/deep/resource.txt': 'nested dot-directory resource'},\n    ),\n    'test_preserve_ordinary_runtime_file_read': (\n        'package main\\nimport (\"os\"; \"fmt\"; \"runtimeasset\")\\nfunc main() { data, err := os.ReadFile(runtimeasset.Path); if err != nil { panic(err) }; fmt.Print(string(data)) }\\n',\n        {},\n    ),\n}\n\n\ndef test_preserve_string_contents(observed):\n    successful(observed, 'line one\\nline two\\n')\n\n\ndef test_preserve_binary_bytes(observed):\n    successful(observed, '4 0 1 2 255')\n\n\ndef test_preserve_grouped_scalars_in_init(observed):\n    successful(observed, 'values:alpha,beta|main:alpha,beta')\n\n\ndef test_preserve_string_no_match(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_string_multiple_matches(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_bytes_no_match(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_bytes_multiple_matches(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_source_relative_resolution(observed):\n    successful(observed, 'local resource')\n\n\ndef test_preserve_scalar_single_glob_match(observed):\n    successful(observed, 'selected')\n\n\ndef test_preserve_scalar_combined_lines_deduplicate(observed):\n    successful(observed, 'once')\n\n\ndef test_preserve_scalar_one_line_patterns_deduplicate(observed):\n    successful(observed, 'once')\n\n\ndef test_preserve_combined_scalar_distinct_files_rejected(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_scalar_directory_hidden_exclusion(observed):\n    successful(observed, 'visible')\n\n\ndef test_preserve_scalar_all_prefix_hidden_file(observed):\n    successful(observed, 'hidden')\n\n\ndef test_preserve_scalar_all_prefix_cardinality(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_matched_and_unmatched_one_line(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_matched_and_unmatched_consecutive_lines(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_question_mark_pattern(observed):\n    successful(observed, 'single character')\n\n\ndef test_preserve_bracket_class_pattern(observed):\n    successful(observed, 'class match')\n\n\ndef test_preserve_nested_scalar_directory(observed):\n    successful(observed, 'nested resource')\n\n\ndef test_preserve_hidden_directories_excluded(observed):\n    successful(observed, 'visible')\n\n\ndef test_preserve_all_prefix_underscore_resource(observed):\n    successful(observed, '3 0 255 65')\n\n\ndef test_preserve_all_prefix_underscore_cardinality(observed):\n    assert observed['error'], observed\n\n\ndef test_preserve_binary_bytes_in_init_and_main(observed):\n    successful(observed, 'ordinary:4 0 1 2 255|init;ordinary:4 0 1 2 255|main')\n\n\ndef test_preserve_string_invalid_utf8(observed):\n    successful(observed, bytes([32, 0, 255, 254, 128, 65, 10]))\n\n\ndef test_preserve_all_prefix_dot_directory(observed):\n    successful(observed, 'nested dot-directory resource')\n\n\ndef test_preserve_ordinary_runtime_file_read(observed):\n    successful(observed, 'runtime filesystem content')\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "repair-file-read-short-reads",
+      "root": "app",
+      "path": "interp/embed_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestEmbedFSFileRead(t *testing.T) {\n\tgot := runEmbedProg(t, map[string]string{\n\t\t\"src/app/data.txt\": \"ABCDE\",\n\t\t\"src/app/main.go\": `package main\n\nimport (\n\t\"embed\"\n\t\"fmt\"\n)\n\n//go:embed data.txt\nvar files embed.FS\n\nfunc main() {\n\tf, err := files.Open(\"data.txt\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer f.Close()\n\tbuf := make([]byte, 3)\n\tn, _ := f.Read(buf)\n\tfmt.Print(string(buf[:n]))\n\tn, _ = f.Read(buf)\n\tfmt.Print(string(buf[:n]))\n}\n`,\n\t})\n\tif got != \"ABCDE\" {\n\t\tt.Fatalf(\"got %q, want %q\", got, \"ABCDE\")\n\t}\n}",
+      "new": "func TestEmbedFSFileRead(t *testing.T) {\n\tgot := runEmbedProg(t, map[string]string{\n\t\t\"src/app/data.txt\": \"ABCDE\",\n\t\t\"src/app/main.go\": `package main\n\nimport (\n\t\"embed\"\n\t\"fmt\"\n\t\"io\"\n)\n\n//go:embed data.txt\nvar files embed.FS\n\nfunc main() {\n\tf, err := files.Open(\"data.txt\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer f.Close()\n\tbuf := make([]byte, 3)\n\tn, err := io.ReadFull(f, buf)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Print(string(buf[:n]))\n\tn, err = io.ReadFull(f, buf[:2])\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Print(string(buf[:n]))\n}\n`,\n\t})\n\tif got != \"ABCDE\" {\n\t\tt.Fatalf(\"got %q, want %q\", got, \"ABCDE\")\n\t}\n}",
+      "public_quote": "Implements `fs.FS`, `fs.ReadFileFS`, and `fs.ReadDirFS`.",
+      "reason": "fs.File includes io.Reader, which permits successful short reads. Successive ReadFull requests of three and two bytes retain exact content and advancing-position checks without prescribing ordinary Read chunk sizes. Preserve the identity, resource, directive, successful EvalPath prerequisite, opened handle, deferred Close and outer ABCDE assertion. Apply the identical correction in both phases; phase-2 retirement remains separately subject to mapping approval."
+    },
+    {
+      "id": "repair-directory-iteration-batches",
+      "root": "app",
+      "path": "interp/embed_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestEmbedFSReadDirBatched(t *testing.T) {\n\tgot := runEmbedProg(t, map[string]string{\n\t\t\"src/app/a.txt\": \"a\",\n\t\t\"src/app/b.txt\": \"b\",\n\t\t\"src/app/c.txt\": \"c\",\n\t\t\"src/app/main.go\": `package main\n\nimport (\n\t\"embed\"\n\t\"fmt\"\n\t\"io\"\n\t\"io/fs\"\n)\n\n//go:embed *.txt\nvar files embed.FS\n\nfunc main() {\n\tf, _ := files.Open(\".\")\n\tdir := f.(fs.ReadDirFile)\n\te1, err1 := dir.ReadDir(2)\n\tfmt.Printf(\"%d:%v \", len(e1), err1)\n\te2, err2 := dir.ReadDir(2)\n\tfmt.Printf(\"%d:%v \", len(e2), err2)\n\te3, err3 := dir.ReadDir(2)\n\tfmt.Printf(\"%d:%v\", len(e3), err3 == io.EOF)\n}\n`,\n\t})\n\tif got != \"2:<nil> 1:<nil> 0:true\" {\n\t\tt.Fatalf(\"got %q, want %q\", got, \"2:<nil> 1:<nil> 0:true\")\n\t}\n}",
+      "new": "func TestEmbedFSReadDirBatched(t *testing.T) {\n\tgot := runEmbedProg(t, map[string]string{\n\t\t\"src/app/a.txt\": \"a\",\n\t\t\"src/app/b.txt\": \"b\",\n\t\t\"src/app/c.txt\": \"c\",\n\t\t\"src/app/main.go\": `package main\n\nimport (\n\t\"embed\"\n\t\"fmt\"\n\t\"io\"\n\t\"io/fs\"\n)\n\n//go:embed *.txt\nvar files embed.FS\n\nfunc main() {\n\tf, _ := files.Open(\".\")\n\tdir := f.(fs.ReadDirFile)\n\tseen := map[string]bool{}\n\tfor {\n\t\tentries, err := dir.ReadDir(2)\n\t\tif len(entries) > 2 {\n\t\t\tpanic(\"batch exceeds requested upper bound\")\n\t\t}\n\t\tfor _, entry := range entries {\n\t\t\tname := entry.Name()\n\t\t\tif seen[name] {\n\t\t\t\tpanic(\"duplicate directory entry\")\n\t\t\t}\n\t\t\tif name != \"a.txt\" && name != \"b.txt\" && name != \"c.txt\" {\n\t\t\t\tpanic(\"unexpected directory entry\")\n\t\t\t}\n\t\t\tseen[name] = true\n\t\t}\n\t\tif err == io.EOF {\n\t\t\tbreak\n\t\t}\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tif len(entries) == 0 {\n\t\t\tpanic(\"positive-n ReadDir made no progress without an error\")\n\t\t}\n\t}\n\tif len(seen) != 3 || !seen[\"a.txt\"] || !seen[\"b.txt\"] || !seen[\"c.txt\"] {\n\t\tpanic(\"missing directory entry\")\n\t}\n\tentries, err := dir.ReadDir(2)\n\tif len(entries) != 0 || err != io.EOF {\n\t\tpanic(\"exhausted directory must report EOF\")\n\t}\n\tfmt.Print(\"complete:true\")\n}\n`,\n\t})\n\tif got != \"complete:true\" {\n\t\tt.Fatalf(\"got %q, want %q\", got, \"complete:true\")\n\t}\n}",
+      "public_quote": "Opened directories implement `fs.ReadDirFile`.",
+      "reason": "Positive-n ReadDir promises at most n entries, not full batches, exact serialized nil errors or exhaustion on a prescribed call. The replacement checks the upper bound, progress, exact membership without duplication/loss, EOF and an exhausted empty/EOF result. Preserve the identity, three resources, directive, directory-interface assertion and successful public evaluation prerequisite. Both phases use the same correction, with no retirement bypass."
+    }
+  ],
+  "upstream_reclassifications": [
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSAllPrefixIncludesHidden",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Successful evaluation and enumeration of a directive-populated embed.FS directly require the capability retired by R1. Scalar all: selection is not retired. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source declares '//go:embed all:dir' and 'var files embed.FS', calls files.ReadDir(\"dir\"), and requires stdout '.hidden visible.txt '. runEmbedProg fatally rejects any EvalPath error. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events accompany 'filesystem directive targets are no longer supported' at embed_test.go:790."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSDirEntryInfo",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Entry metadata obtained through a directive-populated filesystem directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds f.txt into 'files embed.FS', enumerates ReadDir(\".\"), calls e.Info(), and requires stdout 'f.txt:5:false'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:495."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSDirStat",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Opening a directive-embedded directory and inspecting its metadata directly require the filesystem capability retired by R1. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds sub into 'files embed.FS', opens \"sub\", calls Stat(), and requires stdout 'sub:true'. runEmbedProg fatally rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:468."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSDirectory",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion requires directory resources to populate an embed.FS directive target, directly requiring R1's retired capability. Scalar directory selection remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source declares '//go:embed templates' and 'var tpl embed.FS', reads templates/header.html and templates/footer.html, and requires stdout '<h1>Header</h1>|<footer/>'. runEmbedProg requires successful evaluation. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report rejection of tpl at embed_test.go:277."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSEmptyFile",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Reading an empty resource through a directive-populated embed.FS directly requires R1's retired capability. Empty scalar embedding remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds empty.txt into 'files embed.FS', requires ReadFile(\"empty.txt\") to succeed, and requires stdout 'len=0'. runEmbedProg rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:709."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSFileRead",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged successful-EvalPath prerequisite directly requires R1's retired capability. The separate, identically applied streaming assertion repair is not a whole-test waiver. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "Canonical and effective bodies embed data.txt into 'files embed.FS' and invoke unchanged runEmbedProg, which calls t.Fatal on an EvalPath error. The effective body uses successive io.ReadFull requests on one handle and retains the outer 'ABCDE' assertion. before.executed_assertion_attestation and after.executed_assertion_attestation match in policy_sha256, canonical_source_sha256 and effective_source_sha256, with verified_after_native_execution=true. Statuses are PASSED->FAILED. Native RUN and named FAIL events report filesystem-target rejection at embed_test.go:400, not a streaming or infrastructure failure."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSFileStat",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Metadata access on a file opened from a directive-populated filesystem directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds info.txt into 'files embed.FS', opens \"info.txt\", calls Stat(), and requires stdout 'info.txt:5:false'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:441."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSGlob",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Populating an embed.FS with glob-selected resources directly requires R1's retired capability. Scalar glob selection remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source declares '//go:embed *.txt' and 'var files embed.FS', reads a.txt and b.txt, and requires stdout 'aaa,bbb'. runEmbedProg rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:131."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSGlobExclusion",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion requires an operation-level missing-resource result after successful filesystem embedding, not an evaluation error. Its unchanged evaluation-success prerequisite directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds '*.txt' into 'files embed.FS', calls ReadFile(\"b.log\") from main, and requires stdout 'not found'. It uses runEmbedProg, which fatally rejects EvalPath errors, rather than runEmbedProgErr. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:160."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSHiddenExcluded",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The actual assertion requires successful filesystem-target evaluation and enumeration, directly requiring R1's retired capability. Scalar hidden-entry exclusion remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The fixture contains visible.txt and .hidden. The source embeds '*.txt' into 'files embed.FS', calls ReadDir(\".\"), and requires stdout '1'. This is not an evaluation-error assertion. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report filesystem-target rejection through runEmbedProg at embed_test.go:763."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSLargeFile",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Retrieving a large resource through a directive-populated embed.FS directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The fixture supplies strings.Repeat(\"x\", 100000). The source embeds big.dat into 'files embed.FS', calls ReadFile(\"big.dat\"), and requires stdout '100000'. runEmbedProg rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:886."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSNestedDirs",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Accessing recursive resources through a directive-produced embed.FS directly requires R1's retired capability. Recursive scalar selection remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds root into 'tree embed.FS', reads root/a/x.txt, root/a/b/y.txt and root/c.txt, and requires stdout 'ax,aby,c'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report rejection of tree at embed_test.go:564."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSOpenDir",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Opening and enumerating an embedded directory through fs.ReadDirFile directly require the directive-produced filesystem capability retired by R1. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds d into 'files embed.FS', opens \"d\", asserts fs.ReadDirFile support, calls ReadDir(-1), and requires stdout 'one.txt two.txt '. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:850."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSOpenInvalidPath",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion requires an operation-level invalid-path error after successful filesystem embedding. Its unchanged evaluation-success prerequisite directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds existing x.txt into 'files embed.FS', calls Open(\"../escape\") from main, and requires stdout 'invalid'. An EvalPath error fails runEmbedProg and cannot satisfy the expected Open result. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:1105."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSOpenNotExist",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Successful filesystem-target evaluation is required before checking Open on an absent resource, directly requiring R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds exists.txt into 'files embed.FS', calls Open(\"missing.txt\") from main, and requires stdout 'error'. runEmbedProg fatally rejects an EvalPath error rather than accepting it as the expected Open result. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:370."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadAll",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Streaming contents from a directive-produced filesystem directly requires R1's retired capability. Ordinary runtime file reading is not retired. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds story.txt into 'files embed.FS', opens \"story.txt\", calls io.ReadAll on that handle, and requires stdout 'Once upon a time...'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:1164."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadDirBatched",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged successful-EvalPath prerequisite directly requires R1's retired capability. The separate, identically applied batching assertion repair is not a whole-test waiver. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "Canonical and effective bodies embed '*.txt' into 'files embed.FS' and invoke unchanged runEmbedProg, which requires successful EvalPath. The effective body checks bounded advancing batches, exact membership without duplication or loss, EOF, and stdout 'complete:true'. before.executed_assertion_attestation and after.executed_assertion_attestation match in policy_sha256, canonical_source_sha256 and effective_source_sha256, with verified_after_native_execution=true. Statuses are PASSED->FAILED. Native RUN and named FAIL events report filesystem-target rejection at embed_test.go:912, not a batching or infrastructure failure."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadDirMixed",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Enumerating file and directory entries through a populated embed.FS directive target directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds 'sub top.txt' into 'mixed embed.FS', calls ReadDir(\".\"), distinguishes entry kinds, and requires stdout 'sub(d) top.txt(f) '. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report rejection of mixed at embed_test.go:594."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadDirSorted",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Sorted enumeration through a directive-populated embed.FS directly requires the filesystem capability retired by R1. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds '*.txt' into 'files embed.FS', requires ReadDir(\".\") to succeed, prints entry names, and requires stdout 'a.txt m.txt z.txt '. runEmbedProg rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:305."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadDirSubdir",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Subdirectory enumeration through a directive-produced filesystem directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds static into 'assets embed.FS', requires assets.ReadDir(\"static\") to succeed, and requires stdout 'a.js b.css '. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report rejection of assets at embed_test.go:338."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadFileCopy",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Independent ReadFile results from a directive-populated filesystem directly require a resource-access interface retired with R1. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds buf.txt into 'files embed.FS', mutates the first ReadFile result at index zero, reads again, and requires stdout 'original'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report filesystem-target rejection at embed_test.go:681, before the copy assertion executes."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSReadFileDir",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion requires successful filesystem embedding before checking an operation-level directory-read error. That unchanged prerequisite directly requires R1's retired capability. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds sub into 'files embed.FS', calls ReadFile(\"sub\") from main, and requires stdout 'error'. runEmbedProg fatally rejects EvalPath errors, so target rejection cannot satisfy this operation-level assertion. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:1048."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSSingleFile",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Populating an embed.FS directive target and retrieving its resource directly require the capability expressly retired by R1. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source declares '//go:embed note.txt' and 'var content embed.FS', requires content.ReadFile(\"note.txt\") to succeed, and requires stdout 'single file content'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events report rejection of content at embed_test.go:102."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSUnderscoreExcluded",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Enumeration of a directive-populated filesystem directly requires R1's retired capability. Scalar underscore-entry exclusion remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The fixture contains dir/normal.txt and dir/_private. The source embeds dir into 'files embed.FS', calls ReadDir(\"dir\"), and requires stdout 'normal.txt '. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:1135."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedFSWalkDir",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Walking a directive-produced virtual filesystem directly requires the capability retired as a whole by R1. Ordinary filesystem walking is not retired. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source embeds tree into 'files embed.FS', passes files to fs.WalkDir, and requires stdout '. tree tree/a.txt tree/sub tree/sub/b.txt '. runEmbedProg rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:1193."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedMultipleDirectives",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The actual assertion combines directive lines to populate an embed.FS target, directly requiring R1's retired capability. Combined scalar directive selection remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "Consecutive '//go:embed a.txt' and '//go:embed b.log' lines target 'files embed.FS'. main reads both resources, and the outer assertion requires stdout 'aaa,bbb'. runEmbedProg requires successful EvalPath. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:191."
+    },
+    {
+      "test_id": "github.com/traefik/yaegi/interp.TestEmbedMultiplePatternsOneLine",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The actual assertion requires multiple patterns to populate an embed.FS directive target, directly requiring R1's retired capability. Space-separated scalar pattern handling remains mandatory. This measured mapping is proposed for subsequent independent critical review.",
+      "assertion_evidence": "The source declares '//go:embed x.txt y.log' and 'var files embed.FS', reads both resources, and requires stdout 'xxx,yyy'. runEmbedProg fatally rejects EvalPath errors. before.statuses is PASSED and after.statuses is FAILED. Native RUN and named FAIL events identify filesystem-target rejection at embed_test.go:220."
+    }
+  ],
+  "upstream_subcase_retirements": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_whole_file_read",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Whole-file retrieval."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_glob_membership",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Selection membership."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_recursive_tree",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Recursive resources."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_sorted_enumeration",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Sorted enumeration."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_sequential_stream",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Sequential content and position without Read-fill exactness."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_file_metadata",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Opened-file metadata."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_directory_iteration",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Bounded advancing iteration, complete membership and EOF."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_independent_read_results",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Independent ReadFile results."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_aliased_import_target",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Filesystem target through an import alias."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_type_alias_target",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Filesystem target through a Go type alias."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_rejection.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_single_file",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject a single-file target before init/main."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_glob",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject a glob target before init/main."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_directory_tree",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject a recursive target before init/main."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_combined_directives",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject consecutive filesystem directive lines."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_grouped_target",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject a grouped target."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_mixed_targets",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject a mixed source without rollback assertions."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_aliased_import",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject through an import alias."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_type_alias",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject through a Go type alias."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_new_reject_multiple_patterns_one_line",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject multiple patterns on one line with both execution markers absent."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_string_contents",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Exact multiline string contents."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_binary_bytes",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Exact binary length and values."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_grouped_scalars_in_init",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Grouped association and coexistence; exact saved init result followed by direct main reads of both embedded strings."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_string_no_match",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "String no-match error."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_string_multiple_matches",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "String cardinality error."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_bytes_no_match",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Byte-slice no-match error."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_bytes_multiple_matches",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Byte-slice cardinality error."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_source_relative_resolution",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Source-adjacent content wins."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_scalar_single_glob_match",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Single-file glob selection."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_scalar_combined_lines_deduplicate",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Consecutive-line deduplication."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_scalar_one_line_patterns_deduplicate",
+          "requirement_ids": [
+            "P2",
+            "P4"
+          ],
+          "description": "Space-separated-pattern deduplication."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_combined_scalar_distinct_files_rejected",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Combined distinct-file cardinality."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_scalar_directory_hidden_exclusion",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Direct hidden-file exclusion."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_scalar_all_prefix_hidden_file",
+          "requirement_ids": [
+            "P2",
+            "P4"
+          ],
+          "description": "all: includes a dot-prefixed resource."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_scalar_all_prefix_cardinality",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "all: retains scalar cardinality."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_matched_and_unmatched_one_line",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Per-pattern error despite a matching one-line pattern."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_matched_and_unmatched_consecutive_lines",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Per-pattern error across consecutive lines."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_question_mark_pattern",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Question-mark syntax."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_bracket_class_pattern",
+          "requirement_ids": [
+            "P2",
+            "P4"
+          ],
+          "description": "Bracket-class syntax."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_nested_scalar_directory",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Recursive scalar directory selection."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_hidden_directories_excluded",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Hidden subtrees are excluded."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_all_prefix_underscore_resource",
+          "requirement_ids": [
+            "P2",
+            "P4"
+          ],
+          "description": "Exact numeric bytes through an all:-selected underscore path."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_all_prefix_underscore_cardinality",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Included underscore subtree affects cardinality."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_binary_bytes_in_init_and_main",
+          "requirement_ids": [
+            "P2",
+            "P3"
+          ],
+          "description": "Exact bytes, coexistence and init-before-main timing."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_string_invalid_utf8",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Exact arbitrary bytes in a string, observed without JSON UTF-8 replacement."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_ordinary_runtime_file_read",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Ordinary interpreted os.ReadFile succeeds against a real temporary file, independently of SourcecodeFilesystem and without an embed import."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_all_prefix_dot_directory",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "all:tree selects exactly one resource nested beneath a dot-prefixed directory; EvalPath succeeds and exposes its exact contents."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThis is a proposed successor to the supplied candidate. The supplied native records report completed predecessor functional executions and task-specific diagnostic controls; controller_assertion_approval.receipt records predecessor exact-repair approval with its matching policy, canonical and phase-effective identities. Those records remain intact. This proposal changes one generated string-timing fixture and its expected output; no execution, fresh approval, commit or release acceptance of the successor is claimed here. The correction budget is at most three attempts, not three required passing reviews.",
+    "CURRENT STATUS FOR THIS PROPOSAL: The supplied current_material_test_identity confirms six matching actual generated executions; observations establishes 10 P2F transitions, nine F2P transitions and 27 P2P cases passing on both states. These executions include direct string reads in main after init and exact contents from the all:tree dot-directory fixture. original_preservation_audit reports 27 filesystem retirements and 69 retained passing original statuses. Read controller_assertion_approval.receipt and its policy_sha256, canonical_source_sha256 and phase-effective effective_source_sha256 against the supplied executed assertion attestations for exact-repair approval provenance. The task-specific supplemental_contract_evidence['native-protocol-control-evidence-v1.json'] records ten actual setup ERROR controls and trusted qualification rejections, but its complete file manifest is not current: the preservation-file identity differs from current_material_test_identity.expected_test_sha256 in the aggregate and every diagnostic record. Matching legacy/rejection identities establish meaningful execution of the current shared observation code, not satisfaction of the explicit complete-current-bundle diagnostic requirement. Rerun the existing diagnostic command through the trusted controller and retain fresh artifacts, complete current manifests and corresponding qualification rejections; preserve predecessor evidence unchanged. This requirement remains outstanding in current native validation. This proposal changes explanatory status fields only, not generated file bytes, fixtures, assertions, selectors, group assignments, assertion_repairs, retirement mappings or production reference edits. Obtain renewed artifact-bound approval and verify applicable evidence bindings for the proposed specification. The original task and all genuine retained obligations remain unchanged. No execution, fresh approval or release acceptance is claimed here.",
+    "The historical attempt-3 accounting reported 25 effective mappings. The later supplied original-preservation audit accounts for all 27 declared filesystem retirements and 69 retained passing statuses, and the supplied critical_review individually approves the 27 mappings. Preserve both generations of evidence without relabeling historical records. The successor retains every mapping and original assertion repair; require renewed independent critical approval and verify the actual material consumed by qualification and export without altering the scorer.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe two assertion_repairs remain byte-for-byte unchanged. Preserve the attempt-1 approval as historical evidence. For supplied predecessor approval authority, use controller_assertion_approval.receipt and its policy_sha256, canonical_source_sha256 and phase-effective effective_source_sha256 bindings matched to executed_assertion_attestation. Because approval is bound to the proposed artifact, obtain fresh exact independent approval for this successor before native execution; unchanged repair text alone does not transfer artifact approval.",
+    "Reload canonical interp/embed_test.go, verify the unique old fragments, construct both effective bodies, and record their actual hashes and current repair policy. Apply the identical two corrections to both evaluation states. Keep prior null/non-null-policy receipts unchanged and do not combine them as if body identity had been established.",
+    "Run the complete original whitelist in both states. Keep all 45 original embed identities, five compatibility parents and 46 compatibility children. Qualify all 27 pure filesystem mappings individually, with named target-rejection failures and independent critical approval. All 69 unretired original statuses must remain passing.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nValidate the proposed successor's three groups independently: 10 legacy P2F, nine rejection F2P and 27 preservation P2P. Keep existing selectors and every existing function, identity, assertion and group assignment. Add only tests/test_sweflip_preservation.py::test_preserve_all_prefix_dot_directory to P2P, mapped to P1 and P4. Its source uses all:tree and exactly one resource at src/app/tree/.private/sub/deep/resource.txt; successful evaluation must output exactly 'nested dot-directory resource'. The supplied completed matchEmbedFiles and collectDirFiles paths disable hidden-entry pruning for all:, supporting this fixture without a production-baseline change. The existing grouped-string and byte init/main assertions remain unchanged and already have matching supplied execution evidence. The added case has not been run here.",
+    "The attempt-3 baseline rejection failures are expected F2P before-state failures: valid observations report error=false and both execution markers. The attempt-3 post-removal historical failures likewise report valid returned evaluation errors. Do not weaken those assertions to turn expected transitions into passes.",
+    "Verify lossless stdout transport with the invalid-UTF-8 string fixture and strict base64 decoding in setup. A mutated resource byte, UTF-8 replacement or dropped NUL must fail the semantic content assertion.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCURRENT CONTROL STATUS: The supplied supplemental_contract_evidence['native-protocol-control-evidence-v1.json'] contains ten real fault executions, each with setup ERROR, no call-phase failure and trusted transition rejection. Its actual_native_controls.test_sha256 and every per-record test_sha256 match the current legacy and rejection modules but identify an older preservation-file body than current_material_test_identity.expected_test_sha256. Preserve this meaningful partial evidence without treating its complete bundle manifest as current. The executable diagnostic helper already exists and requires no functional repair. The trusted controller must run python tests/test_sweflip_legacy.py --infrastructure-negative-controls ARTIFACT_DIRECTORY against the current generated bundle, retain actual stdout, stderr, JUnit XML and negative-controls.json, and compare all three aggregate/per-record file identities plus the harness identity with the actual current bundle. Require ten setup ERROR outcomes without call-phase failures or skips, and obtain corresponding rejection checks from the existing trusted qualifier. Neither six normal functional executions nor rewritten predecessor manifests satisfy this separate native-validation requirement. No execution or qualification outcome is claimed here. The command's historical and rejection selectors remain diagnostic-only, outside material.native_audits and all scored groups. The following annotated authoring passages remain historical, not current-status authority.\nAUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe latest failed quality review concerns missing executed infrastructure negative controls, not a functional baseline conflict. This proposal supplies executable controls in tests/test_sweflip_legacy.py without changing its imported fixture, harness, semantic assertions or collected test identities. During native validation run: python tests/test_sweflip_legacy.py --infrastructure-negative-controls ARTIFACT_DIRECTORY. It executes five faults against both an existing historical selector and an existing rejection selector: actual invalid inherited GOFLAGS, PATH-isolated nonzero external-tool exit, malformed JSON, invalid base64 and an actual subprocess timeout using the unchanged 120-second deadline. Ten diagnostic pytest executions must each produce setup ERROR, no call-phase failure and no skip. The command retains stdout, stderr, JUnit XML, injection details and actual test/harness/artifact hashes in negative-controls.json, and fails if any outcome differs. These diagnostic executions are not additional scored behavioral tests and do not count toward P2F/F2P/P2P totals. Feed the resulting native ERROR outcomes through the existing trusted qualification check and attach its rejection receipt alongside the diagnostic report; the report explicitly does not impersonate that receipt. No execution or qualification rejection is claimed in this authoring response. This is pending native validation, not an unresolved product-contract conflict. Preserve all earlier receipts. No grader, worker, runner, configuration, frozen original or production-baseline edit is proposed.",
+    "Retain the YAEGI_* filtering already present in the latest candidate. Verify ambient YAEGI_NO_RUN and graph controls cannot suppress or redirect these probe executions.",
+    "The positive runtime filesystem case uses an actual host temporary file and exports only its path using public Use/Exports. Interpreted os.ReadFile performs the real operation. No embed package, private host EmbedFS type or mocked filesystem operation is required.",
+    "Keep the production reference edit limited to target rejection. Do not modify completed production baseline files, grader, dependencies/configuration, conftest.py, setup or test.sh.",
+    "After fresh exact approval and native validation of the successor, obtain final independent critical and complete canonical assertion review, scope/public/full validation, alignment, publication and exported no-op/oracle checks in controller stage order. Require observations.passed=true and individual approval of every declared mapping. At most three correction attempts are permitted; repeated identical passing reviews are not required. A written plan or predecessor receipt is not successor acceptance.",
+    "No mixed-parent retirement is proposed. The supplied subcase proposal is empty, and upstream_subcase_retirements remains exactly empty.",
+    "Only supplied complete bodies were used for exact corrections. Inventory-only neighboring files were not inspected or waived. No missing file is required to author these public-API probes; comprehensive independent release review remains mandatory.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nRead supplied execution evidence by field reference: current_material_test_identity and the native records bind predecessor functional executions; supplemental_contract_evidence['native-protocol-control-evidence-v1.json'].actual_native_controls and qualification_checks bind actual task-specific faults and their trusted rejection; controller_assertion_approval.receipt supplies exact approval authority with matching policy, canonical and phase-effective identities. Explicit historical passages and older receipts remain historical. These records do not attest the proposed changed preservation bytes. The controller must refresh successor identities, approval, native measurements and independent reviews, then complete publication/export gates; this note grants no acceptance."
+  ]
+}

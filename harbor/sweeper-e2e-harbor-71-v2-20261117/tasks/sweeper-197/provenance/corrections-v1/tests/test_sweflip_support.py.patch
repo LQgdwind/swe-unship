@@ -1,0 +1,164 @@
+--- original/tests/test_sweflip_support.py
++++ corrected/tests/test_sweflip_support.py
+@@ -1,3 +1,4 @@
++from sweflip_browser import assert_visible_meaning
+ import re
+ import struct
+ import time
+@@ -44,15 +45,43 @@
+ 
+ 
+ def item(page, name):
+-    return page.locator('.bulk-selector').filter(has=page.get_by_text(name, exact=True))
++    leaves=page.get_by_text(name,exact=True).filter(visible=True)
++    matches=page.locator(':not(*)')
++    for leaf in leaves.all():
++        container=leaf
++        while container.count()==1:
++            text=container.inner_text()
++            if re.search(r'(?<!\d)\d+(?:[.,]\d+)?\s*(?:B|KB|KiB|MB|MiB|GB)(?=\s|$|\d)',text) and re.search(r'\d{2}:\d{2}',text):
++                break
++            parent=container.locator('..')
++            if parent.count()!=1 or parent.evaluate('(e)=>e.tagName') in ('BODY','HTML'):
++                break
++            container=parent
++        semantic=container.locator('xpath=ancestor-or-self::*[self::tr or @role="row"][1]')
++        if semantic.count():
++            container=semantic
++        matches=matches.or_(container)
++    minimal=page.locator(':not(*)')
++    all_matches=matches.all()
++    for candidate in all_matches:
++        encloses=False
++        for other in all_matches:
++            if candidate.evaluate('(e,o)=>e!==o && e.contains(o)',other.element_handle()):
++                encloses=True
++                break
++        if not encloses:
++            minimal=minimal.or_(candidate)
++    return minimal
+ 
+ 
+ def stamp(row):
+-    match = re.search(r'\b\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\b', row.inner_text())
+-    if not match:
+-        raise RuntimeError('Fixture setup: full list timestamp unavailable')
+-    datetime.strptime(match.group(), '%d/%m/%Y %H:%M:%S')
+-    return match.group()
++    text = row.inner_text()
++    for pattern, fmt in [(r'\b\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\b', '%d/%m/%Y %H:%M:%S'),
++                         (r'\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\b', '%Y-%m-%d %H:%M:%S')]:
++        match = re.search(pattern, text)
++        if match:
++            return datetime.strptime(match.group().replace('T', ' '), fmt)
++    raise RuntimeError('Fixture setup: full list timestamp unavailable')
+ 
+ 
+ def switch(page):
+@@ -66,13 +95,39 @@
+ 
+ 
+ def presentation(page, batch, gallery):
+-    row = item(page, batch['names']['delta'])
++    record = item(page, batch['names']['delta'])
++    expect(record).to_be_visible()
++    assert_visible_meaning(page, 'The file feed is visibly presented as '+('a gallery of media cards/tiles, rather than the ordinary list rows.' if gallery else 'the ordinary list of file rows, rather than the media gallery.')+' The mode must be visible in layout; merely changing timestamp precision is insufficient.')
++
++
++def is_list(record):
++    # The original view-switch action names its destination, independently of
++    # timestamps (gallery cards may contain other seconds-precision times).
++    target=record.page.locator('nav a[href$="/home/switchView"]')
++    if target.count()==1:
++        label=' '.join([target.inner_text(),target.get_attribute('aria-label') or '',target.get_attribute('title') or ''])
++        gallery=bool(re.search(r'\bgallery\b',label,re.I))
++        listing=bool(re.search(r'\btable\b|\blist\b',label,re.I))
++        if gallery!=listing:
++            return gallery
++    return record.evaluate('(e)=>!!e.closest("tr,[role=row]") || getComputedStyle(e).display==="table-row"')
++
++
++def list_timestamp(page,name):
++    row=item(page,name)
+     expect(row).to_be_visible()
+-    if gallery:
+-        expect(row.locator('.card-footer')).to_be_visible()
+-        expect(page.locator('tr.bulk-selector').filter(has=page.get_by_text(batch['names']['delta'], exact=True))).to_have_count(0)
+-    else:
+-        expect(page.locator('tr.bulk-selector').filter(has=page.get_by_text(batch['names']['delta'], exact=True))).to_be_visible()
++    if not is_list(row):
++        switch(page)
++    row=item(page,name)
++    expect(row).to_be_visible()
++    try:
++        return stamp(row)
++    except RuntimeError:
++        # Unknown labels/layouts do not define mode. Try both retained views.
++        switch(page)
++        row=item(page,name)
++        expect(row).to_be_visible()
++        return stamp(row)
+ 
+ 
+ def setup(page):
+@@ -95,13 +150,7 @@
+             expect(page.get_by_role('link', name=names[label], exact=True)).to_be_visible(timeout=20000)
+             go(page, '/home')
+             dashboard(page)
+-            row = item(page, names[label])
+-            expect(row).to_be_visible()
+-            if row.evaluate('(element) => element.tagName') != 'TR':
+-                switch(page)
+-            row = page.locator('tr.bulk-selector').filter(has=page.get_by_text(names[label], exact=True))
+-            expect(row).to_be_visible()
+-            timestamps.append(stamp(row))
++            timestamps.append(list_timestamp(page,names[label]))
+             time.sleep(1.2)
+         if len(set(timestamps)) != 4:
+             raise RuntimeError('Uploads lack distinct displayed timestamps')
+@@ -113,12 +162,15 @@
+ 
+ 
+ def displayed(page, batch):
+-    result = []
+-    for text in page.locator('.bulk-selector:visible').all_inner_texts():
+-        for label, name in batch['names'].items():
+-            if name in text:
+-                result.append(label)
+-    return result
++    # Sort actual visible record elements by document order, preserving duplicates.
++    names = list(batch['names'].values())
++    entries = []
++    for label, name in batch['names'].items():
++        for record in item(page, name).all():
++            if record.is_visible():
++                position = record.evaluate('(el) => [...document.querySelectorAll("*")].indexOf(el)')
++                entries.append((position, label))
++    return [label for _, label in sorted(entries)]
+ 
+ 
+ def assert_order(page, batch, expected):
+@@ -199,8 +251,13 @@
+     row = item(page, batch['names']['delta'])
+     expect(row.get_by_text(batch['names']['delta'], exact=True)).to_be_visible()
+     expect(row.get_by_text(str(batch['sizes']['delta']) + ' B', exact=True)).to_be_visible()
+-    expect(row.get_by_text('ElenaVoss', exact=True)).to_be_visible()
++    assert_visible_meaning(page, 'The list row for the named uploaded file visibly identifies its owner as ElenaVoss. A global account name or owner shown only for another upload is insufficient.', {'filename':batch['names']['delta']})
+     value = stamp(row)
++    rendered_stamp = re.search(r'\b(?:\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})[ T]\d{2}:\d{2}:\d{2}\b', row.inner_text()).group()
++    if previous is not None:
++        assert rendered_stamp == page._sweflip_list_stamp, 'Displayed list timestamp changed'
++    else:
++        page._sweflip_list_stamp = rendered_stamp
+     if previous is not None:
+         assert value == previous, 'List timestamp changed at seconds precision'
+     return value
+@@ -211,5 +268,6 @@
+     row = item(page, batch['names']['delta'])
+     expect(row.get_by_text(batch['names']['delta'], exact=True)).to_be_visible()
+     expect(row.get_by_text(str(batch['sizes']['delta']) + ' B', exact=True)).to_be_visible()
+-    minute = datetime.strptime(previous, '%d/%m/%Y %H:%M:%S').strftime('%d/%m/%Y %H:%M')
+-    expect(row.locator('.card-footer small')).to_have_text(minute)
++    minutes = [previous.strftime(fmt) for fmt in ['%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M']]
++    expect(row.get_by_text(re.compile(r'(?<!\d)(?:' + '|'.join(re.escape(m) for m in minutes) + r')(?![:\d])')).filter(visible=True).first).to_be_visible()
++    assert_visible_meaning(page,'The named gallery file visibly retains its upload timestamp at minute precision, matching expected_upload_minute. Matching an unrelated expiration time is insufficient.',{'filename':batch['names']['delta'],'expected_upload_minute':minutes[0]})

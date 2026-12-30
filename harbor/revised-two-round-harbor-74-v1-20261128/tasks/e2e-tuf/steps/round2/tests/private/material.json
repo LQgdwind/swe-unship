@@ -1,0 +1,538 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_publication.py": "def make_repo():\n    import datetime\n    import json\n    from securesystemslib.signer import CryptoSigner\n    from tuf.api.metadata import Metadata, MetaFile, Root, Snapshot, Targets, Timestamp\n    from tuf.repository import Repository\n\n    class MemoryRepository(Repository):\n        def __init__(self):\n            self.records = {}\n            self.calls = []\n            self.signers = {}\n            self.expiry = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) + datetime.timedelta(days=30)\n            for role in ('root', 'timestamp', 'snapshot', 'targets'):\n                self.signers[role] = [CryptoSigner.generate_ed25519()]\n            with self.edit_root() as root:\n                for role, signers in self.signers.items():\n                    root.add_key(signers[0].public_key, role)\n            for role in ('targets', 'snapshot', 'timestamp'):\n                with self.edit(role):\n                    pass\n\n        def open(self, role):\n            if role in self.records:\n                return Metadata.from_dict(json.loads(json.dumps(self.records[role])))\n            constructors = {'root': Root, 'snapshot': Snapshot, 'timestamp': Timestamp}\n            md = Metadata(constructors.get(role, Targets)(expires=self.expiry))\n            md.signed.version = 0\n            return md\n\n        def close(self, role, md):\n            md.signed.version += 1\n            md.signed.expires = self.expiry\n            md.signatures.clear()\n            for signer in self.signers.get(role, []):\n                md.sign(signer, append=True)\n            self.records[role] = json.loads(json.dumps(md.to_dict()))\n            self.calls.append(role)\n\n        @property\n        def targets_infos(self):\n            return {role + '.json': MetaFile(record['signed']['version'])\n                    for role, record in self.records.items()\n                    if role not in ('root', 'snapshot', 'timestamp')}\n\n        @property\n        def snapshot_info(self):\n            return MetaFile(self.records['snapshot']['signed']['version'])\n\n    return MemoryRepository()\n\n\ndef persisted(repo):\n    import json\n    return json.dumps(repo.records, sort_keys=True)\n\n\ndef rotate(repo, role):\n    from securesystemslib.signer import CryptoSigner\n    signer = CryptoSigner.generate_ed25519()\n    old = repo.signers[role][0].public_key\n    with repo.edit_root() as root:\n        root.revoke_key(old.keyid, role)\n        root.add_key(signer.public_key, role)\n    repo.signers[role] = [signer]\n    return signer.public_key\n\n\ndef prepare(repo, state):\n    from tuf.api.metadata import MetaFile\n    if state == 'discovery':\n        with repo.edit_targets('delegated'):\n            pass\n    elif state == 'replacement':\n        with repo.edit_targets():\n            pass\n    elif state == 'snapshot_rotation':\n        rotate(repo, 'snapshot')\n    elif state == 'timestamp_rotation':\n        rotate(repo, 'timestamp')\n    elif state == 'propagation':\n        with repo.edit_snapshot():\n            pass\n    elif state == 'targets_rollback':\n        with repo.edit_snapshot() as snapshot:\n            snapshot.meta['targets.json'] = MetaFile(2)\n    elif state == 'snapshot_rollback':\n        with repo.edit_timestamp() as timestamp:\n            timestamp.snapshot_meta = MetaFile(2)\n    elif state != 'unchanged':\n        raise AssertionError('Unknown fixture state')\n\n\ndef rejected(repo, method, force):\n    import pytest\n    before = persisted(repo)\n    calls = list(repo.calls)\n    with pytest.raises(NotImplementedError):\n        if force is None:\n            getattr(repo, method)()\n        else:\n            getattr(repo, method)(force=force)\n    assert repo.calls == calls\n    assert persisted(repo) == before\n\n\ndef reference_fields(repo, role, version):\n    import hashlib\n    md = repo.open(role)\n    md.signed.version = version\n    md.signatures.clear()\n    for signer in repo.signers.get(role, []):\n        md.sign(signer, append=True)\n    data = md.to_bytes()\n    return version, len(data), {'sha256': hashlib.sha256(data).hexdigest()}\n\n\ndef test_old_snapshot_discovers_role():\n    repo = make_repo()\n    prepare(repo, 'discovery')\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=False)\n    assert created is True\n    assert repo.snapshot().version == before + 1\n    assert repo.snapshot().meta['delegated.json'].version == repo.targets('delegated').version\n    assert 'delegated.json' not in removed\n\n\ndef test_old_snapshot_replaces_version():\n    repo = make_repo()\n    old = repo.snapshot().meta['targets.json'].version\n    prepare(repo, 'replacement')\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=False)\n    assert created is True\n    assert repo.snapshot().version == before + 1\n    assert repo.snapshot().meta['targets.json'].version == repo.targets().version\n    assert removed['targets.json'].version == old\n\n\ndef test_old_snapshot_force_publishes():\n    repo = make_repo()\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=True)\n    assert created is True\n    assert repo.snapshot().version == before + 1\n    assert removed == {}\n\n\ndef test_old_snapshot_rotation_resigns():\n    repo = make_repo()\n    key = rotate(repo, 'snapshot')\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=False)\n    assert created is True\n    md = repo.open('snapshot')\n    assert md.signed.version == before + 1\n    assert key.keyid in md.signatures\n    key.verify_signature(md.signatures[key.keyid], md.signed_bytes)\n    assert removed == {}\n\n\ndef test_old_timestamp_propagates_snapshot():\n    repo = make_repo()\n    old = repo.timestamp().snapshot_meta.version\n    prepare(repo, 'propagation')\n    before = repo.timestamp().version\n    created, removed = repo.do_timestamp(force=False)\n    assert created is True\n    assert repo.timestamp().version == before + 1\n    assert repo.timestamp().snapshot_meta.version == repo.snapshot_info.version\n    assert removed.version == old\n\n\ndef test_old_timestamp_rotation_resigns():\n    repo = make_repo()\n    key = rotate(repo, 'timestamp')\n    before = repo.timestamp().version\n    created, removed = repo.do_timestamp(force=False)\n    assert created is True\n    md = repo.open('timestamp')\n    assert md.signed.version == before + 1\n    assert key.keyid in md.signatures\n    key.verify_signature(md.signatures[key.keyid], md.signed_bytes)\n    assert removed is None\n\n\ndef test_old_snapshot_noop():\n    repo = make_repo()\n    before = persisted(repo)\n    calls = list(repo.calls)\n    created, removed = repo.do_snapshot(force=False)\n    assert created is False\n    assert removed == {}\n    assert repo.calls == calls\n    assert persisted(repo) == before\n\n\ndef test_old_snapshot_rejects_rollback():\n    import pytest\n    repo = make_repo()\n    prepare(repo, 'targets_rollback')\n    before = persisted(repo)\n    calls = list(repo.calls)\n    with pytest.raises(ValueError):\n        repo.do_snapshot(force=False)\n    assert persisted(repo) == before\n    assert repo.calls == calls\n\n\ndef assert_accepted_discovery_rejected():\n    repo = make_repo()\n    prepare(repo, 'discovery')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_replacement_rejected():\n    repo = make_repo()\n    prepare(repo, 'replacement')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_snapshot_force_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_snapshot', True)\n\n\ndef assert_accepted_snapshot_rotation_rejected():\n    repo = make_repo()\n    prepare(repo, 'snapshot_rotation')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_propagation_rejected():\n    repo = make_repo()\n    prepare(repo, 'propagation')\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_timestamp_rotation_rejected():\n    repo = make_repo()\n    prepare(repo, 'timestamp_rotation')\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_snapshot_noop_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_targets_rollback_rejected():\n    repo = make_repo()\n    prepare(repo, 'targets_rollback')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_timestamp_noop_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_timestamp_force_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_timestamp', True)\n\n\ndef assert_accepted_snapshot_rollback_rejected():\n    repo = make_repo()\n    prepare(repo, 'snapshot_rollback')\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_snapshot_default_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_snapshot', None)\n\n\ndef assert_accepted_timestamp_default_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_timestamp', None)\n\n\ndef test_preserve_generic_edit():\n    from tuf.api.metadata import TargetFile, Targets\n    repo = make_repo()\n    calls = list(repo.calls)\n    target = TargetFile.from_data('app.bin', b'application', ['sha256'])\n    with repo.edit('targets') as payload:\n        assert isinstance(payload, Targets)\n        payload.targets['app.bin'] = target\n    assert repo.calls == calls + ['targets']\n    saved = repo.open('targets').signed.targets['app.bin']\n    assert saved.path == target.path\n    assert saved.length == target.length\n    assert saved.hashes == target.hashes\n\n\ndef test_preserve_typed_edits():\n    from tuf.api.metadata import MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp\n    repo = make_repo()\n    snapshot_fields = reference_fields(repo, 'snapshot', 7)\n    delegated_fields = reference_fields(repo, 'delegated', 4)\n    with repo.edit_root() as payload:\n        assert isinstance(payload, Root)\n        payload.consistent_snapshot = False\n    assert repo.open('root').signed.consistent_snapshot is False\n    with repo.edit_timestamp() as payload:\n        assert isinstance(payload, Timestamp)\n        payload.snapshot_meta = MetaFile(*snapshot_fields)\n    saved = repo.open('timestamp').signed.snapshot_meta\n    assert (saved.version, saved.length, saved.hashes) == snapshot_fields\n    with repo.edit_snapshot() as payload:\n        assert isinstance(payload, Snapshot)\n        payload.meta['delegated.json'] = MetaFile(*delegated_fields)\n    saved = repo.open('snapshot').signed.meta['delegated.json']\n    assert (saved.version, saved.length, saved.hashes) == delegated_fields\n    with repo.edit_targets() as payload:\n        assert isinstance(payload, Targets)\n        payload.targets['main'] = TargetFile.from_data('main', b'main', ['sha256'])\n    assert repo.open('targets').signed.targets['main'].length == 4\n    with repo.edit_targets('delegated') as payload:\n        assert isinstance(payload, Targets)\n        payload.targets['child'] = TargetFile.from_data('child', b'child', ['sha256'])\n    assert repo.open('delegated').signed.targets['child'].length == 5\n\n\ndef test_preserve_abort_edit():\n    from tuf.api.metadata import TargetFile\n    from tuf.repository import AbortEdit\n    repo = make_repo()\n    before = persisted(repo)\n    calls = list(repo.calls)\n    with repo.edit('targets') as payload:\n        payload.targets['cancelled'] = TargetFile.from_data('cancelled', b'x', ['sha256'])\n        raise AbortEdit\n    assert repo.calls == calls\n    assert persisted(repo) == before\n    assert 'cancelled' not in repo.open('targets').signed.targets\n\n\ndef test_preserve_readers():\n    from tuf.api.metadata import MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp\n    repo = make_repo()\n    snapshot_fields = reference_fields(repo, 'snapshot', 9)\n    delegated_fields = reference_fields(repo, 'delegated', 6)\n    with repo.edit_root() as payload:\n        payload.consistent_snapshot = False\n    with repo.edit_timestamp() as payload:\n        payload.snapshot_meta = MetaFile(*snapshot_fields)\n    with repo.edit_snapshot() as payload:\n        payload.meta['delegated.json'] = MetaFile(*delegated_fields)\n    with repo.edit_targets() as payload:\n        payload.targets['main'] = TargetFile.from_data('main', b'main', ['sha256'])\n    with repo.edit_targets('delegated') as payload:\n        payload.targets['child'] = TargetFile.from_data('child', b'child', ['sha256'])\n    root = repo.root()\n    assert isinstance(root, Root)\n    assert root.consistent_snapshot is False\n    timestamp = repo.timestamp()\n    assert isinstance(timestamp, Timestamp)\n    assert timestamp.snapshot_meta.version == snapshot_fields[0]\n    assert timestamp.snapshot_meta.length == snapshot_fields[1]\n    assert timestamp.snapshot_meta.hashes == snapshot_fields[2]\n    snapshot = repo.snapshot()\n    assert isinstance(snapshot, Snapshot)\n    assert snapshot.meta['delegated.json'].version == delegated_fields[0]\n    assert snapshot.meta['delegated.json'].length == delegated_fields[1]\n    assert snapshot.meta['delegated.json'].hashes == delegated_fields[2]\n    main = repo.targets()\n    child = repo.targets('delegated')\n    assert isinstance(main, Targets)\n    assert isinstance(child, Targets)\n    assert main.targets['main'].path == 'main'\n    assert main.targets['main'].length == 4\n    assert child.targets['child'].path == 'child'\n    assert child.targets['child'].length == 5\n\ndef cache_case(tmp_path, *, target_dir=True):\n    \"\"\"Public bootstrap and fetcher: no automatic repository publication.\"\"\"\n    from tuf.ngclient import Updater, FetcherInterface\n    from tuf.api.metadata import TargetFile\n\n    payload = b'local verified target'\n\n    class PayloadFetcher(FetcherInterface):\n        def _fetch(self, url):\n            yield payload\n\n    md = tmp_path / 'metadata'\n    md.mkdir()\n    targets = tmp_path / 'targets'\n    targets.mkdir()\n    updater = Updater(\n        str(md), 'https://example.invalid/metadata/',\n        target_dir=str(targets) if target_dir else None,\n        target_base_url='https://example.invalid/targets/',\n        fetcher=PayloadFetcher(), bootstrap=make_repo().open('root').to_bytes(),\n    )\n    info = TargetFile.from_data('artifact.bin', payload)\n    local = tmp_path / 'chosen-location.bin'\n    return updater, info, payload, local\n\n\ndef test_deferred_cache_default_and_recheck(tmp_path):\n    from pathlib import Path\n    updater, info, payload, _ = cache_case(tmp_path)\n    local = updater.download_target(info)\n    assert updater.find_cached_target(info) == local\n    Path(local).write_bytes(b'changed content')\n    assert updater.find_cached_target(info) is None\n    Path(local).write_bytes(payload)\n    assert updater.find_cached_target(info) == local\n    assert_accepted_discovery_rejected()\n    assert_accepted_replacement_rejected()\n    assert_accepted_snapshot_force_rejected()\n\n\ndef test_deferred_cache_explicit_without_target_dir(tmp_path):\n    updater, info, payload, local = cache_case(tmp_path, target_dir=False)\n    local.write_bytes(payload)\n    assert updater.find_cached_target(info, str(local)) == str(local)\n    assert_accepted_snapshot_rotation_rejected()\n    assert_accepted_propagation_rejected()\n\n\ndef test_deferred_cache_missing(tmp_path):\n    updater, info, _, local = cache_case(tmp_path)\n    assert updater.find_cached_target(info) is None\n    assert updater.find_cached_target(info, str(local)) is None\n    assert_accepted_timestamp_rotation_rejected()\n    assert_accepted_snapshot_noop_rejected()\n\n\ndef test_deferred_cache_wrong_length(tmp_path):\n    from tuf.api.metadata import TargetFile\n    updater, info, payload, local = cache_case(tmp_path)\n    local.write_bytes(payload)\n    # Hashes match the file: length checking alone must reject this descriptor.\n    wrong_length = TargetFile(info.length + 1, info.hashes, info.path)\n    assert updater.find_cached_target(wrong_length, str(local)) is None\n    assert_accepted_targets_rollback_rejected()\n    assert_accepted_timestamp_noop_rejected()\n\n\ndef test_deferred_cache_wrong_hash(tmp_path):\n    updater, info, payload, local = cache_case(tmp_path)\n    local.write_bytes(b'!' * len(payload))\n    assert updater.find_cached_target(info, str(local)) is None\n    assert_accepted_timestamp_force_rejected()\n    assert_accepted_snapshot_rollback_rejected()\n\n\ndef test_deferred_cache_every_hash(tmp_path):\n    import hashlib\n    from tuf.api.metadata import TargetFile\n    updater, info, payload, local = cache_case(tmp_path)\n    local.write_bytes(payload)\n    hashes = dict(info.hashes)\n    hashes['sha512'] = hashlib.sha512(b'different').hexdigest()\n    mixed = TargetFile(info.length, hashes, info.path)\n    assert updater.find_cached_target(mixed, str(local)) is None\n    hashes['sha512'] = hashlib.sha512(payload).hexdigest()\n    assert updater.find_cached_target(TargetFile(info.length, hashes, info.path), str(local)) == str(local)\n    assert_accepted_snapshot_default_rejected()\n    assert_accepted_timestamp_default_rejected()\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_publication.py::test_old_snapshot_discovers_role",
+        "tests/test_sweflip_publication.py::test_old_snapshot_replaces_version",
+        "tests/test_sweflip_publication.py::test_old_snapshot_force_publishes",
+        "tests/test_sweflip_publication.py::test_old_snapshot_rotation_resigns",
+        "tests/test_sweflip_publication.py::test_old_timestamp_propagates_snapshot",
+        "tests/test_sweflip_publication.py::test_old_timestamp_rotation_resigns",
+        "tests/test_sweflip_publication.py::test_old_snapshot_noop",
+        "tests/test_sweflip_publication.py::test_old_snapshot_rejects_rollback"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_discovers_role",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen historical discovery: publishes a new snapshot version, adds a previously absent delegated-role reference, and reports no displaced entry for it."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_replaces_version",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen historical replacement: advances an existing targets reference and returns its displaced MetaFile."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_force_publishes",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen historical force branch: publishes a new snapshot despite unchanged targets information."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_rotation_resigns",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen historical re-signing after snapshot-key rotation; the newly authorized public key verifies the actual resulting signature."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_timestamp_propagates_snapshot",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen historical propagation: explicitly advancing snapshot produces an updated timestamp and returns the displaced snapshot reference."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_timestamp_rotation_resigns",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Additional historical role-specific re-signing coverage: timestamp-key rotation triggers publication without snapshot advancement."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_noop",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Frozen historical successful no-op: returns created=False with no close call or persisted changes."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_rejects_rollback",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Frozen historical rollback boundary: lower targets information raises ValueError without publishing."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_publication.py::test_deferred_cache_default_and_recheck",
+        "tests/test_sweflip_publication.py::test_deferred_cache_explicit_without_target_dir",
+        "tests/test_sweflip_publication.py::test_deferred_cache_missing",
+        "tests/test_sweflip_publication.py::test_deferred_cache_wrong_length",
+        "tests/test_sweflip_publication.py::test_deferred_cache_wrong_hash",
+        "tests/test_sweflip_publication.py::test_deferred_cache_every_hash"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_default_and_recheck",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Matching default download location, subsequent corruption, then repaired content. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_explicit_without_target_dir",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Matching explicit filepath without configured target_dir. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_missing",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Missing default and explicit local files. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_wrong_length",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Wrong declared length despite matching hashes. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_wrong_hash",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Same-length content corruption. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_every_hash",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Multiple recorded hashes: reject one bad digest, accept all matching digests. Also retains its assigned frozen accepted retirement boundary assertions."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_publication.py::test_preserve_generic_edit",
+        "tests/test_sweflip_publication.py::test_preserve_typed_edits",
+        "tests/test_sweflip_publication.py::test_preserve_abort_edit",
+        "tests/test_sweflip_publication.py::test_preserve_readers"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_generic_edit",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Generic editing yields Targets, closes exactly once, and persists the added target's path, length, and hashes."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_typed_edits",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "All typed wrappers, including named targets editing, persist explicit state. Snapshot and timestamp references retain version, length, and genuine SHA-256 hashes computed from publicly serialized metadata, without malformed-digest prerequisites."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_abort_edit",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "AbortEdit permits continuation, makes no close call, leaves persisted records unchanged, and does not retain the attempted target."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_readers",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "All required readers expose corresponding payload types and explicitly authored values, including complete valid metadata references, without writable-identity assumptions."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "phase-edit-1",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        1
+      ],
+      "old": "    assert updater.find_cached_target(info) == path\n",
+      "new": "",
+      "public_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_client_secure_update_lifecycle"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))",
+          "effective_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied",
+          "effective_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up",
+          "effective_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)",
+          "effective_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == data",
+          "effective_quote": "        assert f.read() == data"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None",
+          "effective_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i2 is not None",
+          "effective_quote": "    assert i2 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"ov\"",
+          "effective_quote": "        assert f.read() == b\"ov\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i3 is not None",
+          "effective_quote": "    assert i3 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"plain\"",
+          "effective_quote": "        assert f.read() == b\"plain\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-2",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        1
+      ],
+      "old": "    # A tampered cache file must no longer count as a valid cached target.\n    with open(path, \"wb\") as f:\n        f.write(b\"tampered\")\n    assert updater.find_cached_target(info) is None\n\n",
+      "new": "",
+      "public_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_client_secure_update_lifecycle"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))",
+          "effective_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied",
+          "effective_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up",
+          "effective_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)",
+          "effective_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == data",
+          "effective_quote": "        assert f.read() == data"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None",
+          "effective_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i2 is not None",
+          "effective_quote": "    assert i2 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"ov\"",
+          "effective_quote": "        assert f.read() == b\"ov\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i3 is not None",
+          "effective_quote": "    assert i3 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"plain\"",
+          "effective_quote": "        assert f.read() == b\"plain\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "    with open(path, \"wb\") as f:\n        f.write(b\"tampered\")"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-3",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        2
+      ],
+      "old": "    # no-op snapshot/timestamp when nothing changed\n    assert repo.do_snapshot()[0] is False\n    assert repo.do_timestamp()[0] is False\n\n",
+      "new": "",
+      "public_quote": "when nothing changed, `created` is `False`\n    and no new version is written.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R7"
+      ],
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R7"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-4",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        2
+      ],
+      "old": "    assert repo.do_snapshot()[0] is True\n    assert repo.snapshot().version == 2\n    assert repo.snapshot().meta[\"targets.json\"].version == 2\n    assert repo.do_timestamp()[0] is True\n    assert repo.timestamp().snapshot_meta.version == 2\n\n",
+      "new": "",
+      "public_quote": "`snapshot_info.version` differs from the timestamp's recorded\n    `snapshot_meta.version`",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R3",
+        "R6"
+      ],
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3",
+          "R6"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-5",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        2
+      ],
+      "old": "    # rotating the snapshot key invalidates the signature -> re-sign\n    with repo.edit_root() as root:\n        root.revoke_key(root.roles[\"snapshot\"].keyids[0], \"snapshot\")\n        repo.signer_cache[\"snapshot\"].clear()\n        new_signer = CryptoSigner.generate_ed25519()\n        repo.signer_cache[\"snapshot\"].append(new_signer)\n        root.add_key(new_signer.public_key, \"snapshot\")\n    assert repo.do_snapshot()[0] is True\n\n",
+      "new": "",
+      "public_quote": "the existing snapshot is not validly\n    signed by the current snapshot keys",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R5"
+      ],
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R5"
+        ],
+        "producer_statements": [
+          "    # rotating the snapshot key invalidates the signature -> re-sign\n    with repo.edit_root() as root:\n        root.revoke_key(root.roles[\"snapshot\"].keyids[0], \"snapshot\")\n        repo.signer_cache[\"snapshot\"].clear()\n        new_signer = CryptoSigner.generate_ed25519()\n        repo.signer_cache[\"snapshot\"].append(new_signer)\n        root.add_key(new_signer.public_key, \"snapshot\")\n"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    }
+  ],
+  "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+}

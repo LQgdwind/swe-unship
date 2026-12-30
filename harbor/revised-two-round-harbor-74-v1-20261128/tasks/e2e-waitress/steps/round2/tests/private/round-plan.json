@@ -1,0 +1,845 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# waitress — Multi-Threaded WSGI Server\n\nBuild **waitress**, a production-quality multi-threaded WSGI server for Python. Waitress serves WSGI applications over HTTP using an async I/O event loop for connection management and a thread pool for request handling.\n\n**Version**: 3.0.2\n\n## Environment & Dependencies\n\nThe environment is **offline** — there is no network access, and every dependency you need is\n**already installed**. Do **not** install or download anything.\n\n**Runtime dependencies**: None. Waitress is pure Python and uses only the standard library, so there\nare no third-party packages to import or install.\n\nThe project is installed for you by a `setup.sh` that runs **offline** (it performs\n`pip install -e . --no-build-isolation` against the pre-installed build backend). Place your\nimplementation so that an editable install picks it up; you do not need to run any install command\nyourself.\n\n---\n\n## Core API\n\n### `waitress.serve(app, **kw)`\n\nBlocking function — creates server and runs the event loop. `app` is a WSGI callable `(environ, start_response) -> iterable`.\n\n### `waitress.create_server(app, **kw)`\n\nNon-blocking — creates and returns a server. Call `server.run()` to start (blocking). Returns `TcpWSGIServer`, `UnixWSGIServer`, or `MultiSocketServer`.\n\nServer attributes: `effective_host`, `effective_port`. Methods: `run()` (blocking), `close()`.\n\n---\n\n## Configuration (`waitress.adjustments.Adjustments`)\n\nAll `**kw` to `serve()`/`create_server()` are Adjustments parameters:\n\n- `host` (str, `\"0.0.0.0\"`), `port` (int, `8080`) — listen address\n- `listen` (str list) — alternative to host/port, e.g. `\"0.0.0.0:8080\"`\n- `threads` (int, `4`) — worker thread count\n- `url_prefix` (str, `\"\"`) — SCRIPT_NAME prefix added to environ\n- `url_scheme` (str, `\"http\"`) — wsgi.url_scheme default (e.g., `\"https\"`)\n- `expose_tracebacks` (bool, False) — include traceback in 500 error responses\n- `ident` (str, `\"waitress\"`) — Server response header value\n- `max_request_header_size`, `max_request_body_size` — request size limits (see HTTP Request Handling for the over-limit rejection behavior)\n- `trusted_proxy` (str or `\"*\"`) — IP of trusted proxy; enables proxy header processing\n- `trusted_proxy_count` (int) — number of trusted proxies between the server and the real client. Of the `X-Forwarded-For` chain (leftmost = original client), the rightmost `trusted_proxy_count` entries are kept and the **leftmost of that kept slice** becomes `REMOTE_ADDR`. Example: for `X-Forwarded-For: a, b, c` with `trusted_proxy_count=1`, the rightmost entry `c` becomes `REMOTE_ADDR`; with `trusted_proxy_count=2`, `b` becomes `REMOTE_ADDR`\n- `trusted_proxy_headers` (set of str) — which proxy headers to trust (e.g., `{\"x-forwarded-for\", \"x-forwarded-proto\", \"x-forwarded-host\"}`)\n- `clear_untrusted_proxy_headers` (bool, True) — remove untrusted proxy headers\n- `channel_timeout` (int, 120), `connection_limit` (int, 100)\n- `backlog` (int, 1024), `recv_bytes` (int, 8192)\n\nMutual exclusion: `host`/`port`, `listen`, `sockets`, `unix_socket` are mutually exclusive. Passing `host` and/or `port` **together with** `listen` (or with `sockets`, or with `unix_socket`) raises `ValueError`; likewise combining `listen`, `sockets`, and `unix_socket` with each other raises `ValueError`. This is keyed on whether the argument was *supplied* as a keyword — passing `host`/`port` alongside `listen` raises even when the given `host`/`port` equal their defaults (`\"0.0.0.0\"`/`8080`), so supplying `listen`/`sockets`/`unix_socket` requires that `host` and `port` not be passed at all. Unknown parameters also raise `ValueError`.\n\n---\n\n## WSGI Compliance\n\nThe server builds a standard WSGI environ dict with: `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING`, `CONTENT_TYPE`, `CONTENT_LENGTH`, `SERVER_NAME`, `SERVER_PORT`, `REMOTE_ADDR`, `HTTP_HOST`, `wsgi.url_scheme`, `wsgi.input` (file-like object for reading the request body), `SCRIPT_NAME`, plus all HTTP request headers mapped as `HTTP_*` keys (e.g., `Accept` → `HTTP_ACCEPT`, `X-Custom` → `HTTP_X_CUSTOM`).\n\n`start_response(status, response_headers)` returns a `write` callable. The app returns an iterable of byte chunks. The response headers supplied by the app are sent to the client **unchanged** except that each header name is normalized to capitalized-hyphenated form (e.g. `content-type` → `Content-Type`); the header **value** (including any parameters such as `; charset=utf-8`) is preserved verbatim.\n\nApplication-supplied `Date` headers must be preserved verbatim without duplication. Automatic generation of a `Date` header when the application supplies none is deferred to round two and is not part of this round.\n\nThe response status line echoes the **same** HTTP version as the request: an `HTTP/1.0` request receives an `HTTP/1.0 ...` status line, an `HTTP/1.1` request an `HTTP/1.1 ...` status line.\n\nThe server handles:\n- All standard HTTP methods (GET, POST, PUT, DELETE, HEAD, etc.)\n- HTTP/1.0 and HTTP/1.1. HTTP/1.1 connections are persistent (keep-alive) by default. HTTP/1.0 connections are non-persistent by default: the server sends `Connection: close` and closes the socket after a single response. When an HTTP/1.0 client sends `Connection: keep-alive`, the server honors it — it echoes `Connection: Keep-Alive` and keeps the connection open for further requests.\n- HTTP pipelining — multiple requests sent on the same connection without waiting for responses. Responses must be serialized in request order on the same connection.\n- Chunked transfer encoding (request and response)\n- Content-Length-based body reading\n- HEAD requests (response body suppressed)\n- Error responses (500) when the app raises exceptions. With `expose_tracebacks=True`, the 500 response body includes the traceback text; with `expose_tracebacks=False` (default), it is hidden. This 500 substitution only applies while **no** response data has been sent yet. For a streaming response (no `Content-Length`), the status line, headers, and any body chunks already produced are flushed to the client as they are generated; once any response data has been sent, an exception raised later by the app can **no longer** be converted into a 500 — the already-sent partial data stands and the connection is then closed/finalized.\n\n---\n\n## HTTP Request Handling\n\n**Request size limits.** When an inbound request's headers exceed `max_request_header_size`, or its declared/received body exceeds `max_request_body_size`, the server **rejects** the request: instead of dispatching it to the WSGI app, it sends back an HTTP client-error (4xx) status line on the connection — `431` (Request Header Fields Too Large) for oversized headers and `413` (Request Entity Too Large) for an oversized body — and then closes the connection. A client reading the socket therefore observes a 4xx status line rather than the app's response or a silently dropped/truncated request.\n\n---\n\n## Proxy Headers\n\nWhen `trusted_proxy` is configured, the server processes `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, and RFC 7239 `Forwarded` headers, modifying the environ accordingly.\n\n---\n\n## CLI (`waitress-serve`)\n\nEntry point: `waitress-serve = waitress.runner:run`\n\nUsage: `waitress-serve [OPTIONS] MODULE:OBJECT`\n\n`waitress-serve` resolves `MODULE:OBJECT` by importing `MODULE` and looking up `OBJECT`. The current working directory is prepended to `sys.path` before resolution, so a module living in the directory you run the command from is importable (e.g. run `waitress-serve myapp:app` from the project root). With `--call`, the resolved object is **called** and its return value is used as the WSGI app (i.e. `OBJECT` is treated as an app factory); without `--call` the object is used directly.\n\nOptions mirror Adjustments parameters: `--host`, `--port`, `--listen`, `--threads`, `--unix-socket`, `--url-prefix`, `--[no-]expose-tracebacks`, `--call` (call the resolved object), `--help`.\n\n---\n\n## setup.sh\n\nThe project is installed offline via:\n\n```bash\npip install -e . --no-build-isolation\n```\n",
+  "round1_deliverable": "Implement the complete original multi-threaded WSGI server, including original trusted-proxy interpretation and sanitization, except automatic Date-header generation. Preserve application-supplied Date headers. Round one must not implement the deferred generator; round two restores it and independently retires only the accepted proxy interpretation/exemption scope.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire trusted-proxy client-address reconstruction at the public waitress.create_server HTTP-to-WSGI boundary. Product motivation: deployment gateways, rather than Waitress, will own reconstruction of the external request origin. original_requirement_quote: \"the rightmost `trusted_proxy_count` entries are kept and the **leftmost of that kept slice** becomes `REMOTE_ADDR`.\" Use the supplied hash-identified GOLD-COMPLETED source as the immutable historical baseline. Exercise real loopback servers and application-emitted JSON, not internal proxy helpers.",
+      "origin": "original",
+      "original_quote": "the rightmost `trusted_proxy_count` entries are kept and the **leftmost of that kept slice** becomes `REMOTE_ADDR`.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Retire reconstruction of authority, scheme, and port from the three separately supported X-Forwarded headers. original_requirement_quote: \"When `trusted_proxy` is configured, the server processes `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, and RFC 7239 `Forwarded` headers, modifying the environ accordingly.\" Scope is observation through applications served by waitress.create_server; shared internal helpers do not establish additional public API obligations.",
+      "origin": "original",
+      "original_quote": "When `trusted_proxy` is configured, the server processes `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, and RFC 7239 `Forwarded` headers, modifying the environ accordingly.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retire RFC 7239 structured Forwarded interpretation, not merely the legacy X-Forwarded spellings. original_requirement_quote: \"RFC 7239 `Forwarded` headers, modifying the environ accordingly.\" Use one valid element containing an IPv4 for value, a host with an explicit port, and proto=https. Supply trusted_proxy=\"*\", trusted_proxy_count=1, trusted_proxy_headers={\"forwarded\"}, and url_scheme=\"http\" explicitly. Structured-header chain fallback, malformed syntax, quoting edge cases, and unknown-token logging are outside this deletion contract.",
+      "origin": "original",
+      "original_quote": "RFC 7239 `Forwarded` headers, modifying the environ accordingly.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Keep forwarding metadata sanitization independently useful after removing authorization to interpret it. original_requirement_quote: \"`clear_untrusted_proxy_headers` (bool, True) — remove untrusted proxy headers\". The five formats in the original proxy requirement are the complete vocabulary exercised here: X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Port, and Forwarded. Explicitly supply clearing settings in every generated fixture.",
+      "origin": "original",
+      "original_quote": "- `clear_untrusted_proxy_headers` (bool, True) — remove untrusted proxy headers",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Preserve removal of forwarding metadata when the peer is not trusted and clearing is enabled.",
+      "origin": "original",
+      "original_quote": "- `clear_untrusted_proxy_headers` (bool, True) — remove untrusted proxy headers",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": [
+        "P5"
+      ]
+    },
+    {
+      "id": "P2",
+      "description": "Preserve ordinary forwarding header values for nontrusted peers when clearing is explicitly disabled.",
+      "origin": "original",
+      "original_quote": "- `clear_untrusted_proxy_headers` (bool, True) — remove untrusted proxy headers",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": [
+        "P5"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Preserve ordinary HTTP header mapping alongside forwarding-header sanitization.",
+      "origin": "original",
+      "original_quote": "The server builds a standard WSGI environ dict with: `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING`, `CONTENT_TYPE`, `CONTENT_LENGTH`, `SERVER_NAME`, `SERVER_PORT`, `REMOTE_ADDR`, `HTTP_HOST`, `wsgi.url_scheme`, `wsgi.input` (file-like object for reading the request body), `SCRIPT_NAME`, plus all HTTP request headers mapped as `HTTP_*` keys (e.g., `Accept` → `HTTP_ACCEPT`, `X-Custom` → `HTTP_X_CUSTOM`).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": [
+        "P5"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Preserve explicitly configured local WSGI scheme independent of proxy interpretation.",
+      "origin": "original",
+      "original_quote": "- `url_scheme` (str, `\"http\"`) — wsgi.url_scheme default (e.g., `\"https\"`)",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": [
+        "P5"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Retain all other original server obligations in both rounds: core serve/create_server APIs, configuration, request parsing/framing, WSGI environ, response headers and write/iterable framing, HEAD/body suppression, HTTP versions and connection handling, errors, limits, buffering, CLI and concurrency. Only D1 is deferred and R1-R4 are retired. Canonical status/body checks remain active even in mixed tests.",
+      "origin": "original",
+      "original_quote": "Build **waitress**, a production-quality multi-threaded WSGI server for Python. Waitress serves WSGI applications over HTTP using an async I/O event loop for connection management and a thread pool for request handling.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve any application-supplied Date header verbatim without duplication in both phases; the deferred feature is generation only.",
+      "origin": "original",
+      "original_quote": "Every response includes a `Date` header whose value is the current time as an RFC 7231 HTTP-date, unless the app already supplied one.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P5"
+      ],
+      "round2_dependencies": [
+        "P5"
+      ]
+    },
+    {
+      "id": "D1",
+      "description": "Restore automatic generation of a current RFC 7231 Date header for every response that has no application-supplied Date. This is original functionality deferred from round one, not a retirement error or new feature.",
+      "origin": "original",
+      "original_quote": "Every response includes a `Date` header whose value is the current time as an RFC 7231 HTTP-date, unless the app already supplied one.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P5",
+        "P6"
+      ],
+      "source_evidence": "Original base snapshot has no src/waitress/task.py implementation. Full completion src/waitress/task.py Task.build_response_header appends Date using build_http_date(self.start_time) only if no app Date was seen. Reduction removes only that conditional append, leaving app Date detection, normalization, body framing and header emission intact."
+    },
+    {
+      "id": "N1",
+      "description": "Observable replacement contract for the unchanged R1-R4 deletion: through create_server, accept the existing valid proxy configurations but use transport/local origin fields; clearing enabled removes the five forwarding headers despite trust, clearing disabled passes them through as ordinary values. No new header formats, error requirements or internal-call restrictions.",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P5",
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "Every response includes a `Date` header whose value is the current time as an RFC 7231 HTTP-date, unless the app already supplied one.",
+      "new": "Application-supplied `Date` headers must be preserved verbatim without duplication. Automatic generation of a `Date` header when the application supplies none is deferred to round two and is not part of this round."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json 02_changes R1-R4: trusted forwarding interpretation and trusted exemption from sanitization through create_server.",
+    "expanded_scope": "Exactly unchanged accepted R1-R4 scope; no expanded deletion, new rejection rules or private-call bans.",
+    "capabilities": [
+      {
+        "id": "R1",
+        "description": "Retire trusted-proxy client-address reconstruction at the public waitress.create_server HTTP-to-WSGI boundary. Product motivation: deployment gateways, rather than Waitress, will own reconstruction of the external request origin. original_requirement_quote: \"the rightmost `trusted_proxy_count` entries are kept and the **leftmost of that kept slice** becomes `REMOTE_ADDR`.\" Use the supplied hash-identified GOLD-COMPLETED source as the immutable historical baseline. Exercise real loopback servers and application-emitted JSON, not internal proxy helpers.",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "R2",
+        "description": "Retire reconstruction of authority, scheme, and port from the three separately supported X-Forwarded headers. original_requirement_quote: \"When `trusted_proxy` is configured, the server processes `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, and RFC 7239 `Forwarded` headers, modifying the environ accordingly.\" Scope is observation through applications served by waitress.create_server; shared internal helpers do not establish additional public API obligations.",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "R3",
+        "description": "Retire RFC 7239 structured Forwarded interpretation, not merely the legacy X-Forwarded spellings. original_requirement_quote: \"RFC 7239 `Forwarded` headers, modifying the environ accordingly.\" Use one valid element containing an IPv4 for value, a host with an explicit port, and proto=https. Supply trusted_proxy=\"*\", trusted_proxy_count=1, trusted_proxy_headers={\"forwarded\"}, and url_scheme=\"http\" explicitly. Structured-header chain fallback, malformed syntax, quoting edge cases, and unknown-token logging are outside this deletion contract.",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "R4",
+        "description": "Keep forwarding metadata sanitization independently useful after removing authorization to interpret it. original_requirement_quote: \"`clear_untrusted_proxy_headers` (bool, True) — remove untrusted proxy headers\". The five formats in the original proxy requirement are the complete vocabulary exercised here: X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Port, and Forwarded. Explicitly supply clearing settings in every generated fixture.",
+        "requirement_ids": [
+          "R4"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/waitress/task.py",
+        "old": "        if not date_header:\n            self.response_headers.append((\"Date\", build_http_date(self.start_time)))\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_waitress.py::TestAdjustments::test_adjustments_invalid_raises",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestAdjustments::test_custom_threads_and_ident",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestAdjustments::test_url_prefix",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestAdjustmentsAdvanced::test_listen_parameter",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestAdjustmentsAdvanced::test_url_scheme",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestCLI::test_cli_serve_binary",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestCLI::test_cli_serve_call_factory",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestChunkedRequest::test_chunked_request_body",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestEnvironKeys::test_environ_http_headers",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestEnvironKeys::test_environ_wsgi_input",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestExposeTracebacks::test_expose_tracebacks_toggle",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestHTTP10Protocol::test_http10_default_no_keepalive",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestHTTPEdgeCases::test_concurrent_requests",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestHTTPEdgeCases::test_head_request",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestImplementationHard::test_chunked_crlf_split_across_packets",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestImplementationHard::test_error_after_partial_chunked_response",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestImplementationHard::test_http10_keepalive_second_request",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestImplementationHard::test_pipelined_responses_serialized",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestLargeBodyOverflow::test_very_large_body",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestProxyHeaders::test_trusted_proxy_x_forwarded_for",
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-proxy-fields-1"
+        ]
+      }
+    },
+    {
+      "id": "test_waitress.py::TestProxyHeadersDeep::test_trusted_proxy_count",
+      "requirement_ids": [
+        "R1",
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-proxy-fields-2"
+        ]
+      }
+    },
+    {
+      "id": "test_waitress.py::TestProxyHeadersDeep::test_x_forwarded_port",
+      "requirement_ids": [
+        "R2",
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-proxy-fields-3"
+        ]
+      }
+    },
+    {
+      "id": "test_waitress.py::TestRequestSizeLimits::test_oversized_body_rejected",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestRequestSizeLimits::test_oversized_header_rejected",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestResponseHeaders::test_content_type_preserved",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestResponseHeaders::test_custom_status_codes",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestResponseHeaders::test_response_includes_date_header",
+      "requirement_ids": [
+        "D1",
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "defer-auto-date-assertions"
+        ]
+      }
+    },
+    {
+      "id": "test_waitress.py::TestServerLifecycle::test_create_server_and_serve_request",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestServerLifecycle::test_multiple_requests_keep_alive",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestWSGICompliance::test_chunked_response",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestWSGICompliance::test_server_error_handling",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_waitress.py::TestWSGIWrite::test_start_response_write_callable",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_history_single_client_address",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_history_trusted_suffix_selection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_history_authority_reconstruction",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_history_scheme_reconstruction",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_history_explicit_port_reconstruction",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_history_structured_forwarded_reconstruction",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_single_client_address_is_metadata",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_trusted_suffix_is_not_selected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_host_is_metadata",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_proto_is_metadata",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_port_is_metadata",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_structured_forwarded_retained_without_interpretation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_structured_forwarded_cleared",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_all_metadata_cleared_despite_trust_configuration",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_new_all_metadata_retained_without_interpretation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_known_length_response",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_streaming_response",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_head_response",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_http10_response",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_server_generated_error",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_wsgi_write_response",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_date_generated_after_supplied_on_same_connection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_nontrusted_peer_clearing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_nontrusted_peer_disabled_clearing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_ordinary_headers_alongside_clearing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_explicit_local_scheme",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_date.py::test_app_supplied_date_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "defer-auto-date-assertions",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "test_ids": [
+        "test_waitress.py::TestResponseHeaders::test_response_includes_date_header"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "            assert resp.status == 200\n            date = resp.getheader(\"Date\")\n            assert date is not None\n            # Value must be a well-formed RFC 7231 HTTP-date, not just any string.\n            assert email.utils.parsedate(date) is not None, f\"Malformed Date header: {date!r}\"",
+      "new": "            assert resp.status == 200",
+      "public_quote": "Restore automatic generation of a current RFC 7231 Date header whenever the application supplies none. Preserve an application-supplied Date value verbatim without adding another Date header.",
+      "reason": "Only the auto-Date extraction and two Date assertions are inactive in round one. Retain the live request, response read and exact success-status assertion. The local date variable has no later uses. No app-supplied Date behavior is relaxed.",
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "date = resp.getheader(\"Date\")"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-proxy-fields-1",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "test_ids": [
+        "test_waitress.py::TestProxyHeaders::test_trusted_proxy_x_forwarded_for"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "old": "            assert resp.status == 200\n            data = json.loads(resp.read())\n            assert data[\"remote_addr\"] == \"10.0.0.1\"\n            assert data[\"url_scheme\"] == \"https\"",
+      "new": "            assert resp.status == 200\n            data = json.loads(resp.read())",
+      "public_quote": "Retire forwarding-header interpretation for applications served through `waitress.create_server`.",
+      "reason": "Remove only origin-reconstruction assertions retired by accepted R1/R2. Retain the real HTTP request, exact success-status check and JSON parsing producer. data has no later uses. No request, fixture or side effect is removed.",
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-proxy-fields-2",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "test_ids": [
+        "test_waitress.py::TestProxyHeadersDeep::test_trusted_proxy_count"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "            assert resp.status == 200\n            data = json.loads(resp.read())\n            assert data[\"remote_addr\"] == \"150.172.238.178\"",
+      "new": "            assert resp.status == 200\n            data = json.loads(resp.read())",
+      "public_quote": "Retire forwarding-header interpretation for applications served through `waitress.create_server`.",
+      "reason": "Remove only origin-reconstruction assertions retired by accepted R1/R2. Retain the real HTTP request, exact success-status check and JSON parsing producer. data has no later uses. No request, fixture or side effect is removed.",
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-proxy-fields-3",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "test_ids": [
+        "test_waitress.py::TestProxyHeadersDeep::test_x_forwarded_port"
+      ],
+      "requirement_ids": [
+        "R2"
+      ],
+      "old": "            assert resp.status == 200\n            data = json.loads(resp.read())\n            assert data[\"server_port\"] == \"443\"",
+      "new": "            assert resp.status == 200\n            data = json.loads(resp.read())",
+      "public_quote": "Retire forwarding-header interpretation for applications served through `waitress.create_server`.",
+      "reason": "Remove only origin-reconstruction assertions retired by accepted R1/R2. Retain the real HTTP request, exact success-status check and JSON parsing producer. data has no later uses. No request, fixture or side effect is removed.",
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,449 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_chars_legacy.py": "import os\nimport subprocess\n\n\ndef old_output(program, expected, stdin=''):\n    p = subprocess.run(\n        [os.environ.get('GOAWK_BIN', '/app/goawk'), '-c', program],\n        input=stdin.encode('utf-8'), capture_output=True, timeout=20,\n    )\n    assert p.returncode == 0, repr(p.stderr)\n    text = p.stdout.decode('utf-8').replace('\\r\\n', '\\n').replace('\\r', '\\n')\n    assert text == expected\n\n\ndef test_old_record_length():\n    old_output('{ print length($0) }', '3\\n', 'é界z\\n')\n\n\ndef test_old_search_position():\n    old_output('BEGIN { print index(\"é界z\", \"z\") }', '3\\n')\n\n\ndef test_old_match_metadata():\n    old_output('BEGIN { r=match(\"é界z\", /界z/); print r, RSTART, RLENGTH }', '2 2 2\\n')\n\n\ndef test_old_substring_suffix():\n    old_output('BEGIN { print substr(\"é界z\", 2) }', '界z\\n')\n\n\ndef test_old_substring_length():\n    old_output('BEGIN { print substr(\"é界z\", 2, 1) }', '界\\n')\n\n\ndef test_old_numeric_character():\n    old_output('BEGIN { printf \"%c\\\\n\", 30028 }', '界\\n')\n\n\ndef test_old_string_character():\n    old_output('BEGIN { printf \"%c\\\\n\", \"élan\" }', 'é\\n')\n",
+    "tests/test_sweflip_chars_contract.py": "import os\nimport subprocess\n\n\ndef run_cli(argv, stdin='', cwd=None):\n    return subprocess.run(\n        [os.environ.get('GOAWK_BIN', '/app/goawk'), *argv],\n        input=stdin.encode('utf-8'), capture_output=True, cwd=cwd, timeout=20,\n    )\n\n\ndef assert_rejection(p):\n    assert p.returncode != 0\n    assert p.stdout == b''\n    assert p.stderr.strip()\n    assert b'-c' in p.stderr\n\n\ndef rejects_chars(program, stdin=''):\n    assert_rejection(run_cli(['-c', program], stdin))\n\n\ndef test_reject_record_length():\n    rejects_chars('{ print length($0) }', 'é界z\\n')\n\n\ndef test_reject_search_position():\n    rejects_chars('BEGIN { print index(\"é界z\", \"z\") }')\n\n\ndef test_reject_match_metadata():\n    rejects_chars('BEGIN { r=match(\"é界z\", /界z/); print r, RSTART, RLENGTH }')\n\n\ndef test_reject_substring_suffix():\n    rejects_chars('BEGIN { print substr(\"é界z\", 2) }')\n\n\ndef test_reject_substring_length():\n    rejects_chars('BEGIN { print substr(\"é界z\", 2, 1) }')\n\n\ndef test_reject_numeric_character():\n    rejects_chars('BEGIN { printf \"%c\\\\n\", 30028 }')\n\n\ndef test_reject_string_character():\n    rejects_chars('BEGIN { printf \"%c\\\\n\", \"élan\" }')\n\n\ndef test_rejection_prevents_stdout():\n    rejects_chars('BEGIN { print \"must-not-run\" }')\n\n\ndef test_rejection_prevents_marker_write(tmp_path):\n    marker = tmp_path / 'execution-marker'\n    assert not marker.exists()\n    program = 'BEGIN { print \"executed\" > \"execution-marker\"; close(\"execution-marker\") }'\n    p = run_cli(['-c', program], cwd=tmp_path)\n    assert_rejection(p)\n    assert not marker.exists(), 'rejected program performed an observable file write'\n\n\ndef test_reject_after_neighboring_option():\n    p = run_cli(['-F', ',', '-c', '{ print length($0) }'], 'é界z\\n')\n    assert_rejection(p)\n",
+    "tests/test_sweflip_chars_preserved.py": "import os\nimport re\nimport subprocess\n\n\ndef run_cli(argv, stdin='', cwd=None):\n    return subprocess.run(\n        [os.environ.get('GOAWK_BIN', '/app/goawk'), *argv],\n        input=stdin.encode('utf-8'), capture_output=True, cwd=cwd, timeout=20,\n    )\n\n\ndef succeeds(argv, expected, stdin='', cwd=None):\n    p = run_cli(argv, stdin, cwd)\n    assert p.returncode == 0, repr(p.stderr)\n    text = p.stdout.decode('utf-8').replace('\\r\\n', '\\n').replace('\\r', '\\n')\n    assert text == expected\n\n\ndef _diagnostic_line_numbers(diagnostic):\n    # Candidate decimal runs for diagnostic-only controls. Numeric membership\n    # or a difference between complete numeric lists does not identify an\n    # offending source line.\n    return [int(number) for number in re.findall(r'[0-9]+', diagnostic)]\n\n\ndef _diagnostic_indicates_line(diagnostic, expected_line):\n    # Recognize location information, not incidental diagnostic numbers.\n    # Numbered source excerpts are handled separately so a textual pointer\n    # can identify a line even when every diagnostic contains the same numbers.\n    numbered = re.compile(\n        r'^\\s*(?P<mark>(?:->|=>|[>*!])\\s*)?'\n        r'(?P<line>[0-9]+)(?:\\s*[|:.)\\]]\\s*|\\s+)(?P<body>.*)$'\n    )\n    lines = diagnostic.splitlines()\n    rows = {i: numbered.match(line) for i, line in enumerate(lines)}\n    rows = {i: match for i, match in rows.items() if match is not None}\n\n    # Explicit locations can use labelled lines or filename locations.\n    # Exclude numbered source rows: their numbers are context, not locations.\n    description = '\\n'.join(line for i, line in enumerate(lines) if i not in rows)\n    # Remove contextual location references, not primary error locations.\n    # Remove only the reference itself so an error location elsewhere in the\n    # same clause, or a marked source row, remains independently observable.\n    description = re.sub(\n        r'\\b(?:began|begins|started|starts|opened|opens|defined|declared|'\n        r'called\\s+from|included\\s+from|originated)\\s+'\n        r'(?:(?:at|on|in)\\s+)?line[^\\w0-9]*[0-9]+',\n        '', description, flags=re.IGNORECASE,\n    )\n    locations = [int(value) for value in re.findall(\n        r'\\bline[^\\w0-9]*([0-9]+)', description, flags=re.IGNORECASE,\n    )]\n    locations.extend(int(value) for value in re.findall(\n        r'(?:^|\\s)[^\\s:()]+:([0-9]+)(?::[0-9]+)?(?=[:\\s]|$)',\n        description, flags=re.MULTILINE,\n    ))\n    locations.extend(int(value) for value in re.findall(\n        r'(?:^|\\s)[^\\s()]+\\(\\s*([0-9]+)(?:\\s*,\\s*[0-9]+)?\\s*\\)',\n        description, flags=re.MULTILINE,\n    ))\n    # A marker may prefix a numbered row, follow its source text, or occupy\n    # a following pointer line. The marker's association with the row matters;\n    # mere presence of the expected number elsewhere in the excerpt does not.\n    pointer = re.compile(\n        r'\\^|<-|->|=>|\\b(?:error|unexpected|offending|here)\\b',\n        flags=re.IGNORECASE,\n    )\n    marked_lines = []\n    for i, row in rows.items():\n        marked = bool(row.group('mark')) or bool(pointer.search(row.group('body')))\n        j = i + 1\n        while j < len(lines) and j not in rows:\n            marked = marked or bool(pointer.search(lines[j]))\n            j += 1\n        if marked:\n            marked_lines.append(int(row.group('line')))\n    return expected_line in locations or expected_line in marked_lines\n\n\ndef test_diagnostic_location_controls():\n    # Diagnostic-only: selected separately by the trusted controller, never\n    # included in a scored product group.\n    for diagnostic, line in (\n        ('syntax error at line [2]: unexpected token', 2),\n        ('syntax error at line [7]: unexpected token', 7),\n        ('syntax error at line2, column 5', 2),\n        ('syntax error at line7, column 5', 7),\n        ('<cmdline>:2:5: syntax error', 2),\n        ('program.awk:7: syntax error', 7),\n        ('program.awk(2,5): syntax error', 2),\n        ('syntax error at line [2]; block began at line 1', 2),\n        ('syntax error at line [7]; block began at line 6', 7),\n    ):\n        assert _diagnostic_indicates_line(diagnostic, line), diagnostic\n\n    for diagnostic, line in (\n        ('syntax error at line 1, column 2', 2),\n        ('program.awk:1:2: syntax error', 2),\n        ('program.awk(1,2): syntax error', 2),\n        ('syntax error at line [2]', 7),\n        ('syntax error at line [7]', 2),\n        ('syntax error, code 2', 2),\n        ('syntax error, codes 2 and 7', 2),\n        ('syntax error: unexpected token', 2),\n    ):\n        assert not _diagnostic_indicates_line(diagnostic, line), diagnostic\n\n    # Identical numeric sequences with different semantic error pointers.\n    # Exercise prefix markers, textual pointer lines, and caret pointer lines.\n    for style in ('prefix', 'text', 'caret'):\n        diagnostics = []\n        for offending_line in (2, 7):\n            excerpt = ['syntax error']\n            for line in range(1, 9):\n                prefix = '> ' if style == 'prefix' and line == offending_line else '  '\n                excerpt.append(f'{prefix}{line} | x*;')\n                if line == offending_line and style == 'text':\n                    excerpt.append('    | offending statement here')\n                if line == offending_line and style == 'caret':\n                    excerpt.append('    |  ^')\n            diagnostic = '\\n'.join(excerpt)\n            assert _diagnostic_indicates_line(diagnostic, offending_line)\n            assert not _diagnostic_indicates_line(diagnostic, 7 if offending_line == 2 else 2)\n            diagnostics.append(diagnostic)\n        assert _diagnostic_line_numbers(diagnostics[0]) == list(range(1, 9))\n        assert _diagnostic_line_numbers(diagnostics[1]) == list(range(1, 9))\n\n    # Context numbers must not impersonate the primary offending location.\n    contextual = 'syntax error at line 1; block began at line 2; another block began at line 7'\n    assert _diagnostic_indicates_line(contextual, 1)\n    assert not _diagnostic_indicates_line(contextual, 2)\n    assert not _diagnostic_indicates_line(contextual, 7)\n    for offending_line, other_line in ((2, 7), (7, 2)):\n        diagnostic = (\n            f'syntax error at line {offending_line}; block began at line 1; '\n            f'another block began at line {other_line}'\n        )\n        assert _diagnostic_indicates_line(diagnostic, offending_line), diagnostic\n        assert not _diagnostic_indicates_line(diagnostic, other_line), diagnostic\n        assert not _diagnostic_indicates_line(diagnostic, 1), diagnostic\n\n        # A contextual location must not preempt a correctly marked excerpt.\n        # Exercise the concrete counterexample and both shifted-line variants\n        # using all three already-supported pointer representations.\n        for style in ('prefix', 'text', 'caret'):\n            prefix = '> ' if style == 'prefix' else '  '\n            pointer = '    | offending statement here' if style == 'text' else '    | ^ syntax error'\n            diagnostic = (\n                'block began at line 1\\n'\n                f'{prefix}{offending_line} | x*;\\n{pointer}'\n            )\n            assert _diagnostic_indicates_line(diagnostic, offending_line), diagnostic\n            assert not _diagnostic_indicates_line(diagnostic, other_line), diagnostic\n            assert not _diagnostic_indicates_line(diagnostic, 1), diagnostic\n\n    unmarked = 'syntax error\\n' + '\\n'.join(f'{line} | x*;' for line in range(1, 9))\n    assert not _diagnostic_indicates_line(unmarked, 2)\n    assert not _diagnostic_indicates_line(unmarked, 7)\n\n\ndef test_default_byte_measurements():\n    succeeds(['BEGIN { s=\"é界z\"; r=match(s,/界z/); print length(s), index(s,\"z\"), r, RSTART, RLENGTH }'], '6 6 3 3 4\\n')\n    succeeds(\n        ['BEGIN { s=\"é界z\"; r=match(s,/界z/); print r, RSTART, RLENGTH; r=match(s,/missing/); print r, RSTART, RLENGTH }'],\n        '3 3 4\\n0 0 -1\\n',\n    )\n    succeeds(['{ print length, length() }'], '6 6\\n', 'é界z\\n')\n\n    # The parent and child share a pipe read position. EOF is available, so\n    # even an interpreter that incorrectly drains input can terminate; the\n    # assertion below observes whether the BEGIN-only invocation consumed it.\n    read_fd, write_fd = os.pipe()\n    try:\n        sentinel = b'input-must-remain\\n'\n        assert os.write(write_fd, sentinel) == len(sentinel)\n        os.close(write_fd)\n        write_fd = None\n        p = subprocess.run(\n            [os.environ.get('GOAWK_BIN', '/app/goawk'), 'BEGIN { print \"hi\" }'],\n            stdin=read_fd, capture_output=True, timeout=20,\n        )\n        assert p.returncode == 0, repr(p.stderr)\n        text = p.stdout.decode('utf-8').replace('\\r\\n', '\\n').replace('\\r', '\\n')\n        assert text == 'hi\\n'\n        assert os.read(read_fd, len(sentinel) + 1) == sentinel\n    finally:\n        os.close(read_fd)\n        if write_fd is not None:\n            os.close(write_fd)\n\n\ndef test_default_byte_substring_suffix():\n    p = run_cli(['BEGIN { print substr(\"é界z\",2) }'])\n    assert p.returncode == 0, repr(p.stderr)\n    assert p.stdout == b'\\xa9\\xe7\\x95\\x8cz\\n'\n\n\ndef test_default_byte_substring_length():\n    p = run_cli(['BEGIN { print substr(\"é界z\",2,1) }'])\n    assert p.returncode == 0, repr(p.stderr)\n    assert p.stdout == b'\\xa9\\n'\n\n\ndef test_ordinary_formatting_and_unicode_transport():\n    succeeds(['BEGIN { printf \"%c %c %s\\\\n\", 65, \"XYZ\", \"é界\" }'], 'A X é界\\n')\n\n\ndef test_default_string_character_byte():\n    p = run_cli(['BEGIN { printf \"%c\", \"élan\" }'])\n    assert p.returncode == 0, repr(p.stderr)\n    assert p.stdout == b'\\xc3'\n\n\ndef test_neighboring_option_forms(tmp_path):\n    program = '{ print $1, $2; printf \"%s\", X }'\n    succeeds(['-F,', '-vX=a\\\\tb', program], 'a b\\na\\tb', 'a,b\\n')\n    succeeds(['-F', ',', '-v', 'X=a\\\\tb', program], 'a b\\na\\tb', 'a,b\\n')\n    first = tmp_path / 'first'\n    second = tmp_path / 'second'\n    first.write_bytes(b'first\\n')\n    second.write_bytes(b'second\\n')\n    assignment_program = r'{ printf \"[%s] %s\\n\", X, $0 }'\n    succeeds(\n        ['-v', 'X=before', assignment_program, str(first), r'X=a\\tb', str(second)],\n        '[before] first\\n[a\\tb] second\\n',\n    )\n\n\ndef test_chars_token_consumed_as_separator_argument():\n    succeeds(['-i', 'tsv', '{ print NF; print $1; print $2 }'],\n             '2\\nleft\\tinside\\nsay \"hi\"\\n', '\"left\\tinside\"\\t\"say \"\"hi\"\"\"\\n')\n    succeeds(['-i', 'csv', 'BEGIN { n=split(\"a:b\", a, \":\"); print n, a[1], a[2] }'], '2 a b\\n')\n    succeeds(['-F', '-c', '{ print NF, $1, $2 }'], '2 left right\\n', 'left-cright\\n')\n    succeeds(\n        ['-i', 'csv', '-F', ':', '-v', 'RS=;', '{ print NR, NF, $2 }'],\n        '1 2 a,b\\n2 2 c\\n',\n        'left,\"a,b\"\\nright,c\\n',\n    )\n\n\ndef test_tsv_input_configured_separator_and_comment():\n    succeeds(\n        ['-i', 'tsv separator=| comment=#', '{ print NF; print $1; print $2 }'],\n        '2\\nleft\\nright|inside\\n',\n        '#ignored\\nleft|\"right|inside\"\\n',\n    )\n    succeeds(\n        ['-i', 'tsv header', '-F', ':', '-v', 'RS=;',\n         r'{ printf \"[%s] [%s] %d\\n\", @\"name\", @(\"no\" \"te\"), NF; print FIELDS[1], FIELDS[2] }'],\n        '[Ada] [line one\\nline two] 2\\nname note\\n',\n        'name\\tnote\\nAda\\t\"line one\\nline two\"\\n',\n    )\n\n\ndef test_tsv_output_configured_separator():\n    succeeds(\n        ['-o', 'tsv separator=|', 'BEGIN { print \"left\", \"right|inside\" }'],\n        'left|\"right|inside\"\\n',\n    )\n    succeeds(\n        ['-o', 'tsv', r'BEGIN { print \"say \\\"hi\\\"\", \"line one\\nline two\" }'],\n        '\"say \"\"hi\"\"\"\\t\"line one\\nline two\"\\n',\n    )\n\n\ndef test_csv_header_access():\n    invalid_header = run_cli(['-H', 'BEGIN { print \"invalid without input mode\" }'])\n    assert invalid_header.returncode != 0\n    succeeds(['-i', 'csv', '-H', '{ print @\"age\", @\"name\" }'], '42 Bob\\n', 'name,age\\nBob,42\\n')\n    succeeds(['--csv', '-H', '{ print @\"age\", @\"name\" }'], '42 Bob\\n', 'name,age\\nBob,42\\n')\n    succeeds(\n        ['-i', 'csv header', '{ print @\"age\", @(\"nam\" \"e\"); print FIELDS[1], FIELDS[2] }'],\n        '42 Bob\\nname age\\n',\n        'name,age\\nBob,42\\n',\n    )\n\n\ndef test_csv_output_quoting():\n    succeeds(['-o', 'csv', 'BEGIN { OFS=\"!\"; ORS=\";\"; print \"plain\", \"has,comma\" }'], 'plain,\"has,comma\"\\n')\n    succeeds(['-o', 'tsv', 'BEGIN { OFS=\"!\"; ORS=\";\"; print \"plain\", \"has\\tseparator\" }'], 'plain\\t\"has\\tseparator\"\\n')\n    succeeds(['-o', 'csv', 'BEGIN { print \"plain\", \"has,comma\", \"has\\\\\"quote\" }'], 'plain,\"has,comma\",\"has\"\"quote\"\\n')\n    succeeds(\n        ['-o', 'csv', r'BEGIN { print \"plain\", \"line one\\nline two\", \"tail\" }'],\n        'plain,\"line one\\nline two\",tail\\n',\n    )\n    program = r'BEGIN { printf \"%s|%d\\n\", \"é,\\\"x\\\"\\t界\", 7 }'\n    expected = 'é,\"x\"\\t界|7\\n'.encode('utf-8')\n    csv_result = run_cli(['-o', 'csv', program])\n    assert csv_result.returncode == 0, repr(csv_result.stderr)\n    assert csv_result.stdout == expected\n    tsv_result = run_cli(['-o', 'tsv', program])\n    assert tsv_result.returncode == 0, repr(tsv_result.stderr)\n    assert tsv_result.stdout == expected\n    succeeds(\n        ['-i', 'tsv', '-o', 'csv', r'{ OFS=\"!\"; $1=$1; printf \"%s\\n\", $0 }'],\n        'plain,\"has,comma\"\\n',\n        'plain\\thas,comma\\n',\n    )\n\n\ndef test_positional_chars_filename(tmp_path):\n    (tmp_path / '-c').write_bytes(b'kept\\n')\n    succeeds(['{ print }', '-c'], 'kept\\n', cwd=tmp_path)\n    (tmp_path / 'tail').write_bytes(b'tail\\n')\n    succeeds(\n        ['{ print }', '-c', '-', 'tail'],\n        'kept\\nmiddle\\ntail\\n',\n        'middle\\n',\n        cwd=tmp_path,\n    )\n\n\ndef test_end_options_chars_filename(tmp_path):\n    (tmp_path / '-c').write_bytes(b'kept\\n')\n    succeeds(['--', '{ print }', '-c'], 'kept\\n', cwd=tmp_path)\n\n\ndef test_unrelated_unknown_option():\n    p = run_cli(['-z', 'BEGIN { print \"must-not-run\" }'])\n    assert p.returncode != 0\n    assert p.stdout == b''\n    assert p.stderr.strip()\n\n    # Each retained argument-taking option must reject an absent argument.\n    for option in ('-F', '-v', '-i', '-o'):\n        p = run_cli([option])\n        assert p.returncode != 0, option\n        assert p.stdout == b'', option\n        assert p.stderr.strip(), option\n\n    # Both assignment spellings must reject values without name=value syntax.\n    for options in (['-v', 'X'], ['-vX']):\n        p = run_cli([*options, 'BEGIN { print \"must-not-run\" }'])\n        assert p.returncode != 0, options\n        assert p.stdout == b'', options\n        assert p.stderr.strip(), options\n\n    # Execute each invalid public program independently. Only leading newlines\n    # change: the bad statement's column and contents remain fixed. Require an\n    # indication of the offending line, including a pointer in a numbered\n    # excerpt; do not compare complete numeric lists between diagnostics.\n    for leading_newlines in (0, 5):\n        program = '\\n' * leading_newlines + 'BEGIN {\\n\\tx*;\\n}'\n        p = run_cli([program])\n        assert p.returncode != 0\n        assert p.stdout == b''\n        assert p.stderr.strip()\n        diagnostic = p.stderr.decode('utf-8', errors='replace')\n        expected_line = leading_newlines + 2\n        assert _diagnostic_indicates_line(diagnostic, expected_line), repr(diagnostic)\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "ORIG-001-sequenced-increments",
+      "root": "official_tests",
+      "path": "test_goawk.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "    res = out('BEGIN { i=5; print i++, i, ++i }')\n    assert res == \"5 6 7\\n\"",
+      "new": "    res = out('BEGIN { i=5; print i++; print i; print ++i }')\n    assert res == \"5\\n6\\n7\\n\"",
+      "public_quote": "precedence and associativity follow POSIX awk.",
+      "reason": "Test the public pre/post increment operator behavior in separately sequenced statements, without imposing print-argument side-effect timing. GNU Awk manual Increment-Ops documents implementation-defined timing. Both operator assertions and original test identity remain."
+    }
+  ],
+  "upstream_subcase_retirements": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_goawk.py::test_chars_mode_length_and_printf_c",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "HISTORICAL MAPPING NARRATIVE (its prior MISSING execution status is superseded by the actual scoped PASSED-to-FAILED named outcomes; mapping semantics unchanged): HISTORICAL MEASUREMENT NARRATIVE ONLY, including the assertion_evidence below: latest_quality reports the current after-state named result MISSING. The following earlier measurements are preserved, not credited as current validation. Obtain actual current named PASSED-to-FAILED measurement and explicit individual independent critical approval before applying this mapping. before.statuses records PASSED on the verified GOLD-COMPLETED baseline, and after.statuses records FAILED for this named test. Its unchanged assertion directly requires successful CLI -c execution with character-counted record length, expressly retired by R1. The observed failure is rejection of the retired option, not failure of retained ordinary byte-oriented length. Both offline build gates passed, and both native_infrastructure_errors lists are empty. The separate increment fixture correction does not alter this test.",
+      "assertion_evidence": "The canonical original and supplied phase-effective bodies call out('{ print length($0) }', stdin=\"絵\\n\", pre=(\"-c\",)) and assert res == \"1\\n\". The out helper first asserts rc == 0. native_failure_text identifies the invocation at /tests/test_goawk.py:580 and failure at the helper's success assertion at line 29: expected success, got rc=1, stderr='unsupported option: -c\\n'; assert 1 == 0. Counting the multibyte record as one character directly requires R1. Despite the test name, its body contains no printf or %c assertion, so R6 and R7 are not mapped. test_default_byte_mode_length remains PASSED in both states."
+    },
+    {
+      "test_id": "test_goawk.py::test_chars_mode_substr_and_index",
+      "removed_requirement_ids": [
+        "R2",
+        "R5"
+      ],
+      "reason": "HISTORICAL MAPPING NARRATIVE (its prior MISSING execution status is superseded by the actual scoped PASSED-to-FAILED named outcomes; mapping semantics unchanged): HISTORICAL MEASUREMENT NARRATIVE ONLY, including the assertion_evidence below: latest_quality reports the current after-state named result MISSING. The following earlier measurements are preserved, not credited as current validation. Obtain actual current named PASSED-to-FAILED measurement and explicit individual independent critical approval before applying this mapping. before.statuses records PASSED on the verified GOLD-COMPLETED baseline, and after.statuses records FAILED for this named test. Its unchanged assertion directly requires successful character-indexed search and bounded character-counted substring extraction through CLI -c, expressly retired by R2 and R5. Its only invocation requests the retired mode; there is no retained ordinary-mode subcase. Both offline build gates passed, and both native_infrastructure_errors lists are empty. The separate increment fixture correction does not alter this test.",
+      "assertion_evidence": "The canonical original and supplied phase-effective bodies call out('BEGIN { s=\"絵文字\"; print substr(s,2,1), index(s,\"字\") }', pre=(\"-c\",)) and assert res == \"文 3\\n\". This requires substr(s,2,1) to select the complete character 文 using a character-indexed start and character-counted length, and index(s,\"字\") to return character position 3. native_failure_text identifies the invocation at /tests/test_goawk.py:620 and failure at the out helper's rc == 0 assertion at line 29: expected success, got rc=1, stderr='unsupported option: -c\\n'; assert 1 == 0. No two-argument substr assertion appears, so R4 is not mapped. The original ordinary substring and index tests remain PASSED in both states."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_chars_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_record_length",
+          "requirement_ids": [
+            "C1",
+            "R1"
+          ],
+          "description": "Frozen successful character-counted record length."
+        },
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_search_position",
+          "requirement_ids": [
+            "C1",
+            "R2"
+          ],
+          "description": "Frozen successful character-indexed search."
+        },
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_match_metadata",
+          "requirement_ids": [
+            "C1",
+            "R3"
+          ],
+          "description": "Frozen character-based match return and metadata."
+        },
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_substring_suffix",
+          "requirement_ids": [
+            "C1",
+            "R4"
+          ],
+          "description": "Frozen character-indexed two-argument suffix."
+        },
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_substring_length",
+          "requirement_ids": [
+            "C1",
+            "R5"
+          ],
+          "description": "Frozen character-counted bounded extraction."
+        },
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_numeric_character",
+          "requirement_ids": [
+            "C1",
+            "R6"
+          ],
+          "description": "Frozen numeric Unicode code-point conversion."
+        },
+        {
+          "id": "tests/test_sweflip_chars_legacy.py::test_old_string_character",
+          "requirement_ids": [
+            "C1",
+            "R7"
+          ],
+          "description": "Frozen first-complete-character string conversion."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_chars_contract.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_record_length",
+          "requirement_ids": [
+            "C1",
+            "R1"
+          ],
+          "description": "Complete rejection tuple for historical record length."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_search_position",
+          "requirement_ids": [
+            "C1",
+            "R2"
+          ],
+          "description": "Complete rejection tuple for historical search."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_match_metadata",
+          "requirement_ids": [
+            "C1",
+            "R3"
+          ],
+          "description": "Complete rejection tuple for historical match."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_substring_suffix",
+          "requirement_ids": [
+            "C1",
+            "R4"
+          ],
+          "description": "Complete rejection tuple for historical suffix extraction."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_substring_length",
+          "requirement_ids": [
+            "C1",
+            "R5"
+          ],
+          "description": "Complete rejection tuple for historical bounded extraction."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_numeric_character",
+          "requirement_ids": [
+            "C1",
+            "R6"
+          ],
+          "description": "Complete rejection tuple for historical numeric conversion."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_string_character",
+          "requirement_ids": [
+            "C1",
+            "R7"
+          ],
+          "description": "Complete rejection tuple for historical string conversion."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_rejection_prevents_stdout",
+          "requirement_ids": [
+            "C1"
+          ],
+          "description": "Rejection prevents BEGIN stdout."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_rejection_prevents_marker_write",
+          "requirement_ids": [
+            "C1"
+          ],
+          "description": "Rejection prevents observable marker-file creation."
+        },
+        {
+          "id": "tests/test_sweflip_chars_contract.py::test_reject_after_neighboring_option",
+          "requirement_ids": [
+            "C1"
+          ],
+          "description": "Reject after a valid separated -F option."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_chars_preserved.py::test_default_byte_measurements",
+        "tests/test_sweflip_chars_preserved.py::test_default_byte_substring_suffix",
+        "tests/test_sweflip_chars_preserved.py::test_default_byte_substring_length",
+        "tests/test_sweflip_chars_preserved.py::test_ordinary_formatting_and_unicode_transport",
+        "tests/test_sweflip_chars_preserved.py::test_default_string_character_byte",
+        "tests/test_sweflip_chars_preserved.py::test_neighboring_option_forms",
+        "tests/test_sweflip_chars_preserved.py::test_chars_token_consumed_as_separator_argument",
+        "tests/test_sweflip_chars_preserved.py::test_csv_header_access",
+        "tests/test_sweflip_chars_preserved.py::test_csv_output_quoting",
+        "tests/test_sweflip_chars_preserved.py::test_positional_chars_filename",
+        "tests/test_sweflip_chars_preserved.py::test_end_options_chars_filename",
+        "tests/test_sweflip_chars_preserved.py::test_unrelated_unknown_option",
+        "tests/test_sweflip_chars_preserved.py::test_tsv_input_configured_separator_and_comment",
+        "tests/test_sweflip_chars_preserved.py::test_tsv_output_configured_separator"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_default_byte_measurements",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Byte measurements, failed-match reset, multibyte no-argument length, and shared-pipe BEGIN-only non-consumption."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_default_byte_substring_suffix",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Raw positive-position byte-indexed suffix including incomplete UTF-8."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_default_byte_substring_length",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Raw positive-position byte-counted bounded substring; unsupported appended edge exactness removed."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_ordinary_formatting_and_unicode_transport",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "ASCII character formatting and intact Unicode transport."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_default_string_character_byte",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Raw first-byte string selection without decoding or numeric wrapping."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_neighboring_option_forms",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Joined/separated options and escaped bare assignment applied between files."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_chars_token_consumed_as_separator_argument",
+          "requirement_ids": [
+            "P4",
+            "P5"
+          ],
+          "description": "-F consumes -c as its regex separator rather than rejecting it as an option; CSV input also ignores conflicting FS and RS settings."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_csv_header_access",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "-H, --csv, header mode option, literal/computed access, and FIELDS."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_csv_output_quoting",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "CSV comma/quote/newline encoding, raw printf independence in CSV and TSV modes, and direct observation of CSV-rebuilt $0 after field assignment."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_positional_chars_filename",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Positional -c and ordered file/stdin/file input."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_end_options_chars_filename",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "-- and a positional file named -c."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_unrelated_unknown_option",
+          "requirement_ids": [
+            "P8"
+          ],
+          "description": "Unknown-option, missing-argument, and malformed joined/separated -v errors; independent real syntax-error probes on lines 2 and 7 require _diagnostic_indicates_line to identify the corresponding offending line. Explicit locations distinguish lines from columns; numbered excerpts may identify the offending row using prefix, textual, or caret pointers even when their complete numeric sequences are identical. Contextual block-origin references cannot satisfy the offending-location check or preempt a correctly marked offending row. Diagnostic-only helper controls, including both contextual-reference counterexamples and their wrong-line variants, are excluded from this scored group and selected separately through tests/test_sweflip_chars_preserved.py::test_diagnostic_location_controls."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_tsv_input_configured_separator_and_comment",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "TSV configured separator/comment parsing plus header-mode literal/computed named access, FIELDS, a quoted multiline record, and independence from conflicting FS and RS."
+        },
+        {
+          "id": "tests/test_sweflip_chars_preserved.py::test_tsv_output_configured_separator",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "TSV configured separator quoting plus exact literal-quote doubling and embedded-newline quoting."
+        }
+      ]
+    }
+  },
+  "repair_history": [
+    {
+      "source": "supplied initial audit",
+      "audit_protocol_version": 2,
+      "verdict": "mismatch",
+      "findings": [
+        {
+          "id": "audit:C1",
+          "summary": "Failed-match metadata was not inspected."
+        },
+        {
+          "id": "audit:C2",
+          "summary": "No-argument multibyte record length was not distinguished from rune counting."
+        },
+        {
+          "id": "audit:C3",
+          "summary": "Printf independence under CSV/TSV output mode was not asserted."
+        }
+      ],
+      "adjudication": [
+        {
+          "finding_id": "F1",
+          "decision": "rejected",
+          "reason": "Distinct formerly supported contexts may use one uniform rejection rule."
+        },
+        {
+          "finding_id": "upstream_reclassification:test_goawk.py::test_chars_mode_length_and_printf_c",
+          "decision": "confirmed",
+          "reason": "Entire body requires retired R1; no printf assertion."
+        },
+        {
+          "finding_id": "upstream_reclassification:test_goawk.py::test_chars_mode_substr_and_index",
+          "decision": "confirmed",
+          "reason": "Entire invocation requires retired R2/R5; no retained-mode subcase."
+        }
+      ],
+      "historical_measurements": {
+        "legacy_p2f": "7 PASS-to-FAIL",
+        "new_f2p": "10 FAIL-to-PASS",
+        "generated_p2p": "12 PASS-to-PASS",
+        "originals": "90 baseline passes; 88 retained passes and 2 retired-mode failures afterward",
+        "exported_no_op_reward": 0,
+        "exported_oracle_reward": 1,
+        "solver_rollout_verified": false,
+        "fresh_for_this_candidate": false
+      }
+    },
+    {
+      "source": "earlier prior_repair_failures.status.json",
+      "status": "rejected_test_quality",
+      "attempts": 3,
+      "issues": [
+        "Requested nonpositive-start and negative-length substring probes.",
+        "Explicit positional stdin and escaped bare assignments lacked distinguishing assertions."
+      ],
+      "subsequent_disposition": "Explicit stdin and bare-assignment repairs are retained. The added substring exactness was later rejected by final scope review and is removed only from generated preservation and ancillary metadata."
+    },
+    {
+      "source": "user_directed_revision",
+      "id": "audit-directed-20261121",
+      "previous_status": "quarantined_validation",
+      "max_quality_rounds": 3
+    },
+    {
+      "source": "prior_repair_failures.attempts[0]",
+      "attempt": "attempt-1",
+      "quality_passed": false,
+      "issues": [
+        "Missing-argument and malformed -v error coverage.",
+        "--csv, header mode option, and embedded-newline CSV output coverage.",
+        "Observable BEGIN-only input non-consumption coverage."
+      ],
+      "supplied_observations": {
+        "legacy_p2f": "7 PASS-to-FAIL",
+        "new_f2p": "10 FAIL-to-PASS",
+        "generated_p2p": "12 PASS-to-PASS",
+        "retained_originals": "88 passing",
+        "infrastructure_errors": []
+      },
+      "subsequent_disposition": "All three quality repairs were added in attempt-2 and remain executable in this candidate."
+    },
+    {
+      "source": "prior_repair_failures.attempts[1]",
+      "attempt": "attempt-2",
+      "quality_passed": true,
+      "supplied_test_sha256": {
+        "tests/test_sweflip_chars_legacy.py": "8d91f5f0f5884ac091438aa848eb1caaf1b77bc69130dd2d5e3b8ee91dd3bb9a",
+        "tests/test_sweflip_chars_contract.py": "54a7886030300aede3eca0133043360881b7b1eeb45dd81b17c26fd58283cb2e",
+        "tests/test_sweflip_chars_preserved.py": "df6e8063fb9554263e85efcbac1f2a37bd68979d45ac3a12cdc9789d5b85fdd7"
+      },
+      "supplied_observations": {
+        "legacy_p2f": "7 PASS-to-FAIL",
+        "new_f2p": "10 FAIL-to-PASS",
+        "generated_p2p": "12 PASS-to-PASS",
+        "retained_originals": "88 passing",
+        "retired_originals": "2 named CLI-success failures",
+        "infrastructure_errors": []
+      },
+      "supplied_critical_review": "Accepted bidirectional coverage and individually approved both original reclassification mappings, but incorrectly treated added substring edge exactness as established preservation.",
+      "export_verification": "Separate release gate not established by the supplied final review."
+    },
+    {
+      "source": "prior_repair_failures.status.json and original-scope-review.json",
+      "status": "rejected_scope",
+      "passed": false,
+      "issue": "P2 added exact results for zero/negative substring starts and negative length that were not established by original assertions or a unique portable original contract.",
+      "reason": "Reference PASS-to-PASS measurements and prior critical approval did not justify making incidental edge handling mandatory.",
+      "current_disposition": "Remove only that appended generated invocation and every active ancillary claim requiring its outputs. Retain raw positive-position substring checks and all canonical original substring assertions."
+    },
+    {
+      "source": "user_directed_revision",
+      "id": "continuous-20261121-1795201752559875000",
+      "previous_status": "quarantined_validation",
+      "previous_result": "rejected_scope",
+      "max_quality_rounds": 3,
+      "current_revision": "Latest candidate retained, with narrowly scoped P2 evaluator and metadata correction. No fresh measurements or approvals asserted."
+    }
+  ],
+  "validation_notes": [
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read controller_assertion_approval and its matching policy/canonical/phase-effective identity fields for exact approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nPROPOSED P8 SCOPE REPAIR: Replace the finite diagnostic-layout recognizer with standalone decimal-token extraction. Independently execute the same invalid public statement on lines 2 and 7, require each corresponding token, and require changing paired numeric evidence. Accept line [2], line [7], columns, and additional contextual line references; reject static filename:1:2 and incidental-code pairs. These are proposed assertion/helper edits, not executed results. All 7 legacy, 10 rejection, and 14 preservation identities remain, including test_unrelated_unknown_option and its existing file selector/group entry. No new function or collected test is introduced. The prior parser-specific authoring narrative below is historical and does not impose a current formatting whitelist. Fresh exact approval binding must be verified through controller_assertion_approval.receipt.policy_sha256, receipt.canonical_source_sha256, receipt.effective_source_sha256 and matching native executed_assertion_attestation fields; no approval or execution of this proposal is claimed.\n\nAUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read controller_assertion_approval and its matching policy/canonical/phase-effective identity fields for exact approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThis revision repairs the actual _diagnostic_line_numbers defect: filename:line:column recognition now permits the colon preceding the line, while the line-only filename fallback cannot consume a colon-containing numeric location prefix. Existing parser controls remain, with added filename:1:2 controls requiring [1] and rejecting column 2 as evidence of line 2, plus filename:7 line-only recognition. Real syntax probes at lines 2 and 7 and all unrelated usage assertions remain intact. The executable PRESERVE-INPUT-001 and PRESERVE-OUTPUT-002 repairs remain unchanged: TSV headers/named access/FIELDS, multiline input and conflicting FS/RS; CSV-rebuilt $0 observed directly through printf; and TSV quote/newline encoding. Every existing assertion, fixture, and generated identity remains. Unsupported substring-edge, numeric-wrapping, and TSV two-argument split assumptions remain absent. No source, runner, dependency, configuration, frozen official test, or scoring edit is proposed.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: CURRENT STATUS: latest_quality reports no current native runs, no matching current generated-file identities in the six state/group records, and all 31 scored generated tests MISSING. The current after-state outcomes for all 90 original identities and native phase-effective attestations are also missing. Historical narratives below and shared controller controls do not fill these gaps. The supplied baseline record establishes 90 canonical original passes only. The assertion-correction review individually approves ORIG-001 prospectively but has passed=false overall due to the generated helper blockers. Preserve the exact ORIG-001 correction; verify or renew independent exact approval through controller_assertion_approval and its matching policy/canonical/phase-effective identity fields before execution. This proposal removes contextual labelled references from primary-location evidence, permits marked rows to be considered independently of explicit locations, and adds positive and negative contextual-reference controls. No existing product test identity, fixture, genuine assertion, scored selector, or historical evidence is removed. No new function or collected identity is introduced. Select tests/test_sweflip_chars_preserved.py::test_diagnostic_location_controls separately through trusted controller execution, outside all scored groups and native_audits. Actual native execution, phase-effective attestation, measurements, and independent review remain required; this proposal claims none. The rest of this note describes retained scope and the preceding semantic-helper repair, not successful execution of this proposal. Public task_description is unchanged and retains exactly four headings. Its existing split scope distinguishes the originally required CSV two-argument override from TSV record parsing. This proposal repairs the latest P8 scope finding in executable assertions and active metadata: remove complete numeric-list inequality and require an offending-line indication instead. _diagnostic_indicates_line handles explicit locations and associates prefix, textual, or caret pointers with numbered source rows. Separate diagnostic controls include eight-line excerpts with identical numeric sequences, correctly differing error pointers, and wrong-line checks. All fourteen scored preservation identities remain; material.groups.p2p.selectors explicitly excludes the new diagnostic-only identity tests/test_sweflip_chars_preserved.py::test_diagnostic_location_controls. That selector requires separate trusted controller execution and is not registered in material.native_audits. Earlier validation narratives are historical relative to this proposal and do not establish execution of the revised bytes. The original syntax-location assertion, all TSV CLI assertions, and all other genuine preservation checks remain unchanged. No production, runner, dependency, configuration, frozen official test, or scoring edit is proposed. Verify or renew the supplied controller_assertion_approval binding using matches_current_policy and receipt.policy_sha256, receipt.canonical_source_sha256, receipt.effective_source_sha256, with matching native executed_assertion_attestation fields. No execution, new approval, acceptance, or release is claimed.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: All previously correct audit and quality fixes remain: failed-match reset, both multibyte no-argument length forms, BEGIN-only shared-pipe non-consumption, assignment timing/escapes, explicit positional stdin, header forms, embedded-newline CSV print encoding, printf independence, and retained usage errors.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nRetain exactly the supplied ORIG-001-sequenced-increments assertion repair in both evaluation phases; test_edits remains empty. The supplied controller_assertion_approval is actual limited approval of that exact correction, bound by its matching policy, canonical-source, and phase-effective-source identity fields. Preserve those executable bindings and original source hashes. This does not approve the generated parser repair, establish missing round2 execution, or authorize release. Before repaired-candidate execution, the controller must verify or renew exact approval binding against the proposed spec and complete canonical/effective bodies, then obtain matching native phase-effective assertion attestations for the executions actually performed. Do not infer a current phase-2 attestation from historical records. Canonical original artifacts, all 90 original identities, and official test.sh remain unchanged. No additional assertion correction is proposed.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: No mixed-parent policy is needed. upstream_subcase_retirements is the supplied empty proposal. The only proposed whole-test reclassifications are two pure retired-mode originals.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: Before execution, obtain independent exact-change approval against complete original and effective test bodies and active spec metadata. Confirm that every legitimate prefix, assertion, suffix, and execution context remains.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nExport only the three declared standalone probe files and no execution caches. All 31 generated test identities remain: 7 legacy, 10 new-contract, and 14 preservation. The earlier TSV input/output and CSV rebuilding assertions remain in their existing registered tests. This repair changes only the existing _diagnostic_line_numbers helper and adds controls inside test_unrelated_unknown_option. That registered test ID and the preservation-file group selector select every added control and both retained real CLI syntax probes. No new function or collected test is introduced, so no new selector or group entry is needed. Group descriptions and spec mappings are updated. Revalidate clean collection, each generated group independently in both states, and the complete official original suite separately. All supplemented preservation cases must actually PASS on the immutable GOLD-COMPLETED before-state and removal after-state. The supplied pre-repair round1 results establish thirteen preservation passes and one parser-control failure, not complete preservation. This response supplies no repaired-byte execution.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: Run all three generated groups independently in both states through frozen native conventions, plus the complete official original suite. Require clean setup/build/collection and named behavioral outcomes rather than inferred wrapper success.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCURRENT SUPPLIED RECEIPTS: current_material_test_identity.passed verifies every current material.test_files UTF-8 identity against all six actual native state/group records. These records execute the current generated assertions, including the P8 standalone-token helper, diagnostic-only controls, and real shifted syntax-location probes. They establish seven historical PASSED->FAILED transitions, ten new-contract FAILED->PASSED transitions, and fourteen generated preservation PASSED->PASSED results. All six executions have passing offline build gates and empty native_infrastructure_errors. Current round2 generated execution is present, not pending or missing. baseline_evidence.round1 records all 90 original identities passing; observations.runs.round2-upstream records all 88 retained originals passing and exactly the two unchanged retired-mode originals failing. observations.original_preservation_audit checks every original identity without sampling.\n\nAPPROVAL AND CHRONOLOGY: controller_assertion_approval.present, matches_current_policy, and receipt.passed establish the supplied limited approval of the exact ORIG-001 evaluation-copy correction. Its approval bindings are receipt.policy_sha256, receipt.canonical_source_sha256, and receipt.effective_source_sha256, matched by native executed_assertion_attestation fields for each phase. The assertion repair's explanatory reason is provenance, not approval authority; leave the approved correction and its reason unchanged. Separately, the current native records establish measured named PASSED->FAILED outcomes for the unchanged test_goawk.py::test_chars_mode_length_and_printf_c and test_goawk.py::test_chars_mode_substr_and_index bodies. Their proposed mappings remain R1 only and R2/R5 only, respectively. The critical decisions supplied under rejection_evidence are historical and do not establish current individual approval. No corresponding current independent-critical approval receipt is supplied; the controller must obtain individual current critical approval of both mappings at the subsequent mandatory review stage. This is pending review, not missing native execution. The limited ORIG-001 assertion-correction approval is separate and cannot authorize upstream reclassification.\n\nHISTORICAL PRE-REPAIR EVIDENCE ONLY: An earlier round1 record showed seven historical passes, ten expected rejection-test failures, thirteen preservation passes, and one parser-control failure in test_unrelated_unknown_option before its real syntax-location probes. Its original-suite map reported 90 passes. At that earlier point, round2 generated records were absent and the round2 original suite had not been run after the mismatch. Those were gaps in that earlier evidence set, not current evidence gaps. Earlier a2 observations could not substitute for the then-unexecuted revised bytes. The current identity-matched executions described above supersede those absence and parser-failure statements without changing the historical measurements or treating MISSING as a behavioral transition.\n\nREMAINING GATES: This documentary reconciliation performs no execution or approval and changes no assertion, fixture, identity, requirement, executable policy field, source hash, or outcome. Matching execution identities do not themselves approve semantics, coverage, assertions, or release. Exact artifact approval binding must remain valid or be renewed as required by the controller. Subsequent publication, public alignment, exported no-op/oracle verification, and final release gates remain mandatory pending controller work; release must be withheld until they actually pass. Their absence at this earlier stage is pending validation, not missing native execution or a functional coverage defect.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe exact proposed unchanged mappings remain test_goawk.py::test_chars_mode_length_and_printf_c to R1 and test_goawk.py::test_chars_mode_substr_and_index to R2/R5, as recorded in spec.sections.04_contract.test_protocol.legacy_p2f.proposed_upstream_reclassifications. The first body requires successful character-counted length, not printf; the second requires bounded character-oriented substr and character-indexed search, not two-argument substr. Neither contains a retained ordinary-mode subcase. material.upstream_reclassifications remains empty because current measured post-removal failures and fresh individual critical approval are absent. After native measurement, the controller must record each exact mapping and obtain explicit individual independent critical approval before applying reclassification. Eligibility is not an approved transition; all 90 originals must execute and the other 88 must pass in both states.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. No current-task execution is established by this historical narrative: latest_quality reports empty observations.runs, absent current generated-file identity bindings, and MISSING named outcomes. Historical or shared-control receipts cannot establish current-byte execution, assertion approval, or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe supplied pre-repair native round1 results and limited controller_assertion_approval are acknowledged above; they are not new work performed by this response and do not establish repaired-byte success. Complete the authorized review loop within its at-most-three-correction budget, with exact approval binding, matching native evidence, and fresh final scope/critical review. Publication and exported no-op/oracle checks are subsequent mandatory controller gates. Their absence at this stage is pending_validation, not missing functional coverage; release must remain withheld until they actually pass.",
+    "HISTORICAL AUTHORING/VALIDATION NARRATIVE, superseded only on execution status by the current scoped receipts; behavioral obligations remain: Do not modify production baseline, grader, runner, setup.sh, test.sh, dependencies, configuration, or conftest.py. If a genuine original-scored conflict appears, report it precisely rather than masking it as preservation-scope correction.",
+    "CURRENT SCOPED OBSERVATIONS: The supplied current_native_report contains six independently measured generated state/group executions:7 historical transitions,10 replacement transitions and14 preserved outcomes in both states. Both current upstream records bind approved canonical/effective identities and post-execution attestations;90 original identities pass before,88 retained originals pass afterward with exactly2 pure retired -c identities failing. Refer to the current controller_assertion_approval.receipt and matching fields for approval, not an embedded artifact digest. The existing excluded test_diagnostic_location_controls selector now also has separate actual current-byte named PASSED outcomes in both states, recorded in scoped-existing-selector-native.json. These are scoped native/diagnostic results, not a claim that later exported no-op/oracle gates have completed."
+  ]
+}

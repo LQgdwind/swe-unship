@@ -1,0 +1,923 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# SQLAlchemy-Continuum\n\nImplement a **versioning and auditing extension for SQLAlchemy**. When a model is\nmarked as versioned, every `INSERT`/`UPDATE`/`DELETE` committed through a session\nis recorded as a row in an automatically-generated *version table*, so the full\nhistory of every row can be queried, navigated, and reverted.\n\nThe package must be importable as `sqlalchemy_continuum`.\n\n**Public API.** Library symbols named below are importable directly from the\ntop-level `sqlalchemy_continuum` package, unless the section that introduces one\nstates an explicit submodule path.\n\n## Dependencies\n\nThe environment is **offline** — do **not** install anything (no `pip install`,\nno network access). The only runtime dependency, `SQLAlchemy` (2.0.x, exercised\nhere with the built-in SQLite backend), is **already installed**, as is the\n`setuptools` build backend. Provide a `setup.sh` that installs *your* package\ninto this environment offline — a `pyproject.toml` / `setup.py` that\n`pip install -e . --no-build-isolation` can build against the pre-installed\nSQLAlchemy. Do not add SQLAlchemy (or any other package) as something to be\ndownloaded.\n\nEverything below describes observable behavior the test suite relies on. Internal\norganization is up to you, except where an exact import path or attribute name is\nstated — those are part of the public contract and must match.\n\n## Quickstart\n\nA minimal end-to-end use of the library — this is how a user drives it and what\nthe tests exercise. It describes usage only, not how to implement the internals.\n\n```python\nimport sqlalchemy as sa\nfrom sqlalchemy.orm import declarative_base, Session\nfrom sqlalchemy_continuum import make_versioned, version_class, count_versions\n\nmake_versioned(user_cls=None)          # call before any models are defined\nBase = declarative_base()\n\nclass Article(Base):\n    __tablename__ = 'article'\n    __versioned__ = {}\n    id = sa.Column(sa.Integer, primary_key=True)\n    name = sa.Column(sa.Unicode(255))\n\nsa.orm.configure_mappers()             # builds ArticleVersion + the shared transaction model\nengine = sa.create_engine('sqlite://')\nBase.metadata.create_all(engine)       # creates article, article_version, transaction tables\n\nsession = Session(engine)\na = Article(name='first'); session.add(a); session.commit()\na.name = 'second'; session.commit()\n\nassert count_versions(a) == 2\nassert a.versions[0].operation_type == 0      # INSERT\nassert a.versions[1].operation_type == 1      # UPDATE\nassert a.versions[1].name == 'second'\nArticleVersion = version_class(Article)       # the generated version class\n```\n\n## Building the version classes (mapping requirements)\n\nThe version classes and the shared transaction model are generated as real,\nfully-mapped SQLAlchemy ORM classes at `configure_mappers()` time. They must\nsatisfy the structural requirements below — this is where a naive implementation\ncollapses. (The *behavior* of each subsystem in §§3–13 is still up to you; only\nthe foundational mapping is pinned here.)\n\n- **The transaction model is a mapped class on a table named `transaction`, in the\n  same `MetaData`/registry as the user's models**, with an integer primary key\n  `id`. Every version table's `transaction_id` (and, under validity,\n  `end_transaction_id`) is a foreign key to `transaction.id`, so the transaction\n  table must exist in that metadata for the foreign keys to resolve and for\n  `Base.metadata.create_all()` to create it.\n- **Each version class is a mapped class with its own mapped table** — set a\n  `__tablename__`/`__table__`, or map it imperatively to a `Table`. It is not a\n  plain class: `create_all()` must create its `<table>_version` table and\n  `session.query(VersionClass)` must work.\n- **Build and map each generated class exactly once per configuration.** Calling\n  `configure_mappers()` again, or reconfiguring after `versioning_manager.reset()`,\n  must not map an already-mapped class a second time (SQLAlchemy raises\n  `ArgumentError: ... already has a primary mapper defined`).\n- **Joined-table inheritance needs an explicit `inherit_condition`** joining the\n  parent and child version tables on both the PK column(s) and the transaction\n  column — there is no foreign key between version tables (see §10).\n- **Configuration must be complete and self-consistent after `configure_mappers()`\n  returns.** By that point the `transaction` table and every `<table>_version`\n  table must exist in the user's metadata and every version class must be mapped,\n  so the following `Base.metadata.create_all()` builds a consistent schema with all\n  foreign keys resolvable. A partial or order-dependent build that leaves the\n  transaction table out of the metadata on some runs will fail foreign-key\n  resolution.\n\n## 1. Enabling versioning\n\n`make_versioned(options=None, user_cls='User', plugins=None)` — call once before\nmodels are defined. It installs SQLAlchemy event listeners that build version\nclasses and record history. `options` is a dict of defaults (see §7). A model\nopts in with `__versioned__ = {}`. After all versioned models are defined, call\n`sqlalchemy.orm.configure_mappers()` to build version classes and the shared\ntransaction model.\n\n`versioning_manager` is a module-level singleton with:\n- `.plugins` — assignable list of active plugins.\n- `.user_cls` — class/string name for transaction→user relationship; `None` disables.\n- `.transaction_cls` — the transaction model (see `TransactionFactory` below).\n- `.reset()` — clears per-run state for fresh configuration.\n\n`sqlalchemy_continuum.transaction` exposes `TransactionFactory`: assign\n`versioning_manager.transaction_cls = TransactionFactory()` before\n`configure_mappers()` to (re)build the transaction model.\n\n`remove_versioning()` tears down the listeners installed by `make_versioned`.\n`ClassNotVersioned` is raised by accessors in §4 for non-versioned classes.\n\n## 2. Version classes and tables\n\nFor a versioned model `Article` (table `article`), a version class `ArticleVersion`\nmapped to `article_version` is generated (default pattern `%s_version`). The version\ntable contains each versioned data column plus:\n- `transaction_id` — part of the PK alongside the parent's PK column(s);\n- `operation_type` — non-nullable small integer (see §3);\n- under **validity** strategy only, `end_transaction_id` (see §6).\n\nParent PK columns remain `NOT NULL`. For composite PKs, all original key columns\nplus the transaction column form the version table's PK.\n\nEach version object has a `version_parent` attribute — a viewonly relationship on\nthe PK columns — returning the live parent object, or `None` if deleted.\n\n## 3. Recording changes\n\nOn each `session.commit()` that changes versioned data, one version row per\naffected object is written with an **operation type**: `INSERT`→`0`,\n`UPDATE`→`1`, `DELETE`→`2`.\n- Re-assigning a column to its current value is **not** a change — no version row\n  and no transaction. Updating only an *excluded* column (§7) likewise creates none.\n- `UPDATE` stores the full row state (changed + unchanged versioned columns).\n- `DELETE` preserves the row's last-known values (unless `NullDeletePlugin`, §12).\n- Deleting then re-inserting the same PK within one commit → single `UPDATE` (op 1).\n\n## 4. History access and utilities\n\n- `obj.versions` — viewonly dynamic relationship returning version objects ordered\n  by transaction id ascending. Returns a `Query` supporting indexing, `.all()`,\n  `.count()`.\n- `version.previous` / `.next` — adjacent version of the same object by transaction\n  order, or `None` at boundaries.\n- `version.index` — 0-based position in that object's history.\n- `version.transaction` — the transaction object; `version.transaction_id ==\n  version.transaction.id`.\n- `version_class(Model)` → version class. `count_versions(obj)` → count. Both\n  raise `ClassNotVersioned` for non-versioned input.\n\n**Changesets.**\n- `version.changeset` — dict mapping changed column names to `[old, new]`. INSERT:\n  every column `None → value` (including PK). UPDATE: only changed columns.\n  Internal columns (transaction/operation/end-transaction/plugin) never appear.\n- `changeset(obj)` — pending change of a live ORM object, reversed ordering\n  `[new, old]`: new object → `{col: [new, None]}`; dirty persisted →\n  `{col: [new, old]}`; marked for deletion → `{col: [None, old]}` for non-None\n  non-PK columns.\n\n\n\n## 6. Versioning strategies\n\n- **`validity`** (default) — each version carries `end_transaction_id`. When a\n  newer version is written, the previous row's end-transaction is set to the new\n  transaction id; the latest version has `None`. DELETE closes the last open range.\n- **`subquery`** — neighbors computed on demand; no end-transaction column at all.\n\nBoth strategies expose the identical history-navigation API (§4).\n\n## 7. Per-model configuration (`__versioned__` / options)\n\nOptions may be passed globally to `make_versioned(options=...)` or per model via\n`__versioned__`. Supported options:\n- `exclude` — column name(s) not to version. Excluded columns are absent from the\n  version class; updating only an excluded column produces no new version.\n- `strategy` — `'validity'` or `'subquery'` (§6).\n- `transaction_column_name` / `end_transaction_column_name` — rename the transaction\n  and end-transaction columns. When renamed, the default names must not appear.\n- `base_classes` — a tuple of base classes for the generated version class. When\n  `base_classes` contains a class already in the model's inheritance chain (e.g.\n  the declarative base), the version class builder must deduplicate — do not\n  include the same base twice in the MRO.\n\nModels with composite primary keys are supported (§2).\n\n## 8. Relationship reflection\n\nVersion classes expose relationship accessors returning related state as of that\nversion's transaction `T`:\n- **one-to-many** → list of child version objects current at `T` (latest child\n  version with tx ≤ T, excluding deletes), ordered by child PK.\n- **many-to-one** → single parent version with greatest tx ≤ T, or `None`.\n- **one-to-one** (`uselist=False`) → single version object, or `None`.\n- **many-to-many** → list of associated version objects linked at `T`, backed by\n  an association version table recording link history. Removing an association\n  drops that object from later versions. Self-referential M2M with explicit\n  `primaryjoin`/`secondaryjoin` works in both directions.\n- **custom `primaryjoin`** with extra filter → filter preserved on reflected accessor.\n- **`lazy='dynamic'`** → reflected as a Query yielding child version objects.\n- **related class not versioned** → returns live original object(s).\n\n**M2M association version tables.** For each association table `<assoc>` backing a\nM2M between versioned models, a version table `<assoc>_version` is created containing\nthe original FK columns plus `transaction_id` and `operation_type`. Link additions\nrecord operation_type `0` (INSERT); link removals record operation_type `2` (DELETE).\n\n## 9. Revert\n\n`version.revert()` restores the parent to that version's scalar column state.\n`version.revert(relations=['tags'])` also restores listed relationships.\n- INSERT version of a deleted object → resurrects with original PK/values.\n  DELETE version → removes the object.\n- `revert(relations=[...])` reifies relationships recursively. Nested paths use\n  dotted names (e.g. `relations=['articles', 'articles.tags']`). After deep revert,\n  the collection matches the reverted version exactly: removed children resurrected,\n  later-added children pruned. One-to-one and M2M relationships likewise restored.\n- Passing a relation name in `revert(relations=[...])` that is not a relationship\n  on the parent class raises `ReverterException` (importable from\n  `sqlalchemy_continuum.reverter`) before any revert is performed.\n\n## 10. Inheritance\n\nVersion classes mirror the model hierarchy (`<Model>Version`):\n- **single-table** — all version classes share one version table (`<base>_version`);\n  child version classes inherit the parent version table.\n- **joined-table** — each model gets its own version table (`<table>_version`); each\n  carries the transaction column and PK. An insert writes a row to every level. The\n  child version class must supply an explicit `inherit_condition` joining on both PK\n  and transaction column (no FK between version tables).\n- **concrete-table** — each concrete model gets its own version table.\n- A subclass adding no table shares its parent's version table.\n\nThe version class builder replicates `polymorphic_on`, `polymorphic_identity`,\n`with_polymorphic`, and `concrete` from the parent model. Version-class subclass\nrelationships hold (e.g. `version_class(Article)` is a subclass of\n`version_class(TextItem)`).\n\n## 11. Transactions\n\nA `Transaction` model (one row per committing transaction) links all version rows:\n- `versioning_manager.transaction_cls` is the transaction class. One row per commit\n  that records changes (none for no-op). Transaction ids strictly increase.\n- `transaction.issued_at` — a `datetime`, populated at creation time.\n- `transaction.changed_entities` → dict mapping each version class to its list of\n  version objects created in that transaction.\n- `repr(transaction)` (no user class) is exactly\n  `'<Transaction id={id}, issued_at={issued_at!r}>'`.\n\n## 12. Plugins\n\nPlugins are passed to `make_versioned(plugins=[...])` or assigned to\n`versioning_manager.plugins`. They live in `sqlalchemy_continuum.plugins`.\n- **`TransactionChangesPlugin`** — maintains a `transaction_changes` table with\n  `(transaction_id, entity_name)` rows per changed class; `entity_name` is the changed\n  model's **class name** (its `__name__`), not its table name. Exposes\n  `transaction.entity_names` and `transaction.changes` — `changes` iterates that\n  transaction's `transaction_changes` row objects (each exposing `entity_name`). The\n  per-model changes class is reachable as `Model.__versioned__['transaction_changes']`.\n- **`TransactionMetaPlugin`** — `transaction.meta` behaves as a dict (default `{}`),\n  settable/mutable, persisted to `transaction_meta` table. Meta model at\n  `versioning_manager.transaction_meta_cls` with `transaction_id`, `key`, `value`.\n- **`PropertyModTrackerPlugin`** — adds non-nullable Boolean `<col>_mod` per\n  versioned non-PK column. True if set/changed, False otherwise. INSERT: only set\n  columns True. DELETE: all non-PK `*_mod` True. PK columns get no `*_mod`. `*_mod`\n  never appears in changesets.\n- **`NullDeletePlugin`** — DELETE version stores NULL for all non-PK columns\n  (instead of deleted values); still records operation_type 2 and preserves PK.\n\n## 13. Sessions and savepoints\n\n- Versioning integrates with normal session usage, including manual flushes.\n- Nested transactions (savepoints via `session.begin_nested()`) fold into the\n  enclosing transaction: multiple committed savepoints within one outer commit\n  produce a single transaction and a single version reflecting the final state.\n- Rolling back a savepoint discards its changes from version history.\n",
+  "round1_deliverable": "Implement the complete original auditing extension except point-in-time VersionClass.version_at lookup. Retain recording, schema, history navigation, relationships, plugins and successful scalar/graph replay, including its unknown-relation validation.",
+  "requirements": [
+    {
+      "id": "R1",
+      "origin": "original",
+      "original_quote": "`version.revert()` restores the parent to that version's scalar column state.",
+      "summary": "Historical scalar replay restores the targeted initial or middle UPDATE state on the same existing primary key.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "origin": "original",
+      "original_quote": "INSERT version of a deleted object → resurrects with original PK/values.",
+      "summary": "Replay recreates the original primary key and scalar values.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "origin": "original",
+      "original_quote": "DELETE version → removes the object.",
+      "summary": "Replay deletes the independently inserted replacement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "origin": "original",
+      "original_quote": "the collection matches the reverted version exactly: removed children resurrected,\n  later-added children pruned.",
+      "summary": "Replay restores original parent values and exactly the original two child identities.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "origin": "original",
+      "original_quote": "`revert(relations=[...])` reifies relationships recursively. Nested paths use\n  dotted names (e.g. `relations=['articles', 'articles.tags']`).",
+      "summary": "Replay restores both detached links and historical scalar values.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "origin": "original",
+      "original_quote": "One-to-one and M2M relationships likewise restored.",
+      "summary": "Replay relinks the original Category and restores historical scalar values.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R7",
+      "origin": "original",
+      "original_quote": "One-to-one and M2M relationships likewise restored.",
+      "summary": "Replay restores the removed association and historical Article/Tag values.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P2",
+        "P3"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "origin": "original",
+      "original_quote": "`ReverterException`",
+      "summary": "Unknown top-level relationship validation remains a distinct negative boundary.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "origin": "original",
+      "original_quote": "When a model is\nmarked as versioned, every `INSERT`/`UPDATE`/`DELETE` committed through a session\nis recorded as a row in an automatically-generated *version table*",
+      "summary": "Audit recording remains available independently of replay.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "origin": "original",
+      "original_quote": "Version classes expose relationship accessors returning related state as of that\nversion's transaction `T`:",
+      "summary": "Historical relationship reads and association-history recording remain available.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "origin": "original",
+      "original_quote": "`version.previous`",
+      "summary": "History adjacency, endpoint and index navigation under both strategies, excluding separately deferred D1.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "origin": "original",
+      "original_quote": "`version.changeset`",
+      "summary": "Scalar history inspection and live-parent lookup remain available.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "origin": "original",
+      "original_quote": "Everything below describes observable behavior the test suite relies on.",
+      "summary": "All remaining original obligations and canonical assertions remain mandatory, excluding separately deferred D1 in phase one and exactly accepted R1-R7 in phase two. No current independent approval is implied.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "origin": "original",
+      "original_quote": "`ArticleVersion.version_at(session, {'id': pk}, transaction_id=tx)` returns the\nversion with the greatest transaction id `<=` tx (the row \"active\" at that point),\n`None` if tx precedes the object's first version, and `None` for an unknown PK.",
+      "summary": "Point-in-time version lookup by primary key and transaction under validity and subquery strategies.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P2",
+        "P4"
+      ]
+    },
+    {
+      "id": "N0",
+      "origin": "new",
+      "original_quote": "",
+      "summary": "Accepted R1-R7 replacement protocol: otherwise-valid generated-version revert remains callable and raises built-in NotImplementedError without replay effects; retain unknown top-level relationship ReverterException. No extra deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "id": "omit-version-at",
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "## 5. Point-in-time lookup\n\n`ArticleVersion.version_at(session, {'id': pk}, transaction_id=tx)` returns the\nversion with the greatest transaction id `<=` tx (the row \"active\" at that point),\n`None` if tx precedes the object's first version, and `None` for an unknown PK.",
+      "new": "",
+      "requirement_id": "D1"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1-R7: successful replay through generated-version revert only.",
+    "expanded_scope": "Unchanged. D1 is a read-only query, not an additional retirement boundary. Unknown-relation errors and all other original duties remain active.",
+    "capabilities": [
+      {
+        "id": "R1",
+        "description": "Retire scalar replay through callable generated-version revert, including INSERT and UPDATE snapshots and both validity/subquery strategies. Built-in NotImplementedError is required without a message guarantee. Preserve current live values and audit counts after rejection and commit. Do not require internal replay machinery to survive.",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "R2",
+        "description": "Remove resurrection through an initial snapshot queried after separately committed insertion and deletion.",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "R3",
+        "description": "Remove DELETE-snapshot replay. Both generated fixtures independently insert a distinguishable same-primary-key replacement before querying the earlier DELETE snapshot.",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "R4",
+        "description": "Remove valid one-to-many replay with relations=['tags'], including restoration of original membership and exclusion of a later-added child.",
+        "requirement_ids": [
+          "R4"
+        ]
+      },
+      {
+        "id": "R5",
+        "description": "Remove recursive replay with valid relations=['articles', 'articles.tags']. Use distinguishable current scalar values on all three involved rows.",
+        "requirement_ids": [
+          "R5"
+        ]
+      },
+      {
+        "id": "R6",
+        "description": "Remove scalar Article/Category relinking through valid relations=['category'], using the supplied uselist=False backref pattern and distinguishable current values.",
+        "requirement_ids": [
+          "R6"
+        ]
+      },
+      {
+        "id": "R7",
+        "description": "Remove secondary-table Article/Tag relinking through valid relations=['tags'], while retaining association-history recording and reads.",
+        "requirement_ids": [
+          "R7"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "sqlalchemy_continuum/version.py",
+        "old": "    @classmethod\n    def version_at(\n        cls, session, primary_key_values: Dict, transaction_id: int\n    ) -> Optional['VersionClassBase']:\n        \"\"\"\n        Efficiently retrieve the version that was active at a specific transaction.\n\n        This is more efficient than iterating through versions manually, especially\n        when using the validity strategy which can use range conditions.\n\n        Example::\n\n            # Get the version of Article #5 that was active at transaction #100\n            version = ArticleVersion.version_at(\n                session,\n                {'id': 5},\n                transaction_id=100\n            )\n\n        :param session: SQLAlchemy session\n        :param primary_key_values: Dict mapping primary key column names to values\n        :param transaction_id: The transaction ID to query at\n        :returns: The version object active at that transaction, or None\n        \"\"\"\n        manager = get_versioning_manager(cls)\n        parent_cls = parent_class(cls)\n        fetcher = manager.fetcher(parent_cls)\n        return fetcher.version_at(session, cls, primary_key_values, transaction_id)\n",
+        "new": ""
+      },
+      {
+        "path": "sqlalchemy_continuum/fetcher.py",
+        "old": "    def version_at(\n        self, session, version_cls, primary_key_values: dict, transaction_id: int\n    ):\n        \"\"\"\n        Returns the version that was active at the given transaction_id.\n\n        This is an efficient query that finds the version where:\n        - transaction_id <= target_transaction_id\n        - end_transaction_id > target_transaction_id OR end_transaction_id IS NULL\n\n        For subquery strategy, it finds the version with the highest transaction_id\n        that is <= target_transaction_id.\n\n        :param session: SQLAlchemy session\n        :param version_cls: The version class to query\n        :param primary_key_values: Dict mapping primary key column names to values\n        :param transaction_id: The transaction ID to query at\n        :returns: The version object active at that transaction, or None\n        \"\"\"\n        raise NotImplementedError('Subclasses must implement version_at')\n",
+        "new": ""
+      },
+      {
+        "path": "sqlalchemy_continuum/fetcher.py",
+        "old": "    def version_at(\n        self, session, version_cls, primary_key_values: dict, transaction_id: int\n    ):\n        \"\"\"\n        Returns the version that was active at the given transaction_id.\n\n        For subquery strategy, finds the version with the highest transaction_id\n        that is <= target_transaction_id.\n\n        :param session: SQLAlchemy session\n        :param version_cls: The version class to query\n        :param primary_key_values: Dict mapping primary key column names to values\n        :param transaction_id: The transaction ID to query at\n        :returns: The version object active at that transaction, or None\n        \"\"\"\n        tx_col = tx_column_name(version_cls)\n\n        # Build primary key conditions\n        pk_conditions = [\n            getattr(version_cls, pk_name) == pk_value\n            for pk_name, pk_value in primary_key_values.items()\n        ]\n\n        # Find the version with highest transaction_id <= target\n        return (\n            session.query(version_cls)\n            .filter(\n                sa.and_(getattr(version_cls, tx_col) <= transaction_id, *pk_conditions)\n            )\n            .order_by(getattr(version_cls, tx_col).desc())\n            .first()\n        )\n",
+        "new": ""
+      },
+      {
+        "path": "sqlalchemy_continuum/fetcher.py",
+        "old": "    def version_at(\n        self, session, version_cls, primary_key_values: dict, transaction_id: int\n    ):\n        \"\"\"\n        Returns the version that was active at the given transaction_id.\n\n        For validity strategy, uses the efficient range query:\n        - transaction_id <= target_transaction_id\n        - end_transaction_id > target_transaction_id OR end_transaction_id IS NULL\n\n        :param session: SQLAlchemy session\n        :param version_cls: The version class to query\n        :param primary_key_values: Dict mapping primary key column names to values\n        :param transaction_id: The transaction ID to query at\n        :returns: The version object active at that transaction, or None\n        \"\"\"\n        tx_col = tx_column_name(version_cls)\n        end_tx_col = end_tx_column_name(version_cls)\n\n        # Build primary key conditions\n        pk_conditions = [\n            getattr(version_cls, pk_name) == pk_value\n            for pk_name, pk_value in primary_key_values.items()\n        ]\n\n        # Find version where transaction_id <= target AND\n        # (end_transaction_id > target OR end_transaction_id IS NULL)\n        return (\n            session.query(version_cls)\n            .filter(\n                sa.and_(\n                    getattr(version_cls, tx_col) <= transaction_id,\n                    sa.or_(\n                        getattr(version_cls, end_tx_col) > transaction_id,\n                        getattr(version_cls, end_tx_col).is_(None),\n                    ),\n                    *pk_conditions,\n                )\n            )\n            .first()\n        )\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_sqlalchemy_continuum.py::TestChangesetUtil::test_changeset_util_for_pending_new_update_and_delete",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestCustomConditionRelations::test_custom_condition_filters_reflected_relationship",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestDelete::test_delete_creates_version_with_delete_operation_type",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestDynamicRelationship::test_dynamic_relationship_returns_query",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestExoticOperationCombos::test_insert_over_deleted_no_flush_is_update",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestExoticOperationCombos::test_insert_over_deleted_object_is_update",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestJoinedInheritanceValidityBookkeeping::test_validity_end_tx_closed_across_inherited_tables",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestManyToMany::test_many_to_many_reflection_and_removal",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestManyToManySelfReferential::test_self_referential_m2m_both_directions",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestManyToOne::test_many_to_one_picks_latest_parent_version_at_or_before_tx",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestNullDeletePlugin::test_delete_version_nullifies_non_pk_columns",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestOneToMany::test_one_to_many_delete_excluded",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestOneToMany::test_one_to_many_reflection_as_of_transaction",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestOneToOne::test_one_to_one_returns_single_version",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestPropertyModTrackerPlugin::test_mod_columns_schema_and_per_operation_flags",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestRelationshipToNonVersioned::test_non_versioned_many_to_many_returns_originals",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestRelationshipToNonVersioned::test_non_versioned_many_to_one_returns_original",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestSavepoints::test_multiple_savepoints_fold_into_one_version",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestSavepoints::test_nested_rollback_discards_changes",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestTransactionChangesPlugin::test_records_changed_entity_class_names_per_transaction",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestTransactionMetaPlugin::test_meta_is_dict_proxy_persisted_per_transaction",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestTransactionModel::test_changed_entities_groups_versions_by_version_class",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestTransactionModel::test_transaction_ids_strictly_increase",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestTransactionModel::test_transaction_links_versions_and_dedupes_noop_commits",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestUpdate::test_update_creates_second_version_mirroring_new_state",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestVersionObjectChangeset::test_changeset_property_for_insert_and_update",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::TestVersionParent::test_version_parent_resolves_live_parent_then_none_after_delete",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_column_exclusion",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_composite_primary_key_version_table",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_concrete_table_inheritance",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_custom_transaction_and_operation_column_names",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_joined_table_inheritance",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_m2m_association_version_records_delete_on_unlink",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_m2m_association_version_records_insert_row",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_multi_level_inheritance_shared_table",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_noop_reassign_same_value_creates_no_version",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_previous_next_index_traversal_subquery",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_previous_next_index_traversal_validity",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_revert_deep_nested_relations",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_revert_deletion_resurrects_then_redeletes",
+      "requirement_ids": [
+        "R2",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_revert_many_to_many_relationship",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_revert_one_to_many_resurrects_and_prunes_children",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_revert_one_to_one_relationship",
+      "requirement_ids": [
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_reverter_rejects_unknown_relation",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_single_table_inheritance",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_subquery_strategy_has_no_end_transaction_column",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_traversal_after_delete_subquery",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_traversal_after_delete_validity",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_validity_end_transaction_id_bookkeeping",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_version_at_point_in_time_subquery",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlalchemy_continuum.py::test_version_at_point_in_time_validity",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_scalar_restore",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_resurrection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_delete_replay",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_collection_reconciliation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_nested_graph",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_scalar_relink",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_secondary_relink",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_update_snapshot_validity",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_old_scalar_restore_subquery",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_scalar_restore",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_resurrection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_delete_replay",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_collection_reconciliation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_nested_graph",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_scalar_relink",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_secondary_relink",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_update_snapshot_validity",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_reject_scalar_restore_subquery",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_exact_initial",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_exact_update",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_transaction_gap",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_later_than_latest",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_before_first",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_unknown_primary_key",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_deferred_delete_snapshot",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_unknown_relation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_recording",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_collection_reads",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_secondary_reads",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_validity_navigation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_subquery_navigation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_changesets",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_parent_lookup",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

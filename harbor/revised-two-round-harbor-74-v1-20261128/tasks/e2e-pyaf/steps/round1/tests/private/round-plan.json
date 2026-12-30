@@ -1,0 +1,784 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# PyAF — Python Automatic Forecasting\n\n## Overview\n\nImplement **PyAF** (Python Automatic Forecasting) — a library that decomposes time series into trend, seasonal/cycle, and autoregressive components, runs a combinatorial competition among all valid model combinations, and selects the best model via Condorcet voting. Follows a scikit-learn-style `fit`/`predict` pattern through a facade API.\n\n## Dependencies\n\nThe environment is **offline** — every dependency below is **already installed**, so do **not**\nattempt to install anything (there is no network). The project is installed for you by a `setup.sh`\nthat runs offline (`pip install -e . --no-build-isolation`); your `pyproject.toml` / `setup.py` must\nbe editable-installable against these pre-installed packages.\n\n- `numpy`, `scipy`, `pandas`, `scikit-learn` — numerical / data-frame / regression backbone.\n- `statsmodels` — classic autoregression models.\n- `xgboost` — gradient-boosted autoregression model.\n- `matplotlib`, `pydot` — plotting / model-graph rendering.\n- `dill` — model serialization via pickle.\n\n---\n\n## 1. User API\n\nUsers interact with two facade classes:\n\n```python\nimport pyaf.ForecastEngine as autof\nimport pyaf.HierarchicalForecastEngine as hierf\n```\n\n### `cForecastEngine`\n\n```python\nlEngine = autof.cForecastEngine()\nlEngine.mOptions  # cSignalDecomposition_Options — configure before training\nlEngine.train(iInputDS, iTime, iSignal, iHorizon, iExogenousData=None)\nlEngine.forecast(iInputDS, iHorizon)  # returns DataFrame\nlEngine.getModelInfo()\nlEngine.to_json(iWithOptions=False)  # returns JSON string\nlEngine.to_dict(iWithOptions=False)  # returns dict\nlEngine.standardPlots(name=None, format='png')\nlEngine.getPlotsAsDict()\nlEngine.computePerf(actual, predicted, name)  # returns cPerf\n```\n\n- `train()`: trains on a pandas DataFrame. `iTime` = time column name (datetime or numeric), `iSignal` = signal column name (numeric `i`/`u`/`f`), `iHorizon` = integer forecast horizon. Wraps all exceptions as `PyAF_Error(\"TRAIN_FAILED\")` except `PyAF_Error` subclasses which re-raise directly.\n- `forecast()`: returns DataFrame with original data + `{Signal}_Forecast` column + prediction interval bound columns named `{Signal}_Forecast_Lower_Bound` and `{Signal}_Forecast_Upper_Bound` (emitted by default when `mAddPredictionIntervals` is True), with `lower <= forecast <= upper`. Last `iHorizon` rows are future forecast values. Wraps exceptions as `PyAF_Error(\"FORECAST_FAILED\")`.\n- Input validation: checks column existence, signal must be numeric (`i`/`u`/`f`), time must be datetime (`M`) or numeric, horizon must be positive. Exogenous data time column type must match.\n- `to_dict()` / `to_json()`: serialize a trained engine. `to_dict()` returns a dict keyed by signal name (one entry per trained signal), where each per-signal entry is itself a dict that describes the selected model. That per-signal dict contains (at least) a `Model` sub-dict summarizing the chosen decomposition — the selected transformation, trend, cycle, and AR component. `to_json()` returns the JSON string for the *same* structure (so `json.loads(engine.to_json())` round-trips back to `to_dict()`). Example shape:\n\n```python\n{\n    \"Signal\": {            # keyed by the signal column name\n        \"Model\": {         # the selected/trained model\n            \"Best_Decomposition\": \"...\",\n            \"Trend\": \"...\", \"Cycle\": \"...\", \"AR_Model\": \"...\",\n        },\n        # ... other per-signal model metadata\n    },\n}\n```\n\n### `cHierarchicalForecastEngine`\n\nSame API as `cForecastEngine` except `train()` takes an additional `iHierarchy` parameter:\n\n```python\nlEngine = hierf.cHierarchicalForecastEngine()\nlEngine.train(iInputDS, iTime, iSignal, iHorizon, iHierarchy, iExogenousData=None)\n```\n\nHierarchy types specified via `iHierarchy['Type']`: `\"Standard\"`, `\"Grouped\"`, `\"Temporal\"`. Dispatches to appropriate internal hierarchy class.\n\nFor grouped hierarchies, `iSignal` is None (signals are the DataFrame columns excluding the time column). The hierarchy dict:\n\n```python\nhierarchy = {\n    \"Type\": \"Grouped\",\n    \"Groups\": {\"Region\": [\"A\", \"B\"], \"Product\": [\"X\", \"Y\"]},\n    \"GroupOrder\": [\"Region\", \"Product\"],\n    \"Levels\": None,\n    \"Data\": None,\n}\n```\n\nColumn names must match the Cartesian product of group values joined by `_` (e.g. `A_X`, `A_Y`, `B_X`, `B_Y`). The engine automatically creates aggregate signals for each group level (e.g. `_X`, `_Y` for product totals, `A_`, `B_` for region totals, `_` for grand total).\n\nFor standard hierarchies, `iSignal` is None. The hierarchy dict uses `Levels` (list of level names from leaves to root) and `Data` (a DataFrame whose columns match the level names, each row mapping a leaf node to its ancestors):\n\n```python\nhierarchy = {\n    \"Type\": \"Standard\",\n    \"Levels\": [\"Leaf\", \"Top\"],\n    \"Data\": pd.DataFrame({\"Leaf\": [\"A\", \"B\"], \"Top\": [\"Total\", \"Total\"]}),\n    \"Groups\": None,\n}\n```\n\nThe DataFrame columns correspond to the signal column names in the input data. The engine builds a summing matrix from this structure and trains a model per node. `{Signal}_Forecast` columns are created for each node.\n\nFor temporal hierarchies, `iSignal` is the signal column name (not None). The hierarchy dict uses `Periods` — a list of pandas frequency strings in increasing order of aggregation (e.g., `[\"D\", \"W\"]` for daily→weekly). The engine resamples the signal at each period, creating `{Signal}_{Period}` columns (e.g., `Signal_D`, `Signal_W`), and trains a model per temporal level. Requires physical (datetime) time column. Forecast columns follow the same `{Signal}_{Period}_Forecast` pattern.\n\n`forecast()` for a temporal hierarchy returns a single DataFrame at the **finest** period's time resolution (the first/most granular entry in `Periods`), of length `n + iHorizon` (the original `n` rows plus `iHorizon` future rows on that finest grid). Each coarser `{Signal}_{Period}_Forecast` column is aligned onto that finest grid, so every row — including each of the last `iHorizon` future-horizon rows — carries the forecast of the coarse period bucket that row falls in (the coarse forecast is broadcast/propagated across the finer rows of its bucket). Consequently no `{Signal}_{Period}_Forecast` column has NaN in its last `iHorizon` rows.\n\n```python\nhierarchy = {\n    \"Type\": \"Temporal\",\n    \"Periods\": [\"D\", \"W\"],\n    \"Levels\": None,\n    \"Data\": None,\n    \"Groups\": None,\n}\n```\n\nReconciliation methods (`mHierarchicalCombinationMethod`): `\"BU\"` (bottom-up), `\"TD\"` (top-down). Reconciliation does not overwrite the plain per-node `{Signal}_Forecast` column (which stays each node's independent forecast); instead it adds **dedicated reconciled columns** alongside it, named by appending a method-specific suffix to the node signal name:\n\n- **BU (bottom-up)** writes `{Signal}_BU_Forecast` for every node, where each parent's value equals the sum of its children's forecasts (so a leaf's `_BU_Forecast` equals its own `_Forecast`, and the root's `_BU_Forecast` equals the sum of all leaf forecasts).\n- **TD (top-down)** writes `{Signal}_AHP_TD_Forecast` for every node — the parent forecast split proportionally down to the children using Average Historical Proportions (AHP), so the children's `_AHP_TD_Forecast` values sum back to the parent's.\n\nFor grouped hierarchies the aggregate/grand-total signal names follow the rule above (e.g. the grand-total node `_` yields columns `__BU_Forecast` and `__AHP_TD_Forecast`).\n\n---\n\n## 2. Options System\n\n`cSignalDecomposition_Options` is the type of `lEngine.mOptions`, the single options object you configure before calling `train()`. It aggregates all of the configuration groups below — the model-control known-type lists and activation methods, the mode presets, and the scalar/nested configuration attributes — onto that one object.\n\n### Model Control\n\nClass-level lists of all known model types. Instance methods to activate subsets:\n\n**Known decomposition types:** `['T+S+R', 'TS+R', 'TSR']`\n\n**Known transformations (9):** `['None', 'Difference', 'RelativeDifference', 'Integration', 'BoxCox', 'Quantization', 'Logit', 'Fisher', 'Anscombe']`\n\nEach transform must be invertible: forecasts are produced in transformed space and mapped back into the signal's original units. Definitions:\n- `None`: identity (no transform).\n- `Difference`: first difference `y[t] - y[t-1]`.\n- `RelativeDifference`: relative first difference `(y[t] - y[t-1]) / y[t-1]`.\n- `Integration`: cumulative sum.\n- `BoxCox`: power transform `(y**lambda - 1) / lambda` for `lambda != 0`, else `log(y)`.\n- `Quantization`: a non-linear, lossy, monotone mapping of the signal onto a small number of discrete levels.\n- `Logit`: log-odds `log(y / (1 - y))`.\n- `Fisher`: inverse hyperbolic tangent `arctanh(y)`.\n- `Anscombe`: variance-stabilizing transform for count-like data, `2 * sqrt(y + 3/8)`.\n\n**Known trends (6):** `['ConstantTrend', 'Lag1Trend', 'LinearTrend', 'PolyTrend', 'MovingAverage', 'MovingMedian']`\n\n**Known periodics (19):** `['NoCycle', 'BestCycle', 'Seasonal_MonthOfYear', 'Seasonal_Second', 'Seasonal_Minute', 'Seasonal_Hour', 'Seasonal_HourOfWeek', 'Seasonal_TwoHourOfWeek', 'Seasonal_ThreeHourOfWeek', 'Seasonal_FourHourOfWeek', 'Seasonal_SixHourOfWeek', 'Seasonal_EightHourOfWeek', 'Seasonal_TwelveHourOfWeek', 'Seasonal_DayOfWeek', 'Seasonal_DayOfMonth', 'Seasonal_DayOfYear', 'Seasonal_WeekOfMonth', 'Seasonal_DayOfNthWeekOfMonth', 'Seasonal_WeekOfYear']`\n\n**Known autoregressions (14):** `['NoAR', 'AR', 'ARX', 'SVR', 'SVRX', 'MLP', 'MLPX', 'LSTM', 'LSTMX', 'XGB', 'XGBX', 'CROSTON', 'LGB', 'LGBX']`\n\nActive-set attributes — each is a dict mapping every known type name to a bool (`True` = active), populated by the corresponding `set_active_*` method:\n- `mActiveTransformations`, `mActiveTrends`, `mActivePeriodics`, `mActiveAutoRegressions`, `mActiveDecompositionTypes`.\n\nMethods:\n- `set_active_transformations(list)` / `set_active_trends(list)` / `set_active_periodics(list)` / `set_active_autoregressions(list)` / `set_active_decomposition_types(list)` — validates each entry against the corresponding known list (raising on an unknown type name) and marks exactly the listed types active in the matching `mActive*` dict. If the list activates none of the known types (e.g. an empty list), the type's default — the first element of its known list — is activated instead, so each `mActive*` dict always has at least one `True` value.\n- `disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()` — activates only the default (first element of the known list).\n\n### Mode Presets\n\n- `enable_fast_mode()` (default): first 4 transforms, first 4 trends, all periodics, first 3 ARs (NoAR, AR, ARX), only `T+S+R`. `mQuantiles=[20]`, `mCycleLengths=[5,7,12,24,30,60]`, `mMaxAROrder=64`, `mFilterSeasonals=True`.\n- `enable_slow_mode()`: all model types. `mCycleLengths=None`, `mFilterSeasonals=False`, `mActivateSampling=False`.\n- `enable_low_memory_mode()`: fast mode + `mMaxAROrder=7`, only `'None'` transform, `mParallelMode=False`.\n\n### Configuration Options\n\n- `mModelSelection_Criterion` (`\"MASE\"` default), `mVotingMethod` (`\"Condorcet\"` or None for legacy)\n- `mEstimRatio` (0.8), `mCustomSplit` (None — or tuple `(train_ratio, validation_ratio, test_ratio)`)\n- `mCrossValidationOptions.mMethod` (None or `\"TSCV\"`), `mCrossValidationOptions.mNbFolds` (10)\n- `mAddPredictionIntervals` (True)\n- `mSeed` (1960), `mActivateSampling` (True), `mSamplingThreshold` (8192)\n- `mParallelMode` (True), `mNbCores` (8)\n- `mMissingDataOptions.mSignalMissingDataImputation` (None, `\"DiscardRow\"`, `\"Interpolate\"`, `\"Mean\"`, `\"Median\"`, `\"Constant\"`, `\"PreviousValue\"`)\n- `mMissingDataOptions.mTimeMissingDataImputation` (None, `\"DiscardRow\"`, `\"Interpolate\"`)\n- `mMissingDataOptions.mConstant` (0.0)\n- `mCrostonOptions.mMethod` (None, `\"CROSTON\"`, `\"SBJ\"`, `\"SBA\"`), `mCrostonOptions.mAlpha` (0.1), `mCrostonOptions.mZeroRate` (0.1)\n- `mHierarchicalCombinationMethod` (`\"BU\"`, `\"TD\"`, `\"MO\"`, `\"OC\"`)\n\n### Croston intermittent-demand forecasting\n\nThe `CROSTON` autoregression (Known autoregressions list) is Croston's intermittent-demand estimator: it models a mostly-zero demand signal as a smoothed demand-per-period rate. `mCrostonOptions` configures it:\n\n- `mMethod` selects the variant: `\"CROSTON\"` is the base method; `\"SBJ\"` and `\"SBA\"` are the Syntetos-Boylan-Johnston bias-corrected variants (they apply a correction factor to the base demand-rate estimate).\n- `mAlpha` is the exponential-smoothing constant applied to the demand estimate (default `0.1`).\n- `mZeroRate` controls zero-demand handling (default `0.1`).\n\n---\n\n## 3. Exogenous Variables\n\n```python\nexog_data = (exog_df, ['Temperature', 'Holiday'])\nlEngine.train(df, 'Date', 'Signal', 7, iExogenousData=exog_data)\n```\n\nExogenous DataFrame must have the same time column name and type. Used by `X`-suffixed AR models (ARX, SVRX, etc.).\n\n---\n\n## 4. Performance Metrics (`cPerf`)\n\nThe `cPerf` class lives in `pyaf.TS.Perf` (`from pyaf.TS.Perf import cPerf`).\n\n`computePerf(actual, predicted, name)` returns a `cPerf` object with:\n- `mMAPE`, `mSMAPE`, `mDiffSMAPE`, `mMASE`, `mRMSSE`\n- `mL1` (MAE), `mL2` (RMSE), `mMedAE`, `mR2`, `mPearsonR`\n- `mLnQ`, `mCRPS`, `mKS`, `mKendallTau`, `mMWU`, `mAUC`\n- `mErrorMean`, `mErrorStdDev`, `mCount`\n\nEvery stored numeric metric attribute (e.g. `mL1`, `mL2`, `mMAPE`, `mSMAPE`, `mR2`, `mPearsonR`, `mMedAE`, `mMASE`, `mRMSSE`, `mLnQ`, `mErrorMean`, `mErrorStdDev`) is rounded to **4 decimal places** when computed (`mCount` is the integer sample count and is not rounded).\n\nThe **error** is `error = predicted - actual` (signed, predicted minus actual). With `actual` and `predicted` the two input series and the error as defined, the metrics use these exact conventions (all are returned as a raw value/fraction — never multiplied by 100):\n\n- `mL1` = `mean(|error|)` (MAE); `mL2` = `sqrt(mean(error**2))` (RMSE); `mMedAE` = `median(|error|)`.\n- `mMAPE` = `mean(|error| / |actual|)` — a **fraction**, NOT a percentage.\n- `mSMAPE` = `mean(2 * |error| / (|actual| + |predicted|))` — a fraction (equivalently `mean(|error| / ((|actual| + |predicted|) / 2))`).\n- `mErrorMean` = `mean(error)` and `mErrorStdDev` = `std(error)`, the mean and **population** standard deviation (`ddof=0`, i.e. `numpy.std`) of the signed error.\n- `mLnQ` = `sum((ln(predicted) - ln(actual))**2)`, the **sum** (not mean) of squared log-quotients; defined only when both series are strictly positive (otherwise it is `+inf`).\n- `mR2` = `1 - sum(error**2) / sum((actual - mean(actual))**2)`; `mPearsonR` = Pearson correlation of `actual` and `predicted`.\n\nMethods:\n- `getCriterionValue(criterion)` — `\"MAE\"` maps to `mL1`, `\"RMSE\"` maps to `mL2`\n- `computeCriterionValues(signal, estimator, criterions, name)` — computes only specified metrics, returns dict\n- `higher_values_are_better(criterion)` — static method, True for `[\"R2\", \"PEARSONR\", \"KendallTau\", \"KS\", \"MWU\", \"AUC\"]`\n\n---\n\n## 5. Utilities\n\n- `PyAF_Error(reason)` — main exception, `mReason` attribute. In `pyaf.TS.Utils`.\n- `Internal_PyAF_Error(reason)` — subclass of `PyAF_Error`.\n\n---\n\n## 6. setup.sh\n\nThe environment is offline with all dependencies pre-installed, so `setup.sh` installs the project\nwithout build isolation:\n\n```bash\npip install -e . --no-build-isolation\n```\n",
+  "round1_deliverable": "Implement the original PyAF forecasting library, including both facades, decomposition and model competition, AR, transformations, periods, missing-data handling, intervals, serialization and hierarchies. Only the forecast-rectifier option and its clamp operation are omitted. Forecasting without rectification is fully functional; legacy structural resets remain available until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "origin": "original",
+      "original_quote": "If the list activates none of the known types (e.g. an empty list), the type's default — the first element of its known list — is activated instead",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_transformations(['Difference']), set_active_transformations([]) succeeds and makes 'None' the only active name in mActiveTransformations.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "origin": "original",
+      "original_quote": "If the list activates none of the known types (e.g. an empty list), the type's default — the first element of its known list — is activated instead",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_trends(['LinearTrend']), set_active_trends([]) succeeds and makes 'ConstantTrend' the only active name in mActiveTrends.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "origin": "original",
+      "original_quote": "If the list activates none of the known types (e.g. an empty list), the type's default — the first element of its known list — is activated instead",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_periodics(['BestCycle']), set_active_periodics([]) succeeds and makes 'NoCycle' the only active name in mActivePeriodics.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "origin": "original",
+      "original_quote": "If the list activates none of the known types (e.g. an empty list), the type's default — the first element of its known list — is activated instead",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_decomposition_types(['TSR']), set_active_decomposition_types([]) succeeds and makes 'T+S+R' the only active name in mActiveDecompositionTypes.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "origin": "original",
+      "original_quote": "`disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()`",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_transformations(['Difference']), disable_all_transformations() succeeds and makes 'None' the only active transformation.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "origin": "original",
+      "original_quote": "`disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()`",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_trends(['LinearTrend']), disable_all_trends() succeeds and makes 'ConstantTrend' the only active trend.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R7",
+      "origin": "original",
+      "original_quote": "`disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()`",
+      "round1": true,
+      "round2": false,
+      "description": "After set_active_periodics(['BestCycle']), disable_all_periodics() succeeds and makes 'NoCycle' the only active periodic component.",
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "origin": "original",
+      "original_quote": "marks exactly the listed types active in the matching `mActive*` dict.",
+      "round1": true,
+      "round2": true,
+      "description": "Retain explicit non-default structural model selection through cForecastEngine().mOptions. Selecting ['Difference'], ['LinearTrend'], ['BestCycle'], and ['TSR'] through the corresponding setters must leave exactly those names active in their respective mappings. This distinguishes removal of implicit resets from removal of ordinary model choices. original_requirement_quote: \"marks exactly the listed types active in the matching `mActive*` dict.\" Source evidence: the four structural activation setters in pyaf/TS/Options.py.",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "origin": "original",
+      "original_quote": "marks exactly the listed types active in the matching `mActive*` dict.",
+      "round1": true,
+      "round2": true,
+      "description": "Retain explicit selection of baseline structural components as the migration path for retired implicit resets. Callers may explicitly select ['None'], ['ConstantTrend'], ['NoCycle'], and ['T+S+R']; each selection replaces the corresponding previously active non-default choice. original_requirement_quote: \"Instance methods to activate subsets\" and \"marks exactly the listed types active in the matching `mActive*` dict.\" The original known-type lists name these components, and pyaf/TS/Options.py supports their explicit activation.",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "origin": "original",
+      "original_quote": "`disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()` — activates only the default (first element of the known list).",
+      "round1": true,
+      "round2": true,
+      "description": "Preserve the intentional empty-autoregression opt-out: set_active_autoregressions([]) must still replace an existing ['AR'] selection with only 'NoAR'. Structural empty-selection retirement must not spread to this independently configured category. original_requirement_quote: \"If the list activates none of the known types (e.g. an empty list), the type's default — the first element of its known list — is activated instead\". The original autoregression list starts with 'NoAR'. Source evidence: set_active_autoregressions in pyaf/TS/Options.py. Original test evidence: the five supplied TestHierarchicalForecast tests explicitly use set_active_autoregressions([]).",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "origin": "original",
+      "original_quote": "`disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()` — activates only the default (first element of the known list).",
+      "round1": true,
+      "round2": true,
+      "description": "Preserve disable_all_autoregressions() as a successful public opt-out shortcut, outside the three retired structural shortcuts. After an explicit ['AR'] selection, it must activate only 'NoAR'. original_requirement_quote: \"`disable_all_transformations()` / `disable_all_trends()` / `disable_all_periodics()` / `disable_all_autoregressions()` — activates only the default (first element of the known list).\" Source evidence: disable_all_autoregressions in pyaf/TS/Options.py.",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "origin": "original",
+      "original_quote": "marks exactly the listed types active in the matching `mActive*` dict.",
+      "round1": true,
+      "round2": true,
+      "description": "Retain explicit multi-model activation for the structural categories; removal must not reduce nonempty selections to one model. The supported selections are transformations ['None', 'Difference'], trends ['ConstantTrend', 'LinearTrend'], periodics ['NoCycle', 'BestCycle'], and decomposition types ['T+S+R', 'TSR']. original_requirement_quote: \"validates each entry against the corresponding known list (raising on an unknown type name) and marks exactly the listed types active in the matching `mActive*` dict.\" Source evidence: the corresponding setters in pyaf/TS/Options.py. Original test evidence: supplied pipeline and model-selection tests activate multiple competing models.",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "origin": "original",
+      "original_quote": "validates each entry against the corresponding known list (raising on an unknown type name)",
+      "round1": true,
+      "round2": true,
+      "description": "Preserve rejection of unknown transformation, trend, periodic, and autoregression names. Retiring empty structural selections must not make unsupported nonempty selections acceptable. This boundary promises rejection, not a new exact diagnostic, exception subtype, or post-error state guarantee. original_requirement_quote: \"validates each entry against the corresponding known list (raising on an unknown type name)\". Source evidence: validation in pyaf/TS/Options.py. Original test evidence: TestOptionsSystem::test_invalid_model_type_raises.",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "origin": "original",
+      "original_quote": "Users interact with two facade classes:",
+      "round1": true,
+      "round2": true,
+      "description": "All original functionality other than D1 and R1–R7 remains required. Includes APIs, training/forecasting, inputs, models, missing data, intervals, hierarchies, serialization, metrics and configuration.",
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "origin": "original",
+      "original_quote": "`mForecastRectifier` (None or `\"relu\"`)",
+      "round1": false,
+      "round2": true,
+      "description": "Restore the original optional forecast rectifier: mForecastRectifier defaults to None (unrectified forecasts); relu clamps negative point forecasts to zero after inverse transformation. Retain positive values, the forecast frame shape, prediction interval containment, multi-signal operation and serialization of this option. Enabled intervals must have finite containing bounds on every requested future row, including requests longer than the training horizon. Interval ordering is non-strict; zero-width intervals are valid.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P3",
+        "P7"
+      ]
+    },
+    {
+      "id": "R1_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "set_active_transformations([]) raises the existing pyaf.TS.Utils.PyAF_Error with mReason equal to \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'Transformation'\" and leaves mActiveTransformations equal in value to its pre-call state. Explicit nonempty selections remain supported.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "R2_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "set_active_trends([]) raises PyAF_Error with mReason equal to \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'Trend'\" and leaves mActiveTrends equal in value to its pre-call state.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "R3_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "set_active_periodics([]) raises PyAF_Error with mReason equal to \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'Periodic'\" and leaves mActivePeriodics equal in value to its pre-call state.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "R4_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "set_active_decomposition_types([]) raises PyAF_Error with mReason equal to \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'DecompositionType'\" and leaves mActiveDecompositionTypes equal in value to its pre-call state.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "R5_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "disable_all_transformations() remains callable but raises PyAF_Error with mReason equal to \"PYAF_ERROR_RETIRED_MODEL_RESET 'disable_all_transformations'\" and leaves mActiveTransformations equal in value to its pre-call state.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "R6_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "disable_all_trends() remains callable but raises PyAF_Error with mReason equal to \"PYAF_ERROR_RETIRED_MODEL_RESET 'disable_all_trends'\" and leaves mActiveTrends equal in value to its pre-call state.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "R7_NEW",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "description": "disable_all_periodics() remains callable but raises PyAF_Error with mReason equal to \"PYAF_ERROR_RETIRED_MODEL_RESET 'disable_all_periodics'\" and leaves mActivePeriodics equal in value to its pre-call state.",
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- `mAddPredictionIntervals` (True), `mForecastRectifier` (None or `\"relu\"`)",
+      "new": "- `mAddPredictionIntervals` (True)"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "See frozen accepted-baseline/spec.json",
+    "expanded_scope": "Unchanged accepted deletion scope; do not expand.",
+    "capabilities": [
+      {
+        "id": "ACCEPTED_STRUCTURAL_RESETS",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6",
+          "R7"
+        ],
+        "description": "The frozen accepted empty structural setter fallbacks and three structural disable_all shortcuts only."
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "pyaf/TS/Options.py",
+        "old": "        self.mForecastRectifier = None # can be \"relu\" to force positive forecast values\n",
+        "new": ""
+      },
+      {
+        "path": "pyaf/TS/TimeSeriesModel.py",
+        "old": "        if(self.mTimeInfo.mOptions.mForecastRectifier is not None):\n            df1 = self.applyForecastRectifier(df1)\n",
+        "new": ""
+      },
+      {
+        "path": "pyaf/TS/TimeSeriesModel.py",
+        "old": "    def applyForecastRectifier(self, df):\n        df1 = df;\n        if(self.mTimeInfo.mOptions.mForecastRectifier == \"relu\"):\n            lForecastColumnName = str(self.mOriginalSignal) + \"_Forecast\";\n            df1[lForecastColumnName] = df1[lForecastColumnName].apply(lambda x : max(x, 0))\n        return df1\n\n",
+        "new": ""
+      },
+      {
+        "path": "pyaf/TS/TimeSeriesModel.py",
+        "old": "        lWidths = (lWidths + [np.nan]*iHorizon)[:iHorizon]\n",
+        "new": "        # Beyond the training horizon, reuse the last calibrated width rather\n        # than returning missing bounds for otherwise valid future forecasts.\n        lWidths = (lWidths + [lWidths[-1]]*iHorizon)[:iHorizon]\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_pyaf.py::TestCroston::test_croston_intermittent_demand",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestExogenousVariables::test_exogenous_missing_time_column_raises",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestExogenousVariables::test_train_with_exogenous",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestHierarchicalForecast::test_grouped_hierarchy_bu",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestHierarchicalForecast::test_grouped_hierarchy_td",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestHierarchicalForecast::test_standard_hierarchy_bu_reconciliation",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestHierarchicalForecast::test_standard_hierarchy_td_reconciliation",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestHierarchicalForecast::test_temporal_hierarchy",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestInputValidation::test_invalid_inputs_raise",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestMissingData::test_signal_imputation_methods",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestModelSelection::test_condorcet_selects_linear_for_linear_signal",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestModelSelection::test_l2_selection_criterion",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestModelSelection::test_legacy_model_selection",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestModelSelection::test_multiplicative_decomposition",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestOptionsSystem::test_invalid_model_type_raises",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestOptionsSystem::test_mode_presets",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestPerformanceMetrics::test_metric_computation_and_aliases",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestPerformanceMetrics::test_perf_secondary_metrics",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestPredictionIntervals::test_forecast_rectifier_relu",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestPredictionIntervals::test_prediction_interval_bounds",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestScikitARModels::test_scikit_ar_models_train_forecast",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestSerialization::test_dill_pickle_roundtrip",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestSerialization::test_json_and_dict_serialization",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestSignalTransformations::test_difference_and_related_transforms",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestSignalTransformations::test_scaling_transforms",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestSplitAndCV::test_cross_validation_tscv",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestSplitAndCV::test_custom_split_ratio",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestTrainForecastPipeline::test_forecast_structure_and_values",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestTrainForecastPipeline::test_integer_time_column",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pyaf.py::TestTrainForecastPipeline::test_seasonal_signal_captures_periodicity",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h1_empty_transformations_reset",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h2_empty_trends_reset",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h3_empty_periodics_reset",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h4_empty_decompositions_reset",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h5_transformation_shortcut_resets",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h6_trend_shortcut_resets",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_structural_resets.py::test_h7_periodic_shortcut_resets",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n1_empty_transformations_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R1_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n2_empty_trends_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R2_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n3_empty_periodics_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R3_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n4_empty_decompositions_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R4_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n5_transformation_shortcut_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R5_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n6_trend_shortcut_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R6_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reset_rejections.py::test_n7_periodic_shortcut_rejected_atomically",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "R7_NEW"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_negative_plain_forecast",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_preserves_positive_points_in_mixed_sign_forecast",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_is_applied_after_difference_inverse_transform",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_prediction_intervals_still_contain_point_forecast",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_multi_signal_forecasting",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_survives_engine_serialization",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_intervals_beyond_training_horizon",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_p1_explicit_nondefault_selections",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_p2_explicit_baselines_replace_nondefaults",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_p3_empty_autoregressions_remain_optout",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_p4_autoregression_shortcut_remains_optout",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_p5_explicit_multi_model_competition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_complete_explicit_structural_mappings",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1",
+        "P2",
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_complete_autoregression_optout_mappings",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_default_and_explicit_fast_mode",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_slow_mode_complete_selection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_options_preserved.py::test_low_memory_mode_complete_selection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_unrectified_negative_forecasts_remain_available",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_rectifier.py::test_unrectified_intervals_beyond_training_horizon",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

@@ -1,0 +1,206 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_profile_analytics.py": "import os\nimport subprocess\nfrom pathlib import Path\n\nCLIENT = r'''\npackage main\nimport (\n \"context\"\n \"fmt\"\n \"reflect\"\n \"github.com/open-policy-agent/opa/v1/ast\"\n \"github.com/open-policy-agent/opa/v1/rego\"\n \"github.com/open-policy-agent/opa/v1/storage/inmem\"\n \"github.com/open-policy-agent/opa/v1/topdown\"\n)\nvar _ ast.Rule\nfunc check(ok bool, msg string) { if !ok { panic(msg) } }\nfunc same(a,b any) bool { return reflect.DeepEqual(a,b) }\nfunc profile(kind string, tracer *topdown.BufferTracer) *rego.EvalProfile {\n q := \"data.authz.allow\"\n m := `package authz\nimport rego.v1\nallow if { not blocked; data.config.enabled }\nblocked if { data.blocklist.active }\n`\n d := map[string]any{\"config\":map[string]any{\"enabled\":true},\"blocklist\":map[string]any{\"active\":false}}\n opts := []func(*rego.Rego){}\n if kind == \"hot\" { q=\"data.authz.result[x\"; q=\"data.authz.result[x]\"; m=`package authz\nimport rego.v1\nresult[x] if { x := \"a\"; data.flags.a }\nresult[x] if { x := \"b\"; data.flags.b }\n`; d=map[string]any{\"flags\":map[string]any{\"a\":true,\"b\":true}} }\n if kind == \"packages\" { m=`package authz\nimport rego.v1\nimport data.helpers\nallow if { helpers.is_valid; data.config.enabled }\n`; d=map[string]any{\"config\":map[string]any{\"enabled\":true},\"settings\":map[string]any{\"active\":true}}; opts=append(opts,rego.Module(\"helpers.rego\",`package helpers\nimport rego.v1\nis_valid if { data.settings.active }\n`)) }\n opts=append(opts,rego.Query(q),rego.Module(\"authz.rego\",m),rego.Store(inmem.NewFromObject(d)))\n ctx:=context.Background(); pq,e:=rego.New(opts...).PrepareForEval(ctx); check(e==nil,fmt.Sprint(e))\n eo:=[]rego.EvalOption{rego.EvalRuleProfile(true)}; if tracer!=nil { eo=append(eo,rego.EvalQueryTracer(tracer)) }\n rs,e:=pq.Eval(ctx,eo...); check(e==nil,fmt.Sprint(e)); n:=1; if kind==\"hot\" { n=2 }; check(len(rs)==n,\"results\"); for _,r:=range rs { check(r.Profile!=nil,\"profile\") }; return rs[0].Profile\n}\nfunc receivers(p *rego.EvalProfile) []*rego.EvalProfile { return []*rego.EvalProfile{p,&rego.EvalProfile{},nil} }\nfunc main(){ defer func(){ _=recover() }(); exercise(); fmt.Println(\"SWEFLIP_CLIENT_OK\") }\n'''\n\ndef run_client(tmp_path, body):\n root=Path.cwd(); src=tmp_path/'client.go'; exe=tmp_path/'client'\n src.write_text(CLIENT+'\\nfunc exercise(){\\n'+body+'\\n}\\n',encoding='utf-8')\n env=os.environ.copy(); env['GOPROXY']='off'; env['GOSUMDB']='off'\n b=subprocess.run(['go','build','-tags','profile','-o',str(exe),str(src)],cwd=root,env=env,capture_output=True,text=True,timeout=240)\n assert b.returncode==0,'client build failed\\n'+b.stdout+b.stderr\n r=subprocess.run([str(exe)],cwd=root,env=env,capture_output=True,text=True,timeout=60)\n assert r.returncode==0,'client execution failed\\n'+r.stdout+r.stderr\n assert r.stdout.splitlines()==['SWEFLIP_CLIENT_OK'],r.stdout+r.stderr\n\ndef test_legacy_per_rule_rate(tmp_path):\n run_client(tmp_path,'''p:=profile(\"negation\",nil); check(p.SuccessRate(\"data.authz.allow\")==1,\"allow\"); check(p.SuccessRate(\"data.authz.blocked\")==0,\"blocked\")''')\ndef test_legacy_aggregate_rate(tmp_path):\n run_client(tmp_path,'''check(profile(\"negation\",nil).OverallSuccessRate()==0.5,\"aggregate\")''')\ndef test_legacy_frequency_selection(tmp_path):\n run_client(tmp_path,'''p:=profile(\"hot\",nil); check(same(p.HotRules(2),[]string{\"data.authz.result\"}),\"hot\"); check(p.HotRules(100)==nil,\"cold\")''')\ndef test_legacy_failed_classification(tmp_path):\n run_client(tmp_path,'''check(same(profile(\"negation\",nil).FailedRules(),[]string{\"data.authz.blocked\"}),\"failed\")''')\ndef test_legacy_succeeded_classification(tmp_path):\n run_client(tmp_path,'''check(same(profile(\"negation\",nil).SucceededRules(),[]string{\"data.authz.allow\"}),\"succeeded\")''')\ndef test_legacy_package_aggregation(tmp_path):\n run_client(tmp_path,'''s:=profile(\"packages\",nil).PackageStats(); for _,n:=range []string{\"data.authz\",\"data.helpers\"}{ x:=s[n]; check(x!=nil,\"package\"); check(x.Evals==1&&x.Successes==1,\"counts\") }''')\ndef test_new_per_rule_rate_returns_neutral_zero(tmp_path):\n run_client(tmp_path,'''p:=profile(\"negation\",nil); check(p.SuccessRate(\"data.authz.allow\")==0,\"tracked\"); check(p.SuccessRate(\"missing\")==0,\"missing\"); for _,r:=range receivers(p){check(r.SuccessRate(\"x\")==0,\"receiver\")}''')\ndef test_new_aggregate_rate_returns_neutral_zero(tmp_path):\n run_client(tmp_path,'''p:=profile(\"negation\",nil); for _,r:=range receivers(p){check(r.OverallSuccessRate()==0,\"neutral\")}''')\ndef test_new_frequency_selection_returns_nil(tmp_path):\n run_client(tmp_path,'''p:=profile(\"hot\",nil); for _,n:=range []int{2,100,0,-1}{check(p.HotRules(n)==nil,\"threshold\")}; for _,r:=range receivers(p){check(r.HotRules(2)==nil,\"receiver\")}''')\ndef test_new_failed_classification_returns_nil(tmp_path):\n run_client(tmp_path,'''for _,r:=range receivers(profile(\"negation\",nil)){check(r.FailedRules()==nil,\"failed\")}''')\ndef test_new_succeeded_classification_returns_nil(tmp_path):\n run_client(tmp_path,'''for _,r:=range receivers(profile(\"negation\",nil)){check(r.SucceededRules()==nil,\"succeeded\")}''')\ndef test_new_package_aggregation_returns_nil(tmp_path):\n run_client(tmp_path,'''for _,r:=range receivers(profile(\"packages\",nil)){check(r.PackageStats()==nil,\"package\")}''')\ndef test_preserved_raw_observation(tmp_path):\n run_client(tmp_path,'''p:=profile(\"negation\",nil); a:=p.Stat(\"data.authz.allow\"); b:=p.Stat(\"data.authz.blocked\"); check(a!=nil&&b!=nil,\"stats\"); check(a.Evals==1&&a.Successes==1,\"allow\"); check(b.Evals==1&&b.Successes==0,\"blocked\"); check(same(p.RulePaths(),[]string{\"data.authz.allow\",\"data.authz.blocked\"}),\"paths\")''')\ndef test_preserved_default_off(tmp_path):\n run_client(tmp_path,'''ctx:=context.Background(); pq,e:=rego.New(rego.Query(\"data.authz.allow\"),rego.Module(\"a.rego\",`package authz\nimport rego.v1\nallow if { true }\n`)).PrepareForEval(ctx); check(e==nil,\"prepare\"); rs,e:=pq.Eval(ctx); check(e==nil&&len(rs)==1&&rs[0].Profile==nil,\"default off\")''')\ndef test_preserved_undefined_result(tmp_path):\n run_client(tmp_path,'''ctx:=context.Background(); pq,e:=rego.New(rego.Query(\"data.authz.allow\"),rego.Module(\"a.rego\",`package authz\nimport rego.v1\nallow if { data.config.enabled }\n`),rego.Store(inmem.NewFromObject(map[string]any{\"config\":map[string]any{\"enabled\":false}}))).PrepareForEval(ctx); check(e==nil,\"prepare\"); rs,e:=pq.Eval(ctx,rego.EvalRuleProfile(true)); check(e==nil&&len(rs)==0,\"undefined\")''')\ndef test_preserved_rule_stat_rate_including_zero_denominator(tmp_path):\n run_client(tmp_path,'''p:=profile(\"negation\",nil); check(p.Stat(\"data.authz.allow\").SuccessRate()==1,\"success\"); check(p.Stat(\"data.authz.blocked\").SuccessRate()==0,\"failure\"); z:=&rego.RuleStat{}; check(z.SuccessRate()==0,\"zero denominator\"); var n *rego.RuleStat; check(n.SuccessRate()==0,\"nil\")''')\ndef test_preserved_query_tracing(tmp_path):\n run_client(tmp_path,'''t:=topdown.NewBufferTracer(); p:=profile(\"negation\",t); in_,out:=false,false; for _,e:=range *t { r,ok:=e.Node.(*ast.Rule); if !ok||r.Path().String()!=\"data.authz.allow\"{continue}; in_=in_||e.Op==topdown.EnterOp; out=out||e.Op==topdown.ExitOp }; check(in_&&out,\"trace\"); s:=p.Stat(\"data.authz.allow\"); check(s!=nil&&s.Evals==1&&s.Successes==1,\"profile\")''')\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "github.com/open-policy-agent/opa/v1/rego.TestRuleProfileSuccessRate",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured baseline PASSED and removal-state FAILED. The unchanged test directly asserts EvalProfile.SuccessRate(\"data.authz.allow\") == 1, which requires the expressly retired per-rule rate calculation. Native failure evidence is a named assertion failure showing the returned rate was 0. Its later OverallSuccessRate assertion was not separately observed and is not mapped.",
+      "assertion_evidence": "The unchanged body obtains a populated profile, then checks the successful allow rule's rate is 1 and the unsuccessful blocked rule's rate is 0. The removal-state native output reports TestRuleProfileSuccessRate FAILED at profile_test.go:436 with \"expected allow success rate 1.0, got 0.000000\" after successful fixture setup and evaluation."
+    },
+    {
+      "test_id": "github.com/open-policy-agent/opa/v1/rego.TestRuleProfileHotRules",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Measured baseline PASSED and removal-state FAILED. The unchanged test directly requires HotRules(2) to select data.authz.result, which is the expressly retired evaluation-frequency selection capability. Native failure is a named analytical assertion failure, not setup, build, or collection failure.",
+      "assertion_evidence": "The unchanged body verifies the two-definition fixture produces the expected counts, then asserts HotRules(2) contains data.authz.result and HotRules(100) is nil. The removal-state native output reports TestRuleProfileHotRules FAILED at profile_test.go:518 with \"expected HotRules(2) to contain data.authz.result, got []\"."
+    },
+    {
+      "test_id": "github.com/open-policy-agent/opa/v1/rego.TestRuleProfileNegation",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Measured baseline PASSED and removal-state FAILED. After unchanged raw-profile assertions succeed, the test directly requires FailedRules() to classify data.authz.blocked, which is the expressly retired failed-rule classification capability. The observed failure is at that assertion; the later SucceededRules assertions were not reached and are not separately mapped.",
+      "assertion_evidence": "The unchanged body first asserts one result, a populated profile, allow counts of 1/1, and blocked counts of 1/0. It then asserts FailedRules() equals [\"data.authz.blocked\"]. The removal-state native output reports TestRuleProfileNegation FAILED at profile_test.go:249 with \"expected FailedRules [data.authz.blocked], got []\". No separate SucceededRules failure was observed."
+    },
+    {
+      "test_id": "github.com/open-policy-agent/opa/v1/rego.TestRuleProfilePackageStats",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Measured baseline PASSED and removal-state FAILED. The unchanged test directly requires non-nil package-level aggregated statistics for data.authz and data.helpers, which is the expressly retired package aggregation capability. Native failure occurs as a named analytical assertion after successful fixture setup and evaluation.",
+      "assertion_evidence": "The unchanged body obtains a populated profile, calls PackageStats(), requires a non-nil result, and then checks both package entries have Evals=1 and Successes=1. The removal-state native output reports TestRuleProfilePackageStats FAILED at profile_test.go:863 with \"expected non-nil PackageStats\"."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_profile_analytics.py::test_legacy_per_rule_rate",
+        "tests/test_sweflip_profile_analytics.py::test_legacy_aggregate_rate",
+        "tests/test_sweflip_profile_analytics.py::test_legacy_frequency_selection",
+        "tests/test_sweflip_profile_analytics.py::test_legacy_failed_classification",
+        "tests/test_sweflip_profile_analytics.py::test_legacy_succeeded_classification",
+        "tests/test_sweflip_profile_analytics.py::test_legacy_package_aggregation"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_legacy_per_rule_rate",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Old per-rule rates for successful and failed rules."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_legacy_aggregate_rate",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Old aggregate success rate across two rules."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_legacy_frequency_selection",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Old qualifying frequency selection."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_legacy_failed_classification",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Old failed-rule classification."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_legacy_succeeded_classification",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Old succeeded-rule classification."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_legacy_package_aggregation",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Old package aggregation counts."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_profile_analytics.py::test_new_per_rule_rate_returns_neutral_zero",
+        "tests/test_sweflip_profile_analytics.py::test_new_aggregate_rate_returns_neutral_zero",
+        "tests/test_sweflip_profile_analytics.py::test_new_frequency_selection_returns_nil",
+        "tests/test_sweflip_profile_analytics.py::test_new_failed_classification_returns_nil",
+        "tests/test_sweflip_profile_analytics.py::test_new_succeeded_classification_returns_nil",
+        "tests/test_sweflip_profile_analytics.py::test_new_package_aggregation_returns_nil"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_new_per_rule_rate_returns_neutral_zero",
+          "requirement_ids": [
+            "R1",
+            "C10"
+          ],
+          "description": "Neutral zero per-rule compatibility result."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_new_aggregate_rate_returns_neutral_zero",
+          "requirement_ids": [
+            "R2",
+            "C11"
+          ],
+          "description": "Neutral zero aggregate compatibility result."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_new_frequency_selection_returns_nil",
+          "requirement_ids": [
+            "R3",
+            "C12"
+          ],
+          "description": "Nil frequency-selection compatibility result."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_new_failed_classification_returns_nil",
+          "requirement_ids": [
+            "R4",
+            "C13"
+          ],
+          "description": "Nil failed-classification compatibility result."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_new_succeeded_classification_returns_nil",
+          "requirement_ids": [
+            "R5",
+            "C14"
+          ],
+          "description": "Nil succeeded-classification compatibility result."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_new_package_aggregation_returns_nil",
+          "requirement_ids": [
+            "R6",
+            "C15"
+          ],
+          "description": "Nil package-aggregation compatibility result."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_profile_analytics.py::test_preserved_raw_observation",
+        "tests/test_sweflip_profile_analytics.py::test_preserved_default_off",
+        "tests/test_sweflip_profile_analytics.py::test_preserved_undefined_result",
+        "tests/test_sweflip_profile_analytics.py::test_preserved_rule_stat_rate_including_zero_denominator",
+        "tests/test_sweflip_profile_analytics.py::test_preserved_query_tracing"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_preserved_raw_observation",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Raw profiling, counts, Stat, and RulePaths remain available."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_preserved_default_off",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Profiling remains opt-in with nil Profile by default."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_preserved_undefined_result",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Undefined query remains empty without evaluation error."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_preserved_rule_stat_rate_including_zero_denominator",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Separate RuleStat.SuccessRate retains successful, failed, zero-denominator, and nil behavior."
+        },
+        {
+          "id": "tests/test_sweflip_profile_analytics.py::test_preserved_query_tracing",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Public query tracing remains active alongside raw profiling."
+        }
+      ]
+    }
+  }
+}

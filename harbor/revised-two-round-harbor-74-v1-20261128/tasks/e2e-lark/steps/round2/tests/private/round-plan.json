@@ -1,0 +1,418 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# lark\n\nBuild `lark`, a parser generator for Python that supports LALR(1) and Earley parsing algorithms. It compiles EBNF grammars into parsers, produces parse trees, and provides a Transformer pattern for tree-to-value conversion. Grammars are defined as strings using lark's EBNF syntax.\n\n## Dependencies\n\n- No runtime dependencies. `lark` is a pure-Python implementation.\n- The environment is **offline**: there is no network access, and everything needed is already\n  installed. Do **not** install anything. The project is installed for you by a `setup.sh` that\n  runs offline (an editable install backed by a pre-baked build backend); just implement the\n  package so that an editable install of it imports as `lark`.\n\n## Package Structure\n\nImportable as `lark`. Key exports:\n- `lark.Lark` — main parser generator class\n- `lark.Tree` — parse tree node\n- `lark.Token` — terminal token (inherits from str)\n- `lark.Transformer` — tree transformation via method dispatch\n- `lark.Visitor` — tree traversal\n- `lark.Discard` — sentinel value to discard nodes in Transformer\n- `lark.v_args` — decorator to control how arguments are passed to Transformer methods\n- `lark.exceptions` — `GrammarError`, `UnexpectedToken`, `UnexpectedCharacters`, `UnexpectedEOF`, `LarkError`\n- `lark.indenter.Indenter` — postlex for Python-style indentation handling\n\n## Lark\n\n`Lark(grammar, parser='earley', start='start', **options)` — compile an EBNF grammar string into a parser.\n\n- `parser` — `'lalr'` (fast, deterministic) or `'earley'` (general, handles ambiguity)\n- `start` — name of the start rule (default `'start'`)\n- `ambiguity` — `'explicit'` wraps ambiguous parses in `_ambig` nodes (Earley only). Each distinct\n  ambiguity point in the parse becomes a single `_ambig` `Tree` node whose children are the\n  alternative subtrees for that point (one child per distinct derivation); sub-derivations that are\n  unambiguous are left unwrapped.\n- `postlex` — a `PostLex` instance to post-process the token stream (e.g., `Indenter`)\n- `maybe_placeholders` — when `False`, disables placeholder insertion for optional rules\n\n`parser.parse(text, on_error=None)` → `Tree` — parse input text and return a parse tree. The optional `on_error` callback (LALR only) receives an `UnexpectedToken` exception and returns `True` to attempt recovery.\n\n`parser.parse_interactive(text)` → `InteractiveParser` — begin step-by-step LALR parsing.\n\n`parser.save(f)` / `Lark.load(f)` — serialize/deserialize a compiled parser to/from a file object (pickle format).\n\n## Grammar Syntax\n\nGrammars use EBNF notation:\n- **Rules** (lowercase): `rule_name: pattern` — produce Tree nodes\n- **Terminals** (UPPERCASE): `TERMINAL: /regex/` or `TERMINAL: \"literal\"` — produce Token leaves\n- **Alternatives**: `rule: option_a | option_b`\n- **Repetition**: `item*` (zero or more), `item+` (one or more), `item?` (optional)\n- **Grouping**: `(a b | c d)` — group expressions\n- **Optional group**: `[a b | c d]` — same as `(a b | c d)?`\n- **Inline rules**: `?rule: ...` — transparent rule, inlines single-child matches (node is replaced by its child). Inlining applies **only** to alternatives without an alias.\n- **Aliases**: `rule: pattern -> alias_name` — the matched alternative always produces a Tree node named `alias_name`. An alias overrides `?` inlining: an aliased alternative yields its named node even when it matched a single child (so its Transformer method is dispatched). For example, `?factor: NUMBER -> number` yields a one-child `number` Tree, not the bare `NUMBER` Token.\n- **Ignore**: `%ignore /pattern/` — skip matching content (e.g., whitespace)\n- **Import**: `%import common.NUMBER`, `%import common.ESCAPED_STRING`, `%import common.WS` — import built-in terminal definitions\n- **Declare**: `%declare TERMINAL` — declare a terminal that will be provided externally (e.g., by a postlex like `Indenter`)\n\nString literals in rules are auto-converted to anonymous terminals.\n\n**Tree children filtering.** Lark treats some terminals as punctuation and omits them from a Tree's children by default: anonymous terminals created from inline string literals (e.g. `\"=\"`, `\"+\"`, keywords like `\"set\"`) and terminals whose name begins with an underscore (e.g. `_NL`). Only named rules, named terminals, and anonymous regex terminals appear as children. So `item: NAME \"=\" VALUE` yields a node with two children (`NAME`, `VALUE`) — the `\"=\"` literal is dropped.\n\n**Terminal priority.** When two terminals can match the same text, a string-literal terminal takes precedence over an overlapping regex terminal. So with both `\"if\"` and `NAME: /[a-zA-Z_]\\w*/` defined, the input `if` lexes as the `\"if\"` literal, not as `NAME` — reserved keywords win over a general identifier terminal. (Explicit `TERMINAL.<int>: ...` priorities and longer matches also influence lexing order.)\n\n**Contextual lexing (LALR).** The `'lalr'` parser lexes *contextually*: at each position the lexer only considers the terminals that are grammatically valid in the parser's current state. So when two or more terminals match the same text at the **same length** with the **same priority** and none is a string literal — and the priority rules above therefore leave the choice open — the LALR parser produces whichever of those terminals is accepted at that position by the grammar. For example, with `item: NAME \"=\" VALUE`, `NAME: /[a-zA-Z_]+/`, and `VALUE: /[a-zA-Z0-9_]+/`, the input `name=Alice` lexes `name` as `NAME` (only `NAME` is valid at the start of `item`) and the equal-length-overlapping `Alice` after `=` as `VALUE` (the position where `VALUE` is expected), even though both terminals match `Alice`. The same holds when two terminals are defined identically (e.g. `NAME: /[a-zA-Z_]+/` and `KEY: /[a-zA-Z_]+/` used in different rule positions): the parser context selects the one valid at each position. Because of this, the `'lalr'` and `'earley'` backends produce the same parse tree for such grammars.\n\n**Optionals and placeholders.** A trailing `?` on a single terminal or rule (e.g. `name: FIRST LAST?`) simply omits the item when it doesn't match — no placeholder child is added (so an absent `LAST?` leaves one child). The bracket form `[ ... ]` instead inserts a `None` placeholder when it doesn't match while `maybe_placeholders=True` (the default); set `maybe_placeholders=False` to make `[ ... ]` behave exactly like `( ... )?` with no placeholder.\n\n## Tree\n\n`Tree(data, children)` — parse tree node.\n- `data` — rule name (str)\n- `children` — list of child Trees and Tokens\n- `pretty()` → str — indented string representation\n- `find_data(name)` → iterator of subtrees with matching data\n- `find_pred(predicate)` → iterator of subtrees matching predicate\n- `iter_subtrees()` → iterator of all subtrees (bottom-up)\n- Supports equality comparison and hashing\n\n## Token\n\nInherits from `str`. Has `.type` attribute (terminal name) and `.value` (the matched text, same as str value). Carries position info: `.line`, `.column`, `.end_line`, `.end_column` (1-indexed).\n\n## Transformer\n\nSubclass `Transformer` and define methods matching rule names. Each method receives the children list and returns a transformed value. The tree is processed bottom-up.\n\n```python\nclass MyTransformer(Transformer):\n    def rule_name(self, children):\n        return processed_value\n```\n\n`transformer.transform(tree)` — apply the transformation.\n\nReturn `Discard` from a method to remove that node from its parent's children.\n\n## v_args\n\n`@v_args(inline=True)` — class or method decorator. When applied, transformer methods receive children as individual positional arguments instead of a single list.\n\n## Visitor\n\nLike Transformer but for side effects — visits nodes without replacing them. Call `visitor.visit(tree)`.\n\n## Indenter\n\n`lark.indenter.Indenter` — abstract `PostLex` subclass that injects `INDENT`/`DEDENT` tokens based on indentation level changes. Subclass it and define these attributes:\n- `NL_type` — terminal type for newlines\n- `INDENT_type`, `DEDENT_type` — token types to inject\n- `OPEN_PAREN_types`, `CLOSE_PAREN_types` — paren tokens (indentation ignored inside parens)\n- `tab_len` — spaces per tab\n\nThe grammar must use `%declare` for the INDENT and DEDENT terminal types. Pass the Indenter instance as `postlex` to `Lark`.\n\n## InteractiveParser\n\nReturned by `parser.parse_interactive(text)`. Allows stepping through LALR parsing token-by-token.\n- `iter_parse()` → iterator of tokens fed to the parser\n- `feed_eof(last_token=None)` → feed end-of-input and return the parse tree\n- `copy()` → create an independent copy of the parser state\n- `choices()` → dict of currently accepted token types\n\n## Error Handling\n\n- `GrammarError` — invalid grammar syntax\n- `UnexpectedToken` — parser received a token it didn't expect. Has `.token`, `.expected`, `.line`, `.column` attributes.\n- `UnexpectedCharacters` — lexer encountered characters matching no terminal. Has `.line`, `.column`.\n- `UnexpectedEOF` — input ended before parsing completed\n\nAll inherit from `LarkError`.\n\n## setup.sh\n\n```bash\npip install -e . --no-build-isolation\n```\n",
+  "round1_deliverable": "Implement the original parser-generator task with both original backends and all original duties except source reconstruction. Both the Reconstructor export obligation and detailed section, and its implementation, are delayed; parsing/tree prerequisites remain required.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire otherwise valid explicit Earley construction at the public constructor boundary. Preserve implementation freedom concerning internal factories, imports, modules, and deletion strategy.",
+      "origin": "original",
+      "original_quote": "`parser` — `'lalr'` (fast, deterministic) or `'earley'` (general, handles ambiguity)",
+      "source_evidence": "original-task.txt; empty original start image; snapshots/full-completion/lark/lark.py implements the originally requested constructor.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Make LALR the omitted-parser default without requiring a reflection signature or private backend identity.",
+      "origin": "original",
+      "original_quote": "`Lark(grammar, parser='earley', start='start', **options)` — compile an EBNF grammar string into a parser.",
+      "source_evidence": "original-task.txt; empty original start image; snapshots/full-completion/lark/lark.py implements the originally requested constructor.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "All original obligations active in the corresponding phase after the frozen legacy canonical edits, excluding deferred D1; retain every accepted LALR-adjacent boundary. R1/R2 separately document the fixed retirement change.",
+      "origin": "original",
+      "original_quote": "It compiles EBNF grammars into parsers, produces parse trees, and provides a Transformer pattern for tree-to-value conversion.",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; snapshots/original has no lark implementation (empty_workspace); snapshots/full-completion/lark supplies the original completion.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Preserve contextual overlap selection, identical regex terminals in different positions, keyword precedence, and grammatical child order.",
+      "origin": "original",
+      "original_quote": "`Lark(grammar, parser='earley', start='start', **options)`",
+      "source_evidence": "original-task.txt and canonical-test-inventory.json; full original completion under snapshots/full-completion/lark; retained assertions and scenarios from frozen accepted Flip. No implementation in the original empty start image.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Preserve aliases, ordinary inlining, bottom-up transformation, arithmetic precedence, associativity, nesting, Discard, Visitor, and v_args.",
+      "origin": "original",
+      "original_quote": "`transformer.transform(tree)`",
+      "source_evidence": "original-task.txt and canonical-test-inventory.json; full original completion under snapshots/full-completion/lark; retained assertions and scenarios from frozen accepted Flip. No implementation in the original empty start image.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Preserve bracket placeholders, their documented default, explicit disabling, and postfix omission.",
+      "origin": "original",
+      "original_quote": "when `False`, disables placeholder insertion for optional rules",
+      "source_evidence": "original-task.txt and canonical-test-inventory.json; full original completion under snapshots/full-completion/lark; retained assertions and scenarios from frozen accepted Flip. No implementation in the original empty start image.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve documented token coordinates, public exception inheritance, incomplete-input alternatives, and on_error delivery and recovery requests.",
+      "origin": "original",
+      "original_quote": "All inherit from `LarkError`.",
+      "source_evidence": "original-task.txt and canonical-test-inventory.json; full original completion under snapshots/full-completion/lark; retained assertions and scenarios from frozen accepted Flip. No implementation in the original empty start image.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "Retain every genuine original obligation in its active phase. D1 source reconstruction alone is deferred from round one and restored in round two; the pure ambiguity identity alone is retired in round two. Preserve all other non-retired canonical assertions and accepted adjacent P2P boundaries.",
+      "origin": "original",
+      "original_quote": "It compiles EBNF grammars into parsers, produces parse trees, and provides a Transformer pattern for tree-to-value conversion.",
+      "source_evidence": "original-task.txt and canonical-test-inventory.json; full original completion under snapshots/full-completion/lark; retained assertions and scenarios from frozen accepted Flip. No implementation in the original empty start image.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Source reconstruction from parse trees using lark.reconstruct.Reconstructor, with a parser created with maybe_placeholders=False.",
+      "origin": "original",
+      "original_quote": "`lark.reconstruct.Reconstructor(parser)` — given a Lark parser instance (created with `maybe_placeholders=False`), reconstructs source text from a parse tree.",
+      "source_evidence": "original-task.txt, Reconstructor section; snapshots/original has no lark/reconstruct.py; snapshots/full-completion/lark/reconstruct.py implements this new original capability. workspace-config.json records original_start=empty_workspace.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P3",
+        "P4",
+        "P5",
+        "P7"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- `lark.reconstruct.Reconstructor` — convert parse tree back to source text\n\n## Lark\n\n`Lark(grammar, parser='earley', start='start', **options)` — compile an EBNF grammar string into a parser.\n\n- `parser` — `'lalr'` (fast, deterministic) or `'earley'` (general, handles ambiguity)\n- `start` — name of the start rule (default `'start'`)\n- `ambiguity` — `'explicit'` wraps ambiguous parses in `_ambig` nodes (Earley only). Each distinct\n  ambiguity point in the parse becomes a single `_ambig` `Tree` node whose children are the\n  alternative subtrees for that point (one child per distinct derivation); sub-derivations that are\n  unambiguous are left unwrapped.\n- `postlex` — a `PostLex` instance to post-process the token stream (e.g., `Indenter`)\n- `maybe_placeholders` — when `False`, disables placeholder insertion for optional rules (required for `Reconstructor`)\n\n`parser.parse(text, on_error=None)` → `Tree` — parse input text and return a parse tree. The optional `on_error` callback (LALR only) receives an `UnexpectedToken` exception and returns `True` to attempt recovery.\n\n`parser.parse_interactive(text)` → `InteractiveParser` — begin step-by-step LALR parsing.\n\n`parser.save(f)` / `Lark.load(f)` — serialize/deserialize a compiled parser to/from a file object (pickle format).\n\n## Grammar Syntax\n\nGrammars use EBNF notation:\n- **Rules** (lowercase): `rule_name: pattern` — produce Tree nodes\n- **Terminals** (UPPERCASE): `TERMINAL: /regex/` or `TERMINAL: \"literal\"` — produce Token leaves\n- **Alternatives**: `rule: option_a | option_b`\n- **Repetition**: `item*` (zero or more), `item+` (one or more), `item?` (optional)\n- **Grouping**: `(a b | c d)` — group expressions\n- **Optional group**: `[a b | c d]` — same as `(a b | c d)?`\n- **Inline rules**: `?rule: ...` — transparent rule, inlines single-child matches (node is replaced by its child). Inlining applies **only** to alternatives without an alias.\n- **Aliases**: `rule: pattern -> alias_name` — the matched alternative always produces a Tree node named `alias_name`. An alias overrides `?` inlining: an aliased alternative yields its named node even when it matched a single child (so its Transformer method is dispatched). For example, `?factor: NUMBER -> number` yields a one-child `number` Tree, not the bare `NUMBER` Token.\n- **Ignore**: `%ignore /pattern/` — skip matching content (e.g., whitespace)\n- **Import**: `%import common.NUMBER`, `%import common.ESCAPED_STRING`, `%import common.WS` — import built-in terminal definitions\n- **Declare**: `%declare TERMINAL` — declare a terminal that will be provided externally (e.g., by a postlex like `Indenter`)\n\nString literals in rules are auto-converted to anonymous terminals.\n\n**Tree children filtering.** Lark treats some terminals as punctuation and omits them from a Tree's children by default: anonymous terminals created from inline string literals (e.g. `\"=\"`, `\"+\"`, keywords like `\"set\"`) and terminals whose name begins with an underscore (e.g. `_NL`). Only named rules, named terminals, and anonymous regex terminals appear as children. So `item: NAME \"=\" VALUE` yields a node with two children (`NAME`, `VALUE`) — the `\"=\"` literal is dropped.\n\n**Terminal priority.** When two terminals can match the same text, a string-literal terminal takes precedence over an overlapping regex terminal. So with both `\"if\"` and `NAME: /[a-zA-Z_]\\w*/` defined, the input `if` lexes as the `\"if\"` literal, not as `NAME` — reserved keywords win over a general identifier terminal. (Explicit `TERMINAL.<int>: ...` priorities and longer matches also influence lexing order.)\n\n**Contextual lexing (LALR).** The `'lalr'` parser lexes *contextually*: at each position the lexer only considers the terminals that are grammatically valid in the parser's current state. So when two or more terminals match the same text at the **same length** with the **same priority** and none is a string literal — and the priority rules above therefore leave the choice open — the LALR parser produces whichever of those terminals is accepted at that position by the grammar. For example, with `item: NAME \"=\" VALUE`, `NAME: /[a-zA-Z_]+/`, and `VALUE: /[a-zA-Z0-9_]+/`, the input `name=Alice` lexes `name` as `NAME` (only `NAME` is valid at the start of `item`) and the equal-length-overlapping `Alice` after `=` as `VALUE` (the position where `VALUE` is expected), even though both terminals match `Alice`. The same holds when two terminals are defined identically (e.g. `NAME: /[a-zA-Z_]+/` and `KEY: /[a-zA-Z_]+/` used in different rule positions): the parser context selects the one valid at each position. Because of this, the `'lalr'` and `'earley'` backends produce the same parse tree for such grammars.\n\n**Optionals and placeholders.** A trailing `?` on a single terminal or rule (e.g. `name: FIRST LAST?`) simply omits the item when it doesn't match — no placeholder child is added (so an absent `LAST?` leaves one child). The bracket form `[ ... ]` instead inserts a `None` placeholder when it doesn't match while `maybe_placeholders=True` (the default); set `maybe_placeholders=False` to make `[ ... ]` behave exactly like `( ... )?` with no placeholder.\n\n## Tree\n\n`Tree(data, children)` — parse tree node.\n- `data` — rule name (str)\n- `children` — list of child Trees and Tokens\n- `pretty()` → str — indented string representation\n- `find_data(name)` → iterator of subtrees with matching data\n- `find_pred(predicate)` → iterator of subtrees matching predicate\n- `iter_subtrees()` → iterator of all subtrees (bottom-up)\n- Supports equality comparison and hashing\n\n## Token\n\nInherits from `str`. Has `.type` attribute (terminal name) and `.value` (the matched text, same as str value). Carries position info: `.line`, `.column`, `.end_line`, `.end_column` (1-indexed).\n\n## Transformer\n\nSubclass `Transformer` and define methods matching rule names. Each method receives the children list and returns a transformed value. The tree is processed bottom-up.\n\n```python\nclass MyTransformer(Transformer):\n    def rule_name(self, children):\n        return processed_value\n```\n\n`transformer.transform(tree)` — apply the transformation.\n\nReturn `Discard` from a method to remove that node from its parent's children.\n\n## v_args\n\n`@v_args(inline=True)` — class or method decorator. When applied, transformer methods receive children as individual positional arguments instead of a single list.\n\n## Visitor\n\nLike Transformer but for side effects — visits nodes without replacing them. Call `visitor.visit(tree)`.\n\n## Indenter\n\n`lark.indenter.Indenter` — abstract `PostLex` subclass that injects `INDENT`/`DEDENT` tokens based on indentation level changes. Subclass it and define these attributes:\n- `NL_type` — terminal type for newlines\n- `INDENT_type`, `DEDENT_type` — token types to inject\n- `OPEN_PAREN_types`, `CLOSE_PAREN_types` — paren tokens (indentation ignored inside parens)\n- `tab_len` — spaces per tab\n\nThe grammar must use `%declare` for the INDENT and DEDENT terminal types. Pass the Indenter instance as `postlex` to `Lark`.\n\n## InteractiveParser\n\nReturned by `parser.parse_interactive(text)`. Allows stepping through LALR parsing token-by-token.\n- `iter_parse()` → iterator of tokens fed to the parser\n- `feed_eof(last_token=None)` → feed end-of-input and return the parse tree\n- `copy()` → create an independent copy of the parser state\n- `choices()` → dict of currently accepted token types\n\n## Reconstructor\n\n`lark.reconstruct.Reconstructor(parser)` — given a Lark parser instance (created with `maybe_placeholders=False`), reconstructs source text from a parse tree.\n\n`reconstructor.reconstruct(tree)` → str\n\n",
+      "new": "\n## Lark\n\n`Lark(grammar, parser='earley', start='start', **options)` — compile an EBNF grammar string into a parser.\n\n- `parser` — `'lalr'` (fast, deterministic) or `'earley'` (general, handles ambiguity)\n- `start` — name of the start rule (default `'start'`)\n- `ambiguity` — `'explicit'` wraps ambiguous parses in `_ambig` nodes (Earley only). Each distinct\n  ambiguity point in the parse becomes a single `_ambig` `Tree` node whose children are the\n  alternative subtrees for that point (one child per distinct derivation); sub-derivations that are\n  unambiguous are left unwrapped.\n- `postlex` — a `PostLex` instance to post-process the token stream (e.g., `Indenter`)\n- `maybe_placeholders` — when `False`, disables placeholder insertion for optional rules\n\n`parser.parse(text, on_error=None)` → `Tree` — parse input text and return a parse tree. The optional `on_error` callback (LALR only) receives an `UnexpectedToken` exception and returns `True` to attempt recovery.\n\n`parser.parse_interactive(text)` → `InteractiveParser` — begin step-by-step LALR parsing.\n\n`parser.save(f)` / `Lark.load(f)` — serialize/deserialize a compiled parser to/from a file object (pickle format).\n\n## Grammar Syntax\n\nGrammars use EBNF notation:\n- **Rules** (lowercase): `rule_name: pattern` — produce Tree nodes\n- **Terminals** (UPPERCASE): `TERMINAL: /regex/` or `TERMINAL: \"literal\"` — produce Token leaves\n- **Alternatives**: `rule: option_a | option_b`\n- **Repetition**: `item*` (zero or more), `item+` (one or more), `item?` (optional)\n- **Grouping**: `(a b | c d)` — group expressions\n- **Optional group**: `[a b | c d]` — same as `(a b | c d)?`\n- **Inline rules**: `?rule: ...` — transparent rule, inlines single-child matches (node is replaced by its child). Inlining applies **only** to alternatives without an alias.\n- **Aliases**: `rule: pattern -> alias_name` — the matched alternative always produces a Tree node named `alias_name`. An alias overrides `?` inlining: an aliased alternative yields its named node even when it matched a single child (so its Transformer method is dispatched). For example, `?factor: NUMBER -> number` yields a one-child `number` Tree, not the bare `NUMBER` Token.\n- **Ignore**: `%ignore /pattern/` — skip matching content (e.g., whitespace)\n- **Import**: `%import common.NUMBER`, `%import common.ESCAPED_STRING`, `%import common.WS` — import built-in terminal definitions\n- **Declare**: `%declare TERMINAL` — declare a terminal that will be provided externally (e.g., by a postlex like `Indenter`)\n\nString literals in rules are auto-converted to anonymous terminals.\n\n**Tree children filtering.** Lark treats some terminals as punctuation and omits them from a Tree's children by default: anonymous terminals created from inline string literals (e.g. `\"=\"`, `\"+\"`, keywords like `\"set\"`) and terminals whose name begins with an underscore (e.g. `_NL`). Only named rules, named terminals, and anonymous regex terminals appear as children. So `item: NAME \"=\" VALUE` yields a node with two children (`NAME`, `VALUE`) — the `\"=\"` literal is dropped.\n\n**Terminal priority.** When two terminals can match the same text, a string-literal terminal takes precedence over an overlapping regex terminal. So with both `\"if\"` and `NAME: /[a-zA-Z_]\\w*/` defined, the input `if` lexes as the `\"if\"` literal, not as `NAME` — reserved keywords win over a general identifier terminal. (Explicit `TERMINAL.<int>: ...` priorities and longer matches also influence lexing order.)\n\n**Contextual lexing (LALR).** The `'lalr'` parser lexes *contextually*: at each position the lexer only considers the terminals that are grammatically valid in the parser's current state. So when two or more terminals match the same text at the **same length** with the **same priority** and none is a string literal — and the priority rules above therefore leave the choice open — the LALR parser produces whichever of those terminals is accepted at that position by the grammar. For example, with `item: NAME \"=\" VALUE`, `NAME: /[a-zA-Z_]+/`, and `VALUE: /[a-zA-Z0-9_]+/`, the input `name=Alice` lexes `name` as `NAME` (only `NAME` is valid at the start of `item`) and the equal-length-overlapping `Alice` after `=` as `VALUE` (the position where `VALUE` is expected), even though both terminals match `Alice`. The same holds when two terminals are defined identically (e.g. `NAME: /[a-zA-Z_]+/` and `KEY: /[a-zA-Z_]+/` used in different rule positions): the parser context selects the one valid at each position. Because of this, the `'lalr'` and `'earley'` backends produce the same parse tree for such grammars.\n\n**Optionals and placeholders.** A trailing `?` on a single terminal or rule (e.g. `name: FIRST LAST?`) simply omits the item when it doesn't match — no placeholder child is added (so an absent `LAST?` leaves one child). The bracket form `[ ... ]` instead inserts a `None` placeholder when it doesn't match while `maybe_placeholders=True` (the default); set `maybe_placeholders=False` to make `[ ... ]` behave exactly like `( ... )?` with no placeholder.\n\n## Tree\n\n`Tree(data, children)` — parse tree node.\n- `data` — rule name (str)\n- `children` — list of child Trees and Tokens\n- `pretty()` → str — indented string representation\n- `find_data(name)` → iterator of subtrees with matching data\n- `find_pred(predicate)` → iterator of subtrees matching predicate\n- `iter_subtrees()` → iterator of all subtrees (bottom-up)\n- Supports equality comparison and hashing\n\n## Token\n\nInherits from `str`. Has `.type` attribute (terminal name) and `.value` (the matched text, same as str value). Carries position info: `.line`, `.column`, `.end_line`, `.end_column` (1-indexed).\n\n## Transformer\n\nSubclass `Transformer` and define methods matching rule names. Each method receives the children list and returns a transformed value. The tree is processed bottom-up.\n\n```python\nclass MyTransformer(Transformer):\n    def rule_name(self, children):\n        return processed_value\n```\n\n`transformer.transform(tree)` — apply the transformation.\n\nReturn `Discard` from a method to remove that node from its parent's children.\n\n## v_args\n\n`@v_args(inline=True)` — class or method decorator. When applied, transformer methods receive children as individual positional arguments instead of a single list.\n\n## Visitor\n\nLike Transformer but for side effects — visits nodes without replacing them. Call `visitor.visit(tree)`.\n\n## Indenter\n\n`lark.indenter.Indenter` — abstract `PostLex` subclass that injects `INDENT`/`DEDENT` tokens based on indentation level changes. Subclass it and define these attributes:\n- `NL_type` — terminal type for newlines\n- `INDENT_type`, `DEDENT_type` — token types to inject\n- `OPEN_PAREN_types`, `CLOSE_PAREN_types` — paren tokens (indentation ignored inside parens)\n- `tab_len` — spaces per tab\n\nThe grammar must use `%declare` for the INDENT and DEDENT terminal types. Pass the Indenter instance as `postlex` to `Lark`.\n\n## InteractiveParser\n\nReturned by `parser.parse_interactive(text)`. Allows stepping through LALR parsing token-by-token.\n- `iter_parse()` → iterator of tokens fed to the parser\n- `feed_eof(last_token=None)` → feed end-of-input and return the parse tree\n- `copy()` → create an independent copy of the parser state\n- `choices()` → dict of currently accepted token types\n\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json: R1 explicit Earley constructor retirement and R2 replacement of the Earley omitted-parser default with LALR.",
+    "expanded_scope": "Identical accepted scope and retirement semantics. Internal Earley machinery, imports and modules are not removal boundaries. D1 reconstruction may use internal tree matching.",
+    "capabilities": [
+      {
+        "id": "accepted-earley-constructor-and-default",
+        "description": "Exactly the accepted constructor retirement/default migration; no stricter timing, internal-call, serialization, or side-effect promises.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "lark/reconstruct.py",
+        "old": "\"\"\"This is an experimental tool for reconstructing text from a shaped tree, based on a Lark grammar.\n\"\"\"\n\nfrom typing import Dict, Callable, Iterable, Optional\n\nfrom .lark import Lark\nfrom .tree import Tree, ParseTree\nfrom .visitors import Transformer_InPlace\nfrom .lexer import Token, PatternStr, TerminalDef\nfrom .grammar import Terminal, NonTerminal, Symbol\n\nfrom .tree_matcher import TreeMatcher, is_discarded_terminal\nfrom .utils import is_id_continue\n\ndef is_iter_empty(i):\n    try:\n        _ = next(i)\n        return False\n    except StopIteration:\n        return True\n\n\nclass WriteTokensTransformer(Transformer_InPlace):\n    \"Inserts discarded tokens into their correct place, according to the rules of grammar\"\n\n    tokens: Dict[str, TerminalDef]\n    term_subs: Dict[str, Callable[[Symbol], str]]\n\n    def __init__(self, tokens: Dict[str, TerminalDef], term_subs: Dict[str, Callable[[Symbol], str]]) -> None:\n        self.tokens = tokens\n        self.term_subs = term_subs\n\n    def __default__(self, data, children, meta):\n        if not getattr(meta, 'match_tree', False):\n            return Tree(data, children)\n\n        iter_args = iter(children)\n        to_write = []\n        for sym in meta.orig_expansion:\n            if is_discarded_terminal(sym):\n                try:\n                    v = self.term_subs[sym.name](sym)\n                except KeyError:\n                    t = self.tokens[sym.name]\n                    if not isinstance(t.pattern, PatternStr):\n                        raise NotImplementedError(\"Reconstructing regexps not supported yet: %s\" % t)\n\n                    v = t.pattern.value\n                to_write.append(v)\n            else:\n                x = next(iter_args)\n                if isinstance(x, list):\n                    to_write += x\n                else:\n                    if isinstance(x, Token):\n                        assert Terminal(x.type) == sym, x\n                    else:\n                        assert NonTerminal(x.data) == sym, (sym, x)\n                    to_write.append(x)\n\n        assert is_iter_empty(iter_args)\n        return to_write\n\n\nclass Reconstructor(TreeMatcher):\n    \"\"\"\n    A Reconstructor that will, given a full parse Tree, generate source code.\n\n    Note:\n        The reconstructor cannot generate values from regexps. If you need to produce discarded\n        regexes, such as newlines, use `term_subs` and provide default values for them.\n\n    Parameters:\n        parser: a Lark instance\n        term_subs: a dictionary of [Terminal name as str] to [output text as str]\n    \"\"\"\n\n    write_tokens: WriteTokensTransformer\n\n    def __init__(self, parser: Lark, term_subs: Optional[Dict[str, Callable[[Symbol], str]]]=None) -> None:\n        TreeMatcher.__init__(self, parser)\n\n        self.write_tokens = WriteTokensTransformer({t.name:t for t in self.tokens}, term_subs or {})\n\n    def _reconstruct(self, tree):\n        unreduced_tree = self.match_tree(tree, tree.data)\n\n        res = self.write_tokens.transform(unreduced_tree)\n        for item in res:\n            if isinstance(item, Tree):\n                # TODO use orig_expansion.rulename to support templates\n                yield from self._reconstruct(item)\n            else:\n                yield item\n\n    def reconstruct(self, tree: ParseTree, postproc: Optional[Callable[[Iterable[str]], Iterable[str]]]=None, insert_spaces: bool=True) -> str:\n        x = self._reconstruct(tree)\n        if postproc:\n            x = postproc(x)\n        y = []\n        prev_item = ''\n        for item in x:\n            if insert_spaces and prev_item and item and is_id_continue(prev_item[-1]) and is_id_continue(item[0]):\n                y.append(' ')\n            y.append(item)\n            prev_item = item\n        return ''.join(y)\n",
+        "new": "\"\"\"Source reconstruction is deferred to the second round.\n\nParsing, tree construction, and transformation remain available in round one.\n\"\"\"\n\n\nclass Reconstructor:\n    def __init__(self, parser, *args, **kwargs):\n        raise NotImplementedError(\"Source reconstruction is deferred to round two\")\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_lark.py::TestAdvancedFeatures::test_terminal_priority_inline_rules_and_aliases",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestAmbiguity::test_explicit_ambiguity",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_lark.py::TestArithmeticEvaluator::test_arithmetic_precedence_associativity_and_nesting",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestBasicParsing::test_lalr_and_earley_parse_and_agree",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "mapping_note": "Maps the phase-effective mixed identity after unchanged inherited F1/F3 edits. Its complete phase-one body still includes both backends; phase two has only LALR obligations. No new assertion edit is introduced."
+    },
+    {
+      "id": "test_lark.py::TestErrorHandling::test_all_error_types_and_on_error",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestGrammarFeatures::test_alternatives_repetition_grouping_and_imports",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestIndenter::test_indentation_based_parsing",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestIndenter::test_nested_indentation",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestJSONParser::test_json_parsing_and_transformation",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestReconstructor::test_reconstruct_from_tree",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestSerializationAndInteractive::test_save_load_and_interactive_parse",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestTokenPositions::test_token_line_and_column",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestTransformerAndVisitor::test_discard_and_visitor",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestTransformerAndVisitor::test_transformer_collects_key_value_pairs",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestTreeOperations::test_tree_traversal_and_pretty_print",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_lark.py::TestVArgs::test_v_args_inline",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_historical_ambiguity",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_historical_overlap_agreement",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_historical_recursive_alias_transformation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_historical_optional_children",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_historical_multiline_positions",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_historical_incomplete_input",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_discarded_literals",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_contextual_tokens",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_aliased_derivations",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_optional_paths",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_hidden_rules_and_repetition",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_edited_tree",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_reconstruct_repeated_assignments_and_default",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserve.py::test_preserve_lalr_lexical_selection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserve.py::test_preserve_lalr_aliases_and_inlining",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserve.py::test_preserve_lalr_placeholders",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserve.py::test_preserve_lalr_positions_and_incomplete_input",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserve.py::test_preserve_interactive_copy_before_exhaustion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserve.py::test_preserve_parser_pickle_serialization",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_filtering_boundary.py::test_underscore_terminals_and_anonymous_literals_are_filtered",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

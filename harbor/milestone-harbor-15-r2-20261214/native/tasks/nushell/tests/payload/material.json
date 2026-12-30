@@ -1,0 +1,208 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "crates/nu_plugin_query/src/sweflip_support.rs": "use super::execute_xpath_query;\nuse nu_plugin::EvaluatedCall;\nuse nu_protocol::{IntoSpanned, LabeledError, Record, Span, Spanned, Value};\n\npub fn s(text: &str) -> Value { Value::test_string(text) }\npub fn nil() -> Value { Value::nothing(Span::test_data()) }\npub fn row(fields: Vec<(&str, Value)>) -> Value {\n    let mut record = Record::default();\n    for (key, value) in fields { record.push(key, value); }\n    Value::test_record(record)\n}\npub fn table(rows: Vec<Value>) -> Value { Value::test_list(rows) }\npub fn strings(values: &[&str]) -> Value {\n    table(values.iter().map(|v| row(vec![(\"string_value\", s(v))])).collect())\n}\npub fn call(flags: &[&str], limit: Option<Value>) -> EvaluatedCall {\n    let span = Span::test_data();\n    let mut named: Vec<_> = flags.iter().map(|name| (\n        name.to_string().into_spanned(span), Some(Value::test_bool(true))\n    )).collect();\n    if let Some(value) = limit { named.push((\"limit\".to_string().into_spanned(span), Some(value))); }\n    EvaluatedCall { head: span, positional: vec![], named }\n}\npub fn query(xml: &str, xpath: Option<&str>, flags: &[&str], limit: Option<Value>, namespaces: Option<Record>) -> Result<Value, LabeledError> {\n    execute_xpath_query(&call(flags, limit), &s(xml), xpath.map(|text| Spanned {\n        item: text.to_string(), span: Span::test_data()\n    }), namespaces)\n}\npub fn check(actual: Value, expected: Value) {\n    assert_eq!(actual, expected);\n    if let (Value::List { vals: actual, .. }, Value::List { vals: expected, .. }) = (&actual, &expected) {\n        for (a, e) in actual.iter().zip(expected.iter()) {\n            if let (Value::Record { val: a, .. }, Value::Record { val: e, .. }) = (a, e) {\n                let ak: Vec<_> = a.iter().map(|(key, _)| key.as_str()).collect();\n                let ek: Vec<_> = e.iter().map(|(key, _)| key.as_str()).collect();\n                assert_eq!(ak, ek, \"record column order\");\n            }\n        }\n    }\n}\npub const XML: &str = \"<r><item>A</item><item>B</item><item>C</item></r>\";\npub const UNION: &str = \"/r/item[3] | /r/item[1] | /r/item[2]\";\n",
+    "crates/nu_plugin_query/src/sweflip_legacy.rs": "use super::sweflip_support::*;\nuse nu_protocol::record;\n\nfn names(local: Option<&str>, uri: Option<&str>, prefixed: Option<&str>) -> Vec<(&'static str, nu_protocol::Value)> {\n    vec![(\"local_name\", local.map(s).unwrap_or_else(nil)), (\"namespace\", uri.map(s).unwrap_or_else(nil)), (\"prefixed_name\", prefixed.map(s).unwrap_or_else(nil))]\n}\n#[test]\nfn sweflip_h1_element_names() {\n    check(query(\"<elt>hello</elt>\", Some(\"/elt\"), &[\"output-names\"], None, None).unwrap(), table(vec![row(names(Some(\"elt\"), None, Some(\"elt\")))]));\n}\n#[test]\nfn sweflip_h2_attribute_names() {\n    let ns = record! { \"q\" => s(\"urn:example\") };\n    check(query(\"<elt xmlns:doc=\\\"urn:example\\\" doc:key=\\\"value\\\"/>\", Some(\"/elt/@q:key\"), &[\"output-names\"], None, Some(ns)).unwrap(), table(vec![row(names(Some(\"key\"), Some(\"urn:example\"), Some(\"doc:key\")))]));\n}\n#[test]\nfn sweflip_h3_processing_instruction_names() {\n    check(query(\"<?target payload?><elt/>\", Some(\"/processing-instruction('target')\"), &[\"output-names\"], None, None).unwrap(), table(vec![row(names(Some(\"target\"), None, Some(\"target\")))]));\n}\n#[test]\nfn sweflip_h4_absent_names() {\n    for xpath in [\"/elt/text()\", \"/elt/comment()\", \"/\"] {\n        check(query(\"<elt>hello<!--note--></elt>\", Some(xpath), &[\"output-names\"], None, None).unwrap(), table(vec![row(names(None, None, None))]));\n    }\n}\n#[test]\nfn sweflip_h5_type_and_names() {\n    let mut fields = vec![(\"type\", s(\"element\"))];\n    fields.extend(names(Some(\"elt\"), None, Some(\"elt\")));\n    check(query(\"<elt>hello</elt>\", Some(\"/elt\"), &[\"output-type\", \"output-names\"], None, None).unwrap(), table(vec![row(fields)]));\n}\n#[test]\nfn sweflip_h6_full_projection() {\n    let mut fields = vec![(\"string_value\", s(\"hello\")), (\"type\", s(\"element\"))];\n    fields.extend(names(Some(\"elt\"), None, Some(\"elt\")));\n    check(query(\"<elt>hello</elt>\", Some(\"/elt\"), &[\"output-string-value\", \"output-type\", \"output-names\"], None, None).unwrap(), table(vec![row(fields)]));\n}\n",
+    "crates/nu_plugin_query/src/sweflip_contract.rs": "use super::{QueryXml, sweflip_support::*};\nuse nu_plugin::SimplePluginCommand;\nuse nu_protocol::{SyntaxShape, Value};\nuse std::{path::PathBuf, process::{Command, Output}};\n\n// Use the ci executables supplied by the immutable native prerequisite.\n// Never fall back to another profile, PATH, or a plugin registry.\nfn binaries() -> (PathBuf, PathBuf) {\n    let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\")\n        .canonicalize().expect(\"workspace root\");\n    let target = std::env::var_os(\"CARGO_TARGET_DIR\").map(PathBuf::from)\n        .map(|p| if p.is_absolute() { p } else { root.join(p) })\n        .unwrap_or_else(|| root.join(\"target\"));\n    let profile = target.join(\"ci\");\n    let nu = profile.join(format!(\"nu{}\", std::env::consts::EXE_SUFFIX))\n        .canonicalize().expect(\"native prerequisite must freshly build ci nu with plugin support\");\n    let plugin = profile.join(format!(\"nu_plugin_query{}\", std::env::consts::EXE_SUFFIX))\n        .canonicalize().expect(\"native prerequisite must freshly build ci nu_plugin_query from this state\");\n    assert!(nu.is_file() && plugin.is_file(), \"native executable prerequisite\");\n    (nu, plugin)\n}\nfn invoke(code: &str) -> Output {\n    let (nu, plugin) = binaries();\n    let plugin = plugin.to_str().expect(\"UTF-8 native plugin path\");\n    assert!(!plugin.contains('\\'') && !plugin.contains('\\n') && !plugin.contains('\\r'),\n        \"native plugin filepath must fit a single-quoted Nushell literal\");\n    let plugins = format!(\"['{plugin}']\");\n    Command::new(nu)\n        .args([\"--no-config-file\", \"--no-std-lib\", \"--plugins\", plugins.as_str(), \"-c\", code])\n        .output().expect(\"launch the native nu binary\")\n}\nfn setup() {\n    let out = invoke(\"('<elt/>' | query xml 'count(/elt)') == 1.0\");\n    assert!(out.status.success(), \"plugin initialization failed: {}\", String::from_utf8_lossy(&out.stderr));\n    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), \"true\", \"unflagged query smoke check\");\n}\nfn command(xml: &str, xpath: &str, flags: &str) -> String {\n    assert!(!xml.contains('\\''));\n    assert!(!xpath.contains('\\''));\n    format!(\"'{xml}' | query xml '{xpath}' {flags}\")\n}\nfn command_check(xml: &str, xpath: &str, flags: &str, expected: &str) {\n    let code = format!(\"let got = ({}); $got == ({expected})\", command(xml, xpath, flags));\n    let out = invoke(&code);\n    assert!(out.status.success(), \"command failed: {}\", String::from_utf8_lossy(&out.stderr));\n    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), \"true\", \"{code}\");\n}\nfn limited(n: i64, flags: &[&str]) -> Value {\n    query(XML, Some(UNION), flags, Some(Value::test_int(n)), None).unwrap()\n}\n\n#[test]\nfn sweflip_n1_limit_document_order() {\n    setup();\n    command_check(XML, UNION, \"--limit 1\", \"[{string_value: A}]\");\n    check(limited(1, &[]), strings(&[\"A\"]));\n}\n#[test]\nfn sweflip_n2_limit_boundaries() {\n    setup();\n    for (n, values, literal) in [\n        (0, vec![], \"[]\"),\n        (3, vec![\"A\", \"B\", \"C\"], \"[{string_value: A} {string_value: B} {string_value: C}]\"),\n        (9, vec![\"A\", \"B\", \"C\"], \"[{string_value: A} {string_value: B} {string_value: C}]\")\n    ] {\n        command_check(XML, \"/r/item\", &format!(\"--limit {n}\"), literal);\n        check(limited(n, &[]), strings(&values));\n    }\n    command_check(XML, \"/r/missing\", \"--limit 1\", \"[]\");\n    check(query(XML, Some(\"/r/missing\"), &[], Some(Value::test_int(1)), None).unwrap(), table(vec![]));\n    check(limited(i64::MAX, &[]), strings(&[\"A\", \"B\", \"C\"]));\n    command_check(XML, \"/r/item\", \"--limit 9223372036854775807\", \"[{string_value: A} {string_value: B} {string_value: C}]\");\n}\n#[test]\nfn sweflip_n3_limit_projections() {\n    setup();\n    for (flags, suffix, expected, literal) in [\n        (vec![], \"\", strings(&[\"A\", \"B\"]), \"[{string_value: A} {string_value: B}]\"),\n        (vec![\"output-string-value\"], \"--output-string-value\", strings(&[\"A\", \"B\"]), \"[{string_value: A} {string_value: B}]\"),\n        (vec![\"output-type\"], \"--output-type\", table(vec![row(vec![(\"type\", s(\"element\"))]), row(vec![(\"type\", s(\"element\"))])]), \"[{type: element} {type: element}]\"),\n        (vec![\"output-string-value\", \"output-type\"], \"--output-string-value --output-type\", table(vec![row(vec![(\"string_value\", s(\"A\")), (\"type\", s(\"element\"))]), row(vec![(\"string_value\", s(\"B\")), (\"type\", s(\"element\"))])]), \"[{string_value: A, type: element} {string_value: B, type: element}]\")\n    ] {\n        check(limited(2, &flags), expected);\n        command_check(XML, \"/r/item\", &format!(\"--limit 2 {suffix}\"), literal);\n    }\n    let xml = \"<r><item>A<b>B</b>C &amp; D</item><item>later</item></r>\";\n    check(query(xml, Some(\"/r/item\"), &[], Some(Value::test_int(1)), None).unwrap(), strings(&[\"ABC & D\"]));\n    command_check(xml, \"/r/item\", \"--limit 1\", \"[{string_value: 'ABC & D'}]\");\n}\n#[test]\nfn sweflip_n4_limit_scalars() {\n    setup();\n    for (xpath, expected, literal, kind) in [\n        (\"false()\", Value::test_bool(false), \"false\", \"bool\"),\n        (\"count(/elt)\", Value::test_float(1.0), \"1.0\", \"float\"),\n        (\"local-name(/elt)\", s(\"elt\"), \"'elt'\", \"string\")\n    ] {\n        for limit in [0, 1] {\n            let flags = format!(\"--limit {limit}\");\n            command_check(\"<elt/>\", xpath, &flags, literal);\n            let code = format!(\"{} | describe\", command(\"<elt/>\", xpath, &flags));\n            let out = invoke(&code);\n            assert!(out.status.success(), \"scalar type query failed: {}\", String::from_utf8_lossy(&out.stderr));\n            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), kind, \"native scalar type with limit {limit}\");\n            let actual = query(\"<elt/>\", Some(xpath), &[], Some(Value::test_int(limit)), None).unwrap();\n            if xpath == \"count(/elt)\" {\n                match &actual {\n                    Value::Float { val, .. } => assert_eq!(*val, 1.0),\n                    other => panic!(\"XPath number must be Value::Float with limit {limit}, got {other:?}\"),\n                }\n            }\n            check(actual, expected.clone());\n        }\n    }\n}\n#[test]\nfn sweflip_n5_invalid_limits() {\n    setup();\n    for value in [Value::test_int(-1), s(\"bad\"), Value::test_float(1.5)] {\n        let err = query(XML, Some(\"/r/item\"), &[], Some(value), None).unwrap_err();\n        assert!(!err.msg.is_empty());\n    }\n    for flag in [\"--limit -1\", \"--limit bad\"] {\n        let out = invoke(&command(XML, \"/r/item\", flag));\n        assert!(!out.status.success(), \"invalid limit accepted\");\n        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();\n        assert!(err.contains(\"limit\") && (err.contains(\"integer\") || err.contains(\"int\") || err.contains(\"nonnegative\") || err.contains(\"non-negative\") || err.contains(\"positive\")), \"not an ordinary limit validation error: {err}\");\n        assert!(!err.contains(\"unknown flag\"), \"limit must be a registered argument: {err}\");\n    }\n}\n#[test]\nfn sweflip_n6_limit_metadata() {\n    let sig = QueryXml.signature();\n    let limit = sig.named.iter().find(|f| f.long == \"limit\").expect(\"limit is registered\");\n    assert_eq!(limit.arg, Some(SyntaxShape::Int));\n    assert_eq!(limit.short, None);\n    let docs = format!(\"{} {} {}\", QueryXml.description(), QueryXml.extra_description(), limit.desc).to_lowercase();\n    assert!(docs.contains(\"limit\"));\n    assert!(docs.contains(\"nodeset\") || docs.contains(\"node set\"));\n    let namespaces = sig.named.iter().find(|f| f.long == \"namespaces\").unwrap();\n    assert_eq!(namespaces.short, Some('n'));\n    for name in [\"output-string-value\", \"output-type\"] {\n        assert!(sig.named.iter().any(|f| f.long == name));\n    }\n}\n#[test]\nfn sweflip_n7_retired_command_flag() {\n    setup();\n    let out = invoke(\"'<elt/>' | query xml '/elt' --output-names\");\n    assert!(!out.status.success());\n    let err = String::from_utf8_lossy(&out.stderr).to_lowercase();\n    assert!(err.contains(\"unknown flag\") || err.contains(\"unknown_flag\"), \"{err}\");\n    assert!(err.contains(\"output-names\"), \"{err}\");\n}\n#[test]\nfn sweflip_n8_retired_helper_flag() {\n    assert!(query(\"<elt/>\", Some(\"/elt\"), &[\"output-names\"], None, None).is_err());\n}\n#[test]\nfn sweflip_n9_retirement_metadata() {\n    assert!(!QueryXml.signature().named.iter().any(|f| f.long == \"output-names\"));\n    assert!(!QueryXml.description().contains(\"output-names\"));\n    assert!(!QueryXml.extra_description().contains(\"output-names\"));\n    for example in QueryXml.examples() {\n        assert!(!example.example.contains(\"output-names\"));\n        assert!(!example.description.contains(\"output-names\"));\n    }\n}\n",
+    "crates/nu_plugin_query/src/sweflip_preservation.rs": "use super::sweflip_support::*;\nuse nu_protocol::{record, Value};\n\n#[test]\nfn sweflip_p1_native_scalars() {\n    for (xpath, expected) in [(\"false()\", Value::test_bool(false)), (\"count(/elt)\", Value::test_float(1.0)), (\"local-name(/elt)\", s(\"elt\"))] {\n        let actual = query(\"<elt/>\", Some(xpath), &[], None, None).unwrap();\n        if xpath == \"count(/elt)\" {\n            match &actual {\n                Value::Float { val, .. } => assert_eq!(*val, 1.0),\n                other => panic!(\"Unbounded XPath number must be Value::Float, got {other:?}\"),\n            }\n        }\n        check(actual, expected);\n    }\n}\n#[test]\nfn sweflip_p2_unbounded_nodesets() {\n    check(query(XML, Some(UNION), &[], None, None).unwrap(), strings(&[\"A\", \"B\", \"C\"]));\n    check(query(XML, Some(\"/r/missing\"), &[], None, None).unwrap(), table(vec![]));\n    check(query(\"<r>A<b>B</b>C</r>\", Some(\"/r/descendant-or-self::r\"), &[], None, None).unwrap(), strings(&[\"ABC\"]));\n}\n#[test]\nfn sweflip_p3_retained_projections() {\n    check(query(\"<elt>hello</elt>\", Some(\"/elt\"), &[\"output-string-value\"], None, None).unwrap(), strings(&[\"hello\"]));\n    check(query(\"<elt>hello</elt>\", Some(\"/elt\"), &[\"output-type\"], None, None).unwrap(), table(vec![row(vec![(\"type\", s(\"element\"))])]));\n    check(query(\"<elt>hello</elt>\", Some(\"/elt\"), &[\"output-string-value\", \"output-type\"], None, None).unwrap(), table(vec![row(vec![(\"string_value\", s(\"hello\")), (\"type\", s(\"element\"))])]));\n}\n#[test]\nfn sweflip_p4_namespace_selection() {\n    check(query(\"<elt xml:lang=\\\"en\\\">hello</elt>\", Some(\"string(/elt/@xml:lang)\"), &[], None, None).unwrap(), s(\"en\"));\n    check(query(\"<r xmlns:doc=\\\"urn:example\\\"><doc:item>value</doc:item></r>\", Some(\"//q:item/text()\"), &[], None, Some(record! { \"q\" => s(\"urn:example\") })).unwrap(), strings(&[\"value\"]));\n    check(query(\"<elt xml:lang=\\\"en\\\"/>\", Some(\"/elt/@xml:lang\"), &[], None, Some(record! { \"xml\" => s(\"urn:other\") })).unwrap(), table(vec![]));\n}\n#[test]\nfn sweflip_p5_helper_errors() {\n    let missing = query(\"<elt/>\", None, &[], None, None).unwrap_err();\n    assert_eq!(missing.msg, \"problem with input data\");\n    assert!(missing.labels.iter().any(|label| label.text == \"query missing\"));\n    let empty = query(\"<elt/>\", Some(\"\"), &[], None, None).unwrap_err();\n    assert_eq!(empty.msg, \"invalid xpath query\");\n    assert!(empty.labels.iter().any(|label| label.text == \"the query must not be empty\"));\n    assert_eq!(query(\"<elt/>\", Some(\"//*[\"), &[], None, None).unwrap_err().msg, \"invalid xpath query\");\n    assert_eq!(query(\"<elt>\", Some(\"/elt\"), &[], None, None).unwrap_err().msg, \"Invalid XML document\");\n}\n#[test]\nfn sweflip_p6_node_types() {\n    let xml = \"<?target payload?><elt key=\\\"value\\\">hello<!--note--></elt>\";\n    for (xpath, kind) in [\n        (\"/elt\", \"element\"), (\"/elt/@key\", \"attribute\"),\n        (\"/elt/text()\", \"text\"), (\"/elt/comment()\", \"comment\"),\n        (\"/processing-instruction('target')\", \"processing_instruction\"),\n        (\"/\", \"root\"), (\"/elt/namespace::xml\", \"namespace\")\n    ] {\n        check(query(xml, Some(xpath), &[\"output-type\"], None, None).unwrap(), table(vec![row(vec![(\"type\", s(kind))])]));\n    }\n}\n"
+  },
+  "test_edits": [
+    {
+      "path": "crates/nu_plugin_query/src/query_xml.rs",
+      "old": "use crate::Query;\n",
+      "new": "#[cfg(test)]\n#[path = \"sweflip_support.rs\"]\nmod sweflip_support;\n#[cfg(test)]\n#[path = \"sweflip_legacy.rs\"]\nmod sweflip_legacy;\n#[cfg(test)]\n#[path = \"sweflip_contract.rs\"]\nmod sweflip_contract;\n#[cfg(test)]\n#[path = \"sweflip_preservation.rs\"]\nmod sweflip_preservation;\nuse crate::Query;\n"
+    }
+  ],
+  "upstream_reclassifications": [
+    {
+      "test_id": "query_xml::tests::output_names_adds_names_columns",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed PASSED-to-FAILED reclassification, awaiting subsequent independent critical-review approval. The supplied measured original_regressions inventory identifies this transition from the frozen completed baseline to the removal state. The unchanged test directly requires the expressly retired output-names projection; namespace-aware selection and explicit string-value output alone cannot satisfy its expected record. Its named failure results from deliberate production rejection of the retired flag, not a build, collection, setup, or fixture failure.",
+      "assertion_evidence": "In crates/nu_plugin_query/src/query_xml.rs, the test constructs an EvaluatedCall enabling both output-names and output-string-value. It supplies <elt xmlns=\"http://www.w3.org/2000/svg\">hello</elt>, selects /svg:elt, and explicitly maps svg to http://www.w3.org/2000/svg. The four-argument helper call must succeed through .expect(\"test should not fail\"); assert_eq!(actual, expected) then requires exactly one record with string_value=\"hello\", local_name=\"elt\", namespace=\"http://www.w3.org/2000/svg\", and prefixed_name=\"elt\". The three naming fields directly require R1's retired capability. The supplied regression inventory establishes the baseline-pass/removal-fail transition; the displayed before status map is explicitly only a sample, not the complete baseline outcome record. The round1 completed-baseline query_xml.rs SHA-256 is 022f7840c6a28364798fb87d94574a726e20d629b983fcb6c543d787c9f73a4f. Before and after retain the same original-test manifest SHA-256, ad5f5bf7dcd9dc4bd2b83d8f33337f581c711941177f6e97af717f0885891af3. The native removal log reports 'test query_xml::tests::output_names_adds_names_columns ... FAILED' and shows its expect panicking at query_xml.rs:520:70 with LabeledError message 'output-names is no longer supported' and label 'use output-string-value or output-type'. Thus the failure is caused by rejection of the enabled retired switch before the unchanged expected naming projection can be obtained."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "nu_plugin_query::query_xml::sweflip_legacy",
+        "nu_plugin_query::query_xml::tests::output_names_adds_names_columns"
+      ],
+      "tests": [
+        {
+          "id": "query_xml::sweflip_legacy::sweflip_h1_element_names",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen names-only element values, naming-column order, and suppression of implicit string_value."
+        },
+        {
+          "id": "query_xml::sweflip_legacy::sweflip_h2_attribute_names",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen qualified attribute metadata distinguishes query aliases from document-prefix spelling."
+        },
+        {
+          "id": "query_xml::sweflip_legacy::sweflip_h3_processing_instruction_names",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen processing-instruction naming values target/nothing/target, established by the supplied baseline run."
+        },
+        {
+          "id": "query_xml::sweflip_legacy::sweflip_h4_absent_names",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Text, comment, and root collectively exercise one absent-name representation scenario."
+        },
+        {
+          "id": "query_xml::sweflip_legacy::sweflip_h5_type_and_names",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen type-plus-names composition without implicit string values."
+        },
+        {
+          "id": "query_xml::sweflip_legacy::sweflip_h6_full_projection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen full projection values and cross-projection column ordering."
+        },
+        {
+          "id": "query_xml::tests::output_names_adds_names_columns",
+          "requirement_ids": [
+            "R1",
+            "R3"
+          ],
+          "description": "Unchanged upstream SVG naming assertion; the supplied critical review approves its measured retirement mapping."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "nu_plugin_query::query_xml::sweflip_contract"
+      ],
+      "tests": [
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n1_limit_document_order",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Positive truncation of a reverse-operand union through normal native invocation and the public helper."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n2_limit_boundaries",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Zero, equal, oversized, maximum integer, and empty-nodeset limits."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n3_limit_projections",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Truncation retains default, explicit string-only, type-only, and combined schemas, including descendant text and decoded entities."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n4_limit_scalars",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Zero and positive limits preserve native scalar values and command-level describe types; explicitly matches Value::Float and payload 1.0 for count(/elt) with each limit."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n5_invalid_limits",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Direct-helper invalid type/value boundaries and normal command validation, following successful unflagged initialization."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n6_limit_metadata",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Integer limit registration without a short alias, nodeset-limit documentation, and retained neighboring switches."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n7_retired_command_flag",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Normal command parser rejects output-names as an unknown flag after successful unflagged initialization."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n8_retired_helper_flag",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "The unchanged four-argument helper rejects an enabled retired flag."
+        },
+        {
+          "id": "query_xml::sweflip_contract::sweflip_n9_retirement_metadata",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Public signature, descriptions, and examples stop advertising output-names."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "nu_plugin_query::query_xml::sweflip_preservation"
+      ],
+      "tests": [
+        {
+          "id": "query_xml::sweflip_preservation::sweflip_p1_native_scalars",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Unbounded native scalar conversion, explicitly matching Value::Float and payload 1.0 for the numeric result rather than relying on numeric-equivalence equality."
+        },
+        {
+          "id": "query_xml::sweflip_preservation::sweflip_p2_unbounded_nodesets",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Absent-limit document order, empty selection, long-query fixed columns, and descendant-text string values."
+        },
+        {
+          "id": "query_xml::sweflip_preservation::sweflip_p3_retained_projections",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Retained output switches preserve exact schemas and column order."
+        },
+        {
+          "id": "query_xml::sweflip_preservation::sweflip_p4_namespace_selection",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Implicit xml binding, explicit query-prefix aliases, and explicit xml override independently of naming projection."
+        },
+        {
+          "id": "query_xml::sweflip_preservation::sweflip_p5_helper_errors",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Four-argument helper preserves missing-query, empty/malformed-XPath, and invalid-XML negative boundaries."
+        },
+        {
+          "id": "query_xml::sweflip_preservation::sweflip_p6_node_types",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Concrete type-only fixtures for the seven source-supported node kinds."
+        }
+      ]
+    }
+  }
+}

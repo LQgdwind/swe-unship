@@ -1,0 +1,494 @@
+{
+  "reference_edits": [
+    {
+      "path": "core/logx/writer.go",
+      "old": "\t\"log\"\n\t\"path\"",
+      "new": "\t\"log\"\n\t\"log/slog\"\n\t\"path\""
+    },
+    {
+      "path": "core/logx/writer.go",
+      "old": "\t\tmval := maskSensitive(field.Value)\n\t\tentry[field.Key] = processFieldValue(mval)",
+      "new": "\t\tmval := maskSensitive(field.Value)\n\t\tif atomic.LoadUint32(&encoding) == plainEncodingType {\n\t\t\tentry[field.Key] = processFieldValue(mval)\n\t\t} else {\n\t\t\tentry[field.Key] = nativeJSONFieldValue(mval)\n\t\t}"
+    },
+    {
+      "path": "core/logx/writer.go",
+      "old": "func processFieldValue(value any) any {",
+      "new": "// nativeJSONFieldValue receives an already masked field representation.\n// Only newly exposed slog payloads own another masking step.\nfunc nativeJSONFieldValue(value any) any {\n\tv, ok := value.(slog.Value)\n\tif !ok {\n\t\treturn value\n\t}\n\n\tswitch v.Kind() {\n\tcase slog.KindString:\n\t\treturn v.String()\n\tcase slog.KindBool:\n\t\treturn v.Bool()\n\tcase slog.KindInt64:\n\t\treturn v.Int64()\n\tcase slog.KindUint64:\n\t\treturn v.Uint64()\n\tcase slog.KindFloat64:\n\t\treturn v.Float64()\n\tcase slog.KindDuration:\n\t\treturn v.Duration()\n\tcase slog.KindTime:\n\t\treturn v.Time()\n\tcase slog.KindGroup:\n\t\tgroup := make(map[string]any)\n\t\tfor _, attr := range v.Group() {\n\t\t\tgroup[attr.Key] = nativeJSONFieldValue(maskSensitive(attr.Value))\n\t\t}\n\t\treturn group\n\tcase slog.KindAny:\n\t\treturn nativeJSONFieldValue(maskSensitive(v.Any()))\n\tdefault:\n\t\treturn value\n\t}\n}\n\nfunc processFieldValue(value any) any {"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "core/logx/flip_fixtures_test.go": "package logx\n\nimport (\n \"bytes\"\n \"encoding/json\"\n \"fmt\"\n \"log/slog\"\n \"os\"\n \"os/exec\"\n \"reflect\"\n \"strings\"\n \"sync/atomic\"\n \"testing\"\n \"time\"\n)\n\n// Isolate logging globals without storing a substitute into an uninitialized\n// atomic.Value. Child assertion failures remain failures of the selected test.\nfunc flipIsolate(t *testing.T) bool {\n t.Helper()\n if os.Getenv(\"SWEFLIP_LOGX_CHILD\") == t.Name() { return false }\n cmd := exec.Command(os.Args[0], \"-test.run=^\"+t.Name()+\"$\", \"-test.count=1\")\n cmd.Env = append(os.Environ(), \"SWEFLIP_LOGX_CHILD=\"+t.Name())\n out, err := cmd.CombinedOutput()\n if err != nil { t.Fatalf(\"isolated assertion failed: %v\\n%s\", err, out) }\n return true\n}\n\nvar flipErrorCalls, flipStringCalls int\n\ntype flipError struct { Data string }\nfunc (v *flipError) Error() string { flipErrorCalls++; if v == nil { return \"nil-error-display\" }; return \"error-display:\"+v.Data }\ntype flipStringer struct { Data string }\nfunc (v *flipStringer) String() string { flipStringCalls++; if v == nil { return \"nil-string-display\" }; return \"string-display:\"+v.Data }\ntype flipDual struct{}\nfunc (flipDual) MarshalJSON() ([]byte,error) { return []byte(`{\"explicit\":true}`),nil }\nfunc (flipDual) String() string { flipStringCalls++; return \"display-dual\" }\ntype flipPanicError struct{}\nfunc (*flipPanicError) Error() string { panic(\"flip-error-boom\") }\ntype flipPanicStringer struct{}\nfunc (*flipPanicStringer) String() string { panic(\"flip-string-boom\") }\ntype flipMask struct { Calls *int; Result any }\nfunc (v *flipMask) MaskSensitive() any { (*v.Calls)++; return v.Result }\ntype flipMaskLeaf struct { Data string; Calls *int `json:\"-\"` }\nfunc (v *flipMaskLeaf) MaskSensitive() any { (*v.Calls)++; return \"incorrect-remask\" }\ntype flipMaskJSON struct { Calls *int }\nfunc (v *flipMaskJSON) MaskSensitive() any { (*v.Calls)++; return \"incorrect-json-remask\" }\nfunc (*flipMaskJSON) MarshalJSON() ([]byte,error) { return []byte(`{\"maskedJSON\":true}`),nil }\n\nfunc flipTime() time.Time { return time.Date(2024,2,3,4,5,6,0,time.UTC) }\nfunc flipRaw(plain bool, message any, fields ...LogField) string {\n if plain { atomic.StoreUint32(&encoding, plainEncodingType) } else { atomic.StoreUint32(&encoding, 0) }\n var b bytes.Buffer\n NewWriter(&b).Info(message, fields...)\n return b.String()\n}\nfunc flipDecode(t *testing.T, s string) any {\n t.Helper()\n d:=json.NewDecoder(strings.NewReader(s)); d.UseNumber()\n var v any\n if err:=d.Decode(&v); err!=nil { t.Fatalf(\"invalid JSON %q: %v\",s,err) }\n return v\n}\nfunc flipEntry(t *testing.T, message any, fields ...LogField) map[string]any {\n t.Helper()\n v:=flipDecode(t,flipRaw(false,message,fields...))\n m,ok:=v.(map[string]any); if !ok { t.Fatalf(\"not an entry: %#v\",v) }; return m\n}\nfunc flipCheck(t *testing.T, value any, expected string) {\n t.Helper()\n got:=flipEntry(t,\"message\",Field(\"probe\",value))[\"probe\"]\n want:=flipDecode(t,expected)\n if !reflect.DeepEqual(got,want) { t.Fatalf(\"field: got %#v, want %#v\",got,want) }\n}\nfunc flipNoPresentation(t *testing.T) {\n t.Helper()\n if flipErrorCalls!=0 || flipStringCalls!=0 { t.Fatalf(\"presentation calls: Error=%d String=%d\",flipErrorCalls,flipStringCalls) }\n}\nfunc flipContains(t *testing.T,s string, fragments ...string) {\n t.Helper()\n for _,f:=range fragments { if !strings.Contains(s,f) { t.Fatalf(\"missing %q in %q\",f,s) } }\n}\n// A single-field record makes the exact field suffix independent of map order,\n// timestamp format, level padding, and color selection.\nfunc flipPlainExact(t *testing.T, value any, expected string) {\n t.Helper()\n s:=flipRaw(true,\"message\",Field(\"probe\",value))\n marker:=\"probe=\"\n i:=strings.Index(s,marker)\n if i<0 || strings.Count(s,marker)!=1 { t.Fatalf(\"missing or repeated field: %q\",s) }\n got:=strings.TrimSuffix(s[i+len(marker):],\"\\n\")\n if got!=expected { t.Fatalf(\"plain field: got %q, want %q; record %q\",got,expected,s) }\n}\nfunc flipPrecedence(t *testing.T, plain bool) {\n t.Helper()\n globalFields.Store([]LogField{Field(\"same\",\"global\"),Field(\"globalOnly\",\"retained\")})\n fields:=[]LogField{Field(\"same\",\"local\"),Field(\"dup\",\"first\"),Field(\"dup\",\"last\")}\n if plain {\n  s:=flipRaw(true,\"message\",fields...)\n  flipContains(t,s,\"same=local\",\"globalOnly=retained\",\"dup=last\")\n  if strings.Contains(s,\"same=global\") || strings.Contains(s,\"dup=first\") || strings.Count(s,\"dup=\")!=1 { t.Fatalf(\"precedence: %s\",s) }\n } else {\n  m:=flipEntry(t,\"message\",fields...)\n  if m[\"same\"]!=\"local\" || m[\"globalOnly\"]!=\"retained\" || m[\"dup\"]!=\"last\" { t.Fatalf(\"precedence: %#v\",m) }\n }\n}\nfunc flipPlainCollections(t *testing.T) {\n s:=flipRaw(true,\"message\",Field(\"errors\",[]error{&flipError{\"e\"}}),Field(\"durations\",[]time.Duration{time.Second}),Field(\"times\",[]time.Time{flipTime()}),Field(\"stringers\",[]fmt.Stringer{&flipStringer{\"s\"}}))\n flipContains(t,s,\"errors=[error-display:e]\",\"durations=[1s]\",\"times=[\"+fmt.Sprint(flipTime())+\"]\",\"stringers=[string-display:s]\")\n}\nfunc flipSlogCheck(t *testing.T,v slog.Value,want string) { t.Helper(); flipCheck(t,v,want) }\n",
+    "core/logx/flip_legacy_test.go": "package logx\n\nimport (\n \"fmt\"\n \"testing\"\n \"time\"\n)\n\nfunc TestFlipLegacyErrorScalar(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,&flipError{\"e\"},`\"error-display:e\"`)\n}\nfunc TestFlipLegacyErrorCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]error{&flipError{\"a\"},&flipError{\"b\"}},`[\"error-display:a\",\"error-display:b\"]`)\n}\nfunc TestFlipLegacyDurationScalar(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,1500*time.Millisecond,`\"1.5s\"`)\n}\nfunc TestFlipLegacyDurationCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]time.Duration{time.Second,2*time.Millisecond},`[\"1s\",\"2ms\"]`)\n}\nfunc TestFlipLegacyTimeCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]time.Time{flipTime()},`[\"2024-02-03 04:05:06 +0000 UTC\"]`)\n}\nfunc TestFlipLegacyStringerScalar(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,&flipStringer{\"s\"},`\"string-display:s\"`)\n}\nfunc TestFlipLegacyStringerCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]fmt.Stringer{&flipStringer{\"a\"},&flipStringer{\"b\"}},`[\"string-display:a\",\"string-display:b\"]`)\n}\n",
+    "core/logx/flip_native_test.go": "package logx\n\nimport (\n \"fmt\"\n \"testing\"\n \"time\"\n)\n\nfunc TestFlipNativeErrorScalar(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,&flipError{\"e\"},`{\"Data\":\"e\"}`); flipNoPresentation(t)\n}\nfunc TestFlipNativeErrorCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]error{&flipError{\"a\"},&flipError{\"b\"}},`[{\"Data\":\"a\"},{\"Data\":\"b\"}]`); flipNoPresentation(t)\n}\nfunc TestFlipNativeDurationScalar(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,1500*time.Millisecond,`1500000000`)\n}\nfunc TestFlipNativeDurationCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]time.Duration{time.Second,2*time.Millisecond},`[1000000000,2000000]`)\n}\nfunc TestFlipNativeTimeCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]time.Time{flipTime()},`[\"2024-02-03T04:05:06Z\"]`)\n}\nfunc TestFlipNativeStringerScalar(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,&flipStringer{\"s\"},`{\"Data\":\"s\"}`); flipNoPresentation(t)\n}\nfunc TestFlipNativeStringerCollection(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,[]fmt.Stringer{&flipStringer{\"a\"},&flipStringer{\"b\"}},`[{\"Data\":\"a\"},{\"Data\":\"b\"}]`); flipNoPresentation(t)\n}\nfunc TestFlipNativeTypedNilPresentationCounters(t *testing.T) {\n if flipIsolate(t) { return }\n var e *flipError; var s *flipStringer\n flipCheck(t,e,`null`); flipCheck(t,s,`null`); flipNoPresentation(t)\n}\nfunc TestFlipNativeEmptyCollections(t *testing.T) {\n if flipIsolate(t) { return }\n flipCheck(t,[]error{},`[]`); flipCheck(t,[]time.Duration{},`[]`); flipCheck(t,[]time.Time{},`[]`); flipCheck(t,[]fmt.Stringer{},`[]`)\n}\nfunc TestFlipNativeMixedNullCollections(t *testing.T) {\n if flipIsolate(t) { return }\n var e *flipError; var s *flipStringer\n flipCheck(t,[]error{&flipError{\"a\"},e,&flipError{\"b\"}},`[{\"Data\":\"a\"},null,{\"Data\":\"b\"}]`)\n flipCheck(t,[]fmt.Stringer{s,&flipStringer{\"s\"}},`[null,{\"Data\":\"s\"}]`); flipNoPresentation(t)\n}\n",
+    "core/logx/flip_slog_test.go": "package logx\n\nimport (\n \"log/slog\"\n \"testing\"\n \"time\"\n)\n\nfunc TestFlipSlogBoolean(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.BoolValue(true),`true`)\n}\nfunc TestFlipSlogSignedIntegerExact(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.Int64Value(-9007199254740993),`-9007199254740993`)\n}\nfunc TestFlipSlogUnsignedIntegerExact(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.Uint64Value(18446744073709551615),`18446744073709551615`)\n}\nfunc TestFlipSlogFiniteFloat(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.Float64Value(1.25),`1.25`)\n}\nfunc TestFlipSlogDuration(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.DurationValue(2*time.Second),`2000000000`)\n}\nfunc TestFlipSlogTime(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.TimeValue(flipTime()),`\"2024-02-03T04:05:06Z\"`)\n}\nfunc TestFlipSlogNestedGroups(t *testing.T) {\n if flipIsolate(t) { return }\n outerA,innerA,outerB,innerB:=0,0,0,0\n leaf:=&flipMaskLeaf{Data:\"safe\",Calls:&innerA}\n explicit:=&flipMaskJSON{Calls:&innerB}\n value:=slog.GroupValue(\n  slog.Int(\"count\",3),\n  slog.Group(\"nested\",slog.Bool(\"ok\",true),\n   slog.Any(\"masked\",&flipMask{Calls:&outerA,Result:leaf}),\n   slog.Group(\"deeper\",slog.Any(\"explicit\",&flipMask{Calls:&outerB,Result:explicit}))))\n flipSlogCheck(t,value,`{\"count\":3,\"nested\":{\"ok\":true,\"masked\":{\"Data\":\"safe\"},\"deeper\":{\"explicit\":{\"maskedJSON\":true}}}}`)\n if outerA!=1 || innerA!=0 || outerB!=1 || innerB!=0 {\n  t.Fatalf(\"nested masking calls: outerA=%d innerA=%d outerB=%d innerB=%d\",outerA,innerA,outerB,innerB)\n }\n}\nfunc TestFlipSlogDuplicateGroupKeys(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.GroupValue(slog.String(\"key\",\"old\"),slog.Int(\"key\",7)),`{\"key\":7}`)\n}\nfunc TestFlipSlogEmptyGroup(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.GroupValue(),`{}`)\n}\nfunc TestFlipSlogAnyObject(t *testing.T) {\n if flipIsolate(t) { return }; flipSlogCheck(t,slog.AnyValue(&flipStringer{\"native\"}),`{\"Data\":\"native\"}`); flipNoPresentation(t)\n}\nfunc TestFlipSlogAnySensitive(t *testing.T) {\n if flipIsolate(t) { return }\n outer,inner:=0,0\n leaf:=&flipMaskLeaf{Data:\"safe\",Calls:&inner}\n flipSlogCheck(t,slog.AnyValue(&flipMask{Calls:&outer,Result:leaf}),`{\"Data\":\"safe\"}`)\n if outer!=1 || inner!=0 { t.Fatalf(\"mask calls: outer=%d inner=%d\",outer,inner) }\n}\nfunc TestFlipSlogFromOuterMask(t *testing.T) {\n if flipIsolate(t) { return }\n calls:=0\n flipCheck(t,&flipMask{Calls:&calls,Result:slog.Int64Value(9007199254740993)},`9007199254740993`)\n if calls!=1 { t.Fatalf(\"outer mask called %d times\",calls) }\n}\n",
+    "core/logx/flip_preservation_test.go": "package logx\n\nimport (\n \"fmt\"\n \"log/slog\"\n \"reflect\"\n \"testing\"\n \"time\"\n)\n\nfunc TestFlipPreservePlainScalars(t *testing.T) {\n if flipIsolate(t) { return }\n s:=flipRaw(true,\"message\",Field(\"err\",&flipError{\"e\"}),Field(\"dur\",time.Second),Field(\"when\",flipTime()),Field(\"str\",&flipStringer{\"s\"}))\n flipContains(t,s,\"err=error-display:e\",\"dur=1s\",\"when=\"+fmt.Sprint(flipTime()),\"str=string-display:s\")\n}\nfunc TestFlipPreservePlainCollections(t *testing.T) {\n if flipIsolate(t) { return }; flipPlainCollections(t)\n}\nfunc TestFlipPreservePlainNilAndPanicSafety(t *testing.T) {\n if flipIsolate(t) { return }\n var e *flipError; var v *flipStringer\n flipPlainExact(t,e,\"<nil>\")\n flipPlainExact(t,v,\"<nil>\")\n flipPlainExact(t,&flipPanicError{},\"panic: flip-error-boom\")\n flipPlainExact(t,&flipPanicStringer{},\"panic: flip-string-boom\")\n flipPlainExact(t,[]error{e,&flipPanicError{}},\"[<nil> panic: flip-error-boom]\")\n flipPlainExact(t,[]fmt.Stringer{&flipPanicStringer{},v},\"[panic: flip-string-boom <nil>]\")\n flipNoPresentation(t)\n}\nfunc TestFlipPreserveExplicitMarshaler(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,flipDual{},`{\"explicit\":true}`); flipNoPresentation(t)\n}\nfunc TestFlipPreserveScalarTime(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,flipTime(),`\"2024-02-03T04:05:06Z\"`)\n}\nfunc TestFlipPreserveNestedSensitiveResult(t *testing.T) {\n if flipIsolate(t) { return }\n outer,inner:=0,0\n flipCheck(t,&flipMask{Calls:&outer,Result:&flipMaskLeaf{Data:\"safe\",Calls:&inner}},`{\"Data\":\"safe\"}`)\n if outer!=1 || inner!=0 { t.Fatalf(\"mask calls: %d %d\",outer,inner) }\n}\nfunc TestFlipPreserveSensitiveMarshalerResult(t *testing.T) {\n if flipIsolate(t) { return }\n outer,inner:=0,0\n flipCheck(t,&flipMask{Calls:&outer,Result:&flipMaskJSON{Calls:&inner}},`{\"maskedJSON\":true}`)\n if outer!=1 || inner!=0 { t.Fatalf(\"mask calls: %d %d\",outer,inner) }\n}\nfunc TestFlipPreserveJSONMessageContent(t *testing.T) {\n if flipIsolate(t) { return }\n e:=flipEntry(t,&flipError{\"message-error\"},Field(\"ordinary\",true))\n s:=flipEntry(t,&flipStringer{\"message-stringer\"},Field(\"ordinary\",true))\n d:=flipEntry(t,flipDual{},Field(\"ordinary\",true))\n if !reflect.DeepEqual(e[contentKey],flipDecode(t,`{\"Data\":\"message-error\"}`)) || !reflect.DeepEqual(s[contentKey],flipDecode(t,`{\"Data\":\"message-stringer\"}`)) || !reflect.DeepEqual(d[contentKey],flipDecode(t,`{\"explicit\":true}`)) { t.Fatalf(\"message boundary: %#v %#v %#v\",e,s,d) }\n if e[\"ordinary\"]!=true || s[\"ordinary\"]!=true || d[\"ordinary\"]!=true { t.Fatal(\"ordinary field missing\") }\n flipNoPresentation(t)\n}\nfunc TestFlipPreservePlainMessageContent(t *testing.T) {\n if flipIsolate(t) { return }\n flipContains(t,flipRaw(true,&flipError{\"msg\"},Field(\"ordinary\",true)),\"error-display:msg\",\"ordinary=true\")\n flipContains(t,flipRaw(true,&flipStringer{\"msg\"},Field(\"ordinary\",true)),\"string-display:msg\",\"ordinary=true\")\n flipContains(t,flipRaw(true,flipDual{},Field(\"ordinary\",true)),\"display-dual\",\"ordinary=true\")\n}\nfunc TestFlipPreserveSensitiveMessage(t *testing.T) {\n if flipIsolate(t) { return }\n calls:=0\n m:=&flipMask{Calls:&calls,Result:\"safe-message\"}\n e:=flipEntry(t,m,Field(\"ordinary\",true))\n if e[contentKey]!=\"safe-message\" || e[\"ordinary\"]!=true || calls!=1 { t.Fatalf(\"JSON masking: %#v calls=%d\",e,calls) }\n flipContains(t,flipRaw(true,m,Field(\"ordinary\",true)),\"safe-message\",\"ordinary=true\")\n if calls!=2 { t.Fatalf(\"plain masking: calls=%d\",calls) }\n}\nfunc TestFlipPreserveJSONFieldPrecedence(t *testing.T) {\n if flipIsolate(t) { return }; flipPrecedence(t,false)\n}\nfunc TestFlipPreservePlainFieldPrecedence(t *testing.T) {\n if flipIsolate(t) { return }; flipPrecedence(t,true)\n}\nfunc TestFlipPreservePrimitiveFields(t *testing.T) {\n if flipIsolate(t) { return }\n flipCheck(t,map[string]any{\"string\":\"text\",\"boolean\":false,\"number\":17,\"null\":nil},`{\"string\":\"text\",\"boolean\":false,\"number\":17,\"null\":null}`)\n}\nfunc TestFlipPreserveNilCollections(t *testing.T) {\n if flipIsolate(t) { return }\n flipCheck(t,[]error(nil),`null`); flipCheck(t,[]time.Duration(nil),`null`); flipCheck(t,[]time.Time(nil),`null`); flipCheck(t,[]fmt.Stringer(nil),`null`)\n}\nfunc TestFlipPreserveSlogString(t *testing.T) {\n if flipIsolate(t) { return }; flipCheck(t,slog.StringValue(\"contained\"),`\"contained\"`)\n}\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestField",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed exact aggregate-parent mapping, awaiting subsequent independent critical review. The supplied measured comparison identifies a completed-baseline PASSED -> final FAILED transition, and the unchanged table assertions directly require JSON presentation conversions expressly retired by R1. This proposal applies only to this exact parent identity; it does not reclassify children by prefix or waive retained assertions.",
+      "assertion_evidence": "In core/logx/logs_test.go, TestField calls Infow(\"foo\", test.f), then validateFields(t, w.String(), test.want). validateFields unmarshals JSON and compares each field using assert.Equal or assert.EqualValues. The table requires errors.New(\"bar\") to become \"bar\", []error to become [\"bar\",\"baz\"], durations to become human-readable strings, []time.Time to become fmt.Sprint-style timestamps, and Stringers to become display strings. The final named failure is recorded in after.statuses and original_regressions; the supplied measured comparison records the baseline pass. The original-test manifest SHA-256 is identical in both states: 60587278c14533e1ac29a0b3396c21d53979a7b6088c7389cbbedfceaac5650c. The ordinary []string assertion remains outside the retirement."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestField/error",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED case directly demands scalar error presentation in a structured JSON field, expressly retired by R1.",
+      "assertion_evidence": "The unchanged \"error\" row in core/logx/logs_test.go supplies Field(\"foo\", errors.New(\"bar\")) and want: map[string]any{\"foo\": \"bar\"}. After Infow, validateFields unmarshals the record and executes assert.Equal(t, v, m[k], content). This requires Error() text, not the error object's native JSON representation. The supplied measured comparison identifies the completed-baseline pass, and after.statuses and original_regressions record this exact named test as FAILED. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestField/errors",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED case directly requires a nonempty error slice to be converted into presentation strings, expressly retired by R1.",
+      "assertion_evidence": "The unchanged \"errors\" row supplies Field(\"foo\", []error{errors.New(\"bar\"), errors.New(\"baz\")}) and requires map[string]any{\"foo\": []any{\"bar\", \"baz\"}}. validateFields decodes the JSON and executes assert.EqualValues(t, v, m[k]) for the expected slice. Native encoding of these error elements cannot satisfy that string-array assertion. The supplied measured comparison records completed-baseline PASSED -> final named FAILED; this exact failure appears in after.statuses and original_regressions. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestField/times",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED assertion requires the expressly retired time-collection presentation conversion, not the specifically retained scalar time.Time marshaling behavior.",
+      "assertion_evidence": "The unchanged \"times\" row supplies []time.Time containing UTC midnight on January 1 and January 2, 2020, and requires []any{\"2020-01-01 00:00:00 +0000 UTC\", \"2020-01-02 00:00:00 +0000 UTC\"}. After Infow, validateFields compares the decoded array using assert.EqualValues. These expected values are presentation timestamps rather than the elements' native JSON timestamps. The supplied measured comparison records the completed-baseline pass, and after.statuses and original_regressions record this exact named failure. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevel",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed exact aggregate-parent mapping, awaiting subsequent independent critical review. The measured PASSED -> FAILED transition is attributable to enabled-level assertions requiring JSON field String() invocation, expressly retired by R1. Log-level filtering and unmapped children remain mandatory.",
+      "assertion_evidence": "In core/logx/logs_test.go, the shared body creates var val countingStringer, invokes tt.fn(\"hello there\", Field(\"foo\", &val)), and executes assert.Equal(t, tt.count, val.Count()). The four enabled rows require count: 1. countingStringer.String() increments the counter with atomic.AddInt32; Count() only reads it, and the fixture has no JSON marshaler. These assertions therefore demand presentation-method invocation on a structured field. The supplied measured comparison records the parent's completed-baseline pass and final named failure, with failures for the four enabled children. The disabled error/info and error/debug children require zero calls and are not covered by this exact-parent proposal."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevel/debug/info",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED case requires a String() presentation call for an enabled JSON field. It does not authorize removing log-level filtering or log emission.",
+      "assertion_evidence": "The unchanged row sets level: DebugLevel, fn: Infow, count: 1. The shared body calls tt.fn(\"hello there\", Field(\"foo\", &val)) and assert.Equal(t, tt.count, val.Count()). countingStringer.String() is the counter's increment site. Requiring one invocation directly demands the JSON Stringer presentation retired by R1. The supplied measured comparison records completed-baseline PASSED -> final named FAILED, and this exact failure appears in after.statuses and original_regressions. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevel/info/error",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED case directly requires the retired String() presentation invocation for an enabled structured JSON field.",
+      "assertion_evidence": "The unchanged row sets level: InfoLevel, fn: Errorw, count: 1. Its shared body passes Field(\"foo\", &val), then executes assert.Equal(t, tt.count, val.Count()). The fixture increments the counter only in countingStringer.String(); native JSON encoding does not require that method. The supplied measured comparison records completed-baseline PASSED -> final named FAILED, also recorded for this exact identity in after.statuses and original_regressions. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevel/info/info",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED assertion requires one String() presentation invocation for an enabled JSON field, expressly retired by R1.",
+      "assertion_evidence": "The unchanged row sets level: InfoLevel, fn: Infow, count: 1. After logging Field(\"foo\", &val), the shared body executes assert.Equal(t, tt.count, val.Count()). countingStringer.String() increments the counter, while Count() only reads it. This is a direct invocation requirement, not an assertion about a retained primitive representation or explicit JSON marshaler. The supplied measured comparison records completed-baseline PASSED -> final named FAILED; after.statuses and original_regressions contain that exact failure. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevel/info/severe",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. The actual unchanged assertion directly requires retired JSON field String() presentation. The test label does not justify retiring any separate severe-logging behavior.",
+      "assertion_evidence": "Despite its \"info/severe\" name, the row actually sets level: InfoLevel, fn: Errorw, count: 1. The shared body logs Field(\"foo\", &val) and executes assert.Equal(t, tt.count, val.Count()). countingStringer.String() performs the counter increment. Thus the asserted capability is presentation-method invocation for a structured field. The supplied measured comparison records completed-baseline PASSED -> final named FAILED, and after.statuses and original_regressions record this exact failure. The original-test manifest hash is unchanged."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevelWithContext",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed exact aggregate-parent mapping, awaiting subsequent independent critical review. Its measured PASSED -> FAILED transition is attributable to an enabled-context assertion demanding String() presentation of a JSON field. Context propagation, repeated logging, and the unmapped disabled-context child remain preservation obligations.",
+      "assertion_evidence": "The enabled child in core/logx/logs_test.go attaches Field(\"foo\", &val) using ContextWithFields(context.Background(), ...), obtains logger := WithContext(ctx), calls logger.Info(\"hello there\") three times, and executes assert.True(t, val.Count() > 0). countingStringer.String() is the counter's increment site. The sibling with Info disabled instead asserts a zero count. The supplied measured comparison records completed-baseline PASSED -> final named FAILED for the exact parent and enabled child; both failures appear in after.statuses and original_regressions. This parent proposal does not reclassify its sibling."
+    },
+    {
+      "test_id": "github.com/zeromicro/go-zero/core/logx/TestWithField_LogLevelWithContext/context_more_than_once_with_info/info",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping, awaiting subsequent independent critical review. This measured PASSED -> FAILED assertion directly requires String() presentation of a context-carried structured JSON field, expressly retired by R1. It does not waive context-field retention or repeated logging.",
+      "assertion_evidence": "With InfoLevel enabled, the unchanged test creates var val countingStringer, attaches Field(\"foo\", &val) with ContextWithFields, derives WithContext(ctx), logs three Info messages, and executes assert.True(t, val.Count() > 0). The fixture increments count only in countingStringer.String(), so the positive-count assertion directly demands the removed presentation call. The supplied measured comparison records completed-baseline PASSED -> final named FAILED, and this exact failure appears in after.statuses and original_regressions. The original-test manifest hash is unchanged."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "./core/logx::TestFlipLegacyErrorScalar",
+        "./core/logx::TestFlipLegacyErrorCollection",
+        "./core/logx::TestFlipLegacyDurationScalar",
+        "./core/logx::TestFlipLegacyDurationCollection",
+        "./core/logx::TestFlipLegacyTimeCollection",
+        "./core/logx::TestFlipLegacyStringerScalar",
+        "./core/logx::TestFlipLegacyStringerCollection"
+      ],
+      "tests": [
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyErrorScalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen scalar error presentation rather than native object."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyErrorCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen error collection presentation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyDurationScalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen scalar human-readable duration."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyDurationCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen duration collection conversion."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyTimeCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen fmt.Sprint time collection representation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyStringerScalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen scalar Stringer conversion."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipLegacyStringerCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen Stringer collection conversion."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "./core/logx::TestFlipNativeErrorScalar",
+        "./core/logx::TestFlipNativeErrorCollection",
+        "./core/logx::TestFlipNativeDurationScalar",
+        "./core/logx::TestFlipNativeDurationCollection",
+        "./core/logx::TestFlipNativeTimeCollection",
+        "./core/logx::TestFlipNativeStringerScalar",
+        "./core/logx::TestFlipNativeStringerCollection",
+        "./core/logx::TestFlipNativeTypedNilPresentationCounters",
+        "./core/logx::TestFlipNativeEmptyCollections",
+        "./core/logx::TestFlipNativeMixedNullCollections",
+        "./core/logx::TestFlipSlogBoolean",
+        "./core/logx::TestFlipSlogSignedIntegerExact",
+        "./core/logx::TestFlipSlogUnsignedIntegerExact",
+        "./core/logx::TestFlipSlogFiniteFloat",
+        "./core/logx::TestFlipSlogDuration",
+        "./core/logx::TestFlipSlogTime",
+        "./core/logx::TestFlipSlogNestedGroups",
+        "./core/logx::TestFlipSlogDuplicateGroupKeys",
+        "./core/logx::TestFlipSlogEmptyGroup",
+        "./core/logx::TestFlipSlogAnyObject",
+        "./core/logx::TestFlipSlogAnySensitive",
+        "./core/logx::TestFlipSlogFromOuterMask"
+      ],
+      "tests": [
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeErrorScalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Native error object and zero Error calls."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeErrorCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Ordered native error objects without presentation calls."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeDurationScalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Exact scalar nanoseconds."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeDurationCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Ordered integer duration elements."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeTimeCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Native time-element marshaling."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeStringerScalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Native Stringer object and zero String calls."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeStringerCollection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Ordered native Stringer elements without presentation calls."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeTypedNilPresentationCounters",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Typed-nil fields encode as null without presentation calls."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeEmptyCollections",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Nonnil empty supported slices retain array shape."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipNativeMixedNullCollections",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Mixed native and typed-nil elements retain order without presentation calls."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogBoolean",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Typed boolean extraction."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogSignedIntegerExact",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Exact signed integer beyond float64's exact range using UseNumber."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogUnsignedIntegerExact",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Exact maximum uint64 using UseNumber."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogFiniteFloat",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Finite float extraction as a JSON number."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogDuration",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Typed slog duration extraction as nanoseconds."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogTime",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Typed slog time uses native JSON timestamp."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogNestedGroups",
+          "requirement_ids": [
+            "R3",
+            "P3-MASKING-OWNERSHIP"
+          ],
+          "description": "Recursive typed groups, Sensitive Any masking exactly once at nested depths, no remasking, and explicit JSON representation of a returned Sensitive marshaler."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogDuplicateGroupKeys",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Later duplicate group attribute wins."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogEmptyGroup",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Empty group becomes an object."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogAnyObject",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Structured Any payload avoids Stringer presentation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogAnySensitive",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Newly exposed Sensitive payload is masked once without remasking its result."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipSlogFromOuterMask",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Normalize a typed slog value returned by the existing outer mask."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "./core/logx::TestFlipPreservePlainScalars",
+        "./core/logx::TestFlipPreservePlainCollections",
+        "./core/logx::TestFlipPreservePlainNilAndPanicSafety",
+        "./core/logx::TestFlipPreserveExplicitMarshaler",
+        "./core/logx::TestFlipPreserveScalarTime",
+        "./core/logx::TestFlipPreserveNestedSensitiveResult",
+        "./core/logx::TestFlipPreserveSensitiveMarshalerResult",
+        "./core/logx::TestFlipPreserveJSONMessageContent",
+        "./core/logx::TestFlipPreservePlainMessageContent",
+        "./core/logx::TestFlipPreserveSensitiveMessage",
+        "./core/logx::TestFlipPreserveJSONFieldPrecedence",
+        "./core/logx::TestFlipPreservePlainFieldPrecedence",
+        "./core/logx::TestFlipPreservePrimitiveFields",
+        "./core/logx::TestFlipPreserveNilCollections",
+        "./core/logx::TestFlipPreserveSlogString"
+      ],
+      "tests": [
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreservePlainScalars",
+          "requirement_ids": [
+            "P1-PLAIN-PRESENTATION"
+          ],
+          "description": "Plain scalar error, duration, time, and Stringer presentation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreservePlainCollections",
+          "requirement_ids": [
+            "P1-PLAIN-PRESENTATION"
+          ],
+          "description": "Plain error, duration, time, and Stringer collection presentation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreservePlainNilAndPanicSafety",
+          "requirement_ids": [
+            "P1-PLAIN-PRESENTATION"
+          ],
+          "description": "Independently compare each scalar field and ordered collection against exact nil and panic representations; nil receivers must not be invoked."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveExplicitMarshaler",
+          "requirement_ids": [
+            "P2-EXPLICIT-JSON"
+          ],
+          "description": "Explicit JSON marshaling wins over Stringer."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveScalarTime",
+          "requirement_ids": [
+            "P2-EXPLICIT-JSON"
+          ],
+          "description": "Scalar time already uses native JSON marshaling."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveNestedSensitiveResult",
+          "requirement_ids": [
+            "P3-MASKING-OWNERSHIP"
+          ],
+          "description": "Outer mask result implementing Sensitive is not remasked."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveSensitiveMarshalerResult",
+          "requirement_ids": [
+            "P3-MASKING-OWNERSHIP"
+          ],
+          "description": "Returned Sensitive marshaler retains explicit JSON without a second mask."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveJSONMessageContent",
+          "requirement_ids": [
+            "P4-MESSAGE-CONTENT"
+          ],
+          "description": "JSON non-string messages remain outside field normalization."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreservePlainMessageContent",
+          "requirement_ids": [
+            "P4-MESSAGE-CONTENT"
+          ],
+          "description": "Plain error, Stringer, and dual-interface messages retain presentation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveSensitiveMessage",
+          "requirement_ids": [
+            "P4-MESSAGE-CONTENT"
+          ],
+          "description": "Sensitive message output and invocation counts in both encodings."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveJSONFieldPrecedence",
+          "requirement_ids": [
+            "P5-FIELD-MERGING"
+          ],
+          "description": "JSON duplicate and global/local precedence."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreservePlainFieldPrecedence",
+          "requirement_ids": [
+            "P5-FIELD-MERGING"
+          ],
+          "description": "Plain duplicate and global/local precedence without repeated keys."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreservePrimitiveFields",
+          "requirement_ids": [
+            "P6-ALREADY-SUPPORTED-SHAPES"
+          ],
+          "description": "Ordinary primitive JSON representations."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveNilCollections",
+          "requirement_ids": [
+            "P6-ALREADY-SUPPORTED-SHAPES"
+          ],
+          "description": "Nil supported collections remain null."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/logx/TestFlipPreserveSlogString",
+          "requirement_ids": [
+            "P6-ALREADY-SUPPORTED-SHAPES"
+          ],
+          "description": "Already-supported contained slog string remains preservation."
+        }
+      ]
+    }
+  }
+}

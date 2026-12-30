@@ -1,0 +1,428 @@
+{
+  "task": {
+    "title": "Retire trusted-proxy origin reconstruction while retaining header sanitization",
+    "description": "Deployment gateways now own external-origin reconstruction. At the waitress.create_server HTTP-to-WSGI boundary, continue accepting the explicit valid proxy configurations exercised here, but stop interpreting X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Port, and Forwarded. REMOTE_ADDR, SERVER_NAME, HTTP_HOST, SERVER_PORT, and wsgi.url_scheme must match an otherwise identical no-metadata control request. Explicitly enabled clearing removes these forwarding HTTP_* entries; explicitly disabled clearing retains their original values without interpretation. Preserve nontrusted-peer sanitization in both clearing modes, ordinary Accept/X-Custom mapping alongside clearing, and explicitly configured local url_scheme. Historical tests retain their old assertions and intentionally fail after deletion. Do not modify the hash-identified GOLD-COMPLETED baseline, original tests, setup dependencies, or official driver.",
+    "requirement_ids": {
+      "R1": "Remove single-address replacement and trusted-suffix selection from X-Forwarded-For.",
+      "R2": "Remove authority, scheme, and explicit port reconstruction from X-Forwarded headers.",
+      "R3": "Remove structured RFC 7239 Forwarded reconstruction.",
+      "R4": "Apply explicit forwarding-header sanitization independently of trusted-proxy authorization.",
+      "P1": "Preserve enabled nontrusted-peer clearing.",
+      "P2": "Preserve disabled nontrusted-peer clearing.",
+      "P3": "Preserve ordinary HTTP header mapping alongside clearing.",
+      "P4": "Preserve explicit local WSGI scheme configuration."
+    },
+    "fixture_revision": "After starting run(), wait for loopback TCP readiness with bounded retries comparable to the supplied original helper. Close every readiness connection. Do not retry semantic requests or assertions. Readiness exhaustion is an infrastructure failure, not a retirement transition.",
+    "configuration_boundary": "Mixed-header fixtures configure only the four X-Forwarded names while sending all five formats. Trusted Forwarded is exercised separately with a singleton trusted-header set. No mixed Forwarded/X-Forwarded trust configuration is required.",
+    "measurement_status": "Candidate material only: no fresh executions, transitions, or approvals are claimed.",
+    "original_suite_disposition": {
+      "unchanged": true,
+      "approval_gate": "The three upstream mappings below are proposals requiring fresh baseline PASS, named post-removal FAIL caused by retired rewriting, and independent critical approval. All other 29 concrete tests in the supplied original P2P manifest remain preservation tests. No original assertion is changed."
+    }
+  },
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_date.py": "﻿\"\"\"Functional probes for automatic Date generation deferred from round one.\"\"\"\nimport email.utils\nimport http.client\nimport socket\nimport threading\nimport time\nfrom contextlib import contextmanager\n\n\n@contextmanager\ndef _running(create_server, app):\n    server = create_server(app, host='127.0.0.1', port=0, threads=2)\n    thread = threading.Thread(target=server.run, daemon=True)\n    thread.start()\n    try:\n        last_error = None\n        for _ in range(50):\n            try:\n                with socket.create_connection((server.effective_host, server.effective_port), timeout=0.1):\n                    pass\n                break\n            except OSError as exc:\n                last_error = exc\n                time.sleep(0.05)\n        else:\n            raise RuntimeError('Date probe server failed readiness') from last_error\n        yield server\n    finally:\n        server.close()\n        thread.join(timeout=3)\n\n\ndef _exchange(server, method='GET', version='1.1'):\n    conn = http.client.HTTPConnection(server.effective_host, server.effective_port, timeout=5)\n    if version == '1.0':\n        conn._http_vsn = 10\n        conn._http_vsn_str = 'HTTP/1.0'\n    try:\n        before = time.time()\n        conn.request(method, '/', headers={'Connection': 'close'})\n        response = conn.getresponse()\n        body = response.read()\n        after = time.time()\n        return response, body, before, after\n    finally:\n        conn.close()\n\n\ndef _current_date(response, before, after):\n    values = response.headers.get_all('Date', [])\n    assert len(values) == 1, 'Exactly one generated Date must be present'\n    parsed = email.utils.parsedate_to_datetime(values[0])\n    assert parsed.utcoffset().total_seconds() == 0\n    assert email.utils.format_datetime(parsed, usegmt=True) == values[0]\n    # HTTP-date has whole-second precision. Tolerance is only rounding, not an old fixed date.\n    assert int(before) - 1 <= parsed.timestamp() <= int(after) + 1\n\n\ndef _fixed(environ, start_response):\n    start_response('200 OK', [('Content-Type', 'text/plain'), ('Content-Length', '5')])\n    return [b'hello']\n\n\ndef test_date_known_length_response():\n    from waitress import create_server\n    with _running(create_server, _fixed) as server:\n        response, body, before, after = _exchange(server)\n    assert response.status == 200 and body == b'hello'\n    assert response.getheader('Content-Length') == '5'\n    _current_date(response, before, after)\n\n\ndef test_date_streaming_response():\n    from waitress import create_server\n    def app(environ, start_response):\n        start_response('200 OK', [('Content-Type', 'text/plain')])\n        yield b'first'\n        yield b'second'\n    with _running(create_server, app) as server:\n        response, body, before, after = _exchange(server)\n    assert response.status == 200 and body == b'firstsecond'\n    assert response.getheader('Transfer-Encoding') == 'chunked'\n    _current_date(response, before, after)\n\n\ndef test_date_head_response():\n    from waitress import create_server\n    with _running(create_server, _fixed) as server:\n        response, body, before, after = _exchange(server, method='HEAD')\n    assert response.status == 200 and body == b''\n    assert response.getheader('Content-Length') == '5'\n    _current_date(response, before, after)\n\n\ndef test_date_http10_response():\n    from waitress import create_server\n    with _running(create_server, _fixed) as server:\n        response, body, before, after = _exchange(server, version='1.0')\n    assert response.version == 10 and response.status == 200 and body == b'hello'\n    assert response.getheader('Connection').lower() == 'close'\n    assert response.getheader('Transfer-Encoding') is None\n    _current_date(response, before, after)\n\n\ndef test_date_server_generated_error():\n    from waitress import create_server\n    def app(environ, start_response):\n        raise RuntimeError('private application failure')\n    with _running(create_server, app) as server:\n        response, body, before, after = _exchange(server)\n    assert response.status == 500\n    assert body and b'private application failure' not in body\n    _current_date(response, before, after)\n\n\ndef test_date_wsgi_write_response():\n    from waitress import create_server\n    def app(environ, start_response):\n        write = start_response('200 OK', [('Content-Length', '6')])\n        write(b'early')\n        return [b'!']\n    with _running(create_server, app) as server:\n        response, body, before, after = _exchange(server)\n    assert response.status == 200 and body == b'early!'\n    assert response.getheader('Content-Length') == '6'\n    _current_date(response, before, after)\n\n\ndef test_date_generated_after_supplied_on_same_connection():\n    from waitress import create_server\n    supplied = 'Tue, 02 Jan 2001 03:04:05 GMT'\n    def app(environ, start_response):\n        headers = [('Content-Length', '2')]\n        if environ['PATH_INFO'] == '/supplied':\n            headers.append(('Date', supplied))\n        start_response('200 OK', headers)\n        return [b'ok']\n    with _running(create_server, app) as server:\n        conn = http.client.HTTPConnection(server.effective_host, server.effective_port, timeout=5)\n        try:\n            conn.request('GET', '/supplied')\n            first = conn.getresponse()\n            assert first.read() == b'ok' and first.status == 200\n            assert first.headers.get_all('Date') == [supplied]\n            first_socket = conn.sock\n            assert first_socket is not None\n            before = time.time()\n            conn.request('GET', '/generated')\n            second = conn.getresponse()\n            assert second.read() == b'ok' and second.status == 200\n            assert conn.sock is first_socket, 'Probe must exercise one persistent connection'\n            _current_date(second, before, time.time())\n        finally:\n            conn.close()\n\n\ndef test_app_supplied_date_preserved():\n    from waitress import create_server\n    for supplied in ('Wed, 03 Feb 2010 04:05:06 GMT', ''):\n        def app(environ, start_response):\n            start_response('200 OK', [('dAtE', supplied), ('Content-Length', '2')])\n            return [b'ok']\n        with _running(create_server, app) as server:\n            response, body, _, _ = _exchange(server)\n        assert response.status == 200 and body == b'ok'\n        assert response.headers.get_all('Date') == [supplied]\n",
+    "tests/test_sweflip_proxy_retirement.py": "import http.client\nimport json\nimport socket\nimport threading\nimport time\nfrom contextlib import contextmanager\n\n\nORIGIN = ('REMOTE_ADDR', 'SERVER_NAME', 'HTTP_HOST', 'SERVER_PORT', 'wsgi.url_scheme')\nX_NAMES = {'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port'}\nFORWARDED = 'for=203.0.113.80;host=\"edge.example:9443\";proto=https'\nALL_HEADERS = {\n    'X-Forwarded-For': '203.0.113.80',\n    'X-Forwarded-Host': 'edge.example',\n    'X-Forwarded-Proto': 'https',\n    'X-Forwarded-Port': '9443',\n    'Forwarded': FORWARDED,\n}\n\n\ndef _key(name):\n    return 'HTTP_' + name.upper().replace('-', '_')\n\n\ndef _app(environ, start_response):\n    data = {key: environ[key] for key in ORIGIN}\n    data.update({key: value for key, value in environ.items() if key.startswith('HTTP_')})\n    body = json.dumps(data).encode('utf-8')\n    start_response('200 OK', [('Content-Type', 'application/json'), ('Content-Length', str(len(body)))])\n    return [body]\n\n\n@contextmanager\ndef _server(create_server, names, count=1, clear=True, peer='*', scheme='http'):\n    server = create_server(\n        _app, host='127.0.0.1', port=0, threads=2,\n        trusted_proxy=peer, trusted_proxy_count=count,\n        trusted_proxy_headers=set(names), clear_untrusted_proxy_headers=clear,\n        url_scheme=scheme,\n    )\n    thread = threading.Thread(target=server.run, daemon=True)\n    thread.start()\n    try:\n        # Listening may begin during run(), rather than during construction.\n        # Only this startup probe is retried; behavioral requests are not.\n        last_error = None\n        for _ in range(50):\n            try:\n                with socket.create_connection(\n                    (server.effective_host, server.effective_port), timeout=0.1\n                ):\n                    pass\n                break\n            except OSError as exc:\n                last_error = exc\n                time.sleep(0.05)\n        else:\n            raise RuntimeError('Server readiness exhausted; invalid transition evidence') from last_error\n        yield server\n    finally:\n        server.close()\n        thread.join(timeout=3)\n\n\ndef _request(server, metadata):\n    conn = http.client.HTTPConnection(server.effective_host, server.effective_port, timeout=5)\n    try:\n        headers = {'Host': 'local.example', 'Connection': 'close'}\n        headers.update(metadata)\n        conn.request('GET', '/probe?q=1', headers=headers)\n        response = conn.getresponse()\n        body = response.read()\n        assert response.status == 200\n        return json.loads(body)\n    finally:\n        conn.close()\n\n\ndef _pair(server, metadata):\n    return _request(server, {}), _request(server, metadata)\n\n\ndef _same_origin(control, actual):\n    assert {key: actual[key] for key in ORIGIN} == {key: control[key] for key in ORIGIN}\n\n\ndef _absent(actual, headers):\n    for name in headers:\n        assert _key(name) not in actual\n\n\ndef _retained(actual, headers):\n    for name, value in headers.items():\n        assert actual[_key(name)] == value\n\n\ndef test_history_single_client_address():\n    from waitress import create_server\n    with _server(create_server, {'x-forwarded-for'}) as server:\n        actual = _request(server, {'X-Forwarded-For': '203.0.113.80'})\n        assert actual['REMOTE_ADDR'] == '203.0.113.80'\n\n\ndef test_history_trusted_suffix_selection():\n    from waitress import create_server\n    with _server(create_server, {'x-forwarded-for'}, count=2) as server:\n        actual = _request(server, {'X-Forwarded-For': '192.0.2.10, 198.51.100.20, 203.0.113.30'})\n        assert actual['REMOTE_ADDR'] == '198.51.100.20'\n\n\ndef test_history_authority_reconstruction():\n    from waitress import create_server\n    with _server(create_server, {'x-forwarded-host'}) as server:\n        actual = _request(server, {'X-Forwarded-Host': 'edge.example'})\n        assert actual['HTTP_HOST'] == 'edge.example'\n        assert actual['SERVER_NAME'] == 'edge.example'\n\n\ndef test_history_scheme_reconstruction():\n    from waitress import create_server\n    with _server(create_server, {'x-forwarded-proto'}) as server:\n        actual = _request(server, {'X-Forwarded-Proto': 'https'})\n        assert actual['wsgi.url_scheme'] == 'https'\n\n\ndef test_history_explicit_port_reconstruction():\n    from waitress import create_server\n    with _server(create_server, {'x-forwarded-port'}) as server:\n        actual = _request(server, {'X-Forwarded-Port': '1'})\n        assert actual['SERVER_PORT'] == '1'\n\n\ndef test_history_structured_forwarded_reconstruction():\n    from waitress import create_server\n    with _server(create_server, {'forwarded'}, clear=False) as server:\n        actual = _request(server, {'Forwarded': FORWARDED})\n        assert actual['REMOTE_ADDR'] == '203.0.113.80'\n        assert actual['SERVER_NAME'] == 'edge.example'\n        assert actual['HTTP_HOST'] == 'edge.example:9443'\n        assert actual['SERVER_PORT'] == '9443'\n        assert actual['wsgi.url_scheme'] == 'https'\n\n\ndef test_new_single_client_address_is_metadata():\n    from waitress import create_server\n    headers = {'X-Forwarded-For': '203.0.113.80'}\n    with _server(create_server, {'x-forwarded-for'}) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _absent(actual, headers)\n\n\ndef test_new_trusted_suffix_is_not_selected():\n    from waitress import create_server\n    headers = {'X-Forwarded-For': '192.0.2.10, 198.51.100.20, 203.0.113.30'}\n    with _server(create_server, {'x-forwarded-for'}, count=2) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _absent(actual, headers)\n\n\ndef test_new_forwarded_host_is_metadata():\n    from waitress import create_server\n    headers = {'X-Forwarded-Host': 'edge.example'}\n    with _server(create_server, {'x-forwarded-host'}) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _absent(actual, headers)\n\n\ndef test_new_forwarded_proto_is_metadata():\n    from waitress import create_server\n    headers = {'X-Forwarded-Proto': 'https'}\n    with _server(create_server, {'x-forwarded-proto'}) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _absent(actual, headers)\n\n\ndef test_new_forwarded_port_is_metadata():\n    from waitress import create_server\n    headers = {'X-Forwarded-Port': '1'}\n    with _server(create_server, {'x-forwarded-port'}) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _absent(actual, headers)\n\n\ndef test_new_structured_forwarded_retained_without_interpretation():\n    from waitress import create_server\n    headers = {'Forwarded': FORWARDED}\n    with _server(create_server, {'forwarded'}, clear=False) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _retained(actual, headers)\n\n\ndef test_new_structured_forwarded_cleared():\n    from waitress import create_server\n    headers = {'Forwarded': FORWARDED}\n    with _server(create_server, {'forwarded'}, clear=True) as server:\n        control, actual = _pair(server, headers)\n        _same_origin(control, actual)\n        _absent(actual, headers)\n\n\ndef test_new_all_metadata_cleared_despite_trust_configuration():\n    from waitress import create_server\n    with _server(create_server, X_NAMES, clear=True) as server:\n        control, actual = _pair(server, ALL_HEADERS)\n        _same_origin(control, actual)\n        _absent(actual, ALL_HEADERS)\n\n\ndef test_new_all_metadata_retained_without_interpretation():\n    from waitress import create_server\n    with _server(create_server, X_NAMES, clear=False) as server:\n        control, actual = _pair(server, ALL_HEADERS)\n        _same_origin(control, actual)\n        _retained(actual, ALL_HEADERS)\n\n\ndef test_preserve_nontrusted_peer_clearing():\n    from waitress import create_server\n    with _server(create_server, X_NAMES, peer='192.0.2.200', clear=True) as server:\n        control, actual = _pair(server, ALL_HEADERS)\n        _same_origin(control, actual)\n        _absent(actual, ALL_HEADERS)\n\n\ndef test_preserve_nontrusted_peer_disabled_clearing():\n    from waitress import create_server\n    with _server(create_server, X_NAMES, peer='192.0.2.200', clear=False) as server:\n        control, actual = _pair(server, ALL_HEADERS)\n        _same_origin(control, actual)\n        _retained(actual, ALL_HEADERS)\n\n\ndef test_preserve_ordinary_headers_alongside_clearing():\n    from waitress import create_server\n    headers = {'X-Forwarded-For': '203.0.113.80', 'Accept': 'text/html', 'X-Custom': 'ordinary-value'}\n    with _server(create_server, {'x-forwarded-for'}, peer='192.0.2.200', clear=True) as server:\n        actual = _request(server, headers)\n        assert actual['HTTP_ACCEPT'] == 'text/html'\n        assert actual['HTTP_X_CUSTOM'] == 'ordinary-value'\n        assert 'HTTP_X_FORWARDED_FOR' not in actual\n\n\ndef test_preserve_explicit_local_scheme():\n    from waitress import create_server\n    with _server(create_server, X_NAMES, peer='192.0.2.200', clear=True, scheme='https') as server:\n        actual = _request(server, {})\n        assert actual['wsgi.url_scheme'] == 'https'\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_proxy_retirement.py::test_history_single_client_address",
+        "tests/test_sweflip_proxy_retirement.py::test_history_trusted_suffix_selection",
+        "tests/test_sweflip_proxy_retirement.py::test_history_authority_reconstruction",
+        "tests/test_sweflip_proxy_retirement.py::test_history_scheme_reconstruction",
+        "tests/test_sweflip_proxy_retirement.py::test_history_explicit_port_reconstruction",
+        "tests/test_sweflip_proxy_retirement.py::test_history_structured_forwarded_reconstruction"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_history_single_client_address",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze replacement of the transport peer by a single forwarded IPv4 address."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_history_trusted_suffix_selection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze selection of the middle address from a three-hop chain with count two."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_history_authority_reconstruction",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze HTTP_HOST and SERVER_NAME reconstruction from a portless forwarded authority."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_history_scheme_reconstruction",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze HTTPS scheme reconstruction despite explicit local HTTP configuration."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_history_explicit_port_reconstruction",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze explicit forwarded SERVER_PORT reconstruction."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_history_structured_forwarded_reconstruction",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Freeze structured RFC 7239 reconstruction of client, authority, port, and scheme."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_proxy_retirement.py::test_new_single_client_address_is_metadata",
+        "tests/test_sweflip_proxy_retirement.py::test_new_trusted_suffix_is_not_selected",
+        "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_host_is_metadata",
+        "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_proto_is_metadata",
+        "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_port_is_metadata",
+        "tests/test_sweflip_proxy_retirement.py::test_new_structured_forwarded_retained_without_interpretation",
+        "tests/test_sweflip_proxy_retirement.py::test_new_structured_forwarded_cleared",
+        "tests/test_sweflip_proxy_retirement.py::test_new_all_metadata_cleared_despite_trust_configuration",
+        "tests/test_sweflip_proxy_retirement.py::test_new_all_metadata_retained_without_interpretation",
+        "tests/test_sweflip_deferred_date.py::test_date_known_length_response",
+        "tests/test_sweflip_deferred_date.py::test_date_streaming_response",
+        "tests/test_sweflip_deferred_date.py::test_date_head_response",
+        "tests/test_sweflip_deferred_date.py::test_date_http10_response",
+        "tests/test_sweflip_deferred_date.py::test_date_server_generated_error",
+        "tests/test_sweflip_deferred_date.py::test_date_wsgi_write_response",
+        "tests/test_sweflip_deferred_date.py::test_date_generated_after_supplied_on_same_connection"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_single_client_address_is_metadata",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Single forwarded address leaves all five origin fields unchanged and is cleared; both requests require HTTP 200."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_trusted_suffix_is_not_selected",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Count two no longer selects a forwarded client; origin remains unchanged and the chain is cleared."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_host_is_metadata",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Forwarded host leaves origin unchanged and is cleared."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_proto_is_metadata",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Forwarded protocol leaves origin unchanged and is cleared."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_forwarded_port_is_metadata",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Forwarded port leaves origin unchanged and is cleared."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_structured_forwarded_retained_without_interpretation",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Structured Forwarded remains verbatim with clearing disabled but cannot reconstruct origin."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_structured_forwarded_cleared",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Structured Forwarded leaves origin unchanged and is cleared even when explicitly selected as trusted."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_all_metadata_cleared_despite_trust_configuration",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "All five formats are cleared under a valid four-X-header trust configuration without changing origin."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_new_all_metadata_retained_without_interpretation",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "All five formats remain verbatim when clearing is disabled, without changing origin."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_known_length_response",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Known-length ordinary WSGI response generates one current HTTP-date."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_streaming_response",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Unknown-length generator preserves chunked framing and generates Date."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_head_response",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "HEAD emits Date while suppressing body and retaining representation length."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_http10_response",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "HTTP/1.0 close response emits Date without introducing chunking."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_server_generated_error",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Pre-header application exception yields a normal 500 with automatic Date."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_wsgi_write_response",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "The eager WSGI write callable triggers Date generation before iterable completion."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_date_generated_after_supplied_on_same_connection",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Per-request Date generation resumes after app-supplied Date on one persistent connection."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_proxy_retirement.py::test_preserve_nontrusted_peer_clearing",
+        "tests/test_sweflip_proxy_retirement.py::test_preserve_nontrusted_peer_disabled_clearing",
+        "tests/test_sweflip_proxy_retirement.py::test_preserve_ordinary_headers_alongside_clearing",
+        "tests/test_sweflip_proxy_retirement.py::test_preserve_explicit_local_scheme",
+        "tests/test_sweflip_deferred_date.py::test_app_supplied_date_preserved"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_nontrusted_peer_clearing",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Nontrusted-peer metadata is cleared and cannot alter origin."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_nontrusted_peer_disabled_clearing",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Nontrusted-peer metadata remains verbatim with clearing disabled, without changing origin."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_ordinary_headers_alongside_clearing",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Accept and X-Custom survive while forwarding metadata is sanitized."
+        },
+        {
+          "id": "tests/test_sweflip_proxy_retirement.py::test_preserve_explicit_local_scheme",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Explicit local HTTPS WSGI scheme remains effective over ordinary HTTP transport."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_date.py::test_app_supplied_date_preserved",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Original app-supplied Date handling stays active in both phases."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "defer-auto-date-assertions",
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "phases": [
+        1
+      ],
+      "old": "            assert resp.status == 200\n            date = resp.getheader(\"Date\")\n            assert date is not None\n            # Value must be a well-formed RFC 7231 HTTP-date, not just any string.\n            assert email.utils.parsedate(date) is not None, f\"Malformed Date header: {date!r}\"",
+      "new": "            assert resp.status == 200",
+      "public_quote": "Restore automatic generation of a current RFC 7231 Date header whenever the application supplies none. Preserve an application-supplied Date value verbatim without adding another Date header.",
+      "reason": "Only the auto-Date extraction and two Date assertions are inactive in round one. Retain the live request, response read and exact success-status assertion. The local date variable has no later uses. No app-supplied Date behavior is relaxed.",
+      "test_ids": [
+        "test_waitress.py::TestResponseHeaders::test_response_includes_date_header"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "date = resp.getheader(\"Date\")"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "707fd32a76e299aa1c81b627984b67f6ab7cf27770adb8551214a25735ac9e42"
+    },
+    {
+      "id": "retire-proxy-fields-1",
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "phases": [
+        2
+      ],
+      "old": "            assert resp.status == 200\n            data = json.loads(resp.read())\n            assert data[\"remote_addr\"] == \"10.0.0.1\"\n            assert data[\"url_scheme\"] == \"https\"",
+      "new": "            assert resp.status == 200\n            data = json.loads(resp.read())",
+      "public_quote": "Retire forwarding-header interpretation for applications served through `waitress.create_server`.",
+      "reason": "Remove only origin-reconstruction assertions retired by accepted R1/R2. Retain the real HTTP request, exact success-status check and JSON parsing producer. data has no later uses. No request, fixture or side effect is removed.",
+      "test_ids": [
+        "test_waitress.py::TestProxyHeaders::test_trusted_proxy_x_forwarded_for"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "707fd32a76e299aa1c81b627984b67f6ab7cf27770adb8551214a25735ac9e42"
+    },
+    {
+      "id": "retire-proxy-fields-2",
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "phases": [
+        2
+      ],
+      "old": "            assert resp.status == 200\n            data = json.loads(resp.read())\n            assert data[\"remote_addr\"] == \"150.172.238.178\"",
+      "new": "            assert resp.status == 200\n            data = json.loads(resp.read())",
+      "public_quote": "Retire forwarding-header interpretation for applications served through `waitress.create_server`.",
+      "reason": "Remove only origin-reconstruction assertions retired by accepted R1/R2. Retain the real HTTP request, exact success-status check and JSON parsing producer. data has no later uses. No request, fixture or side effect is removed.",
+      "test_ids": [
+        "test_waitress.py::TestProxyHeadersDeep::test_trusted_proxy_count"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "707fd32a76e299aa1c81b627984b67f6ab7cf27770adb8551214a25735ac9e42"
+    },
+    {
+      "id": "retire-proxy-fields-3",
+      "root": "official_tests",
+      "path": "test_waitress.py",
+      "phases": [
+        2
+      ],
+      "old": "            assert resp.status == 200\n            data = json.loads(resp.read())\n            assert data[\"server_port\"] == \"443\"",
+      "new": "            assert resp.status == 200\n            data = json.loads(resp.read())",
+      "public_quote": "Retire forwarding-header interpretation for applications served through `waitress.create_server`.",
+      "reason": "Remove only origin-reconstruction assertions retired by accepted R1/R2. Retain the real HTTP request, exact success-status check and JSON parsing producer. data has no later uses. No request, fixture or side effect is removed.",
+      "test_ids": [
+        "test_waitress.py::TestProxyHeadersDeep::test_x_forwarded_port"
+      ],
+      "requirement_ids": [
+        "R2"
+      ],
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert resp.status == 200",
+          "effective_quote": "assert resp.status == 200"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "707fd32a76e299aa1c81b627984b67f6ab7cf27770adb8551214a25735ac9e42"
+    }
+  ],
+  "round_plan_sha256": "707fd32a76e299aa1c81b627984b67f6ab7cf27770adb8551214a25735ac9e42"
+}

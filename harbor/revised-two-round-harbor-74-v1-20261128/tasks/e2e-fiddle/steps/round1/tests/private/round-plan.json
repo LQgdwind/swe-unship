@@ -1,0 +1,993 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Fiddle — a Python-first configuration library\n\nBuild a Python library named **`fiddle`** for configuring arbitrary Python code.\n\nThe central idea is *deferred construction*. Instead of calling a class or function\ndirectly, a user describes a call as a **configuration object** (\"a recipe\"): the\ntarget callable plus the arguments to pass it. Configurations can be nested, passed\naround, inspected, edited, copied, compared, and tagged — and only at the end are they\nturned into real objects by **building** them. The same configuration object may appear\nin several places, in which case it represents one shared object.\n\nThe library's core logic is pure Python and relies only on the standard library; the code\ngeneration subsystem (described at the end) additionally uses `libcst`. It is imported as:\n\n```python\nimport fiddle as fdl\n```\n\n### Environment and dependencies\n\nThis environment is **offline — there is no network access, and you must not install\nanything** (no `pip install`, no downloads). Every dependency is already installed for you,\nand the project is built and installed automatically by a `setup.sh` that runs offline (an\neditable install of the package you write). Just create the package source; do not write any\ninstall or network steps yourself.\n\nThe following runtime dependencies are pre-installed and importable:\n\n- `libcst` — used by the code generation subsystem.\n- `absl-py`\n- `graphviz`\n- `typing-extensions`\n\nThe test harness (`pytest`) and the `setuptools`/`wheel` build backend are also pre-installed.\nBuild the library using only the Python standard library plus the dependencies listed above.\n\n## Import layout\n\nThe following names must be importable directly from the top-level `fiddle` package\n(i.e. as `fdl.<name>`):\n\n> `Config`, `Partial`, `ArgFactory`, `Tag`, `TaggedValue`, `build`, `cast`, `copy_with`,\n> `deepcopy_with`, `assign`, `update_callable`, `get_callable`, `ordered_arguments`,\n> `materialize_defaults`, `add_tag`, `remove_tag`, `clear_tags`, `get_tags`, `set_tagged`\n\nThe following must be importable as submodules (i.e. `from fiddle import <module>`):\n\n> `diffing`, `selectors`, `tagging`, `printing`, `arg_factory`, `daglish`, `history`\n\nYou are free to organize the internal file structure however you like, as long as the\nimport paths above resolve.\n\n---\n\n## Core: configurations and building\n\n### Configuration types\n\n- **`fdl.Config(callable, *args, **kwargs)`** — a configuration for `callable` (a class\n  or a function). Arguments may be supplied positionally, as keywords, or assigned later\n  as attributes (`cfg.x = ...`) and read back (`cfg.x`). A configuration nests: an\n  argument value may itself be a configuration, or a plain `list`/`dict` containing\n  configurations.\n  - Supplying an argument the target callable does not accept is rejected: passing it to\n    the constructor raises `TypeError`; assigning it as an attribute raises\n    `AttributeError`.\n  - Variadic targets are supported: extra positional arguments are bound to the callable's\n    `*args` parameter. Positional arguments are also addressable by index on the\n    configuration: `cfg[i]` reads a position, `cfg[i:j]` reads a slice (as a list),\n    `cfg[i] = v` reassigns a position, and `del cfg[i]` removes a position (shifting the\n    later positional arguments down).\n  - The full range of parameter kinds is supported: keyword-only parameters are set by\n    name, and if the target has a `**kwargs` parameter, extra keyword arguments are routed\n    into it.\n\n- **`fdl.Partial(callable, ...)`** — like `Config`, but *building* it produces a callable\n  (a factory) rather than the finished object. Calling that factory constructs the object,\n  and may override or supply additional arguments at call time.\n\n- **`fdl.ArgFactory(callable)`** — used as an *argument value* inside a `Partial`. It\n  supplies a freshly constructed value every time the enclosing factory is called, so\n  separate calls do not share the same (possibly mutable) value. By contrast, a plain\n  `Config` used as an argument of a `Partial` is built once and the resulting object is\n  shared across every call of that factory.\n\n### Building\n\n- **`fdl.build(value)`** — turn a configuration into a real object. For a `Config`, it\n  calls the target callable with the configured arguments, building any nested\n  configurations first. `build` also descends into plain `list`/`dict` values, building\n  any configuration found inside, even when the top-level value is not itself a\n  configuration.\n  - **Sharing is preserved.** If one configuration object is referenced from several\n    places, building yields a single shared object reused at each of those places.\n  - If construction fails (for example, a required argument was never set), `build`\n    propagates the original exception with its **type preserved**, and augments the error\n    message with the path to the sub-configuration that failed.\n  - Configurations with cycles are not supported. If a configuration refers to itself\n    (directly or transitively through nested arguments), `build` raises `ValueError`.\n\n### Converting between types\n\n- **`fdl.cast(NewType, cfg)`** — return an equivalent configuration of another buildable\n  type (`Config`, `Partial`, or `ArgFactory`), preserving the set arguments. Casting a\n  `Config` to a `Partial` changes building from \"construct the object\" to \"return a\n  factory\".\n\n---\n\n## Inspecting and mutating configurations\n\n- **`fdl.get_callable(cfg)`** — the callable the configuration targets.\n- **`fdl.ordered_arguments(cfg)`** — a mapping of the arguments that have been *explicitly\n  set*, in the order they were set. Arguments left at their default are not included.\n  Passing `include_defaults=True` additionally includes every argument left at its default\n  value (using the default).\n- **`fdl.assign(cfg, **kwargs)`** — set several arguments at once.\n- **`fdl.update_callable(cfg, new_callable)`** — change the target callable, keeping the\n  already-set arguments that remain compatible. If an already-set argument is not a valid\n  parameter of `new_callable`, this raises `TypeError`; passing `drop_invalid_args=True`\n  instead drops those now-invalid arguments and keeps the rest.\n- **`fdl.materialize_defaults(cfg)`** — turn arguments that are currently unset but have a\n  default into explicitly-set arguments. This does not change what `build` produces.\n\n### Edit history\n\nEach configuration records the sequence of changes made to each argument. The history for\nan argument is available as `cfg.__argument_history__[name]`: an ordered sequence of entries\n(oldest first). Each entry exposes:\n\n- **`.new_value`** — the value that was assigned.\n- **`.kind`** — a `fiddle.history.ChangeKind`: `ChangeKind.NEW_VALUE` for a value\n  assignment, `ChangeKind.UPDATE_TAGS` for a change to the argument's tags (adding or\n  removing a tag is also recorded in history).\n- **`.sequence_id`** — a monotonically increasing id giving a global order across all edits.\n\nHistory recording can be suspended with the **`fiddle.history.suspend_tracking()`** context\nmanager: edits made inside the block still take effect but are not added to the history.\n\n---\n\n## Tags\n\nA **tag** marks one or more arguments so related values can be managed together. Define a\ntag by subclassing `fdl.Tag`. Tags can themselves subclass other tags, forming a tag\nhierarchy.\n\n- **`fdl.add_tag(cfg, name, Tag)`**, **`fdl.remove_tag(cfg, name, Tag)`**,\n  **`fdl.clear_tags(cfg, name)`** — attach a tag to argument `name`, detach one tag, or\n  remove all tags from that argument. These operate on `name` whenever it is a valid\n  parameter of the target callable, **whether or not it has been explicitly set** — an\n  argument left at its default (never assigned a value) is a valid tag target and does not\n  need to be set first.\n- **`fdl.get_tags(cfg, name)`** — the set of tags on argument `name`, as a `frozenset`\n  (empty when `name` is a valid but untagged argument, including one still at its default).\n- **`fdl.set_tagged(cfg, tag=Tag, value=...)`** — set every argument carrying `Tag`,\n  anywhere in the configuration, to `value`. This matches by tag *inheritance*: setting by\n  a tag also sets any argument carrying a subclass of that tag. An argument that carries a\n  tag but was otherwise unset (still at its default) is also reached and given `value`.\n  Assigning a value this way only *sets the value* — it does **not** remove the tag: the\n  argument keeps the tag afterward, so `get_tags` and `tagging.list_tags` still report it\n  (this holds even when the argument's value was one produced by `Tag.new(...)` /\n  `fdl.TaggedValue(...)`, and regardless of whether the value was ever overridden). The same\n  is true of `selectors.select(cfg, tag=Tag).replace(value=...)`. Freezing a tagged value into\n  its concrete value — dropping the tag — happens only through `tagging.materialize_tags` (below).\n- A tag attached to an argument is independent of whether that argument has a value: an\n  untouched (default) argument that has been tagged continues to build to its default until\n  `set_tagged` or a tag selector (below) assigns it a value, but throughout it participates\n  fully in every tag operation — `get_tags` and `tagging.list_tags` report the tag,\n  `set_tagged` and `selectors.select(cfg, tag=Tag).replace(value=...)` reach and set it, and\n  `diffing.build_diff` records the tag as a change.\n- **`Tag.new(default=...)`** — produce a *tagged value* that can be used as an argument\n  value. When built, it yields `default`, unless the tag has been given a value first\n  (e.g. via `set_tagged`).\n- **`fdl.TaggedValue(tags=(TagA, TagB), default=...)`** — a tagged value carrying several\n  tags at once. It can be set through any one of its tags, and `get_tags` reports all of\n  them.\n- **`fiddle.tagging.list_tags(cfg)`** — every tag used anywhere in the configuration, as a\n  `frozenset`. Passing `add_superclasses=True` also includes the (non-`Tag`-root)\n  superclasses of those tags.\n- **`fiddle.tagging.materialize_tags(cfg)`** — replace tagged values with their current\n  concrete values, in place.\n\n---\n\n## Selectors (`fiddle.selectors`)\n\nSelect parts of a configuration and edit them in bulk.\n\n- **`selectors.select(cfg, SomeType)`** — selects every configuration in the graph whose\n  target callable is `SomeType`. By default this also matches configurations whose target\n  is a *subclass* of `SomeType`; pass **`match_subclasses=False`** to match the exact type\n  only. Call **`.set(**kwargs)`** on the selection to set those arguments on every selected\n  configuration, or **`.get(name)`** to iterate the value of argument `name` from each\n  selected configuration.\n- **`selectors.select(cfg, tag=Tag)`** — selects every argument carrying `Tag`. Call\n  **`.replace(value=...)`** on the selection to set them all to `value`.\n- Passing **`check_nonempty=True`** to `select` makes using a selection that matches\n  nothing raise `ValueError` instead of silently doing nothing.\n\n---\n\n## Copying (`fdl.copy_with`, `fdl.deepcopy_with`)\n\n- **`fdl.copy_with(cfg, **overrides)`** — a copy of `cfg` with `overrides` applied. The\n  original is left unchanged, and internal sharing is preserved (a sub-config shared in the\n  original is still shared in the copy).\n- **`fdl.deepcopy_with(cfg, **overrides)`** — a deep, independent copy: editing the copy\n  does not affect the original. Sharing *within* the copy is still preserved.\n\nConfigurations also support the standard library's `copy.copy`, `copy.deepcopy`, and\n`pickle`. A shallow `copy.copy` shares the original's sub-configurations; `copy.deepcopy`\nand a `pickle` round-trip both produce an independent equivalent. All three preserve\ninternal sharing — a sub-configuration referenced from several slots remains a single\nshared node afterwards.\n\n### Equality and hashing\n\nTwo configurations are equal when they have the same configuration type (a `Config` is\nnever equal to a `Partial`), target the same callable, have equal arguments, **and** have\nthe same internal sharing structure — so two configurations that are otherwise equal but\ndiffer in whether a sub-configuration is shared across slots are *not* equal.\nConfigurations are mutable and therefore unhashable.\n\n---\n\n## Diffing (`fiddle.diffing`)\n\n- **`diffing.build_diff(old, new)`** — compute a diff describing how to turn `old` into\n  `new`. The diff exposes its individual changes as a sequence on its `.changes` attribute\n  (empty when the two configurations are equal). Differences include arguments that changed\n  value, arguments newly set in `new`, arguments removed in `new`, and changes nested deep\n  in the graph.\n- **`diffing.apply_diff(diff, target)`** — apply a diff to `target` in place. When the diff\n  introduces sharing (the `new` configuration shared a sub-config across slots that were\n  distinct in `old`), applying it reproduces that sharing in `target`.\n- Diffs also capture **tag changes**: if `new` adds or removes a tag on an argument relative\n  to `old`, that is included in the diff, and applying it reproduces the tag change on the\n  target. Two configurations carrying identical tags and values diff to nothing.\n\n---\n\n## Printing (`fiddle.printing`)\n\n- **`printing.as_str_flattened(cfg)`** — a string with one line per leaf argument. Each\n  line has the form `path: type = value`, where `path` is the dotted path to the leaf\n  (sequence elements are written with `[index]`). For example, a `units` argument equal to\n  `8` two levels down might render as `model.layers[0].units: int = 8`.\n- **`printing.as_dict_flattened(cfg)`** — a mapping from each *set* leaf's dotted path\n  (same path style as above) to its value.\n\n---\n\n## Traversal (`fiddle.daglish`)\n\nA **path** is a sequence of path elements that locates a value within a configuration:\n\n- **`daglish.Attr(name)`** — moving into an attribute/argument named `name`.\n- **`daglish.Index(index)`** — moving into position `index` of a sequence.\n- **`daglish.Key(key)`** — moving into entry `key` of a dict; rendered by `path_str` as\n  `['key']` (e.g. a path `Attr(\"components\")`, `Key(\"enc\")`, `Attr(\"units\")` renders as\n  `.components['enc'].units`).\n\nHelpers:\n\n- **`daglish.path_str(path)`** — render a path as a string. For example, the path made of\n  `Attr(\"layers\")`, `Index(1)`, `Attr(\"units\")` renders as `.layers[1].units`.\n- **`daglish.follow_path(root, path)`** — return the value reached by following `path` from\n  `root`.\n- **`daglish.iterate(value, memoized=...)`** — yield `(sub_value, path)` pairs for nodes\n  reachable in `value`, where `path` locates `sub_value` relative to `value`. Traversal is\n  depth-first in argument order, yielding each node before its children. With `memoized=True`,\n  a node reachable from several places is yielded only once, at the FIRST path on which it is\n  encountered during traversal; with `memoized=False`, it is yielded once per path that reaches\n  it.\n- **`daglish.collect_paths_by_id(value, memoizable_only=True)`** — return a mapping from\n  each reachable object's `id()` to the list of all paths that reach it (so a shared node\n  maps to every path that references it).\n\n---\n\n## The `arg_factory` module (`fiddle.arg_factory`)\n\nStandalone helpers for \"fresh value per call\" arguments, independent of configurations.\n\n- **`arg_factory.partial(fn, name=factory)`** — like `functools.partial`, except an\n  argument bound to a *factory* (a zero-argument callable) is reconstructed on every call,\n  so each call receives a fresh value. A factory may also be bound positionally\n  (`arg_factory.partial(fn, factory)` binds `fn`'s first parameter). If a factory-bound\n  argument is supplied explicitly at call time, the factory is not invoked for that call\n  and the supplied value is used instead.\n\n\n---\n\n## Serialization (`fiddle.experimental.serialization`)\n\nConfigurations can be serialized to JSON and back. Accessed as:\n\n```python\nfrom fiddle.experimental import serialization\n```\n\n- **`serialization.dump_json(config) -> str`** — serialize a configuration to a JSON string.\n- **`serialization.load_json(s) -> config`** — reconstruct the configuration from that\n  string. The round-trip preserves values **and shared-node structure** (a sub-config\n  referenced from several slots is a single shared node again after loading). The callables\n  a configuration targets must be importable by their module path so they can be resolved on\n  load.\n\n---\n\n## Code generation (`fiddle.codegen.codegen`)\n\nThe reverse of building: turn a configuration *back* into Python source code that\nreconstructs it. Accessed as:\n\n```python\nfrom fiddle.codegen import codegen\n```\n\nThis subsystem depends on `libcst`. Generated code imports whatever symbols it references\n(the target callables, `fiddle`), so the callables a configuration targets must be\nimportable by their module path.\n\n- **`codegen.new_codegen(config, *, top_level_fixture_name=\"config_fixture\", sub_fixtures=None)`**\n  — return a string containing a self-contained Python module. The module defines a\n  function (named by `top_level_fixture_name`, default `config_fixture`) that takes no\n  arguments and returns a configuration **equal to `config`**, including its shared-node\n  structure: a sub-configuration referenced from several places must be rebuilt as a single\n  shared object, not duplicated. `Config`, `Partial`, `ArgFactory`, nested `list`/`dict`\n  containers, and positional/variadic arguments are all reproduced. Tagged values are not\n  required to be supported by this generator.\n  - **`sub_fixtures={name: node}`** — emit each given node as its own separate top-level\n    function named `name`, which the main fixture (and other fixtures) call instead of\n    inlining that node. A node passed as a sub-fixture that is also shared elsewhere is\n    emitted once and its single result reused, preserving sharing.\n\n- **`codegen.auto_config_codegen(config)`** — return source for a fixture decorated with\n  `@auto_config` (see below), written in ordinary call syntax (e.g. `MyClass(x=1)` rather\n  than `fdl.Config(MyClass, x=1)`). The decorated `config_fixture` exposes\n  **`config_fixture.as_buildable()`**, which returns a configuration equal to `config`\n  (including shared nodes).\n\n- **`codegen.codegen_dot_syntax(config)`** — a legacy generator. It returns an object whose\n  **`.lines()`** method yields the lines of an imperative module that defines\n  `build_config()` returning a configuration equal to `config`.\n\n### `auto_config` (`fiddle.experimental.auto_config`)\n\n- **`@auto_config.auto_config`** — a decorator for a function written in ordinary Python\n  call syntax. The decorated function still runs normally, but also exposes\n  **`.as_buildable()`**, which returns the corresponding configuration (each ordinary call\n  `Cls(...)` inside the function body becomes an `fdl.Config(Cls, ...)`), preserving values\n  shared between calls as shared nodes.\n",
+  "round1_deliverable": "Build the complete original Fiddle library except decorated default factories (supply_defaults/default_factory). Keep standalone arg_factory.partial and configuration ArgFactory, tag selection, class selection, building, copying, serialization and code generation in round one. Round two restores decorated defaults and retires only the accepted no-tag class selector mode.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire class/type-based selection through the public fiddle.selectors.select entry point. Product motivation: prevent bulk edits from silently expanding when new components or subclasses are added; callers can instead edit configurations directly or use explicit tags. original_requirement_quote: \"Call .set(**kwargs) on the selection to set those arguments on every selected configuration\". The supplied selectors source separates type selection from tag selection, supporting this narrow deletion. Keep the module and select importable. The removal covers select(cfg, SomeType, ...) with a class supplied and no tag, including the populated, absent-type, subclass, exact-type, and check_nonempty cases specified below. It does not impose contracts on direct construction of selection implementation classes or mixed tag-and-type requests. Use the supplied GOLD-COMPLETED source hashes as baseline identity; do not repair or expand that immutable baseline.",
+      "origin": "original",
+      "original_quote": "- **`selectors.select(cfg, SomeType)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Remove type-selected bulk attribute reading, not merely writing. original_requirement_quote: \"or .get(name) to iterate the value of argument name from each selected configuration.\" Fixtures use a container with a list of two component configurations, each with an explicitly configured readable field. These are original-task configuration and selector features, not reference-only conveniences.",
+      "origin": "original",
+      "original_quote": "- **`selectors.select(cfg, SomeType)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retire callable/type filtering as a usable bulk-edit capability, including requests that would produce an allowed empty selection. original_requirement_quote: \"selects every configuration in the graph whose target callable is SomeType.\" Use unrelated component classes with compatible editable field names so filtering is observably different from editing every configuration. Explicitly pass check_nonempty=False in these scenarios.",
+      "origin": "original",
+      "original_quote": "- **`selectors.select(cfg, SomeType)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Remove the documented default inclusion of target subclasses from type selection. original_requirement_quote: \"By default this also matches configurations whose target is a subclass of SomeType\". Use a plain Python base dataclass and a subclass, each configured with explicit values. Omit match_subclasses only in the tests intentionally exercising this documented default; pass check_nonempty explicitly.",
+      "origin": "original",
+      "original_quote": "- **`selectors.select(cfg, SomeType)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Remove exact-type selection as well as inheritance-aware selection; match_subclasses=False is not an escape hatch from retirement. original_requirement_quote: \"pass match_subclasses=False to match the exact type only.\" Use a graph containing both an exact base-class target and a subclass target, with explicit initial values and explicit check_nonempty.",
+      "origin": "original",
+      "original_quote": "- **`selectors.select(cfg, SomeType)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Replace the old type-selection nonempty guard with immediate rejection of the retired mode. original_requirement_quote: \"Passing check_nonempty=True to select makes using a selection that matches nothing raise ValueError instead of silently doing nothing.\" This change applies to class-selection requests only; the retained tag-selection guard is tested separately.",
+      "origin": "original",
+      "original_quote": "- **`selectors.select(cfg, SomeType)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "O1",
+      "description": "All remaining original library duties: configurations and building, argument kinds, Partial/ArgFactory, inspection/mutation, tagging, copying, standalone arg_factory.partial, serialization and code generation. No archived obligation is relaxed except D1 in phase one and R1-R6 in phase two.",
+      "origin": "original",
+      "original_quote": "Build a Python library named **`fiddle`**",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Preserve tag-selected replacement of tagged fields that have never been explicitly assigned and remain at their callable defaults. Replacement must reach multiple nested configurations, leave an untagged peer field at its default, and retain the attached tags. original_requirement_quote: \"an untouched (default) argument that has been tagged continues to build to its default until set_tagged or a tag selector ... assigns it a value\"; \"the argument keeps the tag afterward\". Source evidence: TagSelection.replace traverses Buildables and assigns matching tagged fields, independently of the class-selection branch.",
+      "origin": "original",
+      "original_quote": "selectors.select(cfg, tag=Tag)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "P2",
+      "description": "Preserve multi-tag value defaults and metadata through tag-selected replacement. This does not add a tag-selector inheritance guarantee. original_requirement_quote: \"a tagged value carrying several tags at once\"; \"get_tags reports all of them\"; \"The same is true of selectors.select(cfg, tag=Tag).replace(value=...).\" Source evidence: TaggedValue attaches each supplied tag, and TagSelection.replace changes the field value without clearing its tags.",
+      "origin": "original",
+      "original_quote": "selectors.select(cfg, tag=Tag)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Preserve the empty-selection guard and explicit empty-selection allowance for tag selection. These remain distinct from retirement of class selection. original_requirement_quote: \"Passing check_nonempty=True to select makes using a selection that matches nothing raise ValueError instead of silently doing nothing.\" Source evidence: select applies its nonempty check to TagSelection as well as NodeSelection.",
+      "origin": "original",
+      "original_quote": "selectors.select(cfg, tag=Tag)",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Preserve inheritance-aware assignment through the independent fdl.set_tagged API, including retention of the actual child tag. Do not extend this guarantee to tag-selector inheritance merely because source helpers are related. original_requirement_quote: \"setting by a tag also sets any argument carrying a subclass of that tag\"; \"it does not remove the tag\". Source evidence: set_tagged checks issubclass for attached tags and assigns values without clearing metadata.",
+      "origin": "original",
+      "original_quote": "fdl.set_tagged",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "C2",
+      "description": "selectors.select(cfg, tag=Tag, match_subclasses=True, check_nonempty=True).replace(value=...); {'preserved_behavior': 'Before replacement, building uses both callable defaults. Replacement changes every tagged field to the supplied value. The untagged peer fields retain their defaults, and fdl.get_tags continues to report the attached tag.'}",
+      "origin": "original",
+      "original_quote": "selectors.select(cfg, tag=Tag)",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json; snapshots/full-completion/fiddle/_src/selectors.py and tagging.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "C1",
+      "description": "Accepted retirement response only: no-tag class requests raise NotImplementedError from select, with no exposed selection or graph edits. Other modes are not newly constrained.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "D1",
+      "description": "Decorated per-call default factories: supply_defaults with default_factory creates defaults only for unset parameters, on every call, supporting ordinary and keyword-only parameters and explicit overrides. This is independent of configuration ArgFactory and standalone partial.",
+      "origin": "original",
+      "original_quote": "- **`@arg_factory.supply_defaults`** together with **`arg_factory.default_factory(factory)`**\n  — declare a parameter's default as a factory. Each call that leaves the parameter unset\n  receives a freshly constructed default.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (empty_workspace); snapshots/full-completion implements this original new requirement.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "O1"
+      ]
+    },
+    {
+      "id": "C3",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ],
+      "description": "fdl.TaggedValue(tags=(TagA, TagB), default=...), followed by tag-selected replacement; {'preserved_behavior': 'Building before replacement yields the supplied tagged default. Building afterward yields the replacement. fdl.get_tags and tagging.list_tags continue to report both tags.'}",
+      "original_quote": "selectors.select(cfg, tag=Tag)",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json; snapshots/full-completion/fiddle/_src/selectors.py and tagging.py"
+    },
+    {
+      "id": "C4",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ],
+      "description": "selectors.select(cfg, tag=AbsentTag, match_subclasses=True, check_nonempty=...); {'check_nonempty_false': \"Return a usable empty tag selection. Calling replace(value=...) leaves the graph's configured values unchanged.\"}",
+      "original_quote": "selectors.select(cfg, tag=Tag)",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json; snapshots/full-completion/fiddle/_src/selectors.py and tagging.py"
+    },
+    {
+      "id": "C5",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O1"
+      ],
+      "round2_dependencies": [
+        "O1"
+      ],
+      "description": "fdl.set_tagged(cfg, tag=ParentTag, value=...); {'preserved_behavior': 'Building reflects the replacement value. fdl.get_tags still reports ChildTag, and tagging.list_tags still includes ChildTag.', 'boundary': 'This inheritance guarantee applies to set_tagged, independently of selectors.'}",
+      "original_quote": "fdl.set_tagged",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json; snapshots/full-completion/fiddle/_src/selectors.py and tagging.py"
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- **`@arg_factory.supply_defaults`** together with **`arg_factory.default_factory(factory)`**\n  — declare a parameter's default as a factory. Each call that leaves the parameter unset\n  receives a freshly constructed default.",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json requirements R1-R6: public no-tag class selection only.",
+    "expanded_scope": "Identical accepted scope and retirement semantics. No new removal, traversal ban, direct Selection-class restriction or mixed tag/type guarantee.",
+    "capabilities": [
+      {
+        "id": "accepted-class-selection",
+        "description": "Retire the documented no-tag class-based selectors.select capability in the six accepted R1-R6 cases, preserving tag mode.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "fiddle/_src/arg_factory.py",
+        "old": "def supply_defaults(wrapped_func):\n  \"\"\"Decorator that defines default factories for a function's parameters.\n\n  Each time the decorated function is called, any missing parameter with a\n  default factory has its value filled in by calling the factory.  Default\n  factories are specified by setting the default value of a parameter to\n  `arg_factory.default_factory(<factory>)`.\n\n  For example, this can be used to define mutable default values for functions,\n  that are created each time the function is called:\n\n  >>> @arg_factory.supply_defaults\n  ... def append(elt, seq: list[Any] = arg_factory.default_factory(list)):\n  ...   seq.append(elt)\n  ...   return seq\n\n  This decorator can also be used in other contexts where the default value\n  for a parameter should be computed each time the function is called.  E.g.:\n\n  >>> @arg_factory.supply_defaults\n  ... def add_noise(value, noise = arg_factory.default_factory(random.random)):\n  ...   return value + noise**2\n\n  This decorator uses `functools.wraps` to copy fields such as `__name__` and\n  `__doc__` from the wrapped function to the wrapper function.\n\n  Args:\n    wrapped_func: The function that should be decorated.\n\n  Returns:\n    The decorated function.\n  \"\"\"\n  signature = inspect.signature(wrapped_func)\n  factories = {\n      param.name: param.default.factory\n      for param in signature.parameters.values()\n      if isinstance(param.default, ArgFactory)\n  }\n  if not factories:\n    raise ValueError(\n        '@supply_defaults expected at least one argument to '\n        'have a default value constructed with default_factory.'\n    )\n\n  @functools.wraps(wrapped_func)\n  def wrapper(*args, **kwargs):\n    bound_args = signature.bind(*args, **kwargs)\n    for name, factory in factories.items():\n      if name not in bound_args.arguments:\n        bound_args.arguments[name] = factory()\n    return wrapped_func(*bound_args.args, **bound_args.kwargs)\n\n  return wrapper\n\n\n# Type overload to make sure pytype is happy for expressions such as\n# `x: list = default_factory(list)`, where the actual return type of\n# `default_factory` is `ArgFactory`, but the declared type is `list`.\n# (Without the overload, we'd get an annotation-type-mismatch error.)\n@overload\ndef default_factory(factory: Callable[..., T]) -> T:\n  ...\n\n\ndef default_factory(factory: Callable[..., Any]) -> ArgFactory:\n  \"\"\"Returns a value used to declare the default factory for a parameter.\n\n  `default_factory` should be used in conjuction with the `@supply_defaults`\n  decorator to declare default factories for a function's parameters.  See\n  the documentation for `supply_defaults` for more information.\n\n  Args:\n    factory: The factory that should be used to construct the value for a\n      parameter.  This factory is called each time the function is called.\n  \"\"\"\n  return ArgFactory(factory)\n",
+        "new": ""
+      },
+      {
+        "path": "fiddle/arg_factory.py",
+        "old": "from fiddle._src.arg_factory import default_factory\n",
+        "new": ""
+      },
+      {
+        "path": "fiddle/arg_factory.py",
+        "old": "from fiddle._src.arg_factory import supply_defaults\n",
+        "new": ""
+      },
+      {
+        "path": "fiddle/_src/codegen/auto_config/code_ir.py",
+        "old": "  @arg_factory.supply_defaults\n  def all_fixture_functions(\n      self, seen=arg_factory.default_factory(set)\n  ) -> List[FixtureFunction]:\n    result = [] if self.fn in seen else [self.fn]\n",
+        "new": "  def all_fixture_functions(\n      self, seen=None\n  ) -> List[FixtureFunction]:\n    if seen is None:\n      seen = set()\n    result = [] if self.fn in seen else [self.fn]\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_build_nested_config_constructs_full_object_graph",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_build_function_config_calls_function",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_build_preserves_shared_nodes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_setting_unknown_argument_raises_type_error",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_build_missing_required_argument_reports_path",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_introspection_helpers_reflect_explicit_arguments",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_mutation_helpers_update_and_retarget_configs",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_config_accepts_positional_arguments",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_partial_nested_inside_config_builds_to_a_factory_slot",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_build_traverses_plain_containers_of_configs",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_config_supports_variadic_callables",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_config_binds_keyword_only_and_var_keyword_parameters",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_positional_arguments_support_indexing_slicing_and_deletion",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_ordered_arguments_can_include_defaults",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_update_callable_rejects_or_drops_incompatible_arguments",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestConfigAndBuild::test_build_detects_cycles",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestPartialAndArgFactory::test_partial_builds_into_a_reusable_factory",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestPartialAndArgFactory::test_multiple_arg_factories_are_independent_per_call",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestPartialAndArgFactory::test_cast_converts_between_config_partial_and_arg_factory",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestPartialAndArgFactory::test_nested_arg_factory_keeps_config_sharing_but_refreshes_factory",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTags::test_set_tagged_updates_every_tagged_argument_at_once",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTags::test_remove_and_clear_tags",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTags::test_list_and_materialize_tags",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTags::test_tagged_value_default_override_and_materialize",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTags::test_set_tagged_and_list_tags_respect_tag_subclasses",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTags::test_tagged_value_with_multiple_tags_is_settable_by_any_tag",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestSelectors::test_select_by_type_overrides_all_matching_nodes",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_fiddle.py::TestSelectors::test_select_by_tag_replaces_all_tagged_values",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestSelectors::test_selector_get_reads_values_and_check_nonempty_guards_empty",
+      "requirement_ids": [
+        "R2",
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_fiddle.py::TestSelectors::test_select_can_match_subclasses_of_a_type",
+      "requirement_ids": [
+        "R4",
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_fiddle.py::TestCopying::test_copy_with_applies_overrides_keeps_other_args_and_sharing",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCopying::test_deepcopy_with_breaks_sharing_with_original",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestDiffing::test_build_diff_empty_for_equal_configs_nonempty_for_changes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestDiffing::test_diff_roundtrip_with_combined_changes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestDiffing::test_diff_reconstructs_shared_nodes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestDiffing::test_diff_captures_tag_changes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestHistory::test_argument_history_records_edits_in_order",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestHistory::test_history_records_change_kind_order_and_can_be_suspended",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestMaterialize::test_materialize_defaults_makes_implicit_defaults_explicit",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestPrinting::test_flattened_printing_lists_each_leaf_argument",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestArgFactoryModule::test_supply_defaults_creates_fresh_default_per_call",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestArgFactoryModule::test_partial_binds_factories_positionally_by_keyword_and_skips_overrides",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTraversal::test_iterate_yields_every_node_with_its_path",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTraversal::test_follow_path_resolves_a_path_to_its_value",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTraversal::test_memoized_and_non_memoized_traversal_of_shared_nodes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestTraversal::test_dict_keyed_traversal_uses_key_path_elements",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestWorkflows::test_tag_select_copy_build_workflow",
+      "requirement_ids": [
+        "O1",
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "workflow-retire-class-only"
+        ]
+      }
+    },
+    {
+      "id": "test_fiddle.py::TestObjectProtocol::test_equality_is_dag_structure_aware_and_configs_are_unhashable",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestObjectProtocol::test_copy_deepcopy_and_pickle_preserve_shared_node_identity",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestSerialization::test_json_round_trip_preserves_values",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestSerialization::test_json_round_trip_reconstructs_shared_nodes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_new_codegen_round_trips_nested_and_function_configs",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_new_codegen_preserves_shared_nodes",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_new_codegen_round_trips_partial_and_arg_factory",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_new_codegen_round_trips_variadic_positional_arguments",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_new_codegen_emits_named_sub_fixtures_preserving_sharing",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_auto_config_codegen_round_trips_via_as_buildable",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_fiddle.py::TestCodegen::test_legacy_codegen_dot_syntax_round_trips",
+      "requirement_ids": [
+        "O1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_selectors.py::test_historical_bulk_multi_field_write",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors.py::test_historical_bulk_attribute_read",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors.py::test_historical_target_discrimination",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors.py::test_historical_default_subclass_inclusion",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors.py::test_historical_exact_type_exclusion",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors.py::test_historical_absent_class_guard",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_new.py::test_retirement_rejects_populated_root",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_new.py::test_retirement_rejects_nested_read_request",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_new.py::test_retirement_rejects_allowed_empty_request",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_new.py::test_retirement_rejects_default_subclass_request",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_new.py::test_retirement_rejects_exact_type_request",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_new.py::test_retirement_precedes_absent_class_guard",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_fresh_mutable_default",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_explicit_positional_bypasses_factory",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_explicit_keyword_bypasses_factory",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_keyword_only_factory_default",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_multiple_defaults_fill_only_unset",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_ordinary_defaults_and_required_arguments",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_default_factories.py::test_decorated_defaults_with_tagged_config_builds",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "O1",
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_preserve.py::test_preserve_tagged_unassigned_defaults",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1",
+        "C2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_preserve.py::test_preserve_multitag_default_and_metadata",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2",
+        "C3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_preserve.py::test_preserve_empty_tag_guard_and_noop",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3",
+        "C4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_selectors_preserve.py::test_preserve_set_tagged_inheritance",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4",
+        "C5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "workflow-retire-class-only",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_fiddle.py",
+      "test_ids": [
+        "test_fiddle.py::TestWorkflows::test_tag_select_copy_build_workflow"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "    def test_tag_select_copy_build_workflow(self):\n        \"\"\"A realistic workflow: build a base config, set a tagged value across\n        the graph, override an attribute on every layer via a selector, then\n        derive a variant with copy_with. The base and the variant build to the\n        expected objects, and editing the variant does not disturb the base.\"\"\"\n        base = fdl.Config(Sequential)\n        base.layers = [fdl.Config(Dense, units=8), fdl.Config(Dense, units=16)]\n        fdl.add_tag(base.layers[0], \"dtype\", DType)\n        fdl.add_tag(base.layers[1], \"dtype\", DType)\n        fdl.set_tagged(base, tag=DType, value=\"bfloat16\")\n        selectors.select(base, Dense).set(use_bias=False)\n\n        variant = fdl.copy_with(base, name=\"variant\")\n\n        built_base = fdl.build(base)\n        built_variant = fdl.build(variant)\n\n        # The selector + tag edits are reflected in both builds.\n        for built in (built_base, built_variant):\n            assert [layer.dtype for layer in built.layers] == [\"bfloat16\", \"bfloat16\"]\n            assert [layer.use_bias for layer in built.layers] == [False, False]\n            assert [layer.units for layer in built.layers] == [8, 16]\n\n        # Only the variant carries the new name; the base keeps its default.\n        assert built_base.name == \"model\"\n        assert built_variant.name == \"variant\"",
+      "new": "    def test_tag_select_copy_build_workflow(self):\n        \"\"\"A realistic workflow: build a base config, set a tagged value across\n        the graph, override an attribute on every layer via a selector, then\n        derive a variant with copy_with. The base and the variant build to the\n        expected objects, and editing the variant does not disturb the base.\"\"\"\n        base = fdl.Config(Sequential)\n        base.layers = [fdl.Config(Dense, units=8), fdl.Config(Dense, units=16)]\n        fdl.add_tag(base.layers[0], \"dtype\", DType)\n        fdl.add_tag(base.layers[1], \"dtype\", DType)\n        fdl.set_tagged(base, tag=DType, value=\"bfloat16\")\n\n        variant = fdl.copy_with(base, name=\"variant\")\n\n        built_base = fdl.build(base)\n        built_variant = fdl.build(variant)\n\n        # The selector + tag edits are reflected in both builds.\n        for built in (built_base, built_variant):\n            assert [layer.dtype for layer in built.layers] == [\"bfloat16\", \"bfloat16\"]\n            assert [layer.units for layer in built.layers] == [8, 16]\n\n        # Only the variant carries the new name; the base keeps its default.\n        assert built_base.name == \"model\"\n        assert built_variant.name == \"variant\"",
+      "public_quote": "Class-based selection through selectors.select is retired; direct configuration operations, tagging, copying and building remain supported.",
+      "reason": "Preserve the mixed canonical workflow instead of retiring its unrelated tag, copy and build assertions. Only the class-selection producer and its use_bias assertion are inactive.",
+      "retained_requirements": [
+        "O1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "O1",
+          "original_quote": "assert [layer.dtype for layer in built.layers] == [\"bfloat16\", \"bfloat16\"]",
+          "effective_quote": "assert [layer.dtype for layer in built.layers] == [\"bfloat16\", \"bfloat16\"]"
+        },
+        {
+          "requirement_id": "O1",
+          "original_quote": "assert [layer.units for layer in built.layers] == [8, 16]",
+          "effective_quote": "assert [layer.units for layer in built.layers] == [8, 16]"
+        },
+        {
+          "requirement_id": "O1",
+          "original_quote": "assert built_base.name == \"model\"",
+          "effective_quote": "assert built_base.name == \"model\""
+        },
+        {
+          "requirement_id": "O1",
+          "original_quote": "assert built_variant.name == \"variant\"",
+          "effective_quote": "assert built_variant.name == \"variant\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "        selectors.select(base, Dense).set(use_bias=False)"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

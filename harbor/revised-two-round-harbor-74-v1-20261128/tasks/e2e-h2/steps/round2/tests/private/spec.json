@@ -1,0 +1,924 @@
+{
+  "format": "sweflip.two_round.revision.v1",
+  "source_instance_id": "h2",
+  "sections": {
+    "01_task": {
+      "eligible": true,
+      "title": "Restore original HTTP/1.1 upgrade and retire outbound server push",
+      "task_description": "## Task Description\n\nRestore the deferred original HTTP/1.1 upgrade feature and retire application-initiated outbound server push from the h2 HTTP/2 library while preserving inbound push interoperability. Applications should deliver resources through ordinary client-initiated request streams rather than create speculative pushed responses.\n\nKeep `h2.connection.H2Connection.push_stream` available as a callable public entry point, but change formerly valid server push calls to raise the existing `h2.exceptions.ProtocolError`. This is removal of the outbound producer, not removal of remote push parsing or suppression of push events. Ordinary request/response traffic and the adjacent protocol features described below must continue working.\n\n## Requirement Changes\n\nImplement the original HTTP/1.1 upgrade feature that was omitted from round one. `initiate_upgrade_connection(settings_header=None)` on a client returns the base64url-encoded settings as bytes for the HTTP2-Settings header and queues the HTTP/2 connection preface. On a server, accept the client settings header and initialize the connection with those settings. The upgraded request occupies implicit stream 1 in the appropriate half-closed state, so the server can send a normal response. Ordinary subsequent HTTP/2 requests, streamed responses and trailers continue to work on upgraded connections. This is restoration of the original requirement, not a new network-I/O feature.\n\nReject positional calls to `push_stream` supplying a parent stream ID, a proposed promised-stream ID, and complete valid promised request headers. The required rejection boundary is an initialized server connection after handshake, an established ordinary client request, a fresh even server stream ID obtained from `get_next_available_stream_id()`, and a client that has not disabled push. This applies both after the request body has ended and while its upload remains open.\n\nRejection must remain consistent across successive attempts on the same parent and attempts associated with different concurrent parents. It must not become a successful no-op.\n\nA rejected call must have these observable consequences:\n\n- It queues no outbound bytes. If preceding handshake and request traffic has already been drained, `data_to_send()` returns an empty bytestring afterward.\n- It does not consume the proposed server stream ID: `get_next_available_stream_id()` returns the same value as before the attempt.\n- It creates no promised stream. Looking up the proposed ID with `local_flow_control_window()` raises the existing `NoSuchStreamError`.\n- It leaves the established parent usable for an ordinary response, including response headers, body delivery, and stream completion. If the upload was open at rejection, its remaining body and request ending can still be received before the ordinary response completes.\n\nOrdinary parent delivery after rejection must work with both bytes-valued and UTF-8-decoded event headers, without producing `PushedStreamReceived` from the rejected attempt. The implicit upgraded request is also a valid parent at this same boundary: rejecting outbound push must leave its proposed ID unconsumed, create no promised stream or outbound bytes, and preserve upgraded response delivery.\n\nThis change introduces no additional rules for malformed promised headers, invalid stream IDs, nonexistent parents, or exception precedence among invalid inputs. No exact rejection message is required. It also imposes no new reflection signature, annotation, keyword-parameter spelling, or internal-helper requirement.\n\n## Features to Preserve\n\nPreserve valid inbound server push independently of the retired public producer. A client receiving a valid remote `PUSH_PROMISE` associated with an established ordinary request must still receive `PushedStreamReceived`, including the correct `parent_stream_id`, `pushed_stream_id`, and complete promised request headers. Subsequent promised response headers, body data, and stream ending must remain associated with the promised stream. Support this behavior with `header_encoding=None` and `header_encoding=\"utf-8\"`.\n\nPreserve the following adjacent behavior within the existing supported API boundaries:\n\n- Ordinary GET and POST exchanges, request-body delivery, concurrent requests, and out-of-order responses. Response status, body, and ending events must retain their stream associations and reflect received response order rather than request order.\n- Chunked DATA delivery as separate ordered data events, responses on half-closed request streams, and bidirectional streaming in which a server starts responding before the client finishes uploading.\n- Ordinary UTF-8 response-header decoding and trailing-header delivery, retaining the transmitted header and trailer values.\n- Explicit peer-disabled rejection: after the server receives a client's `ENABLE_PUSH=0` update, `push_stream` continues to raise `ProtocolError`.\n- Ordinary stream-ID allocation (including even server allocator IDs), open-stream counting, count changes after reset and full completion, prevention of closed-stream reuse, and rejection of invalid client stream parity or decreasing IDs. Sending DATA after closing the send side remains a protocol error.\n- Resets after partial request or response delivery, including the already received data and the reset's stream and error code. Resetting one stream must not prevent ordinary responses on other established streams.\n- GOAWAY termination events and their error code and last-stream metadata, delivery of response data preceding GOAWAY, and rejection of new streams after receiving GOAWAY.\n- Handshake and settings events, automatic settings acknowledgment, ping acknowledgment, sequential settings updates with correctly chained original and new values, and existing concurrent-stream-limit enforcement through `TooManyStreamsError`.\n- Retroactive adjustment of open stream windows following `INITIAL_WINDOW_SIZE` changes. Effective send capacity remains limited by both stream and shared connection windows; increasing only the stream window does not remove a connection-window bottleneck.\n- The existing distinction between `FlowControlError` and `FrameTooLargeError`: flow control is checked first when a send exceeds both limits. Lookup of an unused stream retains `NoSuchStreamError`.\n- Priority signaling and its received weight, stream-associated ALTSVC delivery and its field value, and HTTP/1.1 upgrade settings-header production and acceptance followed by response delivery on the upgraded request stream.\n\nDo not reverse existing SETTINGS validation, CONNECT handling, or concurrent-stream fixes as part of this retirement. Neither peer is required by this task to include `ENABLE_PUSH` in its initial SETTINGS advertisement, and no particular initial `ENABLE_PUSH` entries in `RemoteSettingsChanged` are required.\n\n## API Contract\n\n`H2Connection` remains Sans-I/O: applications transport queued bytes themselves. `data_to_send()` returns pending wire data as `bytes`, or an empty bytestring when none is queued. `receive_data(data)` returns a list of event objects and continues accepting valid remote push traffic.\n\n`push_stream` remains callable positionally with the parent ID, proposed promised ID, and promised request headers. For the formerly valid server-call domain described above, it raises `h2.exceptions.ProtocolError` rather than successfully returning or initiating a push. The exception must leave the public allocation, stream-existence, outbound-buffer, and parent-usability observations specified above intact.\n\n`get_next_available_stream_id()` returns an integer, with odd client IDs and even server IDs. Ordinary stream creation continues advancing allocation by two; rejected push attempts do not advance it.\n\n`H2Configuration.header_encoding` defaults to `None`. Event `headers` remain lists of name/value tuples containing `bytes` in this mode and `str` with `\"utf-8\"`, including inbound promised request headers and promised response headers. Body data remains bytes.\n\nThe existing request/response, reset, settings, flow-control, priority, ALTSVC, and upgrade APIs retain their semantic boundaries described above. No broader encoding support, malformed-push error contract, omitted-argument behavior, or internal-state guarantee is added by this task.\n",
+      "increased_difficulty": "Round two restores client/server upgrade settings and implicit stream state while retiring a separate producer on the same connection/stream machinery. The adaptation must retain settings, ordinary traffic, remote push parsing and HPACK interoperability. The two phase responsibilities do not conflict.",
+      "approach": "Implement D1 using the original Sans-I/O connection and stream setup; enforce the accepted local push_stream rejection/effect boundary without removing the inbound processing paths."
+    },
+    "02_changes": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire application-initiated outbound server push at the public H2Connection.push_stream boundary. Product motivation: applications should deliver resources through ordinary client-initiated requests instead of speculative pushed responses, while retaining inbound push interoperability. original_requirement_quote: \"Server sends a PUSH_PROMISE frame.\" Keep the entry point callable and exercise it positionally; no reflection signature, annotation, parameter-spelling, internal-helper, or exact exception-message requirement is added. The retirement covers formerly valid server calls after handshake, with an established ordinary client request, a fresh even ID obtained through get_next_available_stream_id(), complete valid promised request headers, and a client that has not disabled push. Include both completed requests and requests whose uploads remain open. Generated fixtures must use original-task-supported public APIs, explicitly select client_side and header_encoding=None or \"utf-8\", supply end_stream explicitly, and use string request-header tuples containing :method, :path, :scheme, and :authority.",
+          "legacy_behavior": "Valid calls successfully initiate pushes. The client receives PushedStreamReceived metadata; multiple promises can share a parent; promises can be associated with different multiplexed parents; and promised event headers follow the configured representation. original_requirement_quote: \"`headers` are the promised request headers.\" The supplied TestServerPush.test_server_push_and_deliver directly establishes successful calls, repeated promises, and parent/promised metadata.",
+          "new_behavior": "Formerly valid calls raise the existing h2.exceptions.ProtocolError instead of initiating push. Separate independently named F2P checks must cover N1: first rejection on a completed request; N2: rejection of each of two successive attempts on one parent; N3: rejection of attempts associated with each of two concurrent parents; N6: rejection with a UTF-8-configured client followed by ordinary parent-response delivery; and N7: rejection while a POST upload remains open, followed by completion of that upload and its ordinary response. N6 must assert decoded response headers, body, parent StreamEnded, and no PushedStreamReceived. N7 must assert uploaded body and request ending at the server, then response status, body, ending, and no promise event at the client. No additional behavior is specified for malformed headers, invalid IDs, nonexistent parents, or precedence among invalid inputs. The canonical parent test_h2.py::TestServerPush::test_server_push_and_deliver remains required in both phases. In round two, apply only the planned retain-canonical-parent-response preservation projection: remove the retired outbound-push producers and dependent promised-stream assertions while retaining the ordinary parent response observation and its original body assertion. This is not a whole-parent P2P-to-P2F reclassification; material.upstream_reclassifications remains empty. The current controller supplies matching exact canonical assertion approval for this projection and byte-matched successful six-group native execution. Those receipts establish the recorded assertion approval and generated phase transitions, not completion of later independent semantic, critical, full-upstream, publication, or export gates."
+        },
+        {
+          "id": "R2",
+          "description": "Reject outbound push without consuming the proposed server stream ID. Observe allocation through the documented public allocator rather than private state. original_requirement_quote: \"Increments by 2 each time a stream is opened.\" The supplied original server-push test explicitly asserts second_push_id == push_stream_id + 2.",
+          "legacy_behavior": "A successful push using the next available even server ID reserves that ID, and get_next_available_stream_id() subsequently returns the ID plus two.",
+          "new_behavior": "A rejected formerly valid push leaves get_next_available_stream_id() unchanged. Separate F2P check N5 records the allocator-provided ID, attempts a push using it, catches ProtocolError if raised, and unconditionally compares the subsequent allocator result with the recorded ID. Successful baseline execution must reach and fail that allocation assertion; the assertion must not appear only inside an exception handler."
+        },
+        {
+          "id": "R3",
+          "description": "Remove outbound promise emission and promised-stream creation without disrupting the established parent. original_requirement_quote: \"Returns all pending outbound data (frames queued by send methods and automatic responses).\" original_requirement_quote: \"Raises `NoSuchStreamError` if the stream does not exist.\" Promised-stream delivery is established by the supplied TestServerPush.test_server_push_and_deliver, while ordinary parent responses follow the original usage workflow.",
+          "legacy_behavior": "A valid push queues promise bytes and creates a promised stream on which the server can send response headers and DATA. Parent and promised responses can be delivered as separately routed response, body, and stream-ending events.",
+          "new_behavior": "Rejection queues no outbound bytes, creates no promised stream, and leaves the parent usable. Separate F2P check N4 drains preceding handshake and request traffic, attempts a valid push, catches ProtocolError if raised, and unconditionally asserts server.data_to_send() == b\"\". Separate F2P check N8 attempts a valid push using a recorded allocator-provided ID, catches ProtocolError if raised, and unconditionally requires the existing NoSuchStreamError from server.local_flow_control_window(proposed_id). Baseline success must reach and fail these side-effect assertions. Parent usability is explicitly checked by N6 and N7 in R1. Together R1–R3 require eight independently named new-contract checks, separate from the six frozen historical tests. Validate P2F, F2P, and P2P groups independently using the frozen native conventions. Acceptance requires six historical PASS-to-FAIL transitions, eight new-contract FAIL-to-PASS transitions, and preservation PASS-to-PASS. Production rejection inside a historical test is a valid named failure; import, collection, setup, fixture-serialization, and build errors are not. Record the official wrapper's exit code and supplied parser outcomes without claiming access to a masked underlying test-program exit code. Native material determines generated filenames and selectors."
+        },
+        {
+          "id": "D1",
+          "description": "Defer the complete original HTTP/1.1 upgrade feature: client settings-header production and preface, server acceptance of settings-header values, implicit stream-1 request state and response, and coexistence with later ordinary HTTP/2 traffic. Restore in round two. Ordinary initialization, settings, streams, response/trailer and flow-control dependencies remain required throughout. The implicit upgraded parent must exercise the same accepted outbound-push rejection and non-allocation boundary and remain usable for its response.",
+          "original_requirement_quote": "- `initiate_upgrade_connection(settings_header=None)` — HTTP/1.1 upgrade to HTTP/2.\n  - **Client side** (no `settings_header`): Returns a `bytes` object containing the base64url-encoded client settings (suitable for the `HTTP2-Settings` header in an HTTP/1.1 `Upgrade` request). Also queues the connection preface for sending. After calling, stream 1 is implicitly open.\n  - **Server side** (`settings_header=<bytes>`): Accepts the base64url-encoded settings from the client's upgrade request. Initializes the connection with those settings. Stream 1 is implicitly open for the server to send a response.\n"
+        }
+      ],
+      "p2f_scenarios": [
+        {
+          "id": "H1",
+          "description": "Promise metadata: establish a client/server pair with client header_encoding=None explicitly, open and deliver a completed ordinary request, successfully push one resource, and feed the queued bytes to the client. Freeze assertions requiring one PushedStreamReceived with the correct parent ID, promised ID, and bytes-valued promised request headers. This observes notification and metadata, as asserted by the supplied original server-push test.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H2",
+          "description": "Server allocation advancement: record the next available even server ID, successfully push using it, and freeze the assertion that get_next_available_stream_id() returns that ID plus two. This observes reservation through the public allocator independently of promise-event metadata.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "H3",
+          "description": "Multiple promises on one parent: successfully issue two pushes on the same established request before its response. Deliver the queued bytes and freeze assertions requiring two promise events with distinct promised IDs and the same parent ID. The supplied original server-push test directly exercises this repeated-reservation behavior.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H4",
+          "description": "Promised-resource delivery: successfully push one resource, then send response headers and ending DATA on both parent and promised streams. Freeze assertions requiring response status, correctly routed DataReceived bodies, and StreamEnded for each stream. This observes use and completion of the promised stream, not another promise-header example.",
+          "requirement_id": "R3"
+        },
+        {
+          "id": "H5",
+          "description": "Association across multiplexed parents: open and deliver two concurrent ordinary client requests, successfully push one resource from each using fresh server IDs, and freeze assertions for each parent/promised-ID association. This composes the original multiplexing requirement with the parent-addressed push API. Establish it on the compliant completed implementation; reject the candidate if unsupported rather than substituting literal-value variants.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H6",
+          "description": "Configured promised-header decoding: explicitly configure the receiving client with header_encoding=\"utf-8\", successfully push a valid resource, and freeze assertions that PushedStreamReceived.headers contains string names and values with the promised request pseudo-headers. The original event table includes this headers attribute, and its event-header representation rule establishes the decoding behavior.",
+          "requirement_id": "R1"
+        }
+      ],
+      "preserved_boundaries": [
+        {
+          "id": "P1",
+          "description": "Preserve all original ordinary HTTP/2 framing, connection/stream lifecycle, multiplexing, headers/trailers, flow control, configuration, errors, priorities and buffering obligations not explicitly deferred or retired. The complete original prompt remains authoritative."
+        },
+        {
+          "id": "P2",
+          "description": "Preserve original SETTINGS negotiation, initialization and explicit peer push-disable rejection."
+        },
+        {
+          "id": "P3",
+          "description": "Preserve inbound remote PUSH_PROMISE metadata, decoding, promised response delivery and stream endings. Only the local outbound producer is retired."
+        }
+      ],
+      "measured_upstream_reclassifications": []
+    },
+    "03_preserved": {
+      "requirements": [
+        {
+          "id": "P1",
+          "description": "Preserve all original ordinary HTTP/2 framing, connection/stream lifecycle, multiplexing, headers/trailers, flow control, configuration, errors, priorities and buffering obligations not explicitly deferred or retired. The complete original prompt remains authoritative.",
+          "original_requirement_quote": "Build **h2**, a pure-Python HTTP/2 protocol library. Sans-I/O design: processes bytes in, produces bytes out. Implements binary framing, stream multiplexing, header compression, flow control, and settings negotiation per RFC 7540."
+        },
+        {
+          "id": "P2",
+          "description": "Preserve original SETTINGS negotiation, initialization and explicit peer push-disable rejection.",
+          "original_requirement_quote": "settings negotiation per RFC 7540."
+        },
+        {
+          "id": "P3",
+          "description": "Preserve inbound remote PUSH_PROMISE metadata, decoding, promised response delivery and stream endings. Only the local outbound producer is retired.",
+          "original_requirement_quote": "PushedStreamReceived"
+        }
+      ]
+    },
+    "04_contract": {
+      "api_contract": [
+        {
+          "id": "C1",
+          "interface": {
+            "public_boundary": "h2.connection.H2Connection.push_stream, retained as a callable and exercised positionally with parent stream ID, promised stream ID, and promised request headers",
+            "product_change": "Retire application-initiated outbound server push. Applications should deliver resources on ordinary client-initiated requests rather than create speculative pushed responses. Retain inbound push interoperability through receive_data.",
+            "signature_scope": "Preserve this callable boundary without adding reflection-signature, annotation, keyword-parameter-spelling, internal-helper, or exact exception-message requirements.",
+            "original_requirement_quote": "Server sends a PUSH_PROMISE frame."
+          },
+          "inputs": {
+            "retired_success_domain": "Formerly valid server calls after a completed handshake, with an established ordinary client request, a fresh even server ID obtained through get_next_available_stream_id(), complete valid promised request headers, and a client that has not disabled push. Include completed requests and requests whose uploads remain open.",
+            "fixture_inputs": "Use string request-header tuples containing :method, :path, :scheme, and :authority. Explicitly supply end_stream and configure header_encoding as None or \"utf-8\".",
+            "original_requirement_quote": "`headers` are the promised request headers.",
+            "scope_limit": "No additional behavior is prescribed for malformed headers, invalid IDs, nonexistent parents, or precedence among invalid inputs."
+          },
+          "outputs": {
+            "new_behavior": [
+              "Formerly valid push calls no longer initiate pushes.",
+              "When preceding handshake and request traffic has been drained, rejection queues no outbound bytes.",
+              "Rejection leaves get_next_available_stream_id() unchanged.",
+              "Rejection creates no promised stream, observed by local_flow_control_window(proposed_id) raising NoSuchStreamError.",
+              "The established parent remains usable for an ordinary response. An upload open at the attempted push can still complete before that response."
+            ],
+            "mapped_checks": [
+              "N1",
+              "N2",
+              "N3"
+            ],
+            "exclusions": "Suppressing client promise events alone does not satisfy retirement. Initial ENABLE_PUSH advertisement presence or values are not contractual preservation requirements."
+          },
+          "errors": {
+            "rejection": "Raise the existing h2.exceptions.ProtocolError for the formerly valid calls in the tested domain.",
+            "absence_observation": "After rejection, server.local_flow_control_window(proposed_id) raises the existing h2.exceptions.NoSuchStreamError.",
+            "original_requirement_quote": "Raises `NoSuchStreamError` if the stream does not exist.",
+            "message": "No exact exception message is required."
+          }
+        },
+        {
+          "id": "C2",
+          "interface": {
+            "public_boundary": "Ordinary H2Connection request, response, multiplexing, and streaming APIs",
+            "original_requirement_quote": "Server responds on the same stream; client reads the response + body + end."
+          },
+          "inputs": "The ordinary request and streaming fixtures assigned in plan.upstream_tests, including an independent two-request workflow that responds in reverse request order without calling push_stream.",
+          "outputs": {
+            "preserved_behavior": "Preserve the concrete response, body association, and stream-ending assertions in the listed original tests and generated ordinary-response probe.",
+            "mapped_checks": [
+              "P1"
+            ]
+          },
+          "errors": "No additional error behavior is introduced by this boundary."
+        },
+        {
+          "id": "C3",
+          "interface": {
+            "public_boundary": "H2Configuration with header_encoding=\"utf-8\" and ordinary response/trailer events returned by receive_data",
+            "original_requirement_quote": "`\"utf-8\"`: headers are returned as **str** tuples"
+          },
+          "inputs": "An explicitly UTF-8-configured receiving client and the ordinary response, body, and ending-trailer fixture in the supplied configuration-and-trailers test.",
+          "outputs": {
+            "preserved_behavior": "Preserve original UTF-8 header and trailer-value assertions, including ordinary parent response delivery after rejection.",
+            "mapped_checks": [
+              "P1"
+            ],
+            "scope_limit": "No guarantee is added for other encodings or source-only configuration options."
+          },
+          "errors": "No additional decoding-error contract is introduced."
+        },
+        {
+          "id": "C4",
+          "interface": {
+            "public_boundary": "Client update_settings with ENABLE_PUSH=0 followed by server push_stream",
+            "original_requirement_quote": "the server must not send a PUSH_PROMISE once the client has disabled push."
+          },
+          "inputs": "A completed handshake, delivery of an explicit client ENABLE_PUSH=0 update, an established valid parent request, a fresh allocator-provided even ID, and complete promised request headers.",
+          "outputs": {
+            "preserved_behavior": "The attempted push remains rejected rather than becoming a successful no-op.",
+            "mapped_checks": [
+              "P2"
+            ],
+            "scope_limit": "Do not require ENABLE_PUSH to appear in either peer's initial SETTINGS advertisement."
+          },
+          "errors": "The positional push_stream call raises the existing h2.exceptions.ProtocolError."
+        },
+        {
+          "id": "C5",
+          "interface": {
+            "public_boundary": "Client H2Connection.receive_data receiving a remote PUSH_PROMISE and promised response",
+            "original_requirement_quote": "Parses frames and returns a list of event objects"
+          },
+          "inputs": {
+            "fixture": "After a normal handshake and delivery of a completed ordinary request on stream 1, inject a valid remote PUSH_PROMISE on stream 1 promising stream 2, response HEADERS on stream 2, and ending DATA on stream 2.",
+            "configurations": [
+              "Explicit client header_encoding=None",
+              "Explicit client header_encoding=\"utf-8\""
+            ],
+            "construction": "Construct peer bytes with the installed hyperframe and hpack dependencies, without calling push_stream. Use one consistent HPACK encoder for injected header blocks, set the required END_HEADERS and END_STREAM flags, and inject before any server response header blocks establish an incompatible compression context."
+          },
+          "outputs": {
+            "preserved_behavior": "Return promised parent/stream metadata, complete promised request headers in the configured representation, promised response status in the configured representation, the body, and StreamEnded for the promised stream.",
+            "original_requirement_quote": "`headers` attributes are lists of `(name, value)` tuples — `bytes` when `header_encoding=None` (default), `str` when `\"utf-8\"`.",
+            "mapped_checks": [
+              "P3"
+            ]
+          },
+          "errors": "Accept the valid preservation fixtures. No additional malformed-push error contract is introduced."
+        },
+        {
+          "id": "C6",
+          "interface": {
+            "public_boundary": "Ordinary stream allocation, counting, reset, error handling, and shutdown",
+            "original_requirement_quote": "A connection that has received GOAWAY rejects new streams."
+          },
+          "inputs": "Exactly the fixtures in the unchanged supplied tests assigned in plan.upstream_tests.",
+          "outputs": {
+            "preserved_behavior": "Retain those tests' concrete allocation/counting observations, reuse protection, partial-data reset observations, reset isolation, GOAWAY fields, and ordinary response delivery preceding GOAWAY.",
+            "mapped_checks": [
+              "P1"
+            ]
+          },
+          "errors": "Retain the listed original tests' exception assertions. Do not extend them into universal guarantees about internal stream state or untested error precedence."
+        },
+        {
+          "id": "C7",
+          "interface": {
+            "public_boundary": "Settings negotiation, ping, concurrent-stream enforcement, and flow control",
+            "original_requirement_quote": "The flow control window is checked **first**"
+          },
+          "inputs": "Exactly the handshake, settings-update, stream-limit, window-change, and shared-window fixtures in the unchanged supplied tests assigned in plan.upstream_tests.",
+          "outputs": {
+            "preserved_behavior": "Retain their concrete handshake/settings events and ping, chained setting values, retroactive stream-window adjustment, tested concurrent-stream limit, stream-versus-connection window restoration, and shared connection-window pressure assertions.",
+            "mapped_checks": [
+              "P1",
+              "P2"
+            ],
+            "unsupported_guarantee_excluded": "Neither peer is required to advertise ENABLE_PUSH initially. Initial RemoteSettingsChanged events are not required to contain client-1 or server-0 ENABLE_PUSH entries. Do not generate a preservation assertion for those reference-specific advertisements."
+          },
+          "errors": "Retain the supplied stream-limit and flow-control exception assertions, including the flow-control-before-frame-size distinction covered by the retained original error-handling parents. No additional settings-validation cases are prescribed."
+        },
+        {
+          "id": "C8",
+          "interface": {
+            "public_boundary": "Prioritization, stream-associated alternative-service advertisement, and deferred original HTTP/1.1 upgrade",
+            "original_requirement_quote": "HTTP/1.1 upgrade to HTTP/2."
+          },
+          "inputs": "Original priority/ALTSVC behavior remains in both phases. Upgrade settings/header and implicit-stream behavior is omitted in phase one and restored in phase two under D1.",
+          "outputs": {
+            "preserved_behavior": "Retain original priority/ALTSVC assertions in both phases; restore original upgrade settings-header production/acceptance and upgraded response delivery in round two.",
+            "mapped_checks": [
+              "P1",
+              "D1"
+            ],
+            "scope_limit": "These concrete tests remain outside the removal; no broader ALTSVC, priority, or upgrade guarantees are added."
+          },
+          "errors": "No additional error or omitted-argument behavior is prescribed."
+        },
+        {
+          "id": "D1",
+          "entry_point": "H2Connection.initiate_upgrade_connection(settings_header=None)",
+          "description": "- `initiate_upgrade_connection(settings_header=None)` — HTTP/1.1 upgrade to HTTP/2.\n  - **Client side** (no `settings_header`): Returns a `bytes` object containing the base64url-encoded client settings (suitable for the `HTTP2-Settings` header in an HTTP/1.1 `Upgrade` request). Also queues the connection preface for sending. After calling, stream 1 is implicitly open.\n  - **Server side** (`settings_header=<bytes>`): Accepts the base64url-encoded settings from the client's upgrade request. Initializes the connection with those settings. Stream 1 is implicitly open for the server to send a response.\n"
+        }
+      ],
+      "test_protocol": {
+        "phase_contract": "Canonical originals are immutable. Every canonical parent is assigned in plan.upstream_tests. Only the pure upgrade parent is deferred in phase one. The mixed server-push parent remains required in both phases, with an exact phase-two projection retaining the original server allocator call, even-ID assertion, and ordinary body assertion.",
+        "generated_groups": {
+          "legacy_p2f": 6,
+          "new_f2p": 15,
+          "p2p": 4
+        },
+        "deferred_functionality": "Seven D1 cases cover the client settings-header payload, queued preface interoperability, server settings acceptance, implicit stream response, subsequent request allocation/traffic, streamed upgraded response/trailers, and the interaction of upgrade with outbound-push rejection: rejection on the upgraded parent leaves no queued bytes, consumes no stream ID, creates no promised stream, and preserves ordinary upgraded response delivery without a push event.",
+        "status": "The current controller-supplied evidence records successful execution of all six native phase/group runs, verifies that all four generated test files match the executed bytes, and supplies matching exact canonical assertion approval for the current revision. The generated transitions are legacy_p2f: 6 PASSED to 6 FAILED; new_f2p: 15 FAILED to 15 PASSED; p2p: 4 PASSED in both phases. This execution and byte-bound assertion approval are established, not pending. They do not by themselves establish completion of later independent semantic, critical, full-upstream, publication, or export gates; historical draft approvals are not approval of a revised artifact."
+      }
+    }
+  },
+  "user_approved_upstream_policy": {
+    "version": "2026-11-14-upstream-reclassification",
+    "user_authorization": "允许按被删需求重新归类（推荐）",
+    "allow_upstream_p2p_to_p2f": true,
+    "constraints": [
+      "Original test assertions remain unchanged",
+      "Each reclassified test directly requires an explicitly removed requirement",
+      "Each test passes on the completed baseline and fails as a named test after removal",
+      "All other original tests and all required generated preservation tests remain passing",
+      "The independent critical model approves every mapping"
+    ]
+  },
+  "round_revision": {
+    "schema": "sweflip.round-plan.v1",
+    "mode": "defer_and_delete",
+    "round1_instruction": "# h2 — Pure-Python HTTP/2 Protocol Implementation\n\nBuild **h2**, a pure-Python HTTP/2 protocol library. Sans-I/O design: processes bytes in, produces bytes out. Implements binary framing, stream multiplexing, header compression, flow control, and settings negotiation per RFC 7540.\n\n## Usage\n\nThe connection object never touches the network: you call methods on it, drain the bytes it queues with `data_to_send()`, transmit them yourself, and feed bytes you receive back in with `receive_data()`, which returns the events they produced. A single client GET round-trip between a client and server connection looks like:\n\n```python\nimport h2.connection, h2.config, h2.events\n\nclient = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))\nserver = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))\n\n# Handshake: each side initiates and exchanges its preface/SETTINGS bytes.\nclient.initiate_connection()\nserver.initiate_connection()\nserver.receive_data(client.data_to_send())\nclient.receive_data(server.data_to_send())\n\n# Client sends a request; server reads it off the wire as a RequestReceived event.\nclient.send_headers(1, [(\":method\", \"GET\"), (\":path\", \"/\"),\n                        (\":scheme\", \"https\"), (\":authority\", \"example.com\")], end_stream=True)\nevents = server.receive_data(client.data_to_send())  # -> [RequestReceived, StreamEnded, ...]\n\n# Server responds on the same stream; client reads the response + body + end.\nserver.send_headers(1, [(\":status\", \"200\")])\nserver.send_data(1, b\"hello\", end_stream=True)\nevents = client.receive_data(server.data_to_send())  # -> [ResponseReceived, DataReceived, StreamEnded]\n```\n\n## Dependencies\n\nThe environment is **offline** and every dependency is **already installed** — do not install,\ndownload, or fetch anything (there is no network). The runtime dependencies are:\n\n- `hyperframe` — HTTP/2 frame serialization (frame types, parsing, serialization)\n- `hpack` — HPACK header compression (encoding/decoding HTTP/2 headers)\n\n## setup.sh\n\nThe project is installed offline by a `setup.sh` that runs against the pre-installed dependencies:\n\n```bash\npip install -e . --no-build-isolation\n```\n\n---\n\n## 1. Configuration\n\n`h2.config.H2Configuration(client_side=True, header_encoding=None)`\n\n- `client_side` — `True` for client connections, `False` for server connections. Determines stream ID parity rules and connection preface behavior.\n- `header_encoding` — Controls how decoded headers are returned in events:\n  - `None` (default): headers are returned as **bytes** tuples, e.g. `(b\":method\", b\"GET\")`\n  - `\"utf-8\"`: headers are returned as **str** tuples, e.g. `(\":method\", \"GET\")`\n\n---\n\n## 2. Connection — `h2.connection.H2Connection`\n\n`H2Connection(config=None)` — the main protocol state machine. All network I/O is external; the connection object only processes byte buffers.\n\n### Connection Lifecycle\n\n- `initiate_connection()` — Initialize the connection. For clients, queues the HTTP/2 connection preface: the 24-byte magic string `b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n'` followed by a SETTINGS frame. For servers, queues a SETTINGS frame. Call `data_to_send()` afterward to get the bytes to transmit.\n\n\n- `receive_data(data)` → `list[Event]` — Feed received bytes into the connection. Parses frames and returns a list of event objects (see §3). May also queue response frames internally (e.g. SETTINGS acknowledgment, PING response). Receiving the peer's SETTINGS frame during the initial handshake (the peer's `initiate_connection` preface/SETTINGS) always yields a `RemoteSettingsChanged` event enumerating the peer's advertised settings — even when those advertised values equal the receiver's own defaults — with each `ChangedSetting.original_value` reflecting the receiver's documented default and `.new_value` the peer's advertised value.\n\n- `data_to_send()` → `bytes` — Returns all pending outbound data (frames queued by send methods and automatic responses). Returns `b\"\"` if nothing is queued.\n\n- `clear_outbound_data_buffer()` — Discard any pending outbound data without sending it.\n\n### Sending Data\n\n- `send_headers(stream_id, headers, end_stream=False)` — Send a HEADERS frame on the given stream. `headers` is a list of `(name, value)` tuples (strings). Opens the stream if not already open. If `end_stream=True`, the stream's send side is closed after headers. Client stream IDs must be odd and must increase monotonically. Raises `ProtocolError` on violations or closed streams. Raises `TooManyStreamsError` if exceeding `MAX_CONCURRENT_STREAMS`.\n\n- `send_data(stream_id, data, end_stream=False)` — Send a DATA frame. `data` is `bytes`. Each call sends a single frame — `len(data)` must not exceed `MAX_FRAME_SIZE`. Raises `FlowControlError` if `len(data)` exceeds the available flow control window. Raises `FrameTooLargeError` if `len(data)` exceeds `MAX_FRAME_SIZE`. The flow control window is checked **first**, so when `len(data)` exceeds both limits, `FlowControlError` is raised before `FrameTooLargeError`. Raises `ProtocolError` if the stream's send side is already closed.\n\n- `end_stream(stream_id)` — Send an empty DATA frame with the END_STREAM flag. Closes the send side of the stream. This is an alternative to passing `end_stream=True` on `send_headers` or `send_data`.\n\n### Stream Management\n\n- `get_next_available_stream_id()` → `int` — Returns the next stream ID. Client IDs are odd (1, 3, 5, ...), server IDs are even (2, 4, 6, ...). Increments by 2 each time a stream is opened.\n\n- `reset_stream(stream_id, error_code=0)` — Send a RST_STREAM frame to cancel a stream. `error_code` is an `ErrorCodes` value (see §6).\n\n- `push_stream(parent_stream_id, push_stream_id, headers)` — Server sends a PUSH_PROMISE frame. `push_stream_id` should be obtained from `get_next_available_stream_id()` (server-side, so it will be even). `headers` are the promised request headers. Raises `ProtocolError` if the peer has disabled server push (it set `ENABLE_PUSH=0`) — the server must not send a PUSH_PROMISE once the client has disabled push.\n\n- `close_connection(error_code=0, last_stream_id=None)` — Send a GOAWAY frame. `error_code` is an `ErrorCodes` value. `last_stream_id` indicates the highest stream ID the sender will process. A connection that has received GOAWAY rejects new streams.\n\n- `prioritize(stream_id, weight=None, depends_on=None, exclusive=None)` — Send a PRIORITY frame to set stream priority. `weight` is 1-256 (default 16). `depends_on` is the stream ID this stream depends on (default 0 = root). `exclusive` is a boolean. The remote side receives a `PriorityUpdated` event.\n\n### Flow Control\n\n- `local_flow_control_window(stream_id)` → `int` — Remaining bytes the local side can send on this stream. Raises `NoSuchStreamError` if the stream does not exist.\n\n- `remote_flow_control_window(stream_id)` → `int` — Peer's flow control window for this stream.\n\n- `acknowledge_received_data(size, stream_id)` — Acknowledge consumed received data, allowing the library to send WINDOW_UPDATE frames.\n\n- `increment_flow_control_window(increment, stream_id=None)` — Send a WINDOW_UPDATE frame. If `stream_id` is None, increments the connection-level window; otherwise the stream-level window.\n\n### Settings and Ping\n\n- `update_settings(new_settings)` — Send a SETTINGS frame. `new_settings` is a dict mapping `SettingCodes` values to integers (e.g. `{SettingCodes.MAX_CONCURRENT_STREAMS: 50}`). The peer receives a `RemoteSettingsChanged` event.\n\n- `ping(opaque_data)` — Send a PING frame. `opaque_data` must be exactly 8 bytes. The peer automatically responds with a PING ACK. The original sender receives a `PingAckReceived` event.\n\n### Alternative Service\n\n- `advertise_alternative_service(field_value, stream_id=None)` — Send an ALTSVC frame. `field_value` is `bytes` (e.g. `b'h2=\":8000\"'`). If `stream_id` is 0 or None, the frame applies to the connection origin. The peer receives an `AlternativeServiceAvailable` event.\n\n### Properties\n\n- `open_outbound_streams` → `int` — Number of streams initiated by this side that are currently open (not yet closed/reset/ended on both sides).\n- `open_inbound_streams` → `int` — Number of streams initiated by the peer that are currently open.\n- `inbound_flow_control_window` → `int` — Connection-level inbound flow control window. Initial value is 65535.\n\n---\n\n## 3. Events — `h2.events`\n\nEvents are returned by `receive_data()`. Each event has a `stream_id` attribute (where applicable).\n\n| Event class | Key attributes |\n|---|---|\n| `RequestReceived` | `stream_id`, `headers`, `stream_ended`, `priority_updated` |\n| `ResponseReceived` | `stream_id`, `headers`, `stream_ended`, `priority_updated` |\n| `DataReceived` | `stream_id`, `data` (bytes), `flow_controlled_length`, `stream_ended` |\n| `StreamEnded` | `stream_id` |\n| `StreamReset` | `stream_id`, `error_code`, `remote_reset` |\n| `TrailersReceived` | `stream_id`, `headers`, `stream_ended`, `priority_updated` |\n| `RemoteSettingsChanged` | `changed_settings` — dict of `SettingCodes` → `ChangedSetting` (`.original_value`, `.new_value`) |\n| `SettingsAcknowledged` | `changed_settings` |\n| `WindowUpdated` | `stream_id`, `delta` |\n| `PingReceived` | `ping_data` |\n| `PingAckReceived` | `ping_data` |\n| `PushedStreamReceived` | `parent_stream_id`, `pushed_stream_id`, `headers` |\n| `ConnectionTerminated` | `error_code`, `last_stream_id`, `additional_data` |\n| `PriorityUpdated` | `stream_id`, `weight`, `depends_on`, `exclusive` |\n| `AlternativeServiceAvailable` | `origin`, `field_value` |\n\n`headers` attributes are lists of `(name, value)` tuples — `bytes` when `header_encoding=None` (default), `str` when `\"utf-8\"`.\n\n---\n\n## 4. Error Codes — `h2.errors.ErrorCodes`\n\nInteger constants per RFC 7540 §7:\n\n| Name | Value |\n|------|-------|\n| `NO_ERROR` | 0 |\n| `PROTOCOL_ERROR` | 1 |\n| `INTERNAL_ERROR` | 2 |\n| `FLOW_CONTROL_ERROR` | 3 |\n| `SETTINGS_TIMEOUT` | 4 |\n| `STREAM_CLOSED` | 5 |\n| `FRAME_SIZE_ERROR` | 6 |\n| `REFUSED_STREAM` | 7 |\n| `CANCEL` | 8 |\n| `COMPRESSION_ERROR` | 9 |\n| `ENHANCE_YOUR_CALM` | 11 |\n\n---\n\n## 5. Setting Codes — `h2.settings.SettingCodes`\n\nInteger constants per RFC 7540 §6.5.2:\n\n| Name | Value |\n|------|-------|\n| `HEADER_TABLE_SIZE` | 1 |\n| `ENABLE_PUSH` | 2 |\n| `MAX_CONCURRENT_STREAMS` | 3 |\n| `INITIAL_WINDOW_SIZE` | 4 |\n| `MAX_FRAME_SIZE` | 5 |\n| `MAX_HEADER_LIST_SIZE` | 6 |\n\n### Connection setting defaults\n\nA new connection's own (local) settings start at the RFC 7540 §6.5.2 defaults — `HEADER_TABLE_SIZE` 4096, `INITIAL_WINDOW_SIZE` 65535, `MAX_FRAME_SIZE` 16384 — **except** `MAX_CONCURRENT_STREAMS`, which this library defaults to **100** rather than the RFC's \"unlimited\" (an unbounded default would allow unbounded resource allocation). This is the baseline a peer sees. (This local default does not constrain the remote peer's settings, which the peer controls.)\n\n---\n\n## 6. Exceptions — `h2.exceptions`\n\n- `ProtocolError` — General HTTP/2 protocol violation.\n- `TooManyStreamsError` — Exceeding `MAX_CONCURRENT_STREAMS`.\n- `FlowControlError` — Exceeding flow control window.\n- `FrameTooLargeError` — Frame payload exceeds `MAX_FRAME_SIZE`.\n- `NoSuchStreamError` — Operating on a non-existent stream.\n- `StreamClosedError` — Operating on a closed stream.\n",
+    "round1_deliverable": "Implement the complete original pure-Python Sans-I/O HTTP/2 library except HTTP/1.1 upgrade initiation. Ordinary client/server handshakes, all original ordinary traffic, settings, flow control, and outbound/inbound server push remain required in round one. Upgrade and its stream-1 setup are omitted, not replaced with a retirement error.",
+    "requirements": [
+      {
+        "id": "P1",
+        "description": "Preserve all original ordinary HTTP/2 framing, connection/stream lifecycle, multiplexing, headers/trailers, flow control, configuration, errors, priorities and buffering obligations not explicitly deferred or retired. The complete original prompt remains authoritative.",
+        "origin": "original",
+        "original_quote": "Build **h2**, a pure-Python HTTP/2 protocol library. Sans-I/O design: processes bytes in, produces bytes out. Implements binary framing, stream multiplexing, header compression, flow control, and settings negotiation per RFC 7540.",
+        "source_evidence": "original-task.txt",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "P2",
+        "description": "Preserve original SETTINGS negotiation, initialization and explicit peer push-disable rejection.",
+        "origin": "original",
+        "original_quote": "settings negotiation per RFC 7540.",
+        "source_evidence": "original-task.txt",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [
+          "P1"
+        ],
+        "round2_dependencies": [
+          "P1"
+        ]
+      },
+      {
+        "id": "P3",
+        "description": "Preserve inbound remote PUSH_PROMISE metadata, decoding, promised response delivery and stream endings. Only the local outbound producer is retired.",
+        "origin": "original",
+        "original_quote": "PushedStreamReceived",
+        "source_evidence": "original-task.txt",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [
+          "P1",
+          "P2"
+        ],
+        "round2_dependencies": [
+          "P1",
+          "P2"
+        ]
+      },
+      {
+        "id": "R1",
+        "description": "Original outbound push producer: server emits PUSH_PROMISE for a valid established parent. Retire exactly the accepted public push_stream boundary in round two.",
+        "origin": "original",
+        "original_quote": "Server sends a PUSH_PROMISE frame.",
+        "source_evidence": "original-task.txt",
+        "round1": true,
+        "round2": false,
+        "round1_dependencies": [
+          "P1",
+          "P2"
+        ],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R2",
+        "description": "Original successful outbound push opens the proposed promised stream and advances the public server allocator. Remove this push-caused allocation only, not ordinary stream allocation.",
+        "origin": "original",
+        "original_quote": "Increments by 2 each time a stream is opened.",
+        "source_evidence": "original-task.txt",
+        "round1": true,
+        "round2": false,
+        "round1_dependencies": [
+          "R1",
+          "P1"
+        ],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R3",
+        "description": "Original outbound push queues a promise and creates the promised stream for delivery. Retire these effects without disturbing existing ordinary traffic.",
+        "origin": "original",
+        "original_quote": "Returns all pending outbound data (frames queued by send methods and automatic responses).",
+        "source_evidence": "original-task.txt",
+        "round1": true,
+        "round2": false,
+        "round1_dependencies": [
+          "R1",
+          "P1"
+        ],
+        "round2_dependencies": []
+      },
+      {
+        "id": "D1",
+        "description": "Defer the complete original HTTP/1.1 upgrade feature: client settings-header production and preface, server acceptance of settings-header values, implicit stream-1 request state and response, and coexistence with later ordinary HTTP/2 traffic. Restore in round two. Ordinary initialization, settings, streams, response/trailer and flow-control dependencies remain required throughout.",
+        "origin": "original",
+        "original_quote": "- `initiate_upgrade_connection(settings_header=None)` — HTTP/1.1 upgrade to HTTP/2.\n  - **Client side** (no `settings_header`): Returns a `bytes` object containing the base64url-encoded client settings (suitable for the `HTTP2-Settings` header in an HTTP/1.1 `Upgrade` request). Also queues the connection preface for sending. After calling, stream 1 is implicitly open.\n  - **Server side** (`settings_header=<bytes>`): Accepts the base64url-encoded settings from the client's upgrade request. Initializes the connection with those settings. Stream 1 is implicitly open for the server to send a response.\n",
+        "source_evidence": "original-task.txt initiate_upgrade_connection API block; snapshots/original/ is the empty original /app; native summary.source_images.original_first_round_start confirms this. Completed implementation: snapshots/full-completion/src/h2/connection.py and src/h2/stream.py. Upstream git ancestry is not the solver starting source.",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": [
+          "P1",
+          "P2"
+        ]
+      },
+      {
+        "id": "N1",
+        "description": "Keep push_stream callable; formerly valid positional outbound push calls raise the existing ProtocolError at exactly the accepted boundary, for ended requests and open uploads, with either supported header encoding.",
+        "origin": "new",
+        "original_quote": "Server sends a PUSH_PROMISE frame.",
+        "source_evidence": "benchmark/accepted-flip/spec.json sections.02_changes; original-task.txt (retired source capability)",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": [
+          "P1",
+          "P2"
+        ]
+      },
+      {
+        "id": "N2",
+        "description": "Rejected outbound push does not consume the proposed ID according to the public allocator.",
+        "origin": "new",
+        "original_quote": "Server sends a PUSH_PROMISE frame.",
+        "source_evidence": "benchmark/accepted-flip/spec.json sections.02_changes; original-task.txt (retired source capability)",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": [
+          "P1",
+          "P2"
+        ]
+      },
+      {
+        "id": "N3",
+        "description": "Rejected outbound push queues no new promise bytes, creates no promised stream, and does not disrupt the existing parent request or response.",
+        "origin": "new",
+        "original_quote": "Server sends a PUSH_PROMISE frame.",
+        "source_evidence": "benchmark/accepted-flip/spec.json sections.02_changes; original-task.txt (retired source capability)",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": [
+          "P1",
+          "P2"
+        ]
+      }
+    ],
+    "round1_omissions": [
+      {
+        "requirement_id": "D1",
+        "old": "- `initiate_upgrade_connection(settings_header=None)` — HTTP/1.1 upgrade to HTTP/2.\n  - **Client side** (no `settings_header`): Returns a `bytes` object containing the base64url-encoded client settings (suitable for the `HTTP2-Settings` header in an HTTP/1.1 `Upgrade` request). Also queues the connection preface for sending. After calling, stream 1 is implicitly open.\n  - **Server side** (`settings_header=<bytes>`): Accepts the base64url-encoded settings from the client's upgrade request. Initializes the connection with those settings. Stream 1 is implicitly open for the server to send a response.\n",
+        "new": ""
+      }
+    ],
+    "deletion_scope": {
+      "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1, R2, R3: retire only valid public application-initiated outbound server push, without its allocation/emission/creation effects, retaining parent traffic and inbound push.",
+      "expanded_scope": "Unchanged accepted scope. No wider call boundaries, stricter rejection semantics, internal-call bans, or unrelated removals.",
+      "capabilities": [
+        {
+          "id": "outbound-server-push",
+          "description": "Exactly the accepted public outbound producer and its observable effects.",
+          "requirement_ids": [
+            "R1",
+            "R2",
+            "R3"
+          ]
+        }
+      ]
+    },
+    "completion_reduction": {
+      "reference_edits": [
+        {
+          "path": "src/h2/connection.py",
+          "old": "    def initiate_upgrade_connection(self, settings_header: bytes | None = None) -> bytes | None:\n        \"\"\"\n        Call to initialise the connection object for use with an upgraded\n        HTTP/2 connection (i.e. a connection negotiated using the\n        ``Upgrade: h2c`` HTTP header).\n\n        This method differs from :meth:`initiate_connection\n        <h2.connection.H2Connection.initiate_connection>` in several ways.\n        Firstly, it handles the additional SETTINGS frame that is sent in the\n        ``HTTP2-Settings`` header field. When called on a client connection,\n        this method will return a bytestring that the caller can put in the\n        ``HTTP2-Settings`` field they send on their initial request. When\n        called on a server connection, the user **must** provide the value they\n        received from the client in the ``HTTP2-Settings`` header field to the\n        ``settings_header`` argument, which will be used appropriately.\n\n        Additionally, this method sets up stream 1 in a half-closed state\n        appropriate for this side of the connection, to reflect the fact that\n        the request is already complete.\n\n        Finally, this method also prepares the appropriate preamble to be sent\n        after the upgrade.\n\n        .. versionadded:: 2.3.0\n\n        :param settings_header: (optional, server-only): The value of the\n             ``HTTP2-Settings`` header field received from the client.\n        :type settings_header: ``bytes``\n\n        :returns: For clients, a bytestring to put in the ``HTTP2-Settings``.\n            For servers, returns nothing.\n        :rtype: ``bytes`` or ``None``\n        \"\"\"\n        self.config.logger.debug(\n            \"Upgrade connection. Current settings: %s\", self.local_settings,\n        )\n\n        frame_data = None\n        # Begin by getting the preamble in place.\n        self.initiate_connection()\n\n        if self.config.client_side:\n            f = SettingsFrame(0)\n            for setting, value in self.local_settings.items():\n                f.settings[setting] = value\n\n            frame_data = f.serialize_body()\n            frame_data = base64.urlsafe_b64encode(frame_data)\n        elif settings_header:\n            # We have a settings header from the client. This needs to be\n            # applied, but we want to throw away the ACK. We do this by\n            # inserting the data into a Settings frame and then passing it to\n            # the state machine, but ignoring the return value.\n            settings_header = base64.urlsafe_b64decode(settings_header)\n            f = SettingsFrame(0)\n            f.parse_body(memoryview(settings_header))\n            self._receive_settings_frame(f)\n\n        # Set up appropriate state. Stream 1 in a half-closed state:\n        # half-closed(local) for clients, half-closed(remote) for servers.\n        # Additionally, we need to set up the Connection state machine.\n        connection_input = (\n            ConnectionInputs.SEND_HEADERS if self.config.client_side\n            else ConnectionInputs.RECV_HEADERS\n        )\n        self.config.logger.debug(\"Process input %s\", connection_input)\n        self.state_machine.process_input(connection_input)\n\n        # Set up stream 1.\n        self._begin_new_stream(stream_id=1, allowed_ids=AllowedStreamIDs.ODD)\n        self.streams[1].upgrade(self.config.client_side)\n        return frame_data\n",
+          "new": ""
+        },
+        {
+          "path": "src/h2/stream.py",
+          "old": "    def upgrade(self, client_side: bool) -> None:\n        \"\"\"\n        Called by the connection to indicate that this stream is the initial\n        request/response of an upgraded connection. Places the stream into an\n        appropriate state.\n        \"\"\"\n        self.config.logger.debug(\"Upgrading %r\", self)\n\n        assert self.stream_id == 1\n        input_ = (\n            StreamInputs.UPGRADE_CLIENT if client_side\n            else StreamInputs.UPGRADE_SERVER\n        )\n\n        # This may return events, we deliberately don't want them.\n        self.state_machine.process_input(input_)\n",
+          "new": ""
+        }
+      ],
+      "reference_create_files": {},
+      "reference_delete_files": []
+    },
+    "upstream_tests": [
+      {
+        "id": "test_h2.py::TestBidirectionalStreaming::test_server_responds_while_client_sends",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestConfigAndTrailers::test_header_encoding_and_trailers",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestConnectionSetup::test_client_server_handshake_and_settings",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestDataChunkingAndHalfClosed::test_chunking_and_half_closed",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestErrorHandling::test_flow_control_and_frame_size_errors",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestErrorHandling::test_send_on_closed_stream_raises",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestErrorHandling::test_stream_id_violations",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestErrorRecoveryWorkflow::test_stream_reset_does_not_affect_other_streams",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestFlowControl::test_flow_control_window_lifecycle",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestFlowControlPressure::test_connection_window_partial_exhaustion_blocks_stream",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestGracefulShutdownWorkflow::test_goaway_mid_request",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestHTTP2Upgrade::test_initiate_upgrade_connection",
+        "requirement_ids": [
+          "D1"
+        ],
+        "round1": "deferred",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestInitialWindowSizeRetroactive::test_initial_window_size_affects_open_streams",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestMaxConcurrentStreams::test_max_streams_and_renegotiation",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestPriorityAndAltSvc::test_prioritize_and_alternative_service",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestPushDisabled::test_push_rejected_when_client_disables_push",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestRequestResponse::test_get_and_post_round_trip",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestResetMidData::test_client_reset_after_partial_send",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestResetMidData::test_server_reset_after_partial_response",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestServerPush::test_server_push_and_deliver",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required",
+        "phase_assertion_edit_ids": {
+          "2": [
+            "retain-canonical-parent-response"
+          ]
+        }
+      },
+      {
+        "id": "test_h2.py::TestSettingsChaining::test_double_settings_update_chains",
+        "requirement_ids": [
+          "P1",
+          "P2"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestStreamLifecycle::test_stream_ids_counting_and_reuse",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestStreamMultiplexing::test_multiple_streams_out_of_order",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestStreamTermination::test_reset_and_goaway",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "test_h2.py::TestStreamTermination::test_send_after_goaway_raises",
+        "requirement_ids": [
+          "P1"
+        ],
+        "round1": "required",
+        "round2": "required"
+      }
+    ],
+    "generated_tests": [
+      {
+        "id": "tests/test_sweflip_push_history.py::test_promise_metadata",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_history.py::test_allocator_advancement",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_history.py::test_multiple_promises_one_parent",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_history.py::test_promised_resource_delivery",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_history.py::test_multiplexed_parent_association",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_history.py::test_utf8_promised_headers",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_first_rejection",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_repeated_rejection",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_cross_parent_rejection",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_no_queued_bytes",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N3"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_no_id_consumption",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_utf8_parent_delivery_after_rejection",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N1",
+          "N3",
+          "P1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_open_upload_rejection_and_completion",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N1",
+          "N3",
+          "P1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_contract.py::test_no_promised_stream_creation",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "N3"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_client_settings_header",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_client_upgrade_preface",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_server_settings_header",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_upgraded_stream_response",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_request_after_upgrade",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_upgraded_response_trailers",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_upgrade.py::test_upgraded_parent_rejects_push_and_delivers_response",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1",
+          "N2",
+          "N3"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_preservation.py::test_reverse_order_ordinary_responses",
+        "group": "p2p",
+        "requirement_ids": [
+          "P1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_preservation.py::test_explicit_peer_disabled_rejection",
+        "group": "p2p",
+        "requirement_ids": [
+          "P2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_preservation.py::test_bytes_inbound_push",
+        "group": "p2p",
+        "requirement_ids": [
+          "P3"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_push_preservation.py::test_utf8_inbound_push",
+        "group": "p2p",
+        "requirement_ids": [
+          "P3"
+        ]
+      }
+    ],
+    "phase_assertion_edits": [
+      {
+        "id": "retain-canonical-parent-response",
+        "root": "official_tests",
+        "path": "test_h2.py",
+        "phases": [
+          2
+        ],
+        "test_ids": [
+          "test_h2.py::TestServerPush::test_server_push_and_deliver"
+        ],
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3"
+        ],
+        "old": "        push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0\n        server.push_stream(1, push_stream_id, [\n            (\":method\", \"GET\"), (\":path\", \"/style.css\"),\n            (\":scheme\", \"https\"), (\":authority\", \"example.com\"),\n        ])\n\n        # Second push on the same parent: opening the first pushed stream advanced the\n        # server-side allocator by 2.\n        second_push_id = server.get_next_available_stream_id()\n        assert second_push_id == push_stream_id + 2\n        server.push_stream(1, second_push_id, [\n            (\":method\", \"GET\"), (\":path\", \"/app.js\"),\n            (\":scheme\", \"https\"), (\":authority\", \"example.com\"),\n        ])\n\n        server.send_headers(1, [(\":status\", \"200\")])\n        server.send_data(1, b\"<html>page</html>\", end_stream=True)\n        server.send_headers(push_stream_id, [(\":status\", \"200\")])\n        server.send_data(push_stream_id, b\"body{color:red}\", end_stream=True)\n        server.send_headers(second_push_id, [(\":status\", \"200\")])\n        server.send_data(second_push_id, b\"console.log(1)\", end_stream=True)\n\n        client_events = client.receive_data(server.data_to_send())\n        pushed = [e for e in client_events if isinstance(e, h2.events.PushedStreamReceived)]\n        assert len(pushed) == 2\n        assert {e.pushed_stream_id for e in pushed} == {push_stream_id, second_push_id}\n        assert all(e.parent_stream_id == 1 for e in pushed)\n\n        # The promised request headers passed to push_stream are surfaced verbatim on\n        # PushedStreamReceived.headers (bytes, since header_encoding is unset).\n        promised = {e.pushed_stream_id: dict(e.headers) for e in pushed}\n        assert promised[push_stream_id][b\":method\"] == b\"GET\"\n        assert promised[push_stream_id][b\":path\"] == b\"/style.css\"\n        assert promised[second_push_id][b\":path\"] == b\"/app.js\"\n\n        responses = [e for e in client_events if isinstance(e, h2.events.ResponseReceived)]\n        assert len(responses) == 3\n\n        data_by_stream = {e.stream_id: e.data for e in client_events if isinstance(e, h2.events.DataReceived)}\n        assert data_by_stream[1] == b\"<html>page</html>\"\n        assert data_by_stream[push_stream_id] == b\"body{color:red}\"\n        assert data_by_stream[second_push_id] == b\"console.log(1)\"",
+        "new": "        push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0\n\n        server.send_headers(1, [(\":status\", \"200\")])\n        server.send_data(1, b\"<html>page</html>\", end_stream=True)\n\n        client_events = client.receive_data(server.data_to_send())\n        responses = [e for e in client_events if isinstance(e, h2.events.ResponseReceived)]\n        assert len(responses) == 1\n\n        data_by_stream = {e.stream_id: e.data for e in client_events if isinstance(e, h2.events.DataReceived)}\n        assert data_by_stream[1] == b\"<html>page</html>\"",
+        "public_quote": "This is removal of the outbound producer",
+        "reason": "Retain the independent server allocator call and even-parity assertion, and the ordinary parent response producers, count, and original body assertion. Remove only retired outbound-push calls and their dependent promised-stream observations. No original allocator-parity obligation is retired.",
+        "retained_requirements": [
+          "P1"
+        ],
+        "retained_assertions": [
+          {
+            "requirement_id": "P1",
+            "original_quote": "assert data_by_stream[1] == b\"<html>page</html>\"",
+            "effective_quote": "assert data_by_stream[1] == b\"<html>page</html>\""
+          },
+          {
+            "requirement_id": "P1",
+            "original_quote": "push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0",
+            "effective_quote": "push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0"
+          }
+        ],
+        "dependency_review": {
+          "exclusive_to": [
+            "R1",
+            "R2",
+            "R3"
+          ],
+          "producer_statements": [
+            "second_push_id = server.get_next_available_stream_id()"
+          ],
+          "later_uses_checked": true,
+          "retained_order_preserved": true
+        },
+        "purpose": "retired_assertion"
+      }
+    ]
+  }
+}

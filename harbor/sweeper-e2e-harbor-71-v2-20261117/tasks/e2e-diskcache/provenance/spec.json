@@ -1,0 +1,579 @@
+{
+  "format": "sweflip.two_round.v2",
+  "source_instance_id": "diskcache",
+  "sections": {
+    "01_task": {
+      "eligible": true,
+      "title": "Retire queue operations on Cache while retaining Deque and Index workflows",
+      "task_description": "## Product change\nRetire the queue-specific public operations on `diskcache.Cache`: `push`, `pull`, and `peek`. Applications should use the dedicated persistent collection APIs instead of mixing queue allocation and consumption with a general-purpose cache. This removes the raw Cache queue surface, not persistent queues themselves.\n\nThe boundary is specifically `Cache.push`, `Cache.pull`, and `Cache.peek`. Keep these entry points callable, but make each raise the built-in `NotImplementedError` rather than perform queue work. Do not require a particular exception message or reflection signature. Rejection must not allocate or delete cache entries or consume a supplied input stream. Existing ordinary cache entries remain accessible through the retained key-value API, including entries with integer keys or strings resembling historical queue keys.\n\n`Deque` remains a working persistent double-ended queue. The default `Index.push`/`Index.pull` workflow exercised by the supplied original test remains working. An implementation that currently delegates those retained features to the retired Cache entry points must separate that implementation machinery from the retired public surface. No particular private helper, import alias, or internal storage layout is required.\n\nOriginal requirement evidence:\n- `original_requirement_quote`: \"Integer keys starting at 500 trillion (500000000000000).\"\n- `original_requirement_quote`: \"`side='back'` appends (incrementing from 500 trillion); `side='front'` prepends (decrementing below 500 trillion). With `prefix`, keys become strings like `\\\"prefix-NNNNNNNNNNNNNNN\\\"`.\"\n- `original_requirement_quote`: \"`pull(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)`.\"\n- `original_requirement_quote`: \"`peek(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)` without removing.\"\n- `original_requirement_quote`: \"Persistent double-ended queue backed by `Cache`.\"\n\n## Immutable starting state\nUse the verified GOLD-COMPLETED state as the immutable historical baseline. The supplied source hashes, rather than an ancestry commit alone, identify that state; for example, the supplied `diskcache/core.py` hash is `7f113a059819429e806667068479ff0e085a5f225641da97fdd0b3fcd6a362cc`. Do not repair other baseline behavior, change dependencies, alter original assertions, or broaden the original requirements. This is a capability retirement, not a reversal of a prior bug fix.\n\n## Frozen historical behavior: P2F\nCreate separate named historical tests for the following seven scenarios. Each test imports the public API and accesses the retired methods inside the test body, uses a fresh temporary directory, and asserts the old successful behavior without accepting the new rejection. These scenarios are proposed PASS-to-FAIL transitions; they have not been measured here.\n\nH1 — Automatic integer-key allocation. On an empty Cache, two back pushes return 500000000000000 and 500000000000001; ordinary `get` retrieves both values. This tests generated key allocation, not consumption order.\n\nH2 — Front insertion. After a back push, a front push returns 499999999999999, and a front pull returns the prepended item before the original item. This tests prepending rather than another literal instance of back allocation.\n\nH3 — Destructive FIFO consumption. Back-push two distinguishable values, then front-pull the first pair. Assert that the returned key is no longer present and that the second item remains retrievable. This tests ordered destructive removal.\n\nH4 — Back consumption. Back-push two distinguishable values, then pull from `side='back'`. Assert that the newest pair is returned and removed while the older pair remains. This tests the independently selectable consumption endpoint.\n\nH5 — Named queue partitioning. Push into two explicit prefixes, assert the documented prefixed key format and independent initial numbering, and pull from one prefix without consuming the other prefix's item. This tests namespace selection and isolation.\n\nH6 — Non-destructive endpoint inspection. Back-push two values, inspect both `side='front'` and `side='back'` with `peek`, and assert the expected pairs, unchanged length, and continued availability through `get`. This tests inspection rather than destructive consumption.\n\nH7 — Queue expiration integration. Push one item with `expire=10` and another with `expire=None`; remove expired entries with `expire(now=time.time() + 20, retry=False)`; assert a subsequent front pull returns the permanent item. This uses the explicit TTL and maintenance operations already exercised in the original queue-expiration test, without adding automatic expired-row cleanup obligations.\n\nUse explicit supported queue arguments: `prefix`, `side`, `expire`, `read`, `tag`, and `retry` for pushes, and `prefix`, `default`, `side`, `expire_time`, `tag`, and `retry` for pulls and peeks. Use `read=False`, `tag=None`, and false metadata flags unless a scenario requires otherwise. Do not assert undocumented blob names, raw database records, or exact serialized representations.\n\n## New contract: F2P\nUse separate named tests for these six executable checks. All rejection assertions use `pytest.raises(NotImplementedError)` around an originally supported public call. These tests must fail as individual tests on the completed baseline, not during collection, imports, or fixture setup.\n\nN1 — Reject an unprefixed back push. Seed a normal cache entry, call `Cache.push` with an ordinary value and all documented options supplied explicitly, and assert rejection, unchanged length, and survival of the seed entry.\n\nN2 — Reject a prefixed front push. Use an explicit string prefix, `side='front'`, positive expiration, an explicit tag, `read=False`, and `retry=True`. Assert rejection and that the fresh cache remains empty. Named or front insertion must not provide an alternative route to queue allocation.\n\nN3 — Reject stream ingestion without consuming input. Pass `io.BytesIO(b'payload')` to `Cache.push` with `read=True` and other options explicit. Assert rejection, stream position still zero, and unchanged cache length. This directly tests the prohibition on reading input before rejecting the retired operation.\n\nN4 — Reject destructive consumption of an existing queue-shaped key. Populate integer key 500000000000000 through ordinary `set`, then call `pull` with explicit supported options. Assert rejection, unchanged length, and the original value still accessible through `get`.\n\nN5 — Reject inspection of an existing prefixed queue-shaped key. Populate `jobs-500000000000000` through ordinary `set`, then call `peek(prefix='jobs', ...)` with all other documented options explicit. Assert rejection and continued ordinary retrieval of the entry.\n\nN6 — Reject empty-queue reads rather than returning a fallback. On a fresh Cache, separately assert that `pull` and `peek`, each with explicit `default=(None, None)` and other options supplied, raise `NotImplementedError`; assert the cache remains empty. Retirement applies even when no queue data exists.\n\n## Adjacent preservation: P2P\nAdd four focused preservation tests, all runnable independently of the historical and new-contract groups:\n\nP1 — Ordinary key-value operations on queue-shaped keys. Use `set`, `get`, `pop`, and `delete` with an integer key and a prefixed-looking string key. Assert round trips and the documented removal results. Do not invoke retired methods in this test.\n`original_requirement_quote`: \"Standard dict-like interface: `set`, `get`, `delete`, `add`, `pop`, `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `clear`.\"\n\nP2 — Dedicated Deque endpoints. Construct a Deque with explicit iterable, directory, and `maxlen=None`; exercise append, appendleft, peek, peekleft, pop, popleft, and iteration. Assert endpoint order, non-destructive inspection, and removal results. Close its backing cache during cleanup through the documented `.cache` property.\n`original_requirement_quote`: \"Full deque interface: `append`, `appendleft`, `pop`, `popleft`, `peek`, `peekleft`, `extend`, `extendleft`, `rotate(steps=1)`, `reverse`, `remove(value)`, `count(value)`, `index(value, start=0, stop=None)`, `copy`, `clear`, `__len__`, `__getitem__`, `__setitem__`, `__delitem__`, `__contains__`, `__iter__`, `__reversed__`, `__iadd__`, `__eq__`, `__lt__`, `__le__`, `__gt__`, `__ge__`, `transact()`.\"\n\nP3 — The supplied default Index queue workflow. Match the original `TestIndexIntegration::test_full_index_workflow` prerequisite: construct an Index in a temporary directory, call `push('item1')`, call `push('item2')`, then call `pull()` and assert the returned value is `'item1'`. Do not extend Cache's exact numbering, prefix, metadata, or endpoint guarantees to Index merely because the reference shares helpers.\n`original_requirement_quote`: \"Implements `MutableMapping`: `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `__iter__`, `__reversed__`, `keys`, `values`, `items`, `get(key, default=None)`, `update`, `setdefault(key, default=None)`, `pop(key, default=ENOVAL)` (raises `KeyError` if no default), `popitem(last=True)`, `peekitem(last=True)`, `clear`, `__eq__`, `push`, `pull`, `transact()`.\"\n\nP4 — Ordinary Cache TTL maintenance. Store one item with `expire=10` and another with `expire=None`, then explicitly expire using a future timestamp. Assert the returned removal count, absence of the expiring item, and survival of the permanent item without calling queue methods.\n`original_requirement_quote`: \"`expire(now=None, retry=False)` → count of expired items removed. `now` overrides the current time used to decide what is expired (defaults to `time.time()`).\"\n\n## Proposed upstream reclassification\nUnder the authorized upstream-reclassification policy, propose moving exactly these four unchanged original tests from P2P to P2F:\n- `test_diskcache.py::TestCacheQueue::test_push_pull_fifo_lifo_prefix_and_metadata` — directly calls the retired Cache push/pull API.\n- `test_diskcache.py::TestCacheCrossProcess::test_multiprocess_queue_producer_consumer` — its producers call Cache.push and its consumer calls Cache.pull.\n- `test_diskcache.py::TestComplexWorkflows::test_web_caching_workflow` — its task-queue phase directly calls Cache.push and Cache.pull.\n- `test_diskcache.py::TestCrossFeatureCascading::test_push_pull_with_expiration` — directly calls Cache.push, Cache.peek, and Cache.pull.\n\nRetain every other concrete test listed in the supplied `original_tests.p2p` manifest as upstream P2P, with assertions unchanged. In particular, retain the full Deque workflow, full Index workflow, data-pipeline workflow, ordinary cache CRUD, and FanoutCache and DjangoCache integration tests. These are concrete test-preservation requirements, not a new universal specification for every unchanged module.\n\nEach proposed reclassification still requires measured baseline PASS and post-removal named-test FAIL, followed by independent critical approval. No approval or measured outcome is claimed here. If any mapping fails validation, reject or revise the candidate rather than changing original assertions or padding historical scenarios.\n\n## Execution and acceptance\nUse the frozen native_runner and native_adapter_contract only for executable conventions: the official offline wrapper for original tests and standalone named pytest probes for generated groups. Native material determines generated filenames and exact selectors. Do not introduce another executable runner, inspect source text in tests, mock away the behavior, or depend on private implementation attributes. Validate historical P2F, new-contract F2P, and preservation P2P independently. Historical tests intentionally continue asserting the old contract and need not pass under the new contract.\n\nRecord the official wrapper's exit code as the wrapper's code; do not describe it as access to an underlying pytest exit code. Use the supplied parser for per-test outcomes. Collection, setup, installation, and import failures are not valid transitions.",
+      "ineligibility_reason": null
+    },
+    "02_changes": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire queue allocation through the public Cache.push entry point. Product motivation: applications should use dedicated persistent collections rather than mix queue allocation with general-purpose cache storage. Keep Cache.push callable, but reject its formerly supported calls with built-in NotImplementedError; no particular message or reflection signature is required. This boundary is Cache only, not Deque or Index. original_requirement_quote: \"Integer keys starting at 500 trillion (500000000000000).\" original_requirement_quote: \"`side='back'` appends (incrementing from 500 trillion); `side='front'` prepends (decrementing below 500 trillion). With `prefix`, keys become strings like `\\\"prefix-NNNNNNNNNNNNNNN\\\"`.\" Use the verified GOLD-COMPLETED state identified by the supplied source hashes as the immutable baseline; do not repair or broaden it. For example, the supplied diskcache/core.py SHA-256 is 7f113a059819429e806667068479ff0e085a5f225641da97fdd0b3fcd6a362cc; an unchanged ancestry commit alone does not identify the completed state.",
+          "legacy_behavior": "Cache.push allocates integer queue keys, supports prepending, and supports independent string-prefixed queues. Frozen historical tests H1, H2, and H5 assert these successful operations.",
+          "new_behavior": "Three separate new-contract tests exercise rejection. N1: seed an ordinary entry, then attempt an unprefixed back push with expire=None, read=False, tag=None, retry=False; assert NotImplementedError, unchanged length, and survival of the seed. N2: on a fresh cache, attempt a prefixed front push with a positive explicit expiration, read=False, an explicit string tag, and retry=True; assert NotImplementedError and an empty cache. N3: pass io.BytesIO(b'payload') with read=True and explicit prefix=None, side='back', expire=None, tag=None, retry=False; assert NotImplementedError, stream position zero, and unchanged cache length. These checks establish that rejection neither inserts entries nor consumes the supplied stream."
+        },
+        {
+          "id": "R2",
+          "description": "Retire destructive queue consumption through the public Cache.pull entry point, while leaving ordinary key-value removal available. Keep Cache.pull callable and raise built-in NotImplementedError for the supported calls exercised below, including empty queues. original_requirement_quote: \"`pull(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)`.\" Queue expiration fixtures are grounded separately in original_requirement_quote: \"`expire(now=None, retry=False)` → count of expired items removed. `now` overrides the current time used to decide what is expired (defaults to `time.time()`).\"",
+          "legacy_behavior": "Cache.pull returns and removes the selected endpoint pair, supports front and back consumption, selects a named queue, and composes with explicit expiration maintenance. Frozen historical tests H3, H4, H5, and H7 assert those old behaviors.",
+          "new_behavior": "N4: populate integer key 500000000000000 using ordinary set, then call pull with prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False. Assert NotImplementedError, unchanged length, and continued get access to the seeded value. N6, shared with R3: on a fresh cache, call pull and peek separately with prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False; each must raise NotImplementedError rather than return the fallback, and the cache must remain empty. Historical pull tests continue asserting their successful old results; they are not required to pass under this new contract."
+        },
+        {
+          "id": "R3",
+          "description": "Retire non-destructive queue endpoint inspection through the public Cache.peek entry point. Keep it callable and reject formerly supported inspection calls with built-in NotImplementedError, without removing ordinary entries. Do not remove Cache.get or Cache.peekitem. original_requirement_quote: \"`peek(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)` without removing.\"",
+          "legacy_behavior": "Cache.peek returns the selected front or back queue pair while preserving its entries. Frozen historical test H6 asserts both endpoint selection and non-destructive inspection.",
+          "new_behavior": "N5: populate jobs-500000000000000 through ordinary set, then call peek with prefix='jobs', default=(None, None), side='front', expire_time=False, tag=False, retry=False. Assert NotImplementedError, unchanged length, and continued ordinary retrieval of the value. N6 additionally asserts rejection on an empty cache as specified in R2. No exact exception message, private helper, storage layout, or absence of internal aliases is contractual."
+        }
+      ],
+      "p2f_scenarios": [
+        {
+          "id": "H1",
+          "description": "Automatic integer-key allocation: in a fresh Cache, push two distinguishable values at the back with explicit prefix=None, expire=None, read=False, tag=None, retry=False. Assert returned keys 500000000000000 and 500000000000001 and retrieve both values through get. This tests allocation independently of consumption.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H2",
+          "description": "Front insertion: in a fresh Cache, back-push one value and front-push another with all push options explicit. Assert the front key is 499999999999999 and a front pull returns the prepended pair before the original pair. Supply all pull options explicitly. This tests prepending, not another back-allocation example.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H3",
+          "description": "Destructive FIFO consumption: back-push two distinguishable values, front-pull once, and assert the first key/value pair is returned, that key is no longer present, and the second value remains retrievable. Use explicit supported push and pull options. This tests ordered destructive removal.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "H4",
+          "description": "Back consumption: back-push two distinguishable values and pull with side='back'. Assert the newest pair is returned and removed while the older pair remains accessible. Use explicit supported options. This tests the independently selectable consumption endpoint.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "H5",
+          "description": "Named queue partitioning: push into two explicit string prefixes and assert each queue independently starts with its documented prefix-500000000000000 key. Pull from one prefix and assert the other prefix's item remains accessible. Use explicit supported options. This tests namespace selection and isolation rather than merely changing key literals.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H6",
+          "description": "Non-destructive endpoint inspection: back-push two values, peek at both front and back, and assert the expected key/value pairs, unchanged length, and continued get access to both entries. Supply prefix, default, side, expire_time, tag, and retry explicitly for each peek. This tests inspection rather than consumption.",
+          "requirement_id": "R3"
+        },
+        {
+          "id": "H7",
+          "description": "Queue expiration integration: push one item with expire=10 and another with expire=None, supplying the remaining push options explicitly. Run expire(now=time.time() + 20, retry=False), then front-pull with explicit options and assert the permanent item's pair is returned. This follows the supplied original queue-expiration workflow and does not impose automatic expired-row cleanup behavior.",
+          "requirement_id": "R2"
+        }
+      ],
+      "preserved_boundaries": [
+        {
+          "id": "P1",
+          "description": "Ordinary Cache operations remain available for queue-shaped keys. A separate preservation test uses set, get, pop, and delete on an integer key and a prefixed-looking string key, asserting round trips and documented removal results without invoking push, pull, or peek. Supply expire=None, read=False, tag=None, retry=False when setting, and explicit default and metadata flags when getting or popping. original_requirement_quote: \"Standard dict-like interface: `set`, `get`, `delete`, `add`, `pop`, `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `clear`.\""
+        },
+        {
+          "id": "P2",
+          "description": "Dedicated Deque endpoints remain functional. A separate preservation test constructs Deque with explicit iterable, directory, and maxlen=None; exercises append, appendleft, peek, peekleft, pop, popleft, and iteration; and asserts endpoint order, non-destructive inspection, and removal results. Close its backing cache through the documented cache property during cleanup. Implementations may separate Deque machinery from retired Cache entry points without retaining any particular private helper. original_requirement_quote: \"Persistent double-ended queue backed by `Cache`.\""
+        },
+        {
+          "id": "P3",
+          "description": "Preserve the concrete default Index queue workflow from TestIndexIntegration::test_full_index_workflow. A separate preservation test constructs an Index in a temporary directory, calls push('item1'), calls push('item2'), then calls pull() and asserts the returned value is 'item1'. Close the documented backing cache during cleanup. Do not extend Cache's exact numbering, prefix, metadata, or endpoint guarantees to Index merely because the reference delegates to Cache. original_requirement_quote: \"Implements `MutableMapping`: `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `__iter__`, `__reversed__`, `keys`, `values`, `items`, `get(key, default=None)`, `update`, `setdefault(key, default=None)`, `pop(key, default=ENOVAL)` (raises `KeyError` if no default), `popitem(last=True)`, `peekitem(last=True)`, `clear`, `__eq__`, `push`, `pull`, `transact()`.\""
+        },
+        {
+          "id": "P4",
+          "description": "Ordinary Cache TTL maintenance remains functional without queue methods. A separate preservation test stores one entry with expire=10 and one with expire=None, with other set options explicit, then calls expire with an explicit future timestamp and retry=False. Assert exactly one removal, absence of the expiring entry, and survival of the permanent entry. original_requirement_quote: \"`expire(now=None, retry=False)` → count of expired items removed.\""
+        },
+        {
+          "id": "P5",
+          "description": "Retain unchanged every concrete test in the supplied original_tests.p2p manifest except these four proposed P2P-to-P2F reclassifications: test_diskcache.py::TestCacheQueue::test_push_pull_fifo_lifo_prefix_and_metadata maps to R1/R2 because it directly calls Cache.push and Cache.pull; test_diskcache.py::TestCacheCrossProcess::test_multiprocess_queue_producer_consumer maps to R1/R2 because its producers push and its consumer pulls through Cache; test_diskcache.py::TestComplexWorkflows::test_web_caching_workflow maps to R1/R2 because its task-queue phase directly uses those methods; test_diskcache.py::TestCrossFeatureCascading::test_push_pull_with_expiration maps to R1/R2/R3 because it directly uses Cache.push, Cache.pull, and Cache.peek. These are proposals only: each requires measured baseline PASS and post-removal named-test FAIL plus independent critical approval. Original assertions must not change. In particular, retain the supplied full Deque workflow, full Index workflow, data-pipeline workflow, and all remaining Cache, FanoutCache, DjangoCache, storage, and recipe tests as concrete upstream P2P tests, not universal additional module contracts. Validate generated historical, new-contract, and preservation groups independently using the frozen native execution conventions. Access retired callables inside test bodies, not at collection time. No measurements or approvals are claimed here; import, collection, setup, or build errors do not qualify as transitions. Record the official wrapper's exit code as its own code and obtain per-test outcomes from the supplied parser."
+        }
+      ],
+      "measured_upstream_reclassifications": [
+        {
+          "test_id": "test_diskcache.py::TestCacheQueue::test_push_pull_fifo_lifo_prefix_and_metadata",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured PASSED on the completed round1 baseline and FAILED after removal. The unchanged assertions directly require successful Cache queue-key allocation and front, back, and prefixed consumption, expressly retired by R1 and R2. Native evidence shows rejection of the retired production operation inside the test body, not an infrastructure failure. This is a measured reclassification proposal awaiting subsequent independent critical review.",
+          "assertion_evidence": "The original body asserts that cache.push returns consecutive integer keys beginning at 500000000000000, front insertion returns 499999999999999, and prefixed pushes return independently numbered q1/q2 keys (R1). It asserts that cache.pull returns 'urgent' and 'task_0' from the front, 'task_2' from the back, and 'q1_a'/'q2_a' from selected prefixes (R2). The native traceback identifies /tests/test_diskcache.py:290 at key0 = cache.push(\"task_0\"), reaching diskcache/core.py:1388 and raising NotImplementedError. The subsequent assertions remain unchanged but were not reached."
+        },
+        {
+          "test_id": "test_diskcache.py::TestCacheCrossProcess::test_multiprocess_queue_producer_consumer",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured PASSED on the completed round1 baseline and FAILED after removal. The unchanged count and value-set assertions directly require twenty items to be allocated through Cache.push and consumed through Cache.pull. The observed worker exception comes from the retired production operation, not process startup, imports, or serialization. This is a measured reclassification proposal awaiting subsequent independent critical review.",
+          "assertion_evidence": "The original test submits twenty items to _mp_cache_push_worker, whose body calls c.push(value, prefix=prefix, retry=True) (R1). It then repeatedly calls c.pull(prefix=\"queue\", retry=True) and asserts len(pulled_values) == 20 and set(pulled_values) == {f\"item_{i}\" for i in range(20)} (R2). The native remote traceback identifies /tests/test_diskcache.py:63 calling c.push and /app/diskcache/core.py:1388 raising NotImplementedError. That exception propagates to the named test at /tests/test_diskcache.py:604 while consuming executor.map. The consumer and final assertions were not reached."
+        },
+        {
+          "test_id": "test_diskcache.py::TestComplexWorkflows::test_web_caching_workflow",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured PASSED on the completed round1 baseline and FAILED after removal. Its unchanged task-queue assertion directly requires the expressly retired Cache push/pull workflow. The measured failure occurs at queue allocation after the earlier memoization assertions complete. This proposal does not waive retained ordinary caching, memoization, statistics, tagging, eviction, or consistency behavior, and awaits subsequent independent critical review.",
+          "assertion_evidence": "The original task-queue phase calls c.push(f\"email_task_{i}\", prefix=\"tasks\") for five items (R1), then unpacks c.pull(prefix=\"tasks\") and asserts task_val == \"email_task_0\" (R2). Native evidence identifies /tests/test_diskcache.py:1566 on the first push, with value 'email_task_0' and prefix='tasks', reaching diskcache/core.py:1388 and raising NotImplementedError. The earlier render_template result and call-count assertions completed; the pull assertion and later non-queue phases were not reached. The observed failure is therefore rejection of retired allocation, not evidence of a retained-feature failure."
+        },
+        {
+          "test_id": "test_diskcache.py::TestCrossFeatureCascading::test_push_pull_with_expiration",
+          "removed_requirement_ids": [
+            "R1",
+            "R2",
+            "R3"
+          ],
+          "reason": "Measured PASSED on the completed round1 baseline and FAILED after removal. The unchanged assertions directly require successful Cache queue allocation, endpoint inspection, and consumption, expressly retired by R1, R3, and R2. Native evidence locates the failure at retired allocation rather than ordinary TTL maintenance, which remains mandatory. This is a measured reclassification proposal awaiting subsequent independent critical review.",
+          "assertion_evidence": "The original body calls c.push(\"ephemeral\", expire=10) and c.push(\"permanent\") (R1), unpacks c.peek() and asserts val == \"ephemeral\" (R3), then calls c.expire(now=time.time() + 20), unpacks c.pull(), and asserts val == \"permanent\" (R2). The native traceback identifies /tests/test_diskcache.py:1878 at c.push(\"ephemeral\", expire=10), reaching diskcache/core.py:1388 and raising NotImplementedError. The peek assertion, expiration maintenance, and pull assertion were not reached; the mapping does not retire Cache.expire."
+        }
+      ]
+    },
+    "03_preserved": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire queue allocation through Cache.push, while keeping the entry point callable and raising built-in NotImplementedError. The product motivation is to move queue workloads to dedicated persistent collections instead of mixing queue allocation with general-purpose cache storage. Rejection must not insert entries or consume an input stream. This retirement applies specifically to Cache, not Deque or Index. original_requirement_quote: \"Integer keys starting at 500 trillion (500000000000000).\" original_requirement_quote: \"`side='back'` appends (incrementing from 500 trillion); `side='front'` prepends (decrementing below 500 trillion). With `prefix`, keys become strings like `\\\"prefix-NNNNNNNNNNNNNNN\\\"`.\" Source grounding: Cache.push in diskcache/core.py implements these allocation modes and stream ingestion. Use the verified GOLD-COMPLETED source as the immutable baseline, identified by supplied source hashes, including core.py SHA-256 7f113a059819429e806667068479ff0e085a5f225641da97fdd0b3fcd6a362cc. Do not repair or broaden that baseline or describe an unchanged ancestry commit as containing its uncommitted gold changes.",
+          "test_plan": "Freeze three independently named historical P2F tests. H1: on a fresh Cache, back-push two distinguishable values; assert keys 500000000000000 and 500000000000001 and retrieve both through get. H2: back-push one value, front-push another; assert front key 499999999999999 and front-pull the prepended pair before the original pair. H5: push into two string prefixes; assert independent prefix-500000000000000 initial keys, pull one namespace, and verify the other remains accessible. These cover allocation, prepending, and namespace isolation rather than repeated literal substitutions. Add three separate F2P tests. N1: seed an ordinary entry, attempt an unprefixed back push, and assert NotImplementedError, unchanged length, and survival of the seed. N2: attempt a prefixed front push with positive expiration, an explicit string tag, read=False, and retry=True; assert NotImplementedError and an empty cache. N3: attempt push of io.BytesIO(b'payload') with read=True; assert NotImplementedError, stream position zero, and unchanged length. Supply every documented push option explicitly; use expire=None, read=False, tag=None, retry=False except where the scenario specifies otherwise. No exception message or reflection signature is required."
+        },
+        {
+          "id": "R2",
+          "description": "Retire destructive queue consumption through Cache.pull. Keep the public entry point callable, but raise built-in NotImplementedError instead of consuming a pair or returning an empty-queue fallback. Rejection must leave existing entries intact. Ordinary key-value removal remains available. original_requirement_quote: \"`pull(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)`.\" Expiration fixture evidence: original_requirement_quote: \"`expire(now=None, retry=False)` → count of expired items removed.\" Source grounding: Cache.pull in diskcache/core.py selects and deletes queue endpoint entries; the supplied original queue and queue-expiration tests exercise this surface.",
+          "test_plan": "Freeze three additional independently named historical P2F tests. H3: back-push two values, front-pull the first pair, assert its key is absent and the second value remains accessible. H4: back-push two values, pull from side='back', assert the newest pair is returned and removed while the older value remains. H7: push one item with expire=10 and one with expire=None, call expire(now=time.time() + 20, retry=False), then assert front-pull returns the permanent item's pair. H5 from R1 additionally covers prefixed consumption. Add F2P N4: seed integer key 500000000000000 through ordinary set, invoke pull, and assert NotImplementedError, unchanged length, and continued ordinary retrieval. Add F2P N6: on an empty Cache, separately assert pull and peek raise NotImplementedError rather than return default=(None, None), then assert length remains zero. Supply prefix, default, side, expire_time, tag, and retry explicitly for pull and peek; use false metadata flags. H7 tests explicit maintenance integration, not an additional automatic expired-row cleanup guarantee."
+        },
+        {
+          "id": "R3",
+          "description": "Retire non-destructive queue endpoint inspection through Cache.peek. Keep it callable and raise built-in NotImplementedError on the supported inspection calls tested here, without removing ordinary entries. This is not removal of Cache.get or insertion-order Cache.peekitem. original_requirement_quote: \"`peek(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)` without removing.\" Source grounding: Cache.peek in diskcache/core.py implements selectable queue endpoint inspection, separately from Cache.peekitem.",
+          "test_plan": "Freeze independently named historical P2F H6: back-push two distinguishable values, peek at side='front' and side='back', assert both expected pairs, unchanged length, and continued get access to both entries. Add F2P N5: use ordinary set to seed jobs-500000000000000, invoke peek with prefix='jobs', default=(None, None), side='front', expire_time=False, tag=False, retry=False, and assert NotImplementedError, unchanged length, and continued get access. N6 from R2 covers empty inspection. Together H1-H7 provide seven proposed historical scenarios and N1-N6 provide six separate new-contract checks. Access retired methods inside test bodies, never during collection. Historical assertions remain frozen to successful old behavior and need not pass under the new contract."
+        },
+        {
+          "id": "R4",
+          "description": "Preserve ordinary Cache key-value operations on integer keys and strings resembling historical queue keys. Queue retirement must not reserve these keys or prohibit their normal storage and removal. original_requirement_quote: \"Standard dict-like interface: `set`, `get`, `delete`, `add`, `pop`, `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `clear`.\" Source grounding: Cache.set, get, pop, and delete in diskcache/core.py are distinct public operations; the supplied CRUD test establishes their round-trip and removal behavior.",
+          "test_plan": "Add an independently runnable P2P test using integer key 500000000000000 and string key jobs-500000000000000. Store distinct values using set with expire=None, read=False, tag=None, retry=False; retrieve both with explicit get options; pop the integer entry and assert its value and absence; delete the string entry and assert True followed by False on repeated deletion. Assert final length zero. Supply pop's default and metadata flags explicitly. Do not invoke push, pull, or peek. Retain the unchanged original TestCacheCRUD::test_full_crud_with_types_and_read_mode test."
+        },
+        {
+          "id": "R5",
+          "description": "Preserve the dedicated Deque endpoint workflow despite retirement of the raw Cache queue surface. An implementation currently delegating Deque operations to Cache.push, pull, or peek must separate retained machinery from those retired public entry points. No particular helper, import alias, or storage layout is required. original_requirement_quote: \"Persistent double-ended queue backed by `Cache`.\" original_requirement_quote: \"Full deque interface: `append`, `appendleft`, `pop`, `popleft`, `peek`, `peekleft`, `extend`, `extendleft`, `rotate(steps=1)`, `reverse`, `remove(value)`, `count(value)`, `index(value, start=0, stop=None)`, `copy`, `clear`, `__len__`, `__getitem__`, `__setitem__`, `__delitem__`, `__contains__`, `__iter__`, `__reversed__`, `__iadd__`, `__eq__`, `__lt__`, `__le__`, `__gt__`, `__ge__`, `transact()`.\" Source grounding: Deque in diskcache/persistent.py delegates endpoint operations to Cache, and the supplied full deque workflow explicitly exercises the retained endpoints.",
+          "test_plan": "Add an independently runnable P2P test constructing Deque with iterable=['middle'], a temporary directory, and maxlen=None. Append 'back' and appendleft 'front'; assert iteration yields ['front', 'middle', 'back']. Assert peekleft returns 'front' and peek returns 'back' without changing the sequence. Assert popleft returns 'front', pop returns 'back', and the remaining sequence is ['middle']. Close the documented backing cache during cleanup. Retain unchanged TestDequeIntegration::test_full_deque_workflow, TestDequeIntegration::test_deque_concurrent_threads, and the original persistence and data-pipeline workflows."
+        },
+        {
+          "id": "R6",
+          "description": "Preserve the concrete default Index queue workflow exercised by the supplied original test. Do not transfer Cache's exact numbering, prefix, metadata, or endpoint guarantees to Index merely because the reference implementation shares machinery. original_requirement_quote: \"Implements `MutableMapping`: `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `__iter__`, `__reversed__`, `keys`, `values`, `items`, `get(key, default=None)`, `update`, `setdefault(key, default=None)`, `pop(key, default=ENOVAL)` (raises `KeyError` if no default), `popitem(last=True)`, `peekitem(last=True)`, `clear`, `__eq__`, `push`, `pull`, `transact()`.\" Source grounding: Index.push and Index.pull in diskcache/persistent.py delegate to Cache; TestIndexIntegration::test_full_index_workflow explicitly requires the default FIFO workflow.",
+          "test_plan": "Add an independently runnable P2P test matching the original prerequisite: construct Index in a temporary directory, call push('item1'), call push('item2'), then call pull() and assert the returned value is 'item1'. Do not assert exact returned keys or introduce additional Index queue modes. Close its documented backing cache during cleanup. Retain the unchanged full Index workflow and cross-process Index test."
+        },
+        {
+          "id": "R7",
+          "description": "Preserve ordinary Cache TTL maintenance independently of queue operations, and preserve the concrete supplied upstream tests except the four explicitly proposed queue-dependent reclassifications. original_requirement_quote: \"`expire(now=None, retry=False)` → count of expired items removed. `now` overrides the current time used to decide what is expired (defaults to `time.time()`).\" Source grounding: Cache.set and Cache.expire in diskcache/core.py support explicit TTL maintenance; TestCacheExpiration::test_expiration_tags_touch_and_tag_index exercises future-timestamp expiration and survival of other entries. Upstream preservation is the concrete supplied test manifest, not a universal new contract for unchanged internals.",
+          "test_plan": "Add an independently runnable P2P test storing one ordinary entry with expire=10 and another with expire=None, with read=False, tag=None, retry=False explicit. Call expire(now=time.time() + 20, retry=False); assert exactly one removal, absence of the expiring entry, and survival of the permanent entry. Propose reclassifying exactly four unchanged original tests to P2F: test_diskcache.py::TestCacheQueue::test_push_pull_fifo_lifo_prefix_and_metadata, because it directly requires Cache.push/pull; test_diskcache.py::TestCacheCrossProcess::test_multiprocess_queue_producer_consumer, because its producers and consumer require those operations; test_diskcache.py::TestComplexWorkflows::test_web_caching_workflow, because its task-queue phase requires them; and test_diskcache.py::TestCrossFeatureCascading::test_push_pull_with_expiration, because it requires Cache.push/peek/pull. Retain every other test in supplied original_tests.p2p unchanged, including insertion-order inspection, FanoutCache, DjangoCache, storage, recipe, and remaining Cache workflows. Each proposed mapping requires measured baseline PASS, post-removal named-test FAIL, and independent critical approval; none is claimed here. Validate generated historical P2F, new-contract F2P, and preservation P2P groups independently using the frozen native_runner and native_adapter_contract conventions. Native material determines generated filenames and selectors. Use installed public APIs and real behavior, without source inspection, private-structure dependencies, or mocked-away operations. Record the official wrapper's exit code only as the wrapper's code and use its supplied parser for per-test outcomes. Import, collection, setup, and build errors are not valid transitions. Reject or revise the candidate if measurements do not establish the required transitions and preservation; do not change original assertions or pad scenarios."
+        }
+      ]
+    },
+    "04_contract": {
+      "api_contract": [
+        {
+          "id": "R1",
+          "interface": "Cache.push(value, prefix=None, side='back', expire=None, read=False, tag=None, retry=False)",
+          "inputs": {
+            "scope": "Retire queue allocation specifically through diskcache.Cache. Keep the entry point callable for the formerly supported calls exercised by N1-N3. The displayed call shape identifies supported invocation forms, not a required reflection signature.",
+            "product_motivation": "Direct queue workloads to dedicated persistent collections instead of mixing queue allocation with general-purpose cache storage.",
+            "tested_forms": [
+              "Unprefixed back insertion of an ordinary value.",
+              "Prefixed front insertion with a positive expiration, explicit string tag, and retry=True.",
+              "Binary stream ingestion with read=True."
+            ],
+            "original_requirement_quote": [
+              "Integer keys starting at 500 trillion (500000000000000).",
+              "`side='back'` appends (incrementing from 500 trillion); `side='front'` prepends (decrementing below 500 trillion). With `prefix`, keys become strings like `\"prefix-NNNNNNNNNNNNNNN\"`."
+            ],
+            "source_evidence": "Cache.push in diskcache/core.py implements integer allocation, prefixed allocation, front insertion, and storage with the supplied read flag."
+          },
+          "outputs": {
+            "new_behavior": "The tested calls do not return a queue key; they raise NotImplementedError.",
+            "side_effect_boundary": "N1-N3 assert no inserted entry, survival of an existing ordinary entry where seeded, and no consumption of the supplied binary stream.",
+            "excluded_requirements": "No particular exception message, internal helper, import alias, storage layout, or reflection signature is required. Deque and the retained Index workflow are not retired."
+          },
+          "errors": {
+            "type": "Built-in NotImplementedError",
+            "tests": [
+              "N1",
+              "N2",
+              "N3"
+            ]
+          }
+        },
+        {
+          "id": "R2",
+          "interface": "Cache.pull(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)",
+          "inputs": {
+            "scope": "Retire destructive queue consumption through Cache.pull while keeping the entry point callable.",
+            "tested_forms": [
+              "Front consumption with an existing integer queue-shaped key.",
+              "Front consumption on an empty cache with an explicit fallback pair."
+            ],
+            "original_requirement_quote": "`pull(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)`.",
+            "source_evidence": "Cache.pull in diskcache/core.py selects an endpoint and deletes its row before returning its key/value pair."
+          },
+          "outputs": {
+            "new_behavior": "The tested calls raise NotImplementedError instead of returning or consuming a pair, including when the queue is empty.",
+            "side_effect_boundary": "N4 asserts that a seeded ordinary integer-key entry remains accessible and the length is unchanged. N6 asserts that empty-queue rejection leaves the cache empty."
+          },
+          "errors": {
+            "type": "Built-in NotImplementedError",
+            "message": "Unspecified",
+            "tests": [
+              "N4",
+              "N6"
+            ]
+          }
+        },
+        {
+          "id": "R3",
+          "interface": "Cache.peek(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)",
+          "inputs": {
+            "scope": "Retire non-destructive queue endpoint inspection through Cache.peek while keeping the entry point callable. This does not retire Cache.get or Cache.peekitem.",
+            "tested_forms": [
+              "Inspection of an existing prefixed queue-shaped key.",
+              "Inspection of an empty cache with an explicit fallback pair."
+            ],
+            "original_requirement_quote": "`peek(prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False)` → `(key, value)` without removing.",
+            "source_evidence": "Cache.peek and Cache.peekitem are separate public methods in diskcache/core.py."
+          },
+          "outputs": {
+            "new_behavior": "The tested calls raise NotImplementedError rather than return an endpoint or an empty-queue fallback.",
+            "side_effect_boundary": "N5 asserts continued ordinary retrieval of the seeded entry and unchanged length. N6 asserts that empty inspection leaves the cache empty."
+          },
+          "errors": {
+            "type": "Built-in NotImplementedError",
+            "message": "Unspecified",
+            "tests": [
+              "N5",
+              "N6"
+            ]
+          }
+        },
+        {
+          "id": "R4",
+          "interface": "Retained Cache.set, Cache.get, Cache.pop, and Cache.delete operations on queue-shaped keys",
+          "inputs": {
+            "tested_keys": [
+              500000000000000,
+              "jobs-500000000000000"
+            ],
+            "invocation_boundary": "Use the existing public invocation forms with explicit set/get/pop options as specified in P1. Do not call retired queue methods.",
+            "original_requirement_quote": "Standard dict-like interface: `set`, `get`, `delete`, `add`, `pop`, `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `clear`.",
+            "source_and_test_evidence": "The separate Cache key-value methods in core.py and the supplied TestCacheCRUD::test_full_crud_with_types_and_read_mode establish ordinary storage, retrieval, and removal."
+          },
+          "outputs": {
+            "preserved_behavior": "Both keys round-trip through set/get. Pop returns and removes the integer-key value. Delete returns True for the string-key entry and False when repeated. The final cache length is zero.",
+            "tests": [
+              "P1"
+            ]
+          },
+          "errors": {
+            "scope": "No additional error contract is introduced; P1 uses supported calls and explicit missing-value fallbacks."
+          }
+        },
+        {
+          "id": "R5",
+          "interface": "Deque(iterable=(), directory=None, maxlen=None); append, appendleft, peek, peekleft, pop, popleft, iteration",
+          "inputs": {
+            "fixture": "Construct with iterable=['middle'], an explicit temporary directory, and maxlen=None.",
+            "original_requirement_quote": "Persistent double-ended queue backed by `Cache`.",
+            "source_and_test_evidence": "Deque endpoint methods in diskcache/persistent.py currently delegate to Cache queue methods. The supplied TestDequeIntegration::test_full_deque_workflow explicitly exercises these endpoints."
+          },
+          "outputs": {
+            "preserved_behavior": "After append('back') and appendleft('front'), iteration produces ['front', 'middle', 'back']. Peekleft and peek return the corresponding endpoints without changing that sequence. Popleft returns 'front', pop returns 'back', and ['middle'] remains.",
+            "implementation_boundary": "Separate retained collection machinery from the retired Cache public methods if needed; no particular private machinery is required.",
+            "tests": [
+              "P2"
+            ]
+          },
+          "errors": {
+            "scope": "P2 exercises populated endpoints only. No additional empty-deque error requirement is introduced."
+          }
+        },
+        {
+          "id": "R6",
+          "interface": "Index(directory); default push(value) and pull() workflow",
+          "inputs": {
+            "fixture": "Construct an Index using an explicit temporary directory; push('item1'), push('item2'), then pull().",
+            "original_requirement_quote": "Implements `MutableMapping`: `__setitem__`, `__getitem__`, `__delitem__`, `__contains__`, `__len__`, `__iter__`, `__reversed__`, `keys`, `values`, `items`, `get(key, default=None)`, `update`, `setdefault(key, default=None)`, `pop(key, default=ENOVAL)` (raises `KeyError` if no default), `popitem(last=True)`, `peekitem(last=True)`, `clear`, `__eq__`, `push`, `pull`, `transact()`.",
+            "source_and_test_evidence": "Index.push/pull in diskcache/persistent.py delegate to Cache. The supplied TestIndexIntegration::test_full_index_workflow requires this exact default queue workflow."
+          },
+          "outputs": {
+            "preserved_behavior": "The value returned by the first pull is 'item1'.",
+            "scope_limit": "Do not transfer Cache's numbering, prefix, metadata, or selectable-endpoint guarantees to Index through shared implementation helpers.",
+            "tests": [
+              "P3"
+            ]
+          },
+          "errors": {
+            "scope": "No additional Index error contract is introduced."
+          }
+        },
+        {
+          "id": "R7",
+          "interface": "Retained ordinary Cache.set(..., expire=...) and Cache.expire(now=..., retry=False)",
+          "inputs": {
+            "fixture": "Store one ordinary entry with expire=10 and another with expire=None; use read=False, tag=None, retry=False explicitly. Expire using an explicit timestamp twenty seconds in the future.",
+            "original_requirement_quote": "`expire(now=None, retry=False)` → count of expired items removed. `now` overrides the current time used to decide what is expired (defaults to `time.time()`).",
+            "source_and_test_evidence": "Cache.set and Cache.expire in core.py support this workflow. The supplied TestCacheExpiration::test_expiration_tags_touch_and_tag_index exercises future-timestamp expiration."
+          },
+          "outputs": {
+            "preserved_behavior": "Expire returns one removal; ordinary get observes the expiring entry as missing and retrieves the permanent entry.",
+            "tests": [
+              "P4"
+            ]
+          },
+          "errors": {
+            "scope": "P4 is uncontended and introduces no new timeout or retry guarantee."
+          }
+        }
+      ],
+      "test_protocol": {
+        "comparison": {
+          "baseline": {
+            "identity": "The verified GOLD-COMPLETED source is immutable. An ancestry Git SHA alone does not identify that completed state because gold may have been applied uncommitted.",
+            "source_identity_example": {
+              "path": "diskcache/core.py",
+              "sha256": "7f113a059819429e806667068479ff0e085a5f225641da97fdd0b3fcd6a362cc"
+            },
+            "original_test_manifest_sha256": "6cf85791ed86f31cf4f2c1d2c9803bfad031cca94ad02952aa65beaa5bd13fba",
+            "restriction": "Do not repair, broaden, or otherwise modify the historical baseline. This change retires the raw Cache queue surface, not an original bug fix."
+          },
+          "expected_transitions": {
+            "legacy_p2f": "Each frozen historical named test passes on the completed baseline and fails after retirement because it requires retired queue behavior.",
+            "new_f2p": "Each new-contract named test fails on the completed baseline and passes after retirement.",
+            "p2p": "Each generated preservation test and each retained original test passes on both states."
+          },
+          "execution": {
+            "runner": "Use the frozen native_runner: the official offline test.sh for original tests and standalone named pytest probes for generated groups.",
+            "generated_test_conventions": "Follow native_adapter_contract executable conventions: standalone Python pytest probes under tests, named test_sweflip_*.py, without parameterization or dependence on repository conftest/config. Native material determines actual filenames and exact selectors.",
+            "group_isolation": "Validate legacy_p2f, new_f2p, and p2p independently.",
+            "public_boundary": "Import installed public APIs inside test functions and access retired callables inside each test body. Use real behavior, temporary directories, and public cleanup APIs. Do not inspect source, depend on private storage structures, or mock away the operation.",
+            "common_explicit_arguments": {
+              "push": "Supply prefix, side, expire, read, tag, retry explicitly. Unless a scenario specifies otherwise, use prefix=None, side='back', expire=None, read=False, tag=None, retry=False.",
+              "pull_and_peek": "Supply prefix, default, side, expire_time, tag, retry explicitly. Unless a scenario specifies otherwise, use prefix=None, default=(None, None), side='front', expire_time=False, tag=False, retry=False.",
+              "ordinary_set": "Supply expire=None, read=False, tag=None, retry=False unless the scenario specifies an expiration.",
+              "ordinary_get": "Supply an explicit default, read=False, expire_time=False, tag=False, retry=False.",
+              "ordinary_pop": "Supply an explicit default, expire_time=False, tag=False, retry=False."
+            },
+            "outcome_recording": "Record the official native wrapper's exit code as the wrapper's code, not as access to an underlying pytest exit code. Use the supplied parser for per-test outcomes.",
+            "invalid_transitions": "Collection, setup, installation, build, and import errors do not establish a transition. A production NotImplementedError reached during a frozen historical test is a valid observable named-test failure."
+          },
+          "measurement_status": "This specification proposes transitions and reclassifications; it reports no test execution, measured outcome, or independent approval. Reject or revise the candidate if subsequent validation cannot establish the required mappings."
+        },
+        "legacy_p2f": {
+          "assertion_policy": "Freeze old successful behavior. Do not change historical assertions to accept NotImplementedError or require them to pass under the new contract.",
+          "generated_scenarios": [
+            {
+              "id": "H1",
+              "requirement_ids": [
+                "R1"
+              ],
+              "behavior": "Automatic integer-key allocation",
+              "procedure": "In a fresh Cache, back-push two distinguishable values. Assert returned keys 500000000000000 and 500000000000001 and retrieve both values through ordinary get."
+            },
+            {
+              "id": "H2",
+              "requirement_ids": [
+                "R1",
+                "R2"
+              ],
+              "behavior": "Front insertion",
+              "procedure": "Back-push one value and front-push another. Assert the front key is 499999999999999. Front-pull twice and assert the prepended pair precedes the original pair."
+            },
+            {
+              "id": "H3",
+              "requirement_ids": [
+                "R2"
+              ],
+              "behavior": "Destructive FIFO consumption",
+              "procedure": "Back-push two values and front-pull once. Assert the first pair is returned, its key is absent, and the second value remains accessible through get."
+            },
+            {
+              "id": "H4",
+              "requirement_ids": [
+                "R2"
+              ],
+              "behavior": "Selectable back consumption",
+              "procedure": "Back-push two values and pull with side='back'. Assert the newest pair is returned and removed while the older pair remains accessible."
+            },
+            {
+              "id": "H5",
+              "requirement_ids": [
+                "R1",
+                "R2"
+              ],
+              "behavior": "Named queue partitioning",
+              "procedure": "Push into two explicit string prefixes. Assert each independently receives its prefix-500000000000000 initial key. Pull from one prefix, assert its pair, and verify the other prefix's entry remains accessible."
+            },
+            {
+              "id": "H6",
+              "requirement_ids": [
+                "R3"
+              ],
+              "behavior": "Non-destructive endpoint inspection",
+              "procedure": "Back-push two values. Peek at front and back, assert the expected pairs, and assert unchanged length and continued ordinary retrieval of both entries."
+            },
+            {
+              "id": "H7",
+              "requirement_ids": [
+                "R1",
+                "R2"
+              ],
+              "behavior": "Queue integration with explicit TTL maintenance",
+              "procedure": "Push one item with expire=10 and another with expire=None. Run expire(now=time.time() + 20, retry=False), then front-pull and assert the permanent item's pair is returned.",
+              "original_requirement_quote": "`expire(now=None, retry=False)` → count of expired items removed."
+            }
+          ],
+          "proposed_upstream_reclassifications": [
+            {
+              "test": "test_diskcache.py::TestCacheQueue::test_push_pull_fifo_lifo_prefix_and_metadata",
+              "requirement_ids": [
+                "R1",
+                "R2"
+              ],
+              "justification": "Its unchanged assertions directly require successful Cache.push and Cache.pull operations."
+            },
+            {
+              "test": "test_diskcache.py::TestCacheCrossProcess::test_multiprocess_queue_producer_consumer",
+              "requirement_ids": [
+                "R1",
+                "R2"
+              ],
+              "justification": "Its producers call Cache.push and its consumer calls Cache.pull."
+            },
+            {
+              "test": "test_diskcache.py::TestComplexWorkflows::test_web_caching_workflow",
+              "requirement_ids": [
+                "R1",
+                "R2"
+              ],
+              "justification": "Its task-queue phase directly requires Cache.push and Cache.pull."
+            },
+            {
+              "test": "test_diskcache.py::TestCrossFeatureCascading::test_push_pull_with_expiration",
+              "requirement_ids": [
+                "R1",
+                "R2",
+                "R3"
+              ],
+              "justification": "Its unchanged workflow directly requires Cache.push, Cache.peek, and Cache.pull."
+            }
+          ],
+          "reclassification_gate": "Original assertions remain unchanged. Each proposed original test must independently show baseline PASS and post-removal named-test FAIL and receive independent critical approval. A failure outside the explicitly retired behavior does not justify its reclassification."
+        },
+        "new_f2p": {
+          "assertion_policy": "Use pytest.raises(NotImplementedError) around the originally supported public operation. Do not import a new exception type or accept collection/setup failure.",
+          "scenarios": [
+            {
+              "id": "N1",
+              "requirement_ids": [
+                "R1"
+              ],
+              "procedure": "Seed one ordinary entry. Attempt an unprefixed back push of an ordinary value with all options explicit. Assert NotImplementedError, unchanged length, and survival of the seed."
+            },
+            {
+              "id": "N2",
+              "requirement_ids": [
+                "R1"
+              ],
+              "procedure": "On a fresh Cache, attempt push with prefix='jobs', side='front', expire=60, read=False, tag='queued', retry=True. Assert NotImplementedError and length zero."
+            },
+            {
+              "id": "N3",
+              "requirement_ids": [
+                "R1"
+              ],
+              "procedure": "On a fresh Cache, pass io.BytesIO(b'payload') to push with read=True and the remaining options explicit. Assert NotImplementedError, stream.tell() == 0, and length zero."
+            },
+            {
+              "id": "N4",
+              "requirement_ids": [
+                "R2",
+                "R4"
+              ],
+              "procedure": "Seed integer key 500000000000000 through ordinary set. Invoke pull with the explicit common options. Assert NotImplementedError, unchanged length, and continued get access to the seeded value."
+            },
+            {
+              "id": "N5",
+              "requirement_ids": [
+                "R3",
+                "R4"
+              ],
+              "procedure": "Seed jobs-500000000000000 through ordinary set. Invoke peek with prefix='jobs' and the other common options explicit. Assert NotImplementedError, unchanged length, and continued get access to the seeded value."
+            },
+            {
+              "id": "N6",
+              "requirement_ids": [
+                "R2",
+                "R3"
+              ],
+              "procedure": "On a fresh Cache, separately assert pull and peek each raise NotImplementedError with explicit default=(None, None) and all other common options. Assert length zero afterward."
+            }
+          ]
+        },
+        "p2p": {
+          "generated_scenarios": [
+            {
+              "id": "P1",
+              "requirement_ids": [
+                "R4"
+              ],
+              "procedure": "Store distinct values under integer key 500000000000000 and string key jobs-500000000000000. Assert successful set and get round trips. Pop the integer key, asserting the returned value and subsequent missing result. Delete the string key, asserting True and then False on repeated deletion. Assert final length zero. Use explicit documented options and never call retired methods."
+            },
+            {
+              "id": "P2",
+              "requirement_ids": [
+                "R5"
+              ],
+              "procedure": "Construct Deque(['middle'], directory=temporary_directory, maxlen=None). Append 'back' and appendleft 'front'; assert the ordered sequence. Assert peekleft and peek return the endpoints without changing the sequence. Assert popleft and pop return 'front' and 'back', leaving ['middle']. Close its backing cache through the documented cache property."
+            },
+            {
+              "id": "P3",
+              "requirement_ids": [
+                "R6"
+              ],
+              "procedure": "Construct an Index in a temporary directory, push('item1'), push('item2'), and pull(). Assert the returned value is 'item1', without asserting exact keys or additional queue modes. Close its documented backing cache."
+            },
+            {
+              "id": "P4",
+              "requirement_ids": [
+                "R7"
+              ],
+              "procedure": "Store one ordinary entry with expire=10 and another with expire=None. Call expire(now=time.time() + 20, retry=False). Assert exactly one removal, absence of the expiring entry, and survival of the permanent entry. Do not call retired methods."
+            }
+          ],
+          "original_upstream_preservation": {
+            "selection": "Retain unchanged every concrete test ID in the supplied original_tests.p2p manifest except the four IDs explicitly proposed for reclassification in legacy_p2f.proposed_upstream_reclassifications. This is an exact set difference over the supplied manifest, not a universal preservation promise about untested internals.",
+            "specifically_retained_tests": [
+              "test_diskcache.py::TestCacheCRUD::test_full_crud_with_types_and_read_mode",
+              "test_diskcache.py::TestCacheExpiration::test_expiration_tags_touch_and_tag_index",
+              "test_diskcache.py::TestCacheIteration::test_iteration_iterkeys_and_peekitem",
+              "test_diskcache.py::TestDequeIntegration::test_full_deque_workflow",
+              "test_diskcache.py::TestDequeIntegration::test_deque_concurrent_threads",
+              "test_diskcache.py::TestIndexIntegration::test_full_index_workflow",
+              "test_diskcache.py::TestIndexIntegration::test_index_cross_process",
+              "test_diskcache.py::TestComplexWorkflows::test_data_pipeline_deque_cache_index",
+              "test_diskcache.py::TestCrossFeatureCascading::test_deque_and_index_persistence_across_reopen"
+            ],
+            "remaining_manifest_entries": "All other supplied original Cache, FanoutCache, DjangoCache, storage, recipe, concurrency, and integration test IDs remain P2P under the exact selection above.",
+            "acceptance": "Every retained original test and every generated preservation test must pass on both states. Reclassification of the four exceptions remains conditional on measurement and independent approval."
+          }
+        }
+      }
+    }
+  },
+  "user_approved_upstream_policy": {
+    "version": "2026-11-14-upstream-reclassification",
+    "user_authorization": "允许按被删需求重新归类（推荐）",
+    "allow_upstream_p2p_to_p2f": true,
+    "constraints": [
+      "Original test assertions remain unchanged",
+      "Each reclassified test directly requires an explicitly removed requirement",
+      "Each test passes on the completed baseline and fails as a named test after removal",
+      "All other original tests and all required generated preservation tests remain passing",
+      "The independent critical model approves every mapping"
+    ]
+  }
+}

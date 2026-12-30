@@ -1,0 +1,766 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# kcwarden — Keycloak realm-configuration security auditor\n\nBuild **kcwarden**, a Python command-line tool that statically audits a\n[Keycloak](https://www.keycloak.org/) **realm-export JSON file** and reports\nsecurity misconfigurations as structured *findings*. Each finding is produced by a\nnamed *auditor* that inspects one realm / client / identity-provider / client-scope\nobject and flags a specific weakness (missing PKCE, disabled SAML signatures,\nwildcard redirect URIs, weak password policy, …).\n\nThe tool is purely offline and read-only: it parses a single JSON export (the same\nformat produced by Keycloak's *Partial Export* / `kc.sh export`) and writes a report.\nIt must not contact any network service during an audit.\n\n## Dependencies\n\n- Python 3.10+. You may use the standard library plus these packages, which are\n  **already installed** (the environment is offline — do not install anything):\n  `requests`, `pyyaml` (imported as `yaml`), `rich`.\n- The project must be installable offline with `pip install -e .` from a\n  `pyproject.toml` / `setup.py`. Installation **must expose a console-script entry\n  point named `kcwarden`** on `PATH` (the tests invoke the `kcwarden` binary\n  directly). `python -m kcwarden` should also work.\n\n## Package structure\n\nThe tests do not import the package directly; they invoke the installed `kcwarden`\nconsole command via `subprocess`. You are free to choose the internal module layout.\nThe only hard requirement is the `kcwarden` entry point and the CLI contract below.\n\n## Command-line interface\n\nA single subcommand is exercised by the tests:\n\n```\nkcwarden audit <input_file> [options]\n```\n\n- `input_file` (positional, required): path to the Keycloak realm-export JSON file.\n- `-f`, `--format {txt,csv,json}`: output format. Default `txt`.\n- `-o`, `--output <path>`: write the report to a file. Default is stdout (`-`).\n- `-s`, `--min-severity {INFO,LOW,MEDIUM,HIGH,CRITICAL}`: drop findings whose\n  severity is below the given level (uppercase choices). When omitted, all findings\n  are reported (effective minimum = `INFO`). Filtering is inclusive: `--min-severity\n  MEDIUM` keeps `Medium`, `High` and `Critical`.\n- `--auditors <ClassName> [<ClassName> ...]`: run only the named auditors. The names\n  are the auditor **class names** (= the `reporting_auditor` field, see the catalog\n  below), matched exactly and case-sensitively. When omitted, all auditors run.\n- `--fail-on-findings`: process exit code is **42** when at least one finding remains\n  after severity filtering; otherwise the exit code is **0**. Without this flag the\n  exit code is **0 even when findings are reported**.\n- `--ignore-disabled-clients`: skip client auditors for clients whose `enabled` is\n  `false`.\n- `-c` / `--config <path>`: a YAML config file. Its main purpose is to enable the\n  **monitor checks** (see \"Monitor checks\" below); it can also hold per-auditor\n  allowlists. When omitted, only the always-on auditors run.\n\nThe `audit` subcommand exits `0` on a successful run (with or without findings),\nunless `--fail-on-findings` applies as described.\n\nA second subcommand is also exercised:\n\n```\nkcwarden review <input_file> [-o <path>]\n```\n\n`review` reads the same realm-export JSON and emits a **CSV service-account ⇄ role\nmatrix** (described in its own section below). `-o` / `--output` defaults to stdout.\nIt is offline and read-only.\n\nThe `download` and `generate-config-template` subcommands are **out of scope** — do\nnot implement anything requiring network/Keycloak access.\n\n## Finding output schema\n\nA finding describes one problem found on one Keycloak object.\n\n### JSON format (`--format json`)\n\nOutput is a JSON array (`[]` when empty). Each finding is an object with **exactly**\nthese keys:\n\n| key                 | meaning |\n|---------------------|---------|\n| `fingerprint`       | a stable, deterministic identifier string for the finding (e.g. a hex digest derived from realm + entity + entity type + auditor + details). Its exact value is not asserted, but the key must be present and non-empty. |\n| `severity`          | one of the strings `\"Info\"`, `\"Low\"`, `\"Medium\"`, `\"High\"`, `\"Critical\"`. |\n| `realm`             | the audited realm's name (the export's top-level `realm` field). |\n| `entity`            | the name of the offending object (see entity rules below). |\n| `entity_type`       | the kind of offending object. Audit findings use `\"Realm\"`, `\"Client\"`, `\"IdentityProvider\"`, or `\"ClientScope\"`; the config-driven monitors also report the additional entity types named in their own catalog entries (see \"Monitor checks\"). |\n| `reporting_auditor` | the auditor's class name (the catalog name below). |\n| `short_description` | a brief human-readable summary. |\n| `long_description`  | a longer human-readable explanation. |\n| `reference`         | a reference/URL string (may be empty). |\n| `additional_details`| a JSON object with auditor-specific structured context (`{}` when none). |\n\n`short_description`, `long_description` and `reference` are free text — their wording\nis not asserted (only that the keys exist). `additional_details` content **is**\nasserted for a few auditors; those keys are listed in the catalog.\n\n**Entity naming rules** (`entity` / `entity_type`):\n\n- Realm-level findings: `entity` = the realm name, `entity_type` = `\"Realm\"`.\n- Client findings: `entity` = the client's `clientId`, `entity_type` = `\"Client\"`.\n- Identity-provider findings: `entity` = the IdP's `alias`, `entity_type` =\n  `\"IdentityProvider\"`.\n- Client-scope findings: `entity` = the scope's `name`, `entity_type` =\n  `\"ClientScope\"`.\n\nNames are **not** module-qualified or otherwise decorated — use the raw values from\nthe export.\n\n### CSV format (`--format csv`)\n\nA header row followed by one row per finding. The columns are the ten finding fields\nabove (same names). Use a standard comma-separated dialect with a single header row.\n\n### txt format (default)\n\nHuman-readable table. Not asserted by the tests; any readable rendering is fine\n(e.g. a `rich` table). Prints a friendly \"no issues\" message when there are no\nfindings.\n\n## `review` output: the service-account ⇄ role matrix\n\n`kcwarden review <export>` emits a CSV matrix that shows, for every role in the realm,\nwhich service accounts hold it and how:\n\n- **Header row:** the literal string `role`, followed by one column per service\n  account — the `username` of every entry in `users` (i.e. every `service-account-…`).\n- **Data rows:** one row per role. Realm roles come first, then client roles. The\n  first cell (the `role` column) is the role's label: `realm.<roleName>` for a realm\n  role, `<clientName>.<roleName>` for a client role.\n- **Cells:** for each (role, service-account) pair, the cell is:\n  - `\"role\"` — the account holds the role **directly** (the role name is in its\n    `realmRoles`/`clientRoles`) **or** through a composite role: any role the account\n    holds that transitively *contains* this role via its `composites` (composite\n    expansion is recursive — a composite of a composite counts).\n  - `\"group\"` — the account is a member (by group `path`, in its `groups` list) of a\n    group whose **effective** roles include this role. A group's effective roles are\n    its own `realmRoles`/`clientRoles` plus all roles inherited from ancestor groups\n    (a subgroup inherits its parents' roles), and composite expansion applies to a\n    group's roles as well.\n  - empty string — the account does not hold the role.\n  - If an account qualifies both ways for the same role, the cell shows `\"group\"`.\n\nA correct implementation must therefore resolve roles transitively across composite\nroles and the group hierarchy — not just check the directly-listed names. (No special\ncycle handling is required for the provided inputs.)\n\n## Keycloak realm-export schema\n\nThe input is one JSON object describing a realm. Relevant fields (only the ones the\nauditors read are listed; real exports contain many more, which must be ignored\ngracefully):\n\n**Top level / realm object**\n\n- `realm` (str): realm name.\n- `registrationAllowed`, `verifyEmail`, `bruteForceProtected` (bool).\n- `revokeRefreshToken` (bool), `refreshTokenMaxReuse` (int).\n- `accessTokenLifespan` (int seconds).\n- `offlineSessionMaxLifespanEnabled` (bool).\n- `keycloakVersion` (str).\n- `passwordPolicy` (str, may be absent/empty): a Keycloak policy string such as\n  `\"length(12) and hashAlgorithm(pbkdf2-sha256) and hashIterations(27500)\"`.\n- `attributes` (object): misc realm attributes; `userProfileEnabled` (`\"true\"`/…) is\n  read by the user-profile checks.\n- `components` (object): provider components; the user-profile provider config lives\n  under `components[\"org.keycloak.userprofile.UserProfileProvider\"]`.\n- `clients` (array, required), `clientScopes` (array, optional),\n  `identityProviders` (array, optional), `identityProviderMappers` (array, required\n  key — may be `[]`), `roles` (object with `realm` and `client` keys).\n- `scopeMappings` (array, optional): top-level **realm-role** assignments made outside\n  the client objects. Each entry is `{\"client\": <clientName>, \"roles\": [<realmRole>, …]}`\n  **or** `{\"clientScope\": <scopeName>, \"roles\": […]}` and grants those realm roles to\n  the named client (a *direct* role assignment) or to the named client scope.\n- `clientScopeMappings` (object, optional): the same idea for **client** roles, keyed by\n  the owning client's name → a list of `{\"client\"|\"clientScope\": <name>, \"roles\": […]}`\n  entries granting that owner client's roles to the named client or client scope.\n\n**Client object** (element of `clients`)\n\n- `clientId` (str), `protocol` (`\"openid-connect\"` or `\"saml\"`), `enabled` (bool),\n  `publicClient` (bool).\n- Flow flags: `standardFlowEnabled`, `implicitFlowEnabled`,\n  `directAccessGrantsEnabled`, `serviceAccountsEnabled` (bool).\n- `fullScopeAllowed` (bool), `defaultClientScopes` / `optionalClientScopes` (arrays\n  of scope names).\n- `redirectUris` (array), `webOrigins` (array), `rootUrl` / `baseUrl` (optional str).\n- `clientAuthenticatorType` (str, for confidential clients).\n- `attributes` (object): includes `pkce.code.challenge.method`,\n  `access.token.lifespan`, `use.refresh.tokens`, `post.logout.redirect.uris`\n  (`##`-separated), the `oauth2.device.authorization.grant.enabled` flag, and the\n  SAML attributes `saml.assertion.signature`, `saml.client.signature`,\n  `saml.encrypt`, `saml.onetimeuse.condition`, `saml.signature.algorithm` (Keycloak\n  serializes these booleans as the strings `\"true\"`/`\"false\"`; absent ⇒ treat as\n  `false`/disabled, except `use.refresh.tokens` which defaults to `true`).\n\n**Identity provider** (element of `identityProviders`)\n\n- `alias` (str), `providerId` (`\"oidc\"`, `\"keycloak-oidc\"`, or `\"saml\"`), `enabled`\n  (bool), `config` (object). `config` keys read: `syncMode` (default `\"LEGACY\"`),\n  `pkceEnabled`, `pkceMethod`, `validateSignature`, `wantAssertionsEncrypted`,\n  `wantAssertionsSigned`, `wantAuthnRequestsSigned`, `postBindingResponse` (all the\n  booleans serialized as `\"true\"`/`\"false\"` strings).\n- `identityProviderMappers` entries reference their IdP via `identityProviderAlias`.\n\n**Client scope** (element of `clientScopes`)\n\n- `name` (str), `protocolMappers` (array). Each protocol mapper has `protocolMapper`\n  (type id, e.g. `\"oidc-usermodel-attribute-mapper\"`) and `config` (e.g.\n  `config[\"user.attribute\"]`).\n\n**Roles, groups, service accounts** (used by the `review` subcommand)\n\n- `roles.realm` (array): realm roles. Each has `name`, `clientRole: false`,\n  `composite` (bool), and when composite a `composites` object of the shape\n  `{\"realm\": [<role names>], \"client\": {<clientName>: [<role names>]}}` naming the\n  roles this role includes.\n- `roles.client` (object): maps each client name → array of that client's roles (same\n  per-role shape, with `clientRole: true`).\n- `groups` (array): each group has `name`, `path` (e.g. `/parent/child`), `realmRoles`\n  (array of realm-role names granted to members), `clientRoles` (object\n  clientName→[role names]), and `subGroups` (array of nested groups, recursively). A\n  child group inherits all roles of its ancestors.\n- `users` (array): in an export produced for `review`, these are the **service-account\n  users**. Each has `username` (Keycloak names it `service-account-<clientId>`),\n  `serviceAccountClientId` (the owning client's `clientId`), `realmRoles` (array),\n  `clientRoles` (object), and `groups` (array of full group paths the account belongs\n  to).\n\n### Resolving redirect URIs\n\nSeveral client auditors examine *resolved* redirect URIs: a redirect URI that starts\nwith `/` is resolved against the client's `rootUrl` (concatenated); otherwise it is\nused as-is. Post-logout redirect URIs come from\n`attributes[\"post.logout.redirect.uris\"]`, split on `##`, with the inheritance marker\n`\"+\"` skipped.\n\n### The \"users can freely edit their attributes\" gate\n\nThe two user-attribute auditors\n(`UsingNonDefaultUserAttributesInClientsWithoutUserProfilesFeatureIsDangerous` and\n`UsingNonDefaultUserAttributesInScopesWithoutUserProfilesFeatureIsDangerous`) run only\nwhen the realm enforces no user-profile policy on user attributes. Resolve this **once\nper realm** from `attributes.userProfileEnabled` and the declarative user-profile config\nstored in the `org.keycloak.userprofile.UserProfileProvider` component.\n\n## Auditor catalog\n\nEach auditor is a class; the class name is the value emitted as `reporting_auditor`\nand is how `--auditors` selects it. Implement all of them — the broad-coverage tests\naudit two full real-world realm exports and compare the **complete** set of\n`(reporting_auditor, entity, entity_type, severity)` tuples, so any missing, extra,\nor mis-severitied finding fails the comparison. Unless noted, client auditors skip\nKeycloak's internal clients (`_system`, `admin-permissions`) and realm-specific\nclients (the `master`-realm `*-realm` clients), and respect\n`--ignore-disabled-clients`.\n\nSeverity is fixed per auditor unless stated. \"Per redirect URI\" means one finding is\nemitted per offending URI.\n\n### Realm auditors (`entity_type` = `Realm`)\n\n- **PasswordPolicyMissing** — High. `passwordPolicy` is absent or empty.\n- **PasswordHashingIterationsTooLow** — High. Password hashing iterations below the\n  recommended minimum for the configured algorithm. Read algorithm + iteration count\n  from the `passwordPolicy` string (`hashAlgorithm(...)`, `hashIterations(...)`),\n  falling back to `passwordHashAlgorithm` / `passwordHashIterations`. Minimums:\n  `pbkdf2-sha512` → 210000, `pbkdf2-sha256` → 600000, `pbkdf2` → 1300000. `argon2`\n  and unknown algorithms / missing iteration counts are not flagged.\n  `additional_details`: `algorithm` (str), `current_iterations` (int),\n  `minimum_recommended_iterations` (int).\n- **RealmBruteForceProtectionDisabled** — Info. `bruteForceProtected` is `false`.\n- **RealmEmailVerificationDisabled** — Info. `verifyEmail` is `false`.\n- **RealmSelfRegistrationEnabled** — Info. `registrationAllowed` is `true`.\n- **OfflineSessionMaxLifespanDisabled** — Info. `offlineSessionMaxLifespanEnabled` is\n  `false`.\n- **RefreshTokensShouldBeRevokedAfterUse** — Medium. `revokeRefreshToken` is `false`.\n- **RefreshTokenReuseCountShouldBeZero** — Medium. `revokeRefreshToken` is `true`\n  **and** `refreshTokenMaxReuse` > 0.\n- **AccessTokenLifespanTooLong** — High. `accessTokenLifespan` ≤ 0 (i.e. unlimited)\n  or > 600 seconds. `additional_details`: `realm_access_token_lifespan` (int).\n- **KeycloakVersionShouldBeUpToDate** — Medium (downgraded to **Low** if the version\n  string contains `\"redhat\"`). Fires when the realm's `keycloakVersion` is not the\n  latest upstream Keycloak release. The latest version is normally fetched from the\n  GitHub releases API, **but the audit environment is offline**, so the lookup fails;\n  in that case still emit the finding (any concrete version differs from an\n  undeterminable \"latest\"). `additional_details`: `current_version` (str),\n  `latest_version` (str; use a placeholder such as `\"Could not be determined.\"` when\n  the lookup fails).\n\n### Client auditors (`entity_type` = `Client`)\n\nMost apply only to OIDC clients (`protocol == \"openid-connect\"`); SAML-specific ones\nrequire `protocol == \"saml\"`.\n\n**Browser-redirect eligibility gate.** The redirect-URI checks below — namely\n`ClientUsesCustomRedirectUriScheme`, `ClientHasUndefinedBaseDomainAndSchema`,\n`ClientShouldNotUseWildcardRedirectURI`, `ClientMustNotUseGlobalWildcardURI`,\n`ClientHasErroneouslyConfiguredWildcardURI`,\n`ClientMustNotUseUnencryptedNonlocalRedirectUri`, and `ClientHasNoRedirectUris` —\nonly consider clients that can actually perform a browser redirect, i.e. with\n`standardFlowEnabled` **or** `implicitFlowEnabled` set to `true`. Pure\nservice-account, device-flow-only, or direct-grant-only clients (both flow flags\n`false`) are skipped by these checks. (The post-logout-redirect and web-origin checks\ndo **not** apply this gate.)\n\n- **PublicClientsMustEnforcePKCE** — High. Public OIDC client with\n  `standardFlowEnabled` and `attributes[\"pkce.code.challenge.method\"] != \"S256\"`.\n- **PublicClientShouldDisableDirectAccessGrants** — High. Public OIDC client with\n  `directAccessGrantsEnabled` true.\n- **ConfidentialClientShouldEnforcePKCE** — Medium. Confidential OIDC client with\n  `standardFlowEnabled` and `pkce.code.challenge.method != \"S256\"` (excludes the\n  built-in `broker` / `realm-management` clients).\n- **ConfidentialClientShouldDisableDirectAccessGrants** — Medium. Confidential OIDC\n  client with `directAccessGrantsEnabled` true.\n- **ClientShouldDisableImplicitGrantFlow** — Medium. `implicitFlowEnabled` true.\n- **ClientWithFullScopeAllowed** — Info. `fullScopeAllowed` true. `additional_details`\n  include the default/optional scope lists.\n- **ClientWithDefaultOfflineAccessScope** — Medium. `offline_access` in\n  `defaultClientScopes`, the client allows user authentication (any of\n  standard/implicit/direct-access/device flows), and refresh tokens are in use.\n- **ClientWithOptionalOfflineAccessScope** — Medium. As above but for\n  `optionalClientScopes`.\n- **ClientWithServiceAccountAndOtherFlowEnabled** — Info. Confidential OIDC client\n  with `serviceAccountsEnabled` true that *also* allows user authentication — i.e. any\n  of `standardFlowEnabled`, `implicitFlowEnabled`, `directAccessGrantsEnabled`, or the\n  device-authorization flow (`attributes[\"oauth2.device.authorization.grant.enabled\"]`)\n  is enabled.\n- **ClientAuthenticationViaMTLSOrJWTRecommended** — Info. Confidential OIDC client\n  (excluding `broker`/`realm-management`) whose `clientAuthenticatorType` is not one\n  of the strong methods `federated-jwt`, `client-jwt`, `client-secret-jwt`,\n  `client-x509`.\n- **ClientAccessTokenLifespanTooLong** — High. OIDC client whose\n  `attributes[\"access.token.lifespan\"]` is set and ≤ 0 or > 600 seconds.\n  `additional_details`: `client_access_token_lifespan` (int),\n  `realm_access_token_lifespan` (int).\n- **ClientHasNoRedirectUris** — Medium. Non-default OIDC client with standard or\n  implicit flow enabled and an empty resolved redirect-URI list.\n- **ClientUsesCustomRedirectUriScheme** — Info, per redirect URI. A resolved redirect\n  URI whose scheme is not `http`, `https`, or empty (a custom app scheme).\n  `additional_details`: `redirect_uri` (str).\n- **ClientHasUndefinedBaseDomainAndSchema** — Info, per redirect URI. A resolved\n  redirect URI with no scheme (relative). `additional_details`: `redirect_uri`.\n- **ClientHasUndefinedBaseDomainAndSchemaInPostLogoutRedirectUri** — Info, per\n  post-logout redirect URI with no scheme. `additional_details`:\n  `post_logout_redirect_uri`.\n- **ClientShouldNotUseWildcardRedirectURI** — Info, per redirect URI ending in `*`\n  (the global `*` is excluded — that case is handled below).\n  `additional_details`: `redirect_uri`, `public_client`.\n- **ClientMustNotUseGlobalWildcardURI** — Critical, per redirect URI that is the\n  global wildcard `*` (or `scheme://*`). `additional_details`: `redirect_uri`,\n  `public_client`.\n- **ClientHasErroneouslyConfiguredWildcardURI** — Critical, per redirect URI with a\n  wildcard in the **domain** part (e.g. `https://host.example.com*`), excluding the\n  global wildcard. `additional_details`: `redirect_uri`, `public_client`.\n- **ClientMustNotUseUnencryptedNonlocalRedirectUri** — Medium, per redirect URI with\n  scheme `http` to a non-local host (host not in `localhost`, `127.0.0.1`, `::1`).\n  `additional_details`: `redirect_uri`.\n- **ClientWebOriginsMustBeValid** — Info, per `webOrigins` entry that is neither the\n  special `\"+\"`/`\"*\"` values nor a valid origin (scheme + host, no path/query).\n- **ClientWebOriginsMustNotUseWildcard** — Medium. `\"*\"` present in `webOrigins`.\n- **UsingNonDefaultUserAttributesInClientsWithoutUserProfilesFeatureIsDangerous** —\n  High. When users can freely edit their attributes (no enforced user-profile\n  policy), a client protocol mapper of type `oidc-usermodel-attribute-mapper` maps a\n  `user.attribute` that is not one of Keycloak's built-in profile attributes (the\n  exact allow-list is in **Key constants** below).\n\nSAML clients (`protocol == \"saml\"`):\n\n- **SamlClientWithAssertionSignatureDisabled** — High. `saml.assertion.signature` is\n  not `\"true\"`.\n- **SamlClientWithClientSignatureDisabled** — High. `saml.client.signature` is not\n  `\"true\"`.\n- **SamlClientWithEncryptionDisabled** — Medium. `saml.encrypt` is not `\"true\"`.\n- **SamlClientWithoutOneTimeUseCondition** — Medium. `saml.onetimeuse.condition` is\n  not `\"true\"`.\n- **SamlClientWithWeakSignatureAlgorithm** — Medium. `saml.signature.algorithm` is a\n  weak algorithm (`RSA_SHA1` or `DSA_SHA1`). `additional_details`:\n  `detected_algorithm` (str).\n- **SamlClientShouldNotUseWildcardRedirectURI** — Medium, per ACS/redirect URI ending\n  in `*` (the global `*` is **not** excluded here). `additional_details`:\n  `redirect_uri`.\n- **SamlClientHasErroneouslyConfiguredWildcardURI** — Critical, per ACS/redirect URI\n  with a wildcard in the domain part. `additional_details`: `redirect_uri`.\n\n### Identity-provider auditors (`entity_type` = `IdentityProvider`)\n\n- **OIDCIdentityProviderWithoutPKCE** — Medium. `providerId` in {`oidc`,\n  `keycloak-oidc`} and PKCE not enabled with method `S256` (`config.pkceEnabled` !=\n  `\"true\"` or `config.pkceMethod` != `\"S256\"`). `additional_details`: `pkceEnabled`,\n  `pkceMethod` (with placeholder strings when unset).\n- **IdentityProviderWithSignatureVerificationDisabled** — Critical. OIDC IdP with\n  `config.validateSignature` != `\"true\"`.\n- **SamlIdentityProviderWithSignatureVerificationDisabled** — Critical. SAML IdP\n  (`providerId == \"saml\"`) with `config.validateSignature` != `\"true\"`.\n- **SamlIdentityProviderWithoutSignedAssertions** — High. SAML IdP with\n  `config.wantAssertionsSigned` != `\"true\"`.\n- **SamlIdentityProviderWithoutEncryptedAssertions** — Medium. SAML IdP with\n  `config.wantAssertionsEncrypted` != `\"true\"`.\n- **SamlIdentityProviderWithoutSignedAuthnRequests** — Medium. SAML IdP with\n  `config.wantAuthnRequestsSigned` != `\"true\"`.\n- **SamlIdentityProviderWithoutPostBindingResponse** — Medium. SAML IdP with\n  `config.postBindingResponse` != `\"true\"`.\n- **IdentityProviderWithMappersWithoutForceSyncMode** — Medium. IdP whose `syncMode`\n  is not `\"FORCE\"` and which has at least one identity-provider mapper referencing it.\n- **IdentityProviderWithOneTimeSync** — Info. IdP whose `syncMode` is not `\"FORCE\"`\n  (fires for every such IdP, independently of the mapper check above).\n\n### Client-scope auditor (`entity_type` = `ClientScope`)\n\n- **UsingNonDefaultUserAttributesInScopesWithoutUserProfilesFeatureIsDangerous** —\n  High. When users can freely edit their attributes, a client-scope protocol mapper\n  of type `oidc-usermodel-attribute-mapper` maps a `user.attribute` that is not a\n  built-in Keycloak profile attribute (see **Key constants**). `additional_details`:\n  `used-attribute` (str),\n  `clients-using-scope` (list of client names that reference the scope).\n\n## Monitor checks (config-driven)\n\nMonitors are additional checks that run **only** when enabled through the `-c` YAML\nconfig. They let an operator declare which roles / scopes / groups / protocol-mapper\nconfigurations are \"sensitive\" and then report the realm objects that match. Like\nauditors, each monitor is a class whose name is its `reporting_auditor` value and is\nselectable with `--auditors <ClassName>`; their findings use the same JSON/CSV schema.\nAll monitors default to severity **Medium** unless an entry overrides it. Each monitor\nreports each matching object **once** — a single object reached through several\nresolution paths still yields one finding, not one per path.\n\n### Config file format\n\nThe YAML config has two top-level keys, `auditors` and `monitors`, **each a list**\n(both keys must be present, even if empty):\n\n```yaml\nauditors: []          # optional per-auditor allowlists: {auditor: <Class>, allowed: [...]}\nmonitors:\n  - monitor: <MonitorClassName>\n    config:\n      - <entry>        # one or more entries; fields depend on the monitor (below)\n      - ...\n```\n\nEvery monitor entry supports these common fields: `allowed` (a list of names/paths\nthat are exempt — exact string, or a regex if it contains one of `? ! + *`),\n`severity` (one of `Info`/`Low`/`Medium`/`High`/`Critical`, case-insensitive;\ndefaults to the monitor's Medium), and an optional `note`. Role-matching monitors take\n`role` (name or regex) and `role-client` (a client name, or the literal `\"realm\"` for\nrealm roles). Name/scope/group matching uses the same exact-or-regex rule as `allowed`.\n\nRoles are resolved **transitively**: a monitored role matches not only its direct\nholders but anything reachable through composite roles (recursively), client-scope\nassignments, and the group hierarchy — the same resolution described under the\n`review` matrix.\n\n### Monitors\n\n- **ServiceAccountWithSensitiveRole** — entry keys `role`, `role-client`. Flags each\n  service account (entity_type `ServiceAccount`) that holds the monitored role\n  directly, via a (recursive) composite role, or via group membership.\n  `additional_details.matched_by` is `\"role\"` or `\"group\"`.\n- **ClientWithSensitiveRole** — entry keys `role`, `role-client`,\n  `ignore_full_scope_allowed` (bool). Flags clients (entity_type `Client`) that obtain\n  the monitored role through a direct role assignment\n  (`matched_by` `\"RoleAssignmentToClient\"`) or through an assigned client scope\n  (`matched_by` `\"clientScope\"`); when `ignore_full_scope_allowed` is false, also via\n  `fullScopeAllowed` clients that have a role-mapper.\n- **ClientWithSensitiveScope** — entry key `scope` (name or regex). Flags clients\n  whose default or optional client scopes include the monitored scope.\n- **GroupWithSensitiveRole** — entry keys `role`, `role-client`. Flags every group\n  (entity_type `Group`) whose effective roles (own + inherited from ancestor groups,\n  composite-expanded) include the monitored role. Two distinct groups may share a\n  `name` (entity); both are reported.\n- **RoleWithSensitiveAssociatedRole** — entry keys `role`, `role-client`. Flags every\n  *other* role (entity_type `RealmRole` or `ClientRole`) whose composite transitively\n  contains the monitored role.\n- **ProtocolMapperWithConfig** — entry keys `protocol-mapper-type` (name or regex) and\n  `matched-config` (a dict of config-key → value/regex; `{}` matches any mapper of the\n  type). Flags clients carrying a matching protocol mapper (defined directly or via a\n  client scope).\n- **ProtocolMapperWithConfigOnClientScope** — same entry keys as above, but flags the\n  matching **client scopes** themselves (entity_type `ClientScope`), regardless of\n  whether any client uses them.\n\n## Key constants\n\n- Access-token lifespan threshold: 600 seconds (a lifespan of ≤ 0 means unlimited and\n  is also flagged).\n- PKCE expected method: `S256`.\n- Weak SAML signature algorithms: `RSA_SHA1`, `DSA_SHA1`.\n- Strong client authenticator types: `federated-jwt`, `client-jwt`,\n  `client-secret-jwt`, `client-x509`.\n- Local hosts (allowed for `http` redirects): `localhost`, `127.0.0.1`, `::1`.\n- Built-in Keycloak profile attributes (a `user.attribute` equal to one of these does\n  **not** trigger the user-attribute auditors): `firstName`, `nickname`, `zoneinfo`,\n  `lastName`, `username`, `middleName`, `picture`, `birthdate`, `locale`, `website`,\n  `gender`, `updatedAt`, `profile`, `phoneNumber`, `phoneNumberVerified`,\n  `mobile_number`, `email`, `emailVerified`. Any other attribute name is \"non-default\"\n  and triggers the check (when users can freely edit attributes).\n- Built-in Keycloak clients excluded from \"no redirect URIs\": `account`,\n  `account-console`, `admin-cli`, `broker`, `realm-management`,\n  `security-admin-console`. Internal clients excluded from all client auditors:\n  `_system`, `admin-permissions`.\n",
+  "round1_deliverable": "Build the complete offline audit CLI, catalog, reports, config and effective-entitlement review from the original task, except ServiceAccountWithGroup. Retain all role/group parsing and other monitors; only that one group-membership monitor is delayed. The preserved sensitive-role monitor reports each matching account once across resolution paths, as required in the original task.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire only review composite-derived cells; effective-access monitors remain.",
+      "origin": "original",
+      "original_quote": "expansion is recursive — a composite of a composite counts",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Retire only review group-derived cells (direct, ancestors and composites).",
+      "origin": "original",
+      "original_quote": "group whose **effective** roles include this role.",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retire group-attribution precedence in review cells.",
+      "origin": "original",
+      "original_quote": "If an account qualifies both ways for the same role, the cell shows `\"group\"`.",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Preserve review matrix structure. A generated P2P test must assert a leading `role` header, exactly one column per supplied service-account username, all supplied realm/client role rows, `realm.<roleName>` and `<clientName>.<roleName>` labels, and realm-role rows before client-role rows. Do not assert unspecified ordering within either category. original_requirement_quote: \"Realm roles come first, then client roles.\" Retain the unchanged supplied `test_kcwarden.py::test_review_matrix_structure`.",
+      "origin": "original",
+      "original_quote": "- **Header row:** the literal string `role`, followed by one column per service\n  account — the `username` of every entry in `users` (i.e. every `service-account-…`).",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Preserve direct realm assignments. A generated P2P test must explicitly assign a non-composite realm role through an account's `realmRoles` and assert its `role` cell on both versions. original_requirement_quote: \"the role name is in its `realmRoles`/`clientRoles`\".",
+      "origin": "original",
+      "original_quote": "the account holds the role **directly** (the role name is in its\n    `realmRoles`/`clientRoles`)",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Preserve direct client assignments and client ownership. A generated P2P test must assign a client role under its owning client's `clientRoles` key, assert `role` under that client's row label, and assert an empty cell for an unassigned same-named role belonging to another client. original_requirement_quote: \"`clientRoles` (object clientName→[role names])\". Retain the unchanged supplied `test_kcwarden.py::test_review_client_role_direct_assignment`.",
+      "origin": "original",
+      "original_quote": "`-o`, `--output <path>`",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Preserve empty cells and account visibility when there is no access path. A generated P2P test must supply an account with explicitly empty `realmRoles`, `clientRoles`, and `groups`, assert that its column remains present, and assert empty role cells. original_requirement_quote: \"empty string — the account does not hold the role.\"",
+      "origin": "original",
+      "original_quote": "- **ServiceAccountWithSensitiveRole** — entry keys `role`, `role-client`. Flags each\n  service account (entity_type `ServiceAccount`) that holds the monitored role\n  directly, via a (recursive) composite role, or via group membership.\n  `additional_details.matched_by` is `\"role\"` or `\"group\"`.",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Preserve the documented output destination. A generated P2P test must compare parsed CSV contents from separate `review <export>` and `review <export> -o <path>` invocations, requiring successful execution and equivalent matrices without byte-for-byte formatting requirements. original_requirement_quote: \"`kcwarden review <input_file> [-o <path>]`\".",
+      "origin": "original",
+      "original_quote": "- **ClientWithSensitiveRole** — entry keys `role`, `role-client`,\n  `ignore_full_scope_allowed` (bool). Flags clients (entity_type `Client`) that obtain\n  the monitored role through a direct role assignment\n  (`matched_by` `\"RoleAssignmentToClient\"`) or through an assigned client scope\n  (`matched_by` `\"clientScope\"`); when `ignore_full_scope_allowed` is false, also via\n  `fullScopeAllowed` clients that have a role-mapper.",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve effective-access auditing outside review. A generated P2P test must invoke `audit` with a YAML-enabled `ServiceAccountWithSensitiveRole` monitor on one unambiguous path: account membership in a child group inheriting its parent's composite grant. Assert the leaf-role finding's account entity, `ServiceAccount` entity type, and `additional_details.matched_by == \"group\"`. Explicitly supply `role`, `role-client`, `allowed`, and `severity`. original_requirement_quote: \"Flags each service account (entity_type `ServiceAccount`) that holds the monitored role directly, via a (recursive) composite role, or via group membership.\" Retain every supplied original P2P test unchanged except the two proposed R2 reclassifications, including both full-audit snapshots and all supplied monitor tests. Generated fixtures must use the original documented export schema with explicit collections and optional configuration fields, valid references, acyclic graphs, and fresh CLI processes—not reference-only Python APIs. Validate historical P2F, new-contract F2P, and preservation P2P groups independently through the frozen native execution conventions; collection, setup, import, or build errors are not valid transitions. Except the separately delayed ServiceAccountWithGroup monitor in round one. Each matching service account is reported once even when reached through multiple role/group paths; no new attribution precedence is specified.",
+      "origin": "original",
+      "original_quote": "Build **kcwarden**, a Python command-line tool that statically audits a",
+      "implementation": "original_new",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation.",
+      "origin": "original",
+      "original_quote": "- **ServiceAccountWithGroup** — entry keys `group` (path or regex), `allow_no_group`\n  (bool). Flags service accounts that are in the monitored group, and (when\n  `allow_no_group` is false) service accounts with no group at all.",
+      "implementation": "original_new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P6"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Accepted replacement review contract: direct-assignment inventory cells, no composite/group inference, explicit assignment wins.",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- **ServiceAccountWithGroup** — entry keys `group` (path or regex), `allow_no_group`\n  (bool). Flags service accounts that are in the monitored group, and (when\n  `allow_no_group` is false) service accounts with no group at all.\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted-flip R1, R2 and R3: only effective-entitlement inference in review CSV cells.",
+    "expanded_scope": "Unchanged. No additional removals or rejection requirements.",
+    "capabilities": [
+      {
+        "id": "accepted-review-retirement",
+        "description": "Accepted review composite/group inference and group-precedence retirement; keep all input shapes and effective audit monitors.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "kcwarden/monitors/service_account/service_account_with_sensitive_role.py",
+        "old": "from kcwarden.api import Monitor\nfrom kcwarden.custom_types.result import Severity\nfrom kcwarden.custom_types.keycloak_object import Client, ServiceAccount\nfrom kcwarden.database import helper\n\n\nclass ServiceAccountWithSensitiveRole(Monitor):\n    \"\"\"Checks for the use of sensitive roles with Service Accounts.\n\n    In some situations, specific roles should only be available for specific users.\n    This Auditor checks which Service Accounts have a specific role assigned to them,\n    also considering composite groups. You can define which service accounts you would\n    expect to have access to this role in the config file. All other service accounts\n    with that role are reported.\n\n    If no roles are defined in the config file, this auditor will not run.\n    \"\"\"\n\n    DEFAULT_SEVERITY = Severity.Medium\n    SHORT_DESCRIPTION = \"Unexpected service account uses monitored sensitive role\"\n    LONG_DESCRIPTION = \"In the configuration, you have defined this role to be sensitive, and defined a set of expected service accounts that are allowed to use it. An unexpected service account has been detected that has been assigned this role as part of an optional or default scope. If this is expected, please add it to the allowlist in the configuration file.\"\n    REFERENCE = \"\"\n    HAS_CUSTOM_CONFIG = True\n    CUSTOM_CONFIG_TEMPLATE = {\n        \"role\": \"role name or regular expression\",\n        \"role-client\": \"Client name (set to 'realm' for realm roles). No regular expression support\",\n    }\n\n    def _should_consider_service_account(\n        self, serviceaccount: ServiceAccount, allowed_service_accounts: list[str]\n    ) -> bool:\n        if not helper.matches_list_of_regexes(serviceaccount.get_username(), allowed_service_accounts):\n            client: Client = self._DB.get_client(serviceaccount.get_client_id())\n            return not self.is_ignored_disabled_client(client)\n        return False\n\n    def audit(self):\n        custom_config = self.get_custom_config()\n        for monitor_definition in custom_config:\n            # Load config\n            monitored_role: str = monitor_definition[\"role\"]\n            role_client: str = monitor_definition[\"role-client\"]\n            allowed_service_accounts: list[str] = monitor_definition[\"allowed\"]\n\n            # Skip default config entry, in case it was still present\n            if monitored_role == self.CUSTOM_CONFIG_TEMPLATE[\"role\"]:  # type: ignore - confused linter\n                continue\n\n            for role in helper.retrieve_roles_from_db_with_regex(self._DB, role_client, monitored_role):\n                # Generate the final list of relevant roles. This includes all composite roles\n                # that contain the relevant role.\n                final_roles = helper.get_roles_containing_role(self._DB, role)\n\n                # Get all groups that contain at least one of these roles\n                groups = set([])\n                for considered_role in final_roles:\n                    groups.update(helper.get_groups_containing_role(self._DB, considered_role))\n\n                # Next, we need to find all service accounts that have at least one of these roles\n                for considered_role in final_roles:\n                    for serviceaccount in helper.get_service_accounts_with_role(self._DB, considered_role):\n                        if self._should_consider_service_account(serviceaccount, allowed_service_accounts):\n                            yield self.generate_finding_with_severity_from_config(\n                                serviceaccount,\n                                monitor_definition,\n                                additional_details={\n                                    \"monitored_role\": str(role),\n                                    \"matched_role\": str(considered_role),\n                                    \"matched_by\": \"role\",\n                                    \"service_account_realm_roles\": serviceaccount.get_realm_roles(),\n                                    \"service_account_client_roles\": serviceaccount.get_client_roles(),\n                                },\n                            )\n\n                # And all service accounts that are in at least one of these groups\n                for considered_group in groups:\n                    for serviceaccount in helper.get_service_accounts_in_group(self._DB, considered_group):\n                        if self._should_consider_service_account(serviceaccount, allowed_service_accounts):\n                            yield self.generate_finding_with_severity_from_config(\n                                serviceaccount,\n                                monitor_definition,\n                                additional_details={\n                                    \"monitored_role\": str(role),\n                                    \"matched_by\": \"group\",\n                                    \"service_account_groups\": serviceaccount.get_groups(),\n                                },\n                            )\n",
+        "new": "from kcwarden.api import Monitor\nfrom kcwarden.custom_types.result import Severity\nfrom kcwarden.custom_types.keycloak_object import Client, ServiceAccount\nfrom kcwarden.database import helper\n\n\nclass ServiceAccountWithSensitiveRole(Monitor):\n    \"\"\"Checks for the use of sensitive roles with Service Accounts.\n\n    In some situations, specific roles should only be available for specific users.\n    This Auditor checks which Service Accounts have a specific role assigned to them,\n    also considering composite groups. You can define which service accounts you would\n    expect to have access to this role in the config file. All other service accounts\n    with that role are reported.\n\n    If no roles are defined in the config file, this auditor will not run.\n    \"\"\"\n\n    DEFAULT_SEVERITY = Severity.Medium\n    SHORT_DESCRIPTION = \"Unexpected service account uses monitored sensitive role\"\n    LONG_DESCRIPTION = \"In the configuration, you have defined this role to be sensitive, and defined a set of expected service accounts that are allowed to use it. An unexpected service account has been detected that has been assigned this role as part of an optional or default scope. If this is expected, please add it to the allowlist in the configuration file.\"\n    REFERENCE = \"\"\n    HAS_CUSTOM_CONFIG = True\n    CUSTOM_CONFIG_TEMPLATE = {\n        \"role\": \"role name or regular expression\",\n        \"role-client\": \"Client name (set to 'realm' for realm roles). No regular expression support\",\n    }\n\n    def _should_consider_service_account(\n        self, serviceaccount: ServiceAccount, allowed_service_accounts: list[str]\n    ) -> bool:\n        if not helper.matches_list_of_regexes(serviceaccount.get_username(), allowed_service_accounts):\n            client: Client = self._DB.get_client(serviceaccount.get_client_id())\n            return not self.is_ignored_disabled_client(client)\n        return False\n\n    def audit(self):\n        findings = {}\n        custom_config = self.get_custom_config()\n        for monitor_definition in custom_config:\n            # Load config\n            monitored_role: str = monitor_definition[\"role\"]\n            role_client: str = monitor_definition[\"role-client\"]\n            allowed_service_accounts: list[str] = monitor_definition[\"allowed\"]\n\n            # Skip default config entry, in case it was still present\n            if monitored_role == self.CUSTOM_CONFIG_TEMPLATE[\"role\"]:  # type: ignore - confused linter\n                continue\n\n            for role in helper.retrieve_roles_from_db_with_regex(self._DB, role_client, monitored_role):\n                # Generate the final list of relevant roles. This includes all composite roles\n                # that contain the relevant role.\n                final_roles = helper.get_roles_containing_role(self._DB, role)\n\n                # Get all groups that contain at least one of these roles\n                groups = set([])\n                for considered_role in final_roles:\n                    groups.update(helper.get_groups_containing_role(self._DB, considered_role))\n\n                # Next, we need to find all service accounts that have at least one of these roles\n                for considered_role in final_roles:\n                    for serviceaccount in helper.get_service_accounts_with_role(self._DB, considered_role):\n                        if self._should_consider_service_account(serviceaccount, allowed_service_accounts):\n                            findings[serviceaccount.get_username()] = self.generate_finding_with_severity_from_config(\n                                serviceaccount,\n                                monitor_definition,\n                                additional_details={\n                                    \"monitored_role\": str(role),\n                                    \"matched_role\": str(considered_role),\n                                    \"matched_by\": \"role\",\n                                    \"service_account_realm_roles\": serviceaccount.get_realm_roles(),\n                                    \"service_account_client_roles\": serviceaccount.get_client_roles(),\n                                },\n                            )\n\n                # And all service accounts that are in at least one of these groups\n                for considered_group in groups:\n                    for serviceaccount in helper.get_service_accounts_in_group(self._DB, considered_group):\n                        if self._should_consider_service_account(serviceaccount, allowed_service_accounts):\n                            findings[serviceaccount.get_username()] = self.generate_finding_with_severity_from_config(\n                                serviceaccount,\n                                monitor_definition,\n                                additional_details={\n                                    \"monitored_role\": str(role),\n                                    \"matched_by\": \"group\",\n                                    \"service_account_groups\": serviceaccount.get_groups(),\n                                },\n                            )\n\n        # Several role/group paths may reach the same account. Keep one result.\n        yield from findings.values()\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": [
+      "kcwarden/monitors/service_account/service_account_with_group.py"
+    ]
+  },
+  "upstream_tests": [
+    {
+      "id": "test_kcwarden.py::test_full_audit_default_realm",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_full_audit_test_realm_with_client",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_json_finding_schema",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_csv_output_format",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_min_severity_filter",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_fail_on_findings_exit_code",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_auditors_filter_runs_only_selected",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_assertion_signature_disabled",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_client_signature_disabled",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_encryption_disabled",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_onetimeuse_condition_missing",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_weak_signature_algorithm",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_wildcard_redirect_uri",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_erroneous_wildcard_in_domain",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_oidc_idp_without_pkce",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_oidc_idp_signature_verification_disabled",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_idp_signature_verification_disabled",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_idp_without_signed_assertions",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_saml_idp_without_encrypted_assertions",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_idp_mappers_without_force_sync_mode",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_idp_one_time_sync",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_global_wildcard_redirect_uri",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_custom_redirect_uri_scheme",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_http_nonlocal_redirect_uri",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_client_has_no_redirect_uris",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_client_access_token_lifespan_too_long",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_client_should_disable_implicit_grant_flow",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_client_web_origins_wildcard",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_confidential_client_direct_access_grants",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_client_with_default_offline_access_scope",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_realm_self_registration_enabled",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_refresh_token_reuse_count_should_be_zero",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_realm_access_token_lifespan_too_long",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_password_hashing_iterations_too_low",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_scope_with_nondefault_user_attribute",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_review_matrix_structure",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_review_sensitive_realm_role_full_resolution",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_kcwarden.py::test_review_recursive_composite_role_resolution",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_kcwarden.py::test_review_client_role_direct_assignment",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_service_account_with_sensitive_role",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_client_with_sensitive_role",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_client_with_sensitive_scope",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_group_with_sensitive_role",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_role_with_sensitive_associated_role",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_service_account_with_group",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_kcwarden.py::test_monitor_protocol_mapper_on_client_scope",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_realm_composite",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_recursive_composite",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_cross_namespace",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_group_grant",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_ancestor_grant",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_group_composite",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_group_precedence",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_client_composite_member",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_legacy.py::test_historical_client_group_grant",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_realm_composite",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_recursive_composite",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_cross_namespace",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_group_grant",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_ancestor_grant",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_group_composite",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_explicit_assignment_wins",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_client_composite_member",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_inventory.py::test_inventory_client_group_grant",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_exact_path",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_regex",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_missing_membership",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_allowlist",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_severity_and_filter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_note_and_once",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_activation_and_disabled_boundary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_structure",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_direct_realm",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_client_ownership",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_unassigned_account",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_output_destination",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_effective_access_audit",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_review_preservation.py::test_preserve_sensitive_role_once",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

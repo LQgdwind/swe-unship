@@ -1,0 +1,901 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# sqlparse\n\nBuild `sqlparse`, a **non-validating SQL parser** for Python. It splits SQL text into\nstatements, tokenizes and *groups* each statement into a navigable parse tree, and\nre-emits (\"formats\") SQL according to a set of options. It never validates or executes\nSQL — it accepts any input, preserves it faithfully, and degrades gracefully on\nmalformed input.\n\nOrganize the internals however you like as long as the import paths, the object model,\nthe formatting behavior, and the `sqlformat` command-line interface described here are\nreproduced exactly.\n\n## Dependencies\n\n- **No third-party runtime dependencies** — use only the Python standard library.\n- The package must install offline with `pip install -e . --no-build-isolation` (a\n  `pyproject.toml` / `setup.py` and a build backend are expected; the environment is\n  offline, so do not fetch anything).\n- After install, `import sqlparse` must work and the CLI must run as `python -m sqlparse`.\n\n## Import paths (must match exactly)\n\nThe tests import these names, so they must exist at these paths:\n\n- `sqlparse` — `parse`, `parsestream`, `split`, `format`, `__version__`\n- `sqlparse.lexer` — `tokenize`\n- `sqlparse.sql` — `Statement`, `Token`, `TokenList`, `Identifier`, `IdentifierList`,\n  `Function`, `Comparison`, `Where`, `Case`\n- `sqlparse.tokens` — the token-type hierarchy (see \"Token types\")\n- `sqlparse.exceptions` — `SQLParseError` (a subclass of `Exception`)\n\nCommand line: `python -m sqlparse` runs the `sqlformat` CLI (i.e. a `sqlparse/__main__.py`\ndelegates to the CLI's `main`).\n\n## Top-level functions\n\n- **`parse(sql, encoding=None) -> tuple[Statement, ...]`** — parse one or more statements.\n  Returns a **tuple** of `Statement` objects with grouping applied. `str(statement)`\n  reproduces that statement's original source **verbatim** (all whitespace and non-ASCII\n  preserved). Empty / whitespace-only input returns an empty tuple.\n- **`parsestream(sql, encoding=None) -> generator`** — like `parse` but returns a\n  **generator** of `Statement` objects (accepts a string or a file-like object).\n- **`split(sql, encoding=None, strip_semicolon=False) -> list[str]`** — return the source\n  split into individual statement strings, each **stripped** of surrounding whitespace.\n  With `strip_semicolon=True`, a trailing `;` is also removed from each. See \"Statement\n  splitting\".\n- **`format(sql, encoding=None, **options) -> str`** — return reformatted SQL. Options and\n  behavior are in \"Formatting\". Invalid options raise `SQLParseError` (see \"Option\n  validation\").\n\n## Tokenizing\n\n**`sqlparse.lexer.tokenize(sql, encoding=None)`** returns a **generator** of\n`(token_type, value)` 2-tuples — the flat lexer stream before grouping. For example,\n`select * from foo;` yields, in order, `(DML, 'select')`, whitespace, `(Wildcard, '*')`,\nwhitespace, `(Keyword, 'from')`, whitespace, `(Name, 'foo')`, `(Punctuation, ';')`.\n\nToken classification rules the tests rely on:\n\n- **Numbers**: integers → `Number.Integer`; decimals including a leading-dot form and\n  scientific notation (`1.5`, `.5`, `6.67428E-8`) → `Number.Float`; `0x…` → `Number.Hexadecimal`.\n  A bare word that merely looks like scientific notation (`e1`) is a `Name`, not a number.\n- **Quoting**: `'...'` single-quoted text → `String.Single`; a `\"...\"` double-quoted name\n  parses as an **`Identifier`** (double quotes delimit identifiers, not strings).\n- **Placeholders**: `?`, `:name`, `:1`, `%s`, `%(name)s` → `Name.Placeholder`. A `%` used\n  as modulo is an `Operator`, not a placeholder.\n- **Keywords**: DML verbs (`select`/`insert`/`update`/`delete`) → `Keyword.DML`; multi-word\n  keywords such as `UNION ALL` are one keyword token; `LIKE`/`ILIKE` → `Operator.Comparison`;\n  `ASC`/`DESC` → `Keyword.Order`.\n- **`*`** is a `Wildcard` when it stands for a column selector (`select *`, `a.*`) but an\n  arithmetic `Operator` between operands (`1 * 2`).\n\n## Token types (`sqlparse.tokens`)\n\n`sqlparse.tokens` exposes a hierarchy of token-type singletons. A given type is reachable\nby attribute access (e.g. `tokens.Keyword`, `tokens.Keyword.DML`, `tokens.Number.Integer`,\n`tokens.Name.Placeholder`, `tokens.Operator.Comparison`, `tokens.Keyword.Order`,\n`tokens.String.Single`, `tokens.Punctuation`, `tokens.Wildcard`, `tokens.Name`). The\nrequired semantics:\n\n- **Identity**: each type is a singleton, so `ttype is tokens.Wildcard` works.\n- **Containment (`in`)**: a type is contained in any of its ancestors —\n  `tokens.Keyword.DML in tokens.Keyword` and `tokens.Number.Integer in tokens.Number` are\n  `True`, but a parent is **not** in its child (`tokens.Keyword in tokens.Keyword.DML` is\n  `False`).\n- **Top-level aliases**: besides the root types (`tokens.Keyword`, `tokens.Name`,\n  `tokens.Punctuation`, `tokens.Wildcard`, `tokens.Operator`, …), the SQL-specific keyword\n  subtypes `DML`, `DDL` and `CTE` are **also** bound as top-level attributes of\n  `sqlparse.tokens`, each the identical singleton to its nested `Keyword.*` form —\n  `tokens.DML is tokens.Keyword.DML`, `tokens.DDL is tokens.Keyword.DDL`,\n  `tokens.CTE is tokens.Keyword.CTE`. So `tokens.DML` resolves to the exact type the lexer\n  emits for a DML verb, matching the bare `(DML, 'select')` shorthand in the Tokenizing\n  example. Other leaf subtypes (e.g. `Keyword.Order`, `Number.Integer`, `Name.Placeholder`,\n  `String.Single`) are reachable only through their qualified path.\n\nEvery token exposes `.ttype` (its type, or `None` for a grouped node), `.value` (its\ntext), `.is_keyword` (True iff `.ttype` is within `Keyword`), and `.normalized` (the value\nupper-cased for keywords, else the value unchanged).\n\n## The parse tree / object model (`sqlparse.sql`)\n\n`parse` groups the flat token stream into a tree of `TokenList` nodes. A `TokenList` holds\nchild tokens in `.tokens`, has `.is_group == True`, and stringifies to its source.\n\n**`Statement`** (a `TokenList`):\n- `get_type()` → the statement's kind as an upper-case string: the leading DML/DDL verb\n  (`'SELECT'`, `'INSERT'`, `'UPDATE'`, `'DELETE'`, `'CREATE'`, …). A leading comment or\n  whitespace is skipped. For a `WITH … ` CTE, the type is that of the statement the CTE\n  feeds (e.g. `SELECT`). If no DML/DDL verb is present, it is `'UNKNOWN'`.\n\n**Navigation** (on any `TokenList`):\n- `flatten()` → generator over the leaf tokens (no groups) in order.\n- `token_first(skip_ws=True, skip_cm=False)` → the first child token.\n- `get_token_at_offset(offset)` → the leaf token covering character `offset` of the source.\n- `within(cls)` → True if any ancestor is an instance of `cls`.\n- `is_child_of(other)` → True if `other` is the direct parent.\n- `has_ancestor(other)` → True if `other` is anywhere on the parent chain.\n- `match(ttype, values, regex=False)` → True if a token's type is `ttype` and its\n  (case-insensitive, for keywords) value matches `values` (a string or collection).\n\n**Grouped constructs** — `parse` recognises these and wraps them in the corresponding\n`sqlparse.sql` class:\n\n- **`Identifier`** — a name, optionally qualified/aliased/cast/ordered:\n  - `get_real_name()` → the name **after the first `.`** (or the sole name).\n  - `get_parent_name()` → the name **before the first `.`** (or `None`).\n  - `get_alias()` → the alias (from `AS x` or a trailing alias token), else `None`.\n  - `get_name()` → the alias if present, else the real name.\n  - `get_typecast()` → the type name of a PostgreSQL `value::type` cast, else `None`.\n  - `get_ordering()` → `'ASC'` / `'DESC'` for an ordered identifier, else `None`.\n  - `is_wildcard()` → True for `*` or a qualified `a.*` (whose `get_real_name()` is `'*'`).\n  - Example: for `a.b`, `get_real_name() == 'b'` and `get_parent_name() == 'a'`. For\n    `x.y as z`, `get_real_name() == 'y'`, `get_parent_name() == 'x'`, `get_alias() == 'z'`,\n    `get_name() == 'z'`. A double-quoted `\"quoted\"` has `get_real_name() == 'quoted'`.\n- **`IdentifierList`** — a comma-separated list; `get_identifiers()` yields its member\n  tokens (commas and whitespace excluded). `select a, b, c` groups the three columns into\n  one `IdentifierList` of three members.\n- **`Function`** — `name(args)`; `get_real_name()` → the function name, `get_parameters()`\n  → the list of argument tokens (`foo(a, b)` → `['a', 'b']`; `count(*)` → name `'count'`).\n  A bare keyword before parentheses is **not** a function: `IN (1, 2)` stays a keyword plus\n  parentheses. A `CREATE TABLE` target keeps its (possibly dotted) name as an identifier,\n  not a function call: `create table db.tbl (…)` does not group `db.tbl (…)` as a `Function`.\n- **`Comparison`** — an `a <op> b` comparison; `.left` and `.right` are the operand tokens\n  (`a = 1` → left `a`, right `1`).\n- **`Operation`** — an arithmetic expression such as `a + b` groups into an `Operation`.\n- **`Where`** — a `WHERE` clause. It spans from `WHERE` up to (but not including) the next\n  clause-starting keyword — `ORDER BY`, `GROUP BY`, `LIMIT`, `HAVING`, `UNION`, `RETURNING`,\n  `INTO`, etc. — or the end of the statement.\n- **`Case`** — a `CASE … END` expression; `get_cases(skip_ws=False)` returns a list of\n  `(condition_tokens, value_tokens)` pairs, one per `WHEN` plus the `ELSE`. The `ELSE`\n  branch has a condition of `None`.\n\nAny faithful grouping is acceptable as long as these classes and accessors return the\ndocumented values; the tests assert accessor results and `isinstance` membership, not a\nspecific raw token layout.\n\n## Statement splitting\n\n`split` (and the statement boundaries `parse`/`parsestream` produce) obey these rules:\n\n- Split on a top-level `;`. A `;` inside a string literal or comment does **not** split.\n- `strip_semicolon=True` additionally strips the trailing `;` from each returned statement.\n- A `BEGIN … END` block is one statement: semicolons **inside** it do not split it.\n- `BEGIN TRANSACTION` (and `BEGIN;`) is an ordinary standalone statement, **not** a block —\n  it does not swallow following statements.\n- A dollar-quoted body (`$$ … $$`, e.g. a `CREATE FUNCTION` body) is opaque: semicolons\n  inside it do not split.\n- `GO` is a batch separator; it stays attached to the batch it terminates.\n\n## Formatting (`format` options and the CLI)\n\n`format(sql, **options)` applies the following options (all default to off / `None` unless\nnoted). The `sqlformat` CLI exposes the same behaviors as flags.\n\nCase & comments:\n- `keyword_case` (`'upper'` / `'lower'` / `'capitalize'`) — recases **keyword** tokens\n  only; identifiers and string literals are left unchanged.\n- `identifier_case` (`'upper'` / `'lower'` / `'capitalize'`) — recases identifier names,\n  but **never** a double-quoted identifier (`\"BarCol\"` is preserved verbatim).\n- `strip_comments` (bool) — remove comments, but **preserve optimizer hint comments**\n  (`/*+ ... */`). Removing a comment leaves the surrounding whitespace in place.\n- `strip_whitespace` (bool) — collapse each run of whitespace between tokens to one space.\n- `use_space_around_operators` (bool) — put a single space around arithmetic operators\n  (`1+2` → `1 + 2`).\n- `truncate_strings` (int > 1) — shorten single-quoted string literals whose **content** is\n  longer than N characters: keep the opening quote and the first N content characters, append\n  the marker, then keep the closing quote. `truncate_char` (default `'[...]'`) sets the marker.\n  For example `truncate_strings=6` turns `'abcdefghijkl'` into `'abcdef[...]'`. Quoted\n  **identifiers** are never truncated.\n\nOutput wrapping:\n- `output_format` (`'python'` / `'php'` / `'sql'`) — wrap the statement as source in that\n  language: `python` → `sql = '<stmt>'`; `php` → `$sql = \"<stmt>\";`.\n\nReindentation:\n- `reindent` (bool) — pretty-print with each major clause on its own line (implies\n  whitespace stripping). The layout rules:\n  - Each clause keyword (`from`, `where`, `join … on …`, `group by`, `order by`, `union`,\n    …) starts a new line at the statement's base indent. A `join … on …` stays on one line.\n  - In a comma list (the select list, etc.), the first item stays on the keyword's line\n    and each following item goes on its own line, left-padded to **align under the first\n    item**. For example `select x, y, z from t` becomes:\n    ```\n    select x,\n           y,\n           z\n    from t\n    ```\n  - A parenthesised subquery is placed on a new line, with the opening `(` indented by\n    `indent_width` (default `2`); the subquery's inner clauses are reindented so its inner\n    query aligns one column past the `(`. For example `select name from (select id from users)`\n    becomes:\n    ```\n    select name\n    from\n      (select id\n       from users)\n    ```\n    (the `(` sits at column 2 = `indent_width`; the inner `from` aligns under the inner\n    `select`, i.e. at column 3, one past the `(`.)\n  - A `CASE` expression puts each `WHEN`/`ELSE` on its own line, aligned a fixed indent past\n    the `CASE` keyword, and de-indents the `END` to line up under the `CASE` value. For example\n    `select case when flag then 1 else 0 end from data` becomes:\n    ```\n    select case\n               when flag then 1\n               else 0\n           end\n    from data\n    ```\n  - Boolean conditions (`AND`/`OR`) inside a `WHERE` clause each start a new line, indented by\n    `indent_width` (2 spaces) under the `WHERE` line. For example\n    `select y from tbl where m = 3 and n = 4` becomes:\n    ```\n    select y\n    from tbl\n    where m = 3\n      and n = 4\n    ```\n  - `INSERT ... VALUES` puts each value tuple on its own line, aligned under the first tuple.\n  - Successive statements are separated by one blank line.\n- `indent_width` (int ≥ 1, default `2`) — spaces per indent level (used e.g. for subquery\n  indentation).\n- `indent_columns` (bool) — put **every** column of the select list on its own line\n  indented by `indent_width` (rather than aligning under the first column); implies\n  `reindent`.\n- `indent_after_first` (bool) — indent the clauses that follow the first line.\n- `comma_first` (bool) — lead each wrapped list continuation line with the comma.\n- `reindent_aligned` (bool) — an alternative layout that **right-aligns clause keywords** to\n  the width of `select` (6 characters) and lines the select list up beneath it. For example\n  `select p, q from t1 join t2 on t1.a = t2.a where z is null` becomes:\n  ```\n  select p,\n         q\n    from t1\n    join t2\n      on t1.a = t2.a\n   where z is null\n  ```\n  (`from`/`join` get two leading spaces, `on` four, `where` one — each keyword's last\n  character sits at column 6.)\n\n## The `sqlformat` command-line interface\n\n`python -m sqlparse [OPTIONS] FILE [FILE ...]`. Use `-` as FILE to read from stdin. The CLI\nwires its flags to the `format` options above and writes the result to stdout (or an output\nfile). The result is written **verbatim** — byte-for-byte equal to the `format()` return\nvalue, with **no trailing newline appended** — to whichever destination is selected (stdout,\nan `-o/--outfile` file, or a file rewritten with `--in-place`). Flags used here:\n\n- `-k/--keywords {upper,lower,capitalize}` → `keyword_case`\n- `-i/--identifiers {upper,lower,capitalize}` → `identifier_case`\n- `-l/--language {python,php}` → `output_format`\n- `-r/--reindent` → `reindent`; `-a/--reindent_aligned` → `reindent_aligned`\n- `-s/--use_space_around_operators`; `--strip-comments`; `--indent_width N`\n- `-o/--outfile FILE` — write to FILE instead of stdout\n- `--in-place` — rewrite the input file(s) in place\n- `--version` — print the package version (`sqlparse.__version__`) and exit 0\n- `--help` — print usage and exit 0\n\nExit codes and error reporting:\n- **0** — success (including when reading from stdin and writing the formatted result).\n- **2** — an argparse **usage** error: an invalid option *choice* (e.g. `-l xml`) or a\n  missing required file argument. Argparse prints its own usage/error text to stderr.\n- **1** — a **runtime** error, reported to stderr as a line beginning with `[ERROR] `:\n  - an invalid option *value* → `[ERROR] Invalid options: <message>` (e.g.\n    `[ERROR] Invalid options: indent_width requires a positive integer`),\n  - a missing/unreadable input file → `[ERROR] Failed to read <path>: <reason>`,\n  - `-` combined with `--in-place` → `[ERROR] Cannot use --in-place with stdin`,\n  - multiple input files without `--in-place` → an error mentioning `Multiple files`.\n\n## Option validation errors\n\n`format` (and the CLI, which surfaces the same messages) validates options and raises\n`SQLParseError` with these exact messages:\n\n- `keyword_case` / `identifier_case` not in the allowed set → `Invalid value for keyword_case: <value!r>`\n  (respectively `identifier_case`).\n- `output_format` unknown → `Unknown output format: <value!r>`.\n- a boolean option given a non-boolean (`strip_comments`, `reindent`, …) →\n  `Invalid value for <option>: <value!r>` (e.g. `Invalid value for reindent: 2`).\n- `indent_width` not an integer → `indent_width requires an integer`; less than 1 →\n  `indent_width requires a positive integer`.\n- `wrap_after` not an integer → `wrap_after requires an integer`; negative →\n  `wrap_after requires a positive integer`.\n- `comma_first` not a boolean → `comma_first requires a boolean value`.\n- `truncate_strings` not a usable positive integer → `Invalid value for truncate_strings: <value!r>`.\n\n(`<value!r>` denotes the Python `repr` of the offending value, e.g. `'bogus'` or `None`.)\n\n## Robustness / resource limits\n\nThe parser must not hang or crash on pathological input. When grouping would exceed its\nsafety limits, raise `SQLParseError`:\n\n- more than 10 000 tokens in a group → `Maximum number of tokens exceeded (10000).`\n- grouping nested deeper than 100 levels → `Maximum grouping depth exceeded (100).`\n- hitting the Python recursion limit while parsing → `Maximum recursion depth exceeded`.\n\nOrdinary, reasonably-sized SQL must continue to parse normally. Deeply nested input that\nhits a cap must fail fast (well under a second), so compute a group's string value from its\ndirect children rather than by repeatedly re-flattening the whole subtree.\n",
+  "round1_deliverable": "Implement the complete remaining original sqlparse task, including classic and aligned formatting, CLI, grouping and all other accessors. Identifier.get_array_indices alone is not required until round two.",
+  "requirements": [
+    {
+      "id": "P1",
+      "description": "Retain parse/parsestream, lexer, public token model and navigation.",
+      "origin": "original",
+      "original_quote": "- **`parse(sql, encoding=None) -> tuple[Statement, ...]`** — parse one or more statements.",
+      "source_evidence": "sqlparse/__init__.py; sqlparse/lexer.py; sqlparse/sql.py Token and TokenList. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain original grouping, including subscripted identifiers, operations and all other original accessors. Only D1 is delayed.",
+      "origin": "original",
+      "original_quote": "  parses as an **`Identifier`** (double quotes delimit identifiers, not strings).",
+      "source_evidence": "sqlparse/engine/grouping.py group_brackets, group_arrays; sqlparse/sql.py Identifier, Operation, Function. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Retain original statement splitting.",
+      "origin": "original",
+      "original_quote": "- **`split(sql, encoding=None, strip_semicolon=False) -> list[str]`** — return the source",
+      "source_evidence": "sqlparse/__init__.py split; sqlparse/engine/statement_splitter.py. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Retain non-classic formatting, aligned layout, transformations and original option validation.",
+      "origin": "original",
+      "original_quote": "- `reindent_aligned` (bool) — an alternative layout that **right-aligns clause keywords** to",
+      "source_evidence": "sqlparse/formatter.py validate_options and build_filter_stack; sqlparse/filters/aligned_indent.py. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1",
+        "P2"
+      ],
+      "round2_dependencies": [
+        "P1",
+        "P2"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Retain CLI interface, destinations, errors and non-classic flags.",
+      "origin": "original",
+      "original_quote": "`python -m sqlparse [OPTIONS] FILE [FILE ...]`. Use `-` as FILE to read from stdin. The CLI",
+      "source_evidence": "sqlparse/cli.py; sqlparse/__main__.py. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P4"
+      ],
+      "round2_dependencies": [
+        "P4"
+      ]
+    },
+    {
+      "id": "P6",
+      "description": "Retain original resource limits and graceful handling.",
+      "origin": "original",
+      "original_quote": "The parser must not hang or crash on pathological input. When grouping would exceed its",
+      "source_evidence": "sqlparse/engine/grouping.py; sqlparse/sql.py flatten. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1",
+        "P2"
+      ],
+      "round2_dependencies": [
+        "P1",
+        "P2"
+      ]
+    },
+    {
+      "id": "R1",
+      "description": "Accepted deletion: classic reindentation via format; unchanged retirement semantics.",
+      "origin": "original",
+      "original_quote": "- `reindent` (bool) — pretty-print with each major clause on its own line (implies",
+      "source_evidence": "sqlparse/formatter.py validate_options; sqlparse/filters/reindent.py in full completion. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Accepted deletion: implicit classic activation through indent_columns.",
+      "origin": "original",
+      "original_quote": "- `indent_columns` (bool) — put **every** column of the select list on its own line",
+      "source_evidence": "sqlparse/formatter.py indent_columns implicit reindent branch in full completion. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Accepted deletion: CLI classic reindent requests.",
+      "origin": "original",
+      "original_quote": "- `-r/--reindent` → `reindent`; `-a/--reindent_aligned` → `reindent_aligned`",
+      "source_evidence": "sqlparse/cli.py classic flag wiring; sqlparse/formatter.py retirement guard in round2-product. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R1",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore the original Identifier.get_array_indices iterator: for a subscripted identifier, yield each index expression in source order as a list of tokens, excluding square-bracket delimiters. Preserve whitespace and grouped expressions; empty interiors yield an empty list and identifiers without indices yield no items. Support parsed qualified and aliased identifiers without requiring a particular raw token-tree layout.",
+      "origin": "original",
+      "original_quote": "  - `get_array_indices()` → for a subscripted name such as `col[1]`, yields the index\n    expressions (each yielded item is a list of the tokens making up one `[...]` index).",
+      "source_evidence": "sqlparse/sql.py Identifier.get_array_indices, iterating SquareBrackets and yielding token.tokens[1:-1]; sqlparse/engine/grouping.py retains producers in both phases. Original base snapshots/original is empty; this is completion evidence, not preexisting functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P2"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Exactly accepted API retirement: SQLParseError(\"Classic reindentation is no longer supported\") for valid classic requests, including indent_columns implicit activation; original validation remains first. No expanded internal-call ban.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted Flip retirement contract; not a new expansion.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P4"
+      ]
+    },
+    {
+      "id": "N2",
+      "description": "Exactly accepted CLI retirement: recognized classic flags reach existing invalid-options boundary; stderr [ERROR] Invalid options: Classic reindentation is no longer supported, exit 1, no formatted output. Other CLI behavior retained. Reject retired CLI options before opening writable destinations: leave an in-place input or existing output file unchanged, and do not create an absent output file on rejection. This is destination preservation at the existing rejection boundary, not a new rejected request or diagnostic.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted Flip retirement contract; not a new expansion.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P5",
+        "N1"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "  - `get_array_indices()` → for a subscripted name such as `col[1]`, yields the index\n    expressions (each yielded item is a list of the tokens making up one `[...]` index).\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted Flip R1, R2, R3: classic format, implicit indent_columns activation, CLI classic requests.",
+    "expanded_scope": "Unchanged accepted deletion and exact retirement semantics. D1 is restored independently, not removed. No wider deletion or stricter rejection.",
+    "capabilities": [
+      {
+        "id": "classic-api",
+        "description": "Accepted classic reindent retirement.",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "implicit-columns",
+        "description": "Accepted implicit classic activation retirement.",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "classic-cli",
+        "description": "Accepted CLI classic mode retirement.",
+        "requirement_ids": [
+          "R3"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "sqlparse/sql.py",
+        "old": "    def get_array_indices(self):\n        \"\"\"Returns an iterator of index token lists\"\"\"\n\n        for token in self.tokens:\n            if isinstance(token, SquareBrackets):\n                # Use [1:-1] index to discard the square brackets\n                yield token.tokens[1:-1]\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_sqlparse.py::test_cli_argparse_and_runtime_errors",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_cli_formatting_options_via_stdin",
+      "requirement_ids": [
+        "P5",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-cli-classic-assertions"
+        ]
+      }
+    },
+    {
+      "id": "test_sqlparse.py::test_cli_outfile_and_in_place",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_cli_version_and_help",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_comparison_where_and_case_structure",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_dos_prevention_limits",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_identifier_case",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_keyword_case",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_option_validation_errors",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_output_python_and_php",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_aligned",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_case",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_group_by_order_by",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_insert_values",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_joins_and_subquery",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_modifiers",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_multiple_statements",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_select_list_where_from",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_union",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_reindent_where_conditions",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_space_around_operators",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_strip_comments",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_strip_whitespace",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_format_truncate_strings",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_grouping_operation_and_array_index",
+      "requirement_ids": [
+        "P2",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "defer-array-accessor"
+        ]
+      }
+    },
+    {
+      "id": "test_sqlparse.py::test_identifier_list_and_function_grouping",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_identifier_name_and_alias_accessors",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_identifier_typecast_ordering_wildcard",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_keyword_and_operator_classification",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_literal_type_classification",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_parse_returns_tuple_parsestream_generator_and_roundtrip",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_placeholder_recognition",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_split_respects_blocks_and_batches",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_split_statements_and_strip_semicolon",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_statement_get_type",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_token_type_containment_and_identity",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_tokenize_returns_typed_token_stream",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sqlparse.py::test_tree_navigation_helpers",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_select_list_where_from",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_joins_and_subquery",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_case_layout",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_statement_separation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_group_order_layout",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_boolean_continuation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_union_layout",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_values_layout",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_classic_modifiers",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_cli_classic_stdin",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_api_classic_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_implicit_columns_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_comma_first_classic_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_cli_short_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_cli_combined_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_cli_long_file_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_classic_with_aligned_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_columns_with_aligned_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_columns_without_reindent_option_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_single_index",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_multiple_dimensions",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_operation_index",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_whitespace_interior",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_qualified_aliased_array",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_empty_bracket",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_function_index",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_no_index",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_cli_rejection_preserves_inplace_destination",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_cli_rejection_preserves_outfile_destination",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_aligned_layout",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_plain_format",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_cli_keywords",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_cli_operator_spacing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_invalid_reindent_value",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_array_grouping_and_alias_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_operation_and_function_grouping_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_array_roundtrip_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_cli_supported_inplace_destination",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_cli_supported_outfile_destination",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "defer-array-accessor",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "root": "official_tests",
+      "path": "test_sqlparse.py",
+      "test_ids": [
+        "test_sqlparse.py::test_grouping_operation_and_array_index"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "def test_grouping_operation_and_array_index():\n    \"\"\"An arithmetic expression groups into an ``Operation``, and a subscripted identifier\n    exposes its array indices via ``get_array_indices``.\"\"\"\n    op = find(sqlparse.parse(\"select a + b from t\")[0], sql.Operation)\n    assert op is not None and str(op) == \"a + b\"\n    indexed = find(sqlparse.parse(\"select col[1] from t\")[0], sql.Identifier)\n    indices = [\"\".join(str(t) for t in idx) for idx in indexed.get_array_indices()]\n    assert indices == [\"1\"]",
+      "new": "def test_grouping_operation_and_array_index():\n    \"\"\"An arithmetic expression groups into an ``Operation``, and a subscripted identifier\n    exposes its array indices via ``get_array_indices``.\"\"\"\n    op = find(sqlparse.parse(\"select a + b from t\")[0], sql.Operation)\n    assert op is not None and str(op) == \"a + b\"\n    indexed = find(sqlparse.parse(\"select col[1] from t\")[0], sql.Identifier)",
+      "public_quote": "  - `get_array_indices()` → for a subscripted name such as `col[1]`, yields the index\n    expressions (each yielded item is a list of the tokens making up one `[...]` index).",
+      "reason": "Only the array accessor computation and assertion are deferred. The operation assertion and parsed subscript identifier producer remain, unchanged. No later use of indices exists.",
+      "retained_requirements": [
+        "P2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert op is not None and str(op) == \"a + b\"",
+          "effective_quote": "    assert op is not None and str(op) == \"a + b\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "    indices = [\"\".join(str(t) for t in idx) for idx in indexed.get_array_indices()]"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-cli-classic-assertions",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_sqlparse.py",
+      "test_ids": [
+        "test_sqlparse.py::test_cli_formatting_options_via_stdin"
+      ],
+      "requirement_ids": [
+        "R3"
+      ],
+      "old": "def test_cli_formatting_options_via_stdin():\n    \"\"\"The CLI wires its formatting flags through to the formatter and writes the result to\n    stdout when reading from stdin (``-``): ``-k`` (keyword case), ``-r`` (reindent),\n    ``-s`` (space around operators), and their combination.\"\"\"\n    assert cli([\"-k\", \"upper\", \"-\"], \"select a from t\") == (0, \"SELECT a FROM t\", \"\")\n    assert cli([\"-r\", \"-\"], \"select a, b from t\") == (0, \"select a,\\n       b\\nfrom t\", \"\")\n    assert cli([\"-s\", \"-\"], \"select 1+2 from foo\") == (0, \"select 1 + 2 from foo\", \"\")\n    assert cli([\"-r\", \"-k\", \"upper\", \"-\"], \"select a, b from t\") == (\n        0, \"SELECT a,\\n       b\\nFROM t\", \"\",\n    )",
+      "new": "def test_cli_formatting_options_via_stdin():\n    \"\"\"The CLI wires its formatting flags through to the formatter and writes the result to\n    stdout when reading from stdin (``-``): ``-k`` (keyword case), ``-r`` (reindent),\n    ``-s`` (space around operators), and their combination.\"\"\"\n    assert cli([\"-k\", \"upper\", \"-\"], \"select a from t\") == (0, \"SELECT a FROM t\", \"\")\n    assert cli([\"-s\", \"-\"], \"select 1+2 from foo\") == (0, \"select 1 + 2 from foo\", \"\")",
+      "public_quote": "- `-r/--reindent` → `reindent`; `-a/--reindent_aligned` → `reindent_aligned`",
+      "reason": "Remove only the two classic CLI success assertions. Keep original keyword-case and operator-spacing CLI assertions in original order. CLI helper and fixtures are unchanged; no shared producers are removed.",
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert cli([\"-k\", \"upper\", \"-\"], \"select a from t\") == (0, \"SELECT a FROM t\", \"\")",
+          "effective_quote": "    assert cli([\"-k\", \"upper\", \"-\"], \"select a from t\") == (0, \"SELECT a FROM t\", \"\")"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert cli([\"-s\", \"-\"], \"select 1+2 from foo\") == (0, \"select 1 + 2 from foo\", \"\")",
+          "effective_quote": "    assert cli([\"-s\", \"-\"], \"select 1+2 from foo\") == (0, \"select 1 + 2 from foo\", \"\")"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

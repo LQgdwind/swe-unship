@@ -1,0 +1,942 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# APScheduler v4 — Async-Native Job Scheduler\n\n## Overview\n\nImplement **APScheduler** (Advanced Python Scheduler) v4 — an async-first job scheduling library. The architecture: triggers determine when to fire, schedulers manage the lifecycle, data stores persist state, event brokers distribute events, and executors run jobs.\n\n**Important**: This is v4 — a complete rewrite from v3. The API is entirely different from the v3 BackgroundScheduler. v4 is async-native, built on `anyio`. All async operations must work under both asyncio and Trio backends.\n\n## Dependencies\n\nThe environment is **offline** and these packages are **already installed** — do not attempt to install anything:\n\n- `anyio` — async compatibility layer (required)\n- `attrs` — dataclass decorators with validators/converters\n- `tenacity` — retry helper\n- `tzlocal` — local timezone detection\n\nThe project must be installable offline by a `setup.sh` (the build backend is pre-installed), e.g. a `pyproject.toml` / `setup.py` installable with `pip install -e . --no-build-isolation`.\n\n---\n\n## 1. Triggers\n\nAll triggers are stateful iterators with a `next() -> datetime | None` method (no arguments). Each call advances internal state and returns the next fire time in chronological order.\n\n**DateTrigger** (`apscheduler.triggers.date`): `DateTrigger(run_time)` — fires once at `run_time`, then returns None.\n\n**IntervalTrigger** (`apscheduler.triggers.interval`): fires at regular intervals from a start time. Constructor takes keyword arguments for interval components (`weeks`, `days`, `hours`, `minutes`, `seconds`, `microseconds`) plus `start_time` and `end_time`. Multiple components compose additively. The first fire time is `start_time` itself; each subsequent call adds the composed interval (so the sequence is `start_time`, `start_time + interval`, `start_time + 2*interval`, ...). Returns None after `end_time`.\n\n**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.\n\n**CalendarIntervalTrigger** (`apscheduler.triggers.calendarinterval`): calendar-aware intervals, always firing at the same wall-clock time of day. Constructor takes `years`, `months`, `weeks`, `days` keyword arguments plus `start_date`, the time-of-day fields `hour`, `minute`, `second`, and a `timezone`. The fire time of day is taken from `hour`/`minute`/`second` (each defaulting to 0, i.e. midnight `00:00:00`) interpreted in `timezone` (defaults to the local timezone). To compute the next date, `years` and `months` are added first while keeping the day-of-month constant; if the result is an invalid date (e.g. the 31st in a 30-day month, or Feb 29 in a non-leap year), that occurrence is **skipped** (advance another interval) rather than clamped to the month's last day. `weeks` and `days` are then added to the resulting date, and the date is combined with the configured time of day.\n\n**AndTrigger** (`apscheduler.triggers.combining`): `AndTrigger(triggers, threshold, max_iterations)` — fires only when all triggers agree within `threshold` seconds (`threshold` defaults to 1). `max_iterations` is an optional keyword argument bounding the search for an agreement and defaults to 10000.\n\n---\n\n## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---\n\n## 3. Data Stores and Event Brokers\n\n`apscheduler.datastores.memory.MemoryDataStore` — in-memory storage, no external deps.\n\n`apscheduler.eventbrokers.local.LocalEventBroker` — local event distribution.\n\n---\n\n## 4. Events\n\nEvent classes importable from `apscheduler`: `SchedulerStarted`, `SchedulerStopped`, `ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`, `JobAdded`, `JobReleased`, `TaskAdded`, `TaskUpdated`, `TaskRemoved`.\n\nThe schedule-lifecycle events (`ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`) each carry the affected schedule's id as `.schedule_id` (the same attribute name `JobReleased` uses, not the schedule object's `.id`).\n\n`JobReleased` carries `.outcome` (a `JobOutcome` enum value — `success` or `error`), `.job_id`, `.task_id`, and `.schedule_id` (the id of the schedule that produced the job, or `None` when the job did not originate from a schedule).\n\n---\n\n## 5. Serialization\n\n`apscheduler.serializers.json.JSONSerializer` — round-trips triggers and other scheduler objects through JSON. `.serialize(obj)` → bytes, `.deserialize(data)` → object. Triggers must survive serialization with their state intact (a deserialized trigger produces the same next fire time as the original).\n\n---\n\n## 6. Enums and Exceptions\n\nEnums importable from `apscheduler`: `JobOutcome` (success, error, missed_start_deadline, cancelled), `CoalescePolicy` (earliest, latest, all), `ConflictPolicy` (replace, do_nothing, exception), `SchedulerRole`.\n\nExceptions importable from `apscheduler`: `ConflictingIdError`, `JobLookupError`, `ScheduleLookupError`, `TaskLookupError`.\n\n---\n\n## 7. setup.sh\n\n```bash\npip install -e . --no-build-isolation\n```\n",
+  "round1_deliverable": "Implement the remaining original async-native scheduler task, including all child triggers, AndTrigger, lifecycle, events and serialization. OrTrigger scheduling is reserved for round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Accepted deletion only: comma-separated field alternatives at the CronTrigger constructor.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Accepted deletion only: comma-separated alternatives through from_crontab.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "O_DATE",
+      "description": "Original DateTrigger next() and exhaustion.",
+      "origin": "original",
+      "original_quote": "**DateTrigger** (`apscheduler.triggers.date`): `DateTrigger(run_time)` — fires once at `run_time`, then returns None.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "O_INTERVAL",
+      "description": "Original composed interval iteration and end_time.",
+      "origin": "original",
+      "original_quote": "**IntervalTrigger** (`apscheduler.triggers.interval`): fires at regular intervals from a start time. Constructor takes keyword arguments for interval components (`weeks`, `days`, `hours`, `minutes`, `seconds`, `microseconds`) plus `start_time` and `end_time`. Multiple components compose additively. The first fire time is `start_time` itself; each subsequent call adds the composed interval (so the sequence is `start_time`, `start_time + interval`, `start_time + 2*interval`, ...). Returns None after `end_time`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "O_CALENDAR",
+      "description": "Original calendar interval semantics.",
+      "origin": "original",
+      "original_quote": "**CalendarIntervalTrigger** (`apscheduler.triggers.calendarinterval`): calendar-aware intervals, always firing at the same wall-clock time of day. Constructor takes `years`, `months`, `weeks`, `days` keyword arguments plus `start_date`, the time-of-day fields `hour`, `minute`, `second`, and a `timezone`. The fire time of day is taken from `hour`/`minute`/`second` (each defaulting to 0, i.e. midnight `00:00:00`) interpreted in `timezone` (defaults to the local timezone). To compute the next date, `years` and `months` are added first while keeping the day-of-month constant; if the result is an invalid date (e.g. the 31st in a 30-day month, or Feb 29 in a non-leap year), that occurrence is **skipped** (advance another interval) rather than clamped to the month's last day. `weeks` and `days` are then added to the resulting date, and the date is combined with the configured time of day.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "O_SCHEDULER",
+      "description": "Original scheduler, job and lifecycle contract.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "O_EVENTS",
+      "description": "Original event classes, fields and subscriptions.",
+      "origin": "original",
+      "original_quote": "## 4. Events\n\nEvent classes importable from `apscheduler`: `SchedulerStarted`, `SchedulerStopped`, `ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`, `JobAdded`, `JobReleased`, `TaskAdded`, `TaskUpdated`, `TaskRemoved`.\n\nThe schedule-lifecycle events (`ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`) each carry the affected schedule's id as `.schedule_id` (the same attribute name `JobReleased` uses, not the schedule object's `.id`).\n\n`JobReleased` carries `.outcome` (a `JobOutcome` enum value — `success` or `error`), `.job_id`, `.task_id`, and `.schedule_id` (the id of the schedule that produced the job, or `None` when the job did not originate from a schedule).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "O_SCHEDULER"
+      ],
+      "round2_dependencies": [
+        "O_SCHEDULER"
+      ]
+    },
+    {
+      "id": "O_SERIALIZATION",
+      "description": "Original trigger JSON and pickle round trips.",
+      "origin": "original",
+      "original_quote": "## 5. Serialization\n\n`apscheduler.serializers.json.JSONSerializer` — round-trips triggers and other scheduler objects through JSON. `.serialize(obj)` → bytes, `.deserialize(data)` → object. Triggers must survive serialization with their state intact (a deserialized trigger produces the same next fire time as the original).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D_OR",
+      "description": "Deferred original OrTrigger chronological union of child fire times.",
+      "origin": "original",
+      "original_quote": "**OrTrigger** (`apscheduler.triggers.combining`): `OrTrigger(triggers)` — given a list of child triggers, fires at every fire time from any child, merging them in chronological order.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "O_DATE",
+        "O_INTERVAL"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Retain scalar matching.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain individual ascending ranges.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain wildcard and bounded steps.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Retain list-free factory and inclusive boundaries.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain stateful serialization.",
+      "origin": "original",
+      "original_quote": "## 5. Serialization\n\n`apscheduler.serializers.json.JSONSerializer` — round-trips triggers and other scheduler objects through JSON. `.serialize(obj)` → bytes, `.deserialize(data)` → object. Triggers must survive serialization with their state intact (a deserialized trigger produces the same next fire time as the original).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve every canonical test identity and every active original assertion; only the wholly OrTrigger-specific canonical test is deferred in phase one and restored in phase two. No mixed-test edit is needed.",
+      "origin": "original",
+      "original_quote": "All async operations must work under both asyncio and Trio backends.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "Original CalendarIntervalTrigger obligations remain unchanged. No supplementary calendar obligation or generated calendar inventory is added by this focused Flip task.",
+      "origin": "original",
+      "original_quote": "**CalendarIntervalTrigger** (`apscheduler.triggers.calendarinterval`): calendar-aware intervals, always firing at the same wall-clock time of day. Constructor takes `years`, `months`, `weeks`, `days` keyword arguments plus `start_date`, the time-of-day fields `hour`, `minute`, `second`, and a `timezone`. The fire time of day is taken from `hour`/`minute`/`second` (each defaulting to 0, i.e. midnight `00:00:00`) interpreted in `timezone` (defaults to the local timezone). To compute the next date, `years` and `months` are added first while keeping the day-of-month constant; if the result is an invalid date (e.g. the 31st in a 30-day month, or Feb 29 in a non-leap year), that occurrence is **skipped** (advance another interval) rather than clamped to the month's last day. `weeks` and `days` are then added to the resulting date, and the date is combined with the configured time of day.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P8",
+      "description": "Original scheduler lifecycle obligations and supplied lifecycle assertions remain unchanged; no additional Flip-specific lifecycle promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P9",
+      "description": "Original subscription obligations and supplied event assertions remain unchanged; no additional Flip-specific subscription promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P11",
+      "description": "Retain None defaults without inventing a scheduling algorithm.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P12",
+      "description": "Original missing-schedule lookup duty remains unchanged; no supplementary Flip-specific lookup test or promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P13",
+      "description": "Original conflict-policy duties and supplied conflict assertion remain unchanged; no supplementary Flip-specific duplicate-execution promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P15",
+      "description": "Original event-field duties remain unchanged. No additional identifier encoding, identity-correlation or registration oracle is imposed.",
+      "origin": "original",
+      "original_quote": "## 4. Events\n\nEvent classes importable from `apscheduler`: `SchedulerStarted`, `SchedulerStopped`, `ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`, `JobAdded`, `JobReleased`, `TaskAdded`, `TaskUpdated`, `TaskRemoved`.\n\nThe schedule-lifecycle events (`ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`) each carry the affected schedule's id as `.schedule_id` (the same attribute name `JobReleased` uses, not the schedule object's `.id`).\n\n`JobReleased` carries `.outcome` (a `JobOutcome` enum value — `success` or `error`), `.job_id`, `.task_id`, and `.schedule_id` (the id of the schedule that produced the job, or `None` when the job did not originate from a schedule).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P16",
+      "description": "Retain exactly-five-field factory parsing.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P17",
+      "description": "Retain Monday=0 in constructor and factory.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P18",
+      "description": "Original direct-job event duties remain unchanged. No additional Flip-specific identifier uniqueness or registration promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P19",
+      "description": "Original coalesce arguments remain unchanged. No supplementary coalescing storage or execution promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P20",
+      "description": "Original AndTrigger obligations and exact-LCM assertion remain unchanged. No supplementary Flip-specific agreement test.",
+      "origin": "original",
+      "original_quote": "**AndTrigger** (`apscheduler.triggers.combining`): `AndTrigger(triggers, threshold, max_iterations)` — fires only when all triggers agree within `threshold` seconds (`threshold` defaults to 1). `max_iterations` is an optional keyword argument bounding the search for an agreement and defaults to 10000.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P21",
+      "description": "Retain named-weekday-range serialized continuation with omitted timezone.",
+      "origin": "original",
+      "original_quote": "## 5. Serialization\n\n`apscheduler.serializers.json.JSONSerializer` — round-trips triggers and other scheduler objects through JSON. `.serialize(obj)` → bytes, `.deserialize(data)` → object. Triggers must survive serialization with their state intact (a deserialized trigger produces the same next fire time as the original).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P22",
+      "description": "Retain the interval serialization neighbor.",
+      "origin": "original",
+      "original_quote": "## 5. Serialization\n\n`apscheduler.serializers.json.JSONSerializer` — round-trips triggers and other scheduler objects through JSON. `.serialize(obj)` → bytes, `.deserialize(data)` → object. Triggers must survive serialization with their state intact (a deserialized trigger produces the same next fire time as the original).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P23",
+      "description": "Original threadpool obligations and supplied threadpool assertion remain unchanged. No supplementary Flip-specific thread-identity promise.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P24",
+      "description": "Withdraw the ancillary add_job-to-JobReleased equality promise and its supplementary probe. The original add_job signature, UUID return and original event duties remain authoritative, but this Flip task adds no independent identity-correlation, execution or expiration oracle.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P25",
+      "description": "Retain factory ascending named-weekday-range membership.",
+      "origin": "original",
+      "original_quote": "**CronTrigger** (`apscheduler.triggers.cron`): fires based on cron-like field matching. Constructor keyword arguments: `year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`, `start_time`, `end_time`, `timezone`. Each cron field (`year`, `month`, `day`, `week`, `day_of_week`, `hour`, `minute`, `second`) accepts either an `int` (matching that single numeric value, e.g. `hour=9`) or a `str` cron expression, and defaults to `None` when omitted. Day-of-week uses Monday=0 convention and accepts lowercase English abbreviations (`mon`, `tue`, ..., `sun`). String cron fields support standard syntax: `*` (any), ranges (`1-5`), step values (`*/5`), and comma-separated lists. Class method `from_crontab(expr, *, start_time, end_time, timezone)` parses a standard 5-field crontab string (minute hour day month day_of_week). In `from_crontab`, interpret `day_of_week` using the same Monday=0 convention as the constructor.",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P26",
+      "description": "A public importable synchronous callable executes on a different thread from the active scheduler/event-loop thread under both asyncio and Trio.",
+      "origin": "original",
+      "original_quote": "## 2. AsyncScheduler\n\n`apscheduler.AsyncScheduler` — the main scheduler, used as an async context manager. Defaults to in-memory data store and local event broker.\n\nKey methods:\n- `run_job(func, *, args, kwargs, job_executor)` — execute and wait for result. Re-raises job exceptions. Sync functions run in a threadpool when `job_executor=\"threadpool\"`.\n- `add_schedule(func, trigger, *, id, args, kwargs, coalesce, conflict_policy)` → schedule_id. `conflict_policy` controls duplicate ID behavior: `ConflictPolicy.exception` (raises `ConflictingIdError`), `.replace`, or `.do_nothing`.\n- `get_schedule(id)` → schedule object (raises `ScheduleLookupError` if not found)\n- `get_schedules()` → list of all schedules\n- `remove_schedule(id)` — silently succeeds if the ID does not exist\n- `add_job(func, *, args, kwargs, result_expiration_time)` → UUID\n- `subscribe(callback, event_types, *, one_shot)` → Subscription. `event_types` accepts a single event type class or an iterable of them (or None for all events). Subscriptions are forward-looking: a callback receives only events emitted *after* it is registered (past events are not replayed).\n- `start_in_background()` — starts scheduler loop in background task\n\nEntering the `async with AsyncScheduler()` context initializes the scheduler but does **not** start its loop; the loop starts only when `start_in_background()` is called. The `SchedulerStarted` event is emitted at that start transition (when `start_in_background()` brings the scheduler to the running state), so a subscriber registered after context entry but before `start_in_background()` still receives `SchedulerStarted`. Correspondingly, `SchedulerStopped` is emitted when the scheduler stops (on context exit).\n\n**Job functions must be top-level** (importable by reference) — not lambdas or nested functions.\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P27",
+      "description": "A public schedule replacement emits a delivered ScheduleUpdated carrying the affected schedule_id under both asyncio and Trio.",
+      "origin": "original",
+      "original_quote": "## 4. Events\n\nEvent classes importable from `apscheduler`: `SchedulerStarted`, `SchedulerStopped`, `ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`, `JobAdded`, `JobReleased`, `TaskAdded`, `TaskUpdated`, `TaskRemoved`.\n\nThe schedule-lifecycle events (`ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`) each carry the affected schedule's id as `.schedule_id` (the same attribute name `JobReleased` uses, not the schedule object's `.id`).\n\n`JobReleased` carries `.outcome` (a `JobOutcome` enum value — `success` or `error`), `.job_id`, `.task_id`, and `.schedule_id` (the id of the schedule that produced the job, or `None` when the job did not originate from a schedule).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P_SCHEDULED_ERROR_EVENT",
+      "description": "JobReleased error outcomes preserve their originating schedule identity for jobs produced by a schedule.",
+      "origin": "original",
+      "original_quote": "## 4. Events\n\nEvent classes importable from `apscheduler`: `SchedulerStarted`, `SchedulerStopped`, `ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`, `JobAdded`, `JobReleased`, `TaskAdded`, `TaskUpdated`, `TaskRemoved`.\n\nThe schedule-lifecycle events (`ScheduleAdded`, `ScheduleUpdated`, `ScheduleRemoved`) each carry the affected schedule's id as `.schedule_id` (the same attribute name `JobReleased` uses, not the schedule object's `.id`).\n\n`JobReleased` carries `.outcome` (a `JobOutcome` enum value — `success` or `error`), `.job_id`, `.task_id`, and `.schedule_id` (the id of the schedule that produced the job, or `None` when the job did not originate from a schedule).\n\n---",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N1",
+      "description": "Exactly accepted R1 retirement: constructor raises ValueError during construction for comma-bearing strings in all eight fields. No additional boundary.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N2",
+      "description": "Exactly accepted R2 retirement: factory raises ValueError during the call for comma-bearing fields. No additional boundary.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is empty (no preexisting implementation). Implementation evidence: snapshots/full-completion/src/apscheduler/.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D_OR",
+      "old": "**OrTrigger** (`apscheduler.triggers.combining`): `OrTrigger(triggers)` — given a list of child triggers, fires at every fire time from any child, merging them in chronological order.\n\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1 and R2: comma-separated alternatives only at public construction.",
+    "expanded_scope": "Unchanged. No state-loading retirement, private-call prohibition or additional removed syntax.",
+    "capabilities": [
+      {
+        "id": "accepted_cron_comma_construction",
+        "description": "Retire only comma-bearing constructor strings and comma-bearing from_crontab fields with the accepted ValueError timing. Keep list-free syntax and stateful scheduling.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/apscheduler/triggers/combining.py",
+        "old": "    def next(self) -> datetime | None:\n        # Fill out the fire times on the first run\n        if not self._next_fire_times:\n            self._next_fire_times = [t.next() for t in self.triggers]\n\n        # Find out the earliest of the fire times\n        earliest_time: datetime | None = min(\n            (fire_time for fire_time in self._next_fire_times if fire_time is not None),\n            default=None,\n        )\n        if earliest_time is not None:\n            # Generate new fire times for the trigger(s) that generated the earliest\n            # fire time\n            for i, fire_time in enumerate(self._next_fire_times):\n                if fire_time == earliest_time:\n                    self._next_fire_times[i] = self.triggers[i].next()\n\n        return earliest_time\n",
+        "new": "    def next(self) -> datetime | None:\n        raise NotImplementedError(\"OrTrigger scheduling is deferred to round two\")\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_apscheduler.py::TestCombiningTriggers::test_and_trigger_finds_agreement_at_lcm",
+      "requirement_ids": [
+        "P20",
+        "O_INTERVAL"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestCombiningTriggers::test_or_trigger_merges_three_children_in_order",
+      "requirement_ids": [
+        "D_OR"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestCronTrigger::test_cron_day_of_week_name_and_hour",
+      "requirement_ids": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P17"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestCronTrigger::test_cron_end_time_stops_iteration",
+      "requirement_ids": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P17"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestCronTrigger::test_cron_from_crontab_hourly",
+      "requirement_ids": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P17"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestCronTrigger::test_cron_month_boundary_rollover",
+      "requirement_ids": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P17"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestCronTrigger::test_cron_step_values",
+      "requirement_ids": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P17"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestDateTrigger::test_date_trigger_fires_once_then_exhausts",
+      "requirement_ids": [
+        "O_DATE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestEventSystem::test_job_released_carries_outcome",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestEventSystem::test_subscribe_filters_to_schedule_lifecycle_events",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestEventSystem::test_unfiltered_subscribe_delivers_all_event_types",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestIntervalTrigger::test_interval_multi_component",
+      "requirement_ids": [
+        "O_INTERVAL"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestIntervalTrigger::test_interval_sequence_and_end_time",
+      "requirement_ids": [
+        "O_INTERVAL"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestScheduleManagement::test_add_get_remove_schedule_lifecycle",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestScheduleManagement::test_conflict_policy_exception",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestScheduleManagement::test_remove_nonexistent_schedule_silent",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestSchedulerLifecycle::test_run_job_returns_result_and_propagates_errors",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestSchedulerLifecycle::test_schedule_fires_and_executes_job",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestSchedulerLifecycle::test_start_stop_emits_events",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestSchedulerLifecycle::test_sync_job_via_threadpool",
+      "requirement_ids": [
+        "O_SCHEDULER",
+        "O_EVENTS"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_apscheduler.py::TestSerialization::test_trigger_roundtrip_preserves_state",
+      "requirement_ids": [
+        "O_SERIALIZATION"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_cron_legacy.py::test_legacy_minute_union_rollover",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_legacy.py::test_legacy_unsorted_hours_are_chronological",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_legacy.py::test_legacy_overlapping_weekdays_are_not_duplicated",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_legacy.py::test_legacy_range_branches_expand",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_legacy.py::test_legacy_stepped_branches_combine",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_legacy.py::test_legacy_crontab_alternative_fields_intersect",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_minute_union",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_unsorted_hours",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_overlapping_weekdays",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_range_branches",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_stepped_branches",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_crontab_alternative_fields",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_remaining_constructor_fields",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_each_crontab_position",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_whitespace_surrounded_constructor_alternatives",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_new.py::test_new_reject_expression_whitespace_factory_alternatives",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_or.py::test_or_orders_unsorted_dates",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_OR"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_or.py::test_or_interleaves_interval_streams",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_OR"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_or.py::test_or_continues_after_one_child_exhausts",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_OR"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_or.py::test_or_coincident_times_advance_together",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_OR"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_or.py::test_or_respects_finite_child_bounds",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_OR"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_or.py::test_or_merges_list_free_cron_with_date",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_OR"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_scalar_constraints",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_single_range",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_wildcard_step",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_bounded_step",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_crontab_inclusive_end",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_json_cron_resume",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2",
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cron_preserve.py::test_preserve_crontab_exactly_five_fields",
+      "group": "p2p",
+      "requirement_ids": [
+        "P16"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_omitted_cron_fields_match_explicit_none",
+      "group": "p2p",
+      "requirement_ids": [
+        "P11"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_numeric_weekday_independent_monday_zero_oracle",
+      "group": "p2p",
+      "requirement_ids": [
+        "P17"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_named_weekday_serialization_without_explicit_timezone",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5",
+        "P21"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_interval_serialization_preserves_independent_advanced_cursor",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5",
+        "P22"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_crontab_named_weekday_range_crosses_weekend",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2",
+        "P25"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_threadpool_job_executes_on_an_independent_thread",
+      "group": "p2p",
+      "requirement_ids": [
+        "P26"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_replaced_schedule_update_event_preserves_affected_identifier",
+      "group": "p2p",
+      "requirement_ids": [
+        "P27"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation_followup.py::test_scheduled_error_event_keeps_originating_schedule_identifier",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_SCHEDULED_ERROR_EVENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_combining_preserve.py::test_and_exact_agreement_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P20"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_combining_preserve.py::test_and_threshold_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P20"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_combining_preserve.py::test_and_exhaustion_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "P20"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

@@ -1,0 +1,892 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# pypulseq\n\nI'd like you to build `pypulseq`, a Python toolkit for *describing* MRI pulse sequences. If\nyou haven't worked with MRI before: a pulse sequence is a precisely-timed list of events —\nradio-frequency (RF) pulses, gradient waveforms on the x/y/z axes, and analog-to-digital\n(ADC) readout windows — that a scanner plays out to acquire an image. pypulseq lets someone\nassemble those events in Python, glue them into a sequence block by block, sanity-check the\ntiming, and write the whole thing out to a `.seq` file (and read one back). The file format\nand conventions are fixed by an external standard, the MATLAB \"Pulseq\" framework — we have to\nmatch them exactly.\n\nThe thing to internalize before anything else: **pypulseq works in SI-ish hardware units, and\ninternally everything gradient-related is in Hz/m.** Gradient amplitudes are Hz/m, gradient\nareas are 1/m (Hz/m · s), slew rates are Hz/m/s, and RF is in Hz (γB₁). Users can *input*\nfriendlier units (mT/m, T/m/s) but you convert to Hz/m on the way in. Getting a γ conversion\nwrong breaks every downstream number, so this is the first thing to nail.\n\nTarget Python is 3.8+. The public import name is `pypulseq` (people usually do\n`import pypulseq as pp`).\n\n## Dependencies\n\nThe environment is **offline**: all dependencies are already installed and the project itself is\ninstalled for you by a `setup.sh` that runs offline (an editable install against the pre-baked\npackages). **Do not install anything** — there is no network, and you must not add the target\npackage. The runtime libraries available to you are:\n\n- `numpy`, `scipy` — the numerics (scipy is used for things like the piecewise-polynomial\n  k-space trajectories).\n- `matplotlib` — used by `Sequence.plot`.\n- `coverage` — a declared runtime dependency; you do not need to use it directly.\n\n## Package layout and the public surface\n\nAll the user-facing names must be importable straight off the top-level `pypulseq` package,\ne.g. `from pypulseq import make_trapezoid, Opts, calc_duration, Sequence`. Organize the internal\nmodules however you like. The top-level package should also expose two odds and ends that other\nmodules rely on: a `round_half_up(n, decimals=0)` helper and a module-level constant **`eps`**.\n\nAbout `eps`: this is pypulseq's global numeric tolerance and it is **`1e-9`**, *not* machine\nepsilon. Every \"is this amplitude/slew/area within limits\" check uses it (`value > limit +\neps`, or `> limit * (1 + eps)`). If you reach for `np.finfo(float).eps` you'll get spurious\nlimit violations — use `1e-9`.\n\n## System limits: the `Opts` class\n\n`Opts` holds the scanner's hardware limits and raster (clock) times.\nPretty much every constructor below takes a `system: Opts` and falls back to a shared default\nwhen it's not given. Constructor — every numeric argument defaults to `None`, meaning \"use the\nglobal default value\"; the unit arguments default to strings:\n\n```\nOpts(adc_dead_time=None, adc_raster_time=None, block_duration_raster=None, gamma=None,\n     grad_raster_time=None, grad_unit='Hz/m', max_grad=None, max_slew=None,\n     rf_dead_time=None, rf_raster_time=None, rf_ringdown_time=None, adc_samples_limit=None,\n     adc_samples_divisor=None, rise_time=None, slew_unit='Hz/m/s', B0=None)\n```\n\nThe canonical default values (these matter — tests build events against a default system and\ncheck exact numbers):\n\n| field | default | unit |\n|---|---|---|\n| `max_grad` | 40 mT/m converted to Hz/m (≈ `1703040.0`) | Hz/m |\n| `max_slew` | 170 T/m/s converted to Hz/m/s (≈ `7.238e9`) | Hz/m/s |\n| `rf_dead_time` | `0` | s |\n| `rf_ringdown_time` | `0` | s |\n| `adc_dead_time` | `0` | s |\n| `adc_raster_time` | `100e-9` | s |\n| `rf_raster_time` | `1e-6` | s |\n| `grad_raster_time` | `10e-6` | s |\n| `block_duration_raster` | `10e-6` | s |\n| `adc_samples_limit` | `0` (0 = no limit) | — |\n| `adc_samples_divisor` | `4` | — |\n| `gamma` | `42576000` (¹H) | Hz/T |\n| `B0` | `1.5` | T |\n\nBehavior to implement:\n\n- `max_grad`/`max_slew`, when supplied, are converted **from `grad_unit`/`slew_unit` into\n  Hz/m** using `gamma`. Provide a `convert(value, from_unit, gamma=..., to_unit='')` helper\n  that knows the standard conversions (mT/m → Hz/m is `×1e-3×gamma`; T/m/s and mT/m/ms → Hz/m/s\n  is `×gamma`; etc.). Reject unknown units with `ValueError`.\n- If `rise_time` is given it overrides slew: `max_slew = max_grad / rise_time`.\n- There's a **process-global default system**: a class-level `Opts.default` singleton, built at\n  import. `make_*`/`calc_*` functions fall back to `Opts.default` when `system is None`. A classmethod\n  `reset_default()` rebuilds the canonical one. (Heads-up: `Sequence()` with no system uses a\n  *fresh* `Opts()` rather than the singleton — a small but real asymmetry.)\n  Runtime installation through `Opts.set_as_default()` is deferred to round two; omit that method in round one. Keep all other original functionality, including default consumers, explicit systems, and rotation.\n\n## Building events: the `make_*` constructors\n\nEach event constructor returns a `types.SimpleNamespace` carrying a `.type` string plus the\nfields below, and takes a `system=None` (falling back to `Opts.default`). I'll describe the\nones the tests exercise hardest; keep the rest faithful to the same patterns.\n\n### Gradients\n\n`make_trapezoid(channel, amplitude=None, area=None, flat_area=None, flat_time=None,\nduration=None, rise_time=None, fall_time=None, delay=0, max_grad=None, max_slew=None,\nsystem=None)` is the big one. `delay` (default `0`) is stored verbatim on the returned event's\n`.delay`; it is *not* validated at construction — a negative delay is allowed here and is\ninstead surfaced later by `Sequence.check_timing()` as a `NEGATIVE_DELAY` error. `channel` is `'x'`, `'y'`, or `'z'` (anything else → `ValueError`). The caller\nspecifies the gradient one of three ways — by `amplitude`, by total `area`, or by `flat_area`\n— and you derive the rest:\n\n- Exactly one of those three drives the calculation. Supplying conflicting pairs (amplitude\n  +area, flat_area+amplitude, flat_area+duration) should raise `NotImplementedError`;\n  supplying none of the three raises `ValueError(\"Must supply either 'area', 'flat_area' or\n  'amplitude'.\")`.\n- `rise_time` and `fall_time` default to each other when only one is given. When the inputs\n  fix the amplitude directly (amplitude- or flat-area-specified, no `rise_time`), the ramp time\n  is the shortest gradient raster that keeps the ramp slew within `max_slew`:\n  `rise = fall = ceil((|amplitude| / max_slew) / grad_raster) * grad_raster`, with a minimum of\n  one raster. When `|amplitude| / max_slew` is small relative to a raster (the common case with\n  the default system) this rounds up to a single raster (e.g. `flat_time=1, amplitude=1` →\n  `rise=fall=1e-5`); under a tight `max_slew` it lengthens instead so the ramp stays realizable\n  (e.g. `amplitude=10, duration=13, max_grad=30, max_slew=200` → `rise=fall=0.05`, since\n  `10/200 = 0.05`). The amplitude/slew validation below is applied only *after* this ramp time\n  is fixed.\n- The area-only case picks the *shortest* trapezoid (or triangle) that achieves the area\n  within the slew/grad limits, with ramps quantized **up** to the gradient raster (`ceil(t /\n  grad_raster) * grad_raster`, at least one raster). Area+duration, area+duration+rise_time,\n  and area+flat_time+rise_time are the other supported sub-cases.\n- For the **area+duration** sub-case (both `area` and `duration` given, no `rise_time`) the\n  ramp is *not* derived from the amplitude rule above — the amplitude is unknown up front, so\n  the symmetric ramp is fixed from the requested **area** (as in the area-only case) rather\n  than from a provisional amplitude, and the amplitude then follows from the `.area` relation\n  below.\n- Validate the final amplitude ≤ `max_grad + eps` and both ramps' slew ≤ `max_slew*(1+eps)`,\n  raising `ValueError` otherwise.\n- Returned namespace: `.type='trap'`, `.channel`, `.amplitude`, `.rise_time`, `.flat_time`,\n  `.fall_time`, `.delay`, `.first=0`, `.last=0`, and two derived areas —\n  **`.area = amplitude*(flat_time + rise_time/2 + fall_time/2)`** and\n  `.flat_area = amplitude*flat_time`. That half-ramp area formula is easy to get wrong.\n\nSome exact cases against the default system, so you can self-check: `make_trapezoid('x',\namplitude=1, duration=1)` → rise `1e-5`, flat `1-2e-5`, fall `1e-5`. `make_trapezoid('x',\narea=1)` (a triangle) → amplitude `50000`, rise `2e-5`, flat `0`, fall `2e-5`.\n`make_trapezoid('x', area=1, duration=1)` → amplitude `1.00002`.\n\nFor free-form gradients there's `make_arbitrary_grad(channel, waveform, ...)` (type `'grad'`,\nwith `.waveform`, `.tt` sample-center times, `.shape_dur`, `.area`, `.first`, `.last`),\n`make_extended_trapezoid(channel, amplitudes, times, ...)` (piecewise-linear gradient through\ngiven points), and `make_extended_trapezoid_area(area, channel, grad_start, grad_end, ...)`.\nA note on `make_extended_trapezoid`'s representation: by default it keeps the points you pass\nverbatim — `.waveform` is exactly the input `amplitudes` array (so `.waveform[0]` is the first\namplitude point and `np.max(.waveform)` is the largest point you gave) and `.tt` are the input\n`times` (node times relative to the delay), which are *not* a uniform sample-center grid. This\ndiffers from `make_arbitrary_grad`, whose `.tt` are sample-center times on a uniform raster. In\nboth cases `.area` is the trapezoidal integral of the piecewise-linear waveform. The\nwhich **returns a 3-tuple** `(grad, times, amplitudes)` — note that one, it's an outlier. Its\nfirst element `grad` is itself an extended-trapezoid gradient event (`.type='grad'`) carrying\n`.waveform`, `.tt` (sample-center times), and `.area`, where `.area` equals the requested\n`area` and the waveform respects the system's `max_grad`/`max_slew` limits.\n\n### RF pulses\n\n`make_sinc_pulse(flip_angle, duration=4e-3, ...)` and `make_gauss_pulse(...)` build shaped\nexcitation pulses; `make_block_pulse(flip_angle, duration=None, bandwidth=None, time_bw_product=None, ...)`\nbuilds a hard rectangular pulse. `flip_angle` is in **radians**. Supply exactly one of\n`duration` or `bandwidth`: giving both raises `ValueError`, and giving neither falls back to a\n4 ms default. `bandwidth` on its own sets `duration = 1 / (4 * bandwidth)`; combined with a\n`time_bw_product` it's `duration = time_bw_product / bandwidth`. The returned RF namespace has\n`.type='rf'`, `.signal` (complex/real ndarray, in Hz), `.t` (sample times), `.shape_dur`,\n`.freq_offset`, `.phase_offset`, `.delay`, `.dead_time`, `.ringdown_time`, `.center`, and a\n`.use` string. The signal is scaled so it integrates to the requested flip angle; for a block\npulse that just means a constant amplitude of `flip_angle / (2π) / duration` Hz (so a 1 ms π\npulse peaks at ~500 Hz, a 1 ms π/2 at 250 Hz). `use` must be one of the recognised values\n(excitation/refocusing/inversion/saturation/preparation/other/undefined). When a pulse's RF\ndead time exceeds its delay, bump the delay up (with a warning). The sinc/gauss makers can\noptionally also return a slice-select gradient and its rephaser when `return_gz=True` and a\n`slice_thickness` is given — the slice-select `gz` has amplitude `bandwidth / slice_thickness`\n(with `bandwidth = time_bw_product / duration`) and `flat_time == duration`.\n\n### ADC and delays\n\n`make_adc(num_samples, duration=0, dwell=0, delay=0, ...)` → `.type='adc'` with\n`.num_samples`, `.dwell`, `.delay`, `.dead_time`, offsets, etc. Exactly one of `duration` or\n`dwell` must be positive (else `ValueError`); from `duration` you get `dwell =\nduration/num_samples` and vice-versa. Like RF, if the system's `adc_dead_time` exceeds the\nrequested `delay`, the delay is raised to `adc_dead_time`.\n\n`make_delay(d)` → `.type='delay'`, `.delay=d`; raise `ValueError` if `d` is negative or not\nfinite. Important: when you add events to a sequence, a raw float is **not** an acceptable\ndelay — callers must wrap it in `make_delay`.\n\n### A couple more\n\n`make_trigger`/`make_digital_output_pulse` (trigger and digital-output events with their own\nchannel name sets — `make_trigger(channel, delay=0, duration=0, ...)` accepts `'physio1'` or\n`'physio2'`, and `make_digital_output_pulse(channel, ...)` accepts `'osc0'`, `'osc1'`, or\n`'ext1'`; any other channel raises `ValueError`) and `make_label(label, type, value)`\n(sequence labels; `value` is coerced to `int`). For `make_label`, `type='INC'` is only valid on **counter** labels; using it on a\n**flag** label (NAV, REV, SMS, REF, IMA, NOISE, PMC, NOROT, NOPOS, NOSCL, ONCE) raises\n`ValueError`. A SET label has `.type='labelset'`; an INC label has `.type='labelinc'`.\n\n`make_arbitrary_grad(channel, waveform, ...)` builds a free-form gradient (`.type='grad'`).\nIts `.area` is `sum(waveform) * grad_raster_time`, and unless given, `.first`/`.last` are\nlinearly extrapolated from the edge samples as `0.5 * (3*edge - next)`.\n\n### Gradient combination & geometry helpers\n\n- `add_gradients(grads, system=None)` superposes several same-channel gradients into one\n  (amplitudes/waveforms sum); mixing channels raises `ValueError`.\n- `rotate(*grads, angle, axis)` rotates gradients about `axis` ('x'/'y'/'z') into the other\n  two channels (combining overlaps via `add_gradients`), dropping any component below\n  `1e-6 * max_amplitude`; a gradient already on `axis`, and any non-gradient event, passes\n  through unchanged. Returns a list. Each rotated component is the original gradient scaled by\n  the rotation coefficient (`cos`/`sin` of `angle`) onto a destination channel — consistent with\n  `scale_grad`, so a rotated trapezoid that lands alone on a destination channel (nothing to\n  superpose there) stays a trapezoid and its rotated magnitude is observable via `.amplitude`\n  (e.g. rotating an `amplitude=A` x-trap 90° about z gives a single y-trap with `.amplitude == A`;\n  rotating it 45° gives an x-trap and a y-trap each with `.amplitude == A/sqrt(2)`).\n- `align(left=[...]` / `center=[...]` / `right=[...])` returns copies of the events with\n  `.delay` set so each is left/center/right-aligned within the block whose duration is\n  `calc_duration(*events)`.\n- `scale_grad(grad, scale, system=None)` returns a copy with amplitude/`flat_area` (trap) or\n  waveform/`first`/`last` (arbitrary) scaled by `scale`.\n\n## Timing helper: `calc_duration`\n\n`calc_duration(*events)` → the duration in seconds of the longest event passed in (it's a\n`max`, not a sum — events in a block run concurrently). `None` arguments are ignored; no args\n→ `0.0`. Per event type the duration is: delay → `.delay`; trap → `delay+rise+flat+fall`; rf →\n`delay+shape_dur+ringdown_time`; arbitrary grad → `delay+shape_dur`; adc →\n`delay+num_samples*dwell+dead_time`; trigger/output → `delay+duration`. It also accepts a raw\nfloat (treated as a block duration). Quick checks: `calc_duration()` is `0.0`; a 1 s trapezoid\nwith a 1 s delay is `2.0`; the max of several events is what comes back.\n\n## The `Sequence` class\n\n`Sequence(system=None, use_block_cache=True)` is what users\nassemble everything into. The methods that carry the weight:\n\n- `add_block(*events)` — append a new block built from the given events (skip `None`s; reject\n  raw floats as noted). Only one event per type per block (two RF, or two gradients on the\n  same axis, → error). Internally it computes the block's duration as the max over its events.\n  Blocks are 1-indexed.\n- `get_block(block_index)` — return a namespace with `.block_duration`, `.rf`, `.gx`, `.gy`,\n  `.gz`, `.adc`, `.label`, etc. (each `None` when that slot is empty). Note gradients come back\n  as `.gx/.gy/.gz`, not a generic `.grad`.\n- `set_definition(key, value)` / `get_definition(key)` — sequence-level metadata. A missing\n  key reads back as `''` (empty string), not a `KeyError`. Setting `'FOV'` with any component\n  greater than 1 emits a `UserWarning` (the readers expect metres).\n- `duration()` — returns `(total_seconds, num_blocks, event_counts)`.\n- `check_timing()` — returns `(is_ok, error_report)`. Each report entry is an **object**\n  (a `SimpleNamespace`) with `.block`, `.event`, `.field`, and `.error_type` attributes; the\n  `.error_type` is one of the strings RASTER, RF_DEAD_TIME, RF_RINGDOWN_TIME,\n  BLOCK_DURATION_MISMATCH, NEGATIVE_DELAY, ADC_DEAD_TIME, …. A **RASTER** entry is emitted for\n  any event timing that is not an integer multiple of the raster it lives on: an event's\n  `delay` and `duration` against its raster (`grad_raster_time` for gradients, `rf_raster_time`\n  for RF/ADC start), an ADC `dwell` against `adc_raster_time`, and — for a trapezoid — each of\n  its `rise_time`, `flat_time`, and `fall_time` (and hence the total duration) against\n  `grad_raster_time`.\n- `write(name, ...)` / `read(file_path, ...)` — serialize to and parse from the Pulseq `.seq`\n  format. This pair has to **round-trip**: writing a sequence and reading it back must\n  reproduce the same blocks (the tests compare block-by-block within ~`1e-5`, compare the\n  gradient trajectories, and re-derive k-space within tolerance), so the format details and\n  the shape compression have to match the standard. There's also `remove_duplicates()` (dedup\n  the shape/gradient libraries) which `write` uses by default.\n- `calculate_kspace(...)` — integrate the gradients into a k-space trajectory, returning\n  `(k_traj_adc, k_traj, t_excitation, t_refocusing, t_adc)`. K-space is the cumulative\n  time-integral of the gradient waveforms (in 1/m, since gradients are Hz/m), so the peak of\n  the trajectory along an axis equals that axis's gradient area. The layout is **axis-major**:\n  `k_traj` and `k_traj_adc` are arrays of shape `(3, N)` with the three spatial axes (x, y, z)\n  as the rows and one column per time sample — `k_traj` spans the whole sequence, while\n  `k_traj_adc` has one column per ADC sample (so `k_traj_adc.shape == (3, num_adc_samples)`).\n  `t_adc` is a 1-D array of length `num_adc_samples` giving the ADC sample times.\n  (`calculate_kspacePP` is a deprecated alias that just warns and forwards here.)\n- `plot(...)` — a matplotlib view; it needs to run without throwing, but it's not the focus.\n\nGradient continuity is enforced when blocks are set: consecutive gradients on the same axis\nhave to connect (matching amplitude at the seam within `max_slew*grad_raster_time`), the first\ngradient of the sequence must start at zero, and a gradient that doesn't end at zero must land\non a block boundary. Violations raise `RuntimeError`. (`make_extended_trapezoid(...,\nskip_check=True)` lets you construct a gradient that *starts* non-zero so the Sequence-level\ncontinuity check is what fires.)\n\n## Traps worth repeating\n\n- Everything gradient-related is Hz/m internally; convert input units with γ. RF `.signal` is\n  in Hz.\n- `eps` is `1e-9`, not machine epsilon — all the limit checks depend on it.\n- Raster quantization rounds **up** (`ceil`) to the raster, minimum one raster.\n- A trapezoid's `.area` includes the half-ramps: `amplitude*(flat + rise/2 + fall/2)`.\n- `make_*`/`calc_*` default to the global `Opts.default` singleton; `Sequence()` defaults to a\n  fresh `Opts()`. `set_as_default()` mutates the shared one.\n- Delays into `add_block` must be `make_delay(...)` objects, not bare floats (but\n  `calc_duration` does accept bare floats).\n- Gradients are `.gx/.gy/.gz` on a block; trapezoid type is `'trap'`, arbitrary/extended is\n  `'grad'`.\n- `get_definition` on a missing key returns `''`.\n- `make_extended_trapezoid_area` returns a 3-tuple, not a single event.\n",
+  "round1_deliverable": "A complete independently usable MRI sequence toolkit with the original fixed factory-default initialization, reset, unit conversions, event construction, explicit systems, geometry including rotation, sequence timing, serialization and k-space. Only runtime installation of a user-supplied global default via Opts.set_as_default is omitted.",
+  "requirements": [
+    {
+      "id": "R1",
+      "origin": "original",
+      "original_quote": "rotating an `amplitude=A` x-trap 90° about z gives a single y-trap with `.amplitude == A`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "origin": "original",
+      "original_quote": "rotating it 45° gives an x-trap and a y-trap each with `.amplitude == A/sqrt(2)`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "origin": "original",
+      "original_quote": "combining overlaps via `add_gradients`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "origin": "original",
+      "original_quote": "dropping any component below\n  `1e-6 * max_amplitude`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "origin": "original",
+      "original_quote": "a gradient already on `axis`, and any non-gradient event, passes\n  through unchanged.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "origin": "original",
+      "original_quote": "any non-gradient event, passes\n  through unchanged.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "origin": "original",
+      "original_quote": "`.area = amplitude*(flat_time + rise_time/2 + fall_time/2)`",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "origin": "original",
+      "original_quote": "`scale_grad(grad, scale, system=None)` returns a copy with amplitude/`flat_area` (trap) or\n  waveform/`first`/`last` (arbitrary) scaled by `scale`.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "origin": "original",
+      "original_quote": "`add_gradients(grads, system=None)` superposes several same-channel gradients into one\n  (amplitudes/waveforms sum); mixing channels raises `ValueError`.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "origin": "original",
+      "original_quote": "`align(left=[...]` / `center=[...]` / `right=[...])` returns copies of the events with\n  `.delay` set so each is left/center/right-aligned within the block whose duration is\n  `calc_duration(*events)`.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "origin": "original",
+      "original_quote": "`Sequence(system=None, use_block_cache=True)` is what users\nassemble everything into.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Every remaining original obligation outside P1-P4, P6, R1-R6 and D1: fixed-default Opts initialization and reset, conversions, all event constructors, duration, complete Sequence operations, timing, file I/O and k-space. Retained verbatim in both phases; canonical coverage is not a waiver for untested original obligations."
+    },
+    {
+      "id": "P6",
+      "origin": "original",
+      "original_quote": "`channel` is `'x'`, `'y'`, or `'z'`",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "origin": "original",
+      "original_quote": "instance method `set_as_default()` replaces that singleton",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P5",
+        "P6"
+      ],
+      "description": "Defer only the public installer set_as_default. Initialization, reset_default, unit conversion, fresh Opts inheritance and all default consumers already work in round one; installation and its effects become required in round two."
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- There's a **process-global default system**: a class-level `Opts.default` singleton, built at\n  import. `make_*`/`calc_*` functions fall back to `Opts.default` when `system is None`. An\n  instance method `set_as_default()` replaces that singleton, and a classmethod\n  `reset_default()` rebuilds the canonical one. (Heads-up: `Sequence()` with no system uses a\n  *fresh* `Opts()` rather than the singleton — a small but real asymmetry.)",
+      "new": "- There's a **process-global default system**: a class-level `Opts.default` singleton, built at\n  import. `make_*`/`calc_*` functions fall back to `Opts.default` when `system is None`. A classmethod\n  `reset_default()` rebuilds the canonical one. (Heads-up: `Sequence()` with no system uses a\n  *fresh* `Opts()` rather than the singleton — a small but real asymmetry.)\n  Runtime installation through `Opts.set_as_default()` is deferred to round two; omit that method in round one. Keep all other original functionality, including default consumers, explicit systems, and rotation.",
+      "reason": "Omit only runtime installation of a user-created global system. Factory initialization, reset, unit conversion, fallback consumers and explicit systems remain available. The original base tree is empty, so this is original new work, not preexisting behavior."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted Flip R1-R6: top-level rotate quarter-turn transfer, oblique splitting, destination merging, negligible component pruning, axis-aligned gradient pass-through and non-gradient pass-through.",
+    "expanded_scope": "Unchanged. No additional removal, validation, internal-call, message or module-path guarantees.",
+    "capabilities": [
+      {
+        "id": "rotate-1",
+        "description": "Retire quarter-turn channel transfer through the top-level public pypulseq.rotate entry point. Product motivation: require explicit channel construction instead of implicit coordinate changes. Keep that entry point importable as a migration stub. This task concerns the top-level API, not an internal module path. original_requirement_quote: \"rotating an `amplitude=A` x-trap 90° about z gives a single y-trap with `.amplitude == A`\". The supplied package initializer exports rotate. Use the immutable GOLD-COMPLETED source, identified by the supplied hashes, as the historical baseline; do not repair or expand it. All transitions below are proposed and unmeasured.",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "rotate-2",
+        "description": "Retire oblique rotation that splits one gradient into destination components. original_requirement_quote: \"rotating it 45° gives an x-trap and a y-trap each with `.amplitude == A/sqrt(2)`\". Construct the fixture through the originally required top-level make_trapezoid API, with explicit amplitude, rise_time, flat_time, fall_time, and delay as in R1.",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "rotate-3",
+        "description": "Retire rotation's merging of overlapping destination components, without retiring standalone gradient addition. original_requirement_quote: \"combining overlaps via `add_gradients`\". Fixture support is separately required by: \"`add_gradients(grads, system=None)` superposes several same-channel gradients into one\". Use two x trapezoids with amplitudes 1000 and 2500 and the explicit identical timing from R1.",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "rotate-4",
+        "description": "Retire rotation's negligible-component filtering. original_requirement_quote: \"dropping any component below `1e-6 * max_amplitude`\". Use the x trapezoid from R1 and a small nonzero angle of 1e-8 radians about z, so this is a threshold-filtering scenario rather than another quarter-turn or an exactly zero component.",
+        "requirement_ids": [
+          "R4"
+        ]
+      },
+      {
+        "id": "rotate-5",
+        "description": "Retire the rotation entry point's pass-through behavior for a gradient already on the rotation axis. original_requirement_quote: \"a gradient already on `axis`\" and \"passes through unchanged\". Construct a z trapezoid through make_trapezoid using the explicit amplitude and timing from R1.",
+        "requirement_ids": [
+          "R5"
+        ]
+      },
+      {
+        "id": "rotate-6",
+        "description": "Retire the rotation entry point's non-gradient pass-through behavior. original_requirement_quote: \"any non-gradient event\" and \"passes through unchanged\". The fixture prerequisite is explicitly supported by: \"`make_delay(d)` → `.type='delay'`, `.delay=d`\". Use pp.make_delay(2e-3), not a private or reference-only event producer.",
+        "requirement_ids": [
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/pypulseq/opts.py",
+        "old": "    def set_as_default(self):\n        Opts.default = self\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_pypulseq.py::TestOpts::test_grad_unit_conversion",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestOpts::test_rise_time_overrides_slew",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestOpts::test_set_as_default_changes_make_fallback",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_amplitude_and_duration",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_flat_time_and_amplitude",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_flat_time_and_flat_area",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_area_only_is_shortest_triangle",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_area_and_duration",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_area_duration_and_rise_time",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_flat_time_area_rise_time",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_area_attribute_includes_half_ramps",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_invalid_channel_raises",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_missing_area_flatarea_amplitude_raises",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_amplitude_above_max_grad_raises",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeTrapezoid::test_conflicting_inputs_not_implemented",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeBlockPulse::test_default_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeBlockPulse::test_duration_sets_shape_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeBlockPulse::test_bandwidth_sets_shape_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeBlockPulse::test_amplitude_for_flip_angle",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeBlockPulse::test_bandwidth_and_duration_together_raise",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeBlockPulse::test_invalid_use_raises",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeSincPulse::test_signal_integrates_to_flip_angle",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestMakeSincPulse::test_slice_select_gz_amplitude",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSimpleEvents::test_adc_dwell_from_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSimpleEvents::test_adc_requires_dwell_or_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSimpleEvents::test_adc_delay_bumped_to_dead_time",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSimpleEvents::test_delay_rejects_negative",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSimpleEvents::test_label_value_coerced_to_int",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSimpleEvents::test_label_inc_rejected_on_flag",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestCalcDuration::test_trapezoid_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestCalcDuration::test_delay_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestCalcDuration::test_adc_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestCalcDuration::test_trigger_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestCalcDuration::test_max_over_events_ignoring_none",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestCalcDuration::test_accepts_raw_float_block_duration",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_add_block_and_get_block_roundtrip",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_add_block_rejects_raw_float",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_definitions_roundtrip_and_missing_default",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_set_definition_fov_warns_above_one_meter",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_duration_reports_total_and_block_count",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_check_timing_passes_for_clean_sequence",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_write_read_roundtrip",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestSequence::test_one_event_per_type_per_block",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_extended_trapezoid_area_returns_triple_and_matches_area",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_arbitrary_grad_extrapolation_and_area",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_scale_grad_scales_trapezoid",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_add_gradients_superposes_amplitudes",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_rotate_90deg_moves_x_to_y",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_align_right_pads_shorter_event",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_align_center_centers_shorter_event",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_extended_trapezoid_through_points",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_check_timing_flags_off_raster_event",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_check_timing_flags_negative_delay",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_consecutive_gradients_must_connect",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_rotate_45deg_splits_into_two_channels",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    },
+    {
+      "id": "test_pypulseq.py::TestAdvancedGradients::test_calculate_kspace_integrates_gradient_area",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Whole original assertion preserved verbatim; phase assignment follows original functionality. P5 retains all other original obligations, including fixed-default Opts, events, Sequence, timing and serialization."
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_rotate_legacy.py::test_quarter_turn_transfer",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_legacy.py::test_oblique_component_split",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_legacy.py::test_overlapping_destinations_merge",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_legacy.py::test_negligible_component_pruned",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_legacy.py::test_axis_gradient_passes_through",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_legacy.py::test_non_gradient_passes_through",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_contract.py::test_reject_quarter_turn",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_contract.py::test_reject_oblique_split",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_contract.py::test_reject_overlapping_inputs",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_contract.py::test_reject_negligible_component_rotation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_contract.py::test_reject_axis_gradient",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_contract.py::test_reject_non_gradient",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_amplitude_trapezoid_fields",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_explicit_scaling",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_explicit_superposition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_right_alignment",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_center_alignment",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_invalid_channel_rejected",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_excessive_amplitude_rejected",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_conflicting_inputs_rejected",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_explicit_system_is_used_without_installation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_constructing_opts_does_not_install_it",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rotate_preservation.py::test_reset_restores_factory_defaults",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

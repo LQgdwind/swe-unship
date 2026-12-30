@@ -1,0 +1,816 @@
+{
+  "format": "sweflip.two_round.v2",
+  "source_instance_id": "numba-stencil-boundary-modes",
+  "sections": {
+    "01_task": {
+      "eligible": true,
+      "title": "Retire circular stencil execution while retaining other boundary modes",
+      "task_description": "## 1. Removal requirements\n\nProduct motivation: retire implicit periodic-domain computation from the stencil execution API. Applications needing periodic topology should make that transformation explicitly rather than selecting a circular boundary mode. Keep existing stencil declarations loadable so applications can import their kernel definitions and migrate execution sites incrementally.\n\nThe starting point is the immutable GOLD-COMPLETED checkout, identified by the supplied production-source hashes: boundary.py ba35a4a2a5470a814f9f5f7dbba7a23f7595a6ae808f6fd7f3d3bbf6989edc8e; stencil.py a5f365e6bc48d8126da24b20c23976239ee0b7fdfd24d8057dde0ffe498c1b6a; stencilparfor.py d92bdd4945d5f4d959900d56fb960aecd35c14f4266e28a2e712b91765b39b90. Do not repair or extend that completed baseline before constructing the transition. These hashes identify completed source content, not an assertion that an unchanged ancestry commit contains the completion patch.\n\nR1 — Remove execution of stencils using the scalar mode 'wrap', including direct invocation, invocation from njit, and parallel njit execution. This includes combinations with neighborhood, standard_indexing, and out exercised by the supplied tests. Do not silently substitute constant, nearest, reflect, or symmetric behavior.\n\nOriginal requirement evidence for R1: \"Add a `mode` parameter to `@stencil` for handling out-of-bounds accesses: `wrap` (circular), `nearest` (clamp to edge), `reflect` (mirror without repeating edge), `symmetric` (mirror with repeating edge), or `constant` (default, boundary positions set to `cval`, kernel not applied). Default `cval` is 0.\" The original task also states: \"The `mode` parameter must work alongside existing stencil options: `cval`, `neighborhood`, and `standard_indexing`.\" The out interaction is preexisting behavior: base_source_files for stencil.py contains `if 'out' in kwargs:` in StencilFunc.__call__, constructs array_types_full with result_type, and invokes the generated entry point with the supplied result. The supplied test_mode_wrap_with_out_param explicitly establishes its completed interaction with wrap.\n\nR2 — Remove execution of a per-dimension mode tuple containing 'wrap'. Reject the entire stencil execution rather than processing its other dimensions. Support for tuples containing only retained modes is not retired.\n\nOriginal requirement evidence for R2: \"Use `@stencil('wrap')` for a single mode, or `mode=('wrap', 'nearest')` for per-dimension control.\" Supplied test_mode_per_dimension_tuple and test_mode_per_dimension_parallel establish mixed wrap/nearest and reflect/wrap execution, respectively.\n\nThis is a selective capability retirement, not a rollback of the boundary-mode feature: nearest, reflect, symmetric, constant, and non-wrap per-dimension selection remain available.\n\n## 2. Boundary proposals and historical scenarios\n\nB1 — Preserve declaration-time acceptance of otherwise valid wrap declarations. Reject their execution when a direct call is attempted or when a compiled caller is compiled/invoked. In particular, do not move rejection to decoration time. This boundary preserves the supplied test_mode_tuple_wrong_length_raises: it constructs a ('wrap', 'nearest') declaration outside its exception assertion and expects NumbaValueError when invoked with a one-dimensional input. That original assertion remains unchanged and retained.\n\nB2 — Express retirement through an existing Numba exception family, not missing imports, collection errors, or a new exception type. Direct stencil invocation must raise NumbaValueError. Serial and parallel compilation attempts must raise an existing NumbaError-family exception. No exact diagnostic wording is required. The generated checks must make the execution attempt inside the exception assertion; declarations and imports remain outside it but inside the test function.\n\nThe following are distinct historical scenarios, not merely different constants in the same assertion. Freeze successful-result assertions for each as legacy P2F probes and write a separate new-contract rejection probe for each. Use the exact public APIs and fixture shapes in the indicated supplied tests:\n\n• Circular one-dimensional neighborhood evaluation — R1. Use test_mode_wrap_1d_basic: a[-1] + a[0] + a[1] on a five-element float64 array, with the expected result calculated by modulo indexing at every position.\n\n• Independent circular handling of two axes — R1. Use test_mode_wrap_2d: the four cardinal neighbors on a 3-by-4 array, with each axis wrapped using its own extent.\n\n• Offsets spanning more than one complete array period — R1. Use test_mode_wrap_large_offset: offsets -10 and +10 on a seven-element input, with explicit neighborhood and modulo-based expected results. This establishes repeated-period normalization, not just an immediate edge crossing.\n\n• Caller-supplied output storage — R1. Use test_mode_wrap_with_out_param and assert the resulting contents of out, as the original does. The historical assertion must not introduce a return-object identity requirement.\n\n• Relative circular indexing combined with absolute secondary-array indexing — R1. Use test_mode_with_standard_indexing: wrap a[-1] while b[0] and b[1] remain standard-indexed weights.\n\n• Mixed per-dimension topology — R2. Use test_mode_per_dimension_tuple: wrap rows and clamp columns, checking the complete expected array.\n\n• Serial compiled execution — R1. Use test_mode_wrap_1d_njit, retaining its successful-result historical assertion and separately requiring rejection from the compiled caller under the new contract.\n\n• Parallel compiled execution — R1. Use test_mode_wrap_1d_parallel, likewise separating the frozen numerical expectation from the new rejection assertion.\n\nThe first six scenarios provide the required distinct historical behaviors without relying on counting serial and parallel wrappers as the only source of diversity. The final two additionally test the compiled execution boundary.\n\nPropose reclassifying exactly these supplied upstream success tests to historical P2F, with their original assertions unchanged. All names below have the prefix numba.tests.test_stencils.TestStencilBoundaryModes:\n\nR1: test_mode_asymmetric_neighborhood_wrap; test_mode_size_one_array_wrap; test_mode_with_standard_indexing; test_mode_with_variable_neighborhood; test_mode_wrap_1d_basic; test_mode_wrap_1d_njit; test_mode_wrap_1d_parallel; test_mode_wrap_2d; test_mode_wrap_large_offset; test_mode_wrap_with_out_param.\n\nR2: test_mode_per_dimension_tuple; test_mode_per_dimension_parallel.\n\nEach mapping directly requires successful execution of an explicitly retired mode. These twelve mappings have measured PASS-to-FAIL evidence in baseline_evidence.round1, observations.runs, and observations.original_preservation_audit. They remain proposals pending independent critical approval of every mapping; measured transitions do not themselves constitute that approval. Do not reclassify test_mode_tuple_wrong_length_raises.\n\n## 3. Preserved requirements\n\nPreservation is limited to the following adjacent boundaries and the concrete supplied upstream tests. It does not create a whole-module guarantee.\n\nP1 — Retain default constant mode and explicit constant cval behavior. Evidence and explicit assertions: supplied test_default_mode_is_constant and test_mode_constant_basic. Add an independent generated preservation probe that checks the original five-element stencil result with zero boundary positions for the default declaration, and the corresponding explicit constant result with cval=99.0.\n\nP2 — Retain nearest-mode clamping in the supplied cases. Explicit retained tests: test_mode_nearest_1d_basic, test_mode_nearest_1d_parallel, test_mode_nearest_2d, and test_mode_nearest_extreme_offsets. Add a generated preservation probe using the extreme-offset fixture and its original expected array.\n\nP3 — Retain reflect-mode mirroring and per-access cval fallback in the supplied cases. Explicit retained tests: test_mode_reflect_1d_basic, test_mode_reflect_1d_parallel, test_mode_reflect_2d, test_mode_reflect_beyond_bounds_uses_cval, test_mode_reflect_parallel_cval_fallback, test_mode_reflect_small_array_cval_fallback, and test_mode_size_one_array_reflect. Add a generated preservation probe using test_mode_reflect_beyond_bounds_uses_cval's fixture and expected result. Do not replace the completed baseline's single-reflection behavior with repeated reflection.\n\nP4 — Retain symmetric behavior and a non-wrap mixed-mode tuple. Explicit retained tests: test_mode_symmetric_basic, test_mode_symmetric_cval_fallback, test_mode_symmetric_parallel, test_mode_symmetric_vs_reflect, and test_mode_per_dimension_with_symmetric. Add a generated preservation probe using the supplied ('symmetric', 'reflect') 3-by-3 fixture and its explicit expected array.\n\nP5 — Retain the supplied tuple-length error test unchanged, including construction of its wrap-containing declaration before invocation: test_mode_tuple_wrong_length_raises. Add a generated preservation probe with that same declaration and invocation-time NumbaValueError assertion. No particular error precedence or message is promised.\n\nP6 — Retain invalid-mode rejection, established by test_mode_invalid_raises. No exact error message is required.\n\nP7 — Retain all 827 original upstream P2P tests identified by the supplied original manifest, unchanged. Also retain every original boundary-mode test not listed in the proposed R1/R2 reclassification list. Their concrete existing assertions, rather than inferred universal behavior, define upstream preservation.\n\nOriginal requirement evidence for P1–P6 is the original task's named retained modes and definitions, \"For reflect and symmetric modes, if the reflected index is still out of bounds, use `cval` for that access.\", and \"Invalid mode raises `NumbaValueError`. Mode tuple length must match array dimensions.\" Each preserved promise above is tied to explicit supplied assertions; no new signature, helper-export, storage-layout, or error-text contract is introduced.\n\n## 4. API contract and executable review\n\nC1 — The public numba.stencil callable remains available. Valid scalar-wrap and wrap-containing tuple declarations remain constructible under B1, but their execution is rejected under R1/R2 and B2. New-contract probes must exercise both positional scalar mode and keyword tuple mode, using the original public entry points. Helpers, private imports, internal aliases, and the membership or existence of internal mode tables are not contractual.\n\nC2 — Require nine separate, non-parameterized new-contract tests: one for each of the eight historical scenarios in section 2, plus rejection of the supplied reflect/wrap tuple through a parallel njit caller. For the six direct scenarios, construct the stencil inside the test function, then assert NumbaValueError around invocation. For the three compiled scenarios, construct the stencil and njit wrapper inside the test function, then assert an existing NumbaError-family exception around the first compiled invocation. The old completed implementation must fail these tests because execution succeeds instead of being rejected, not because of fixture or import problems. The matching legacy tests continue to assert the old successful numerical or out-array behavior; they are not required to pass under the new contract.\n\nC3 — Validate legacy P2F, new-contract F2P, and preservation P2P groups independently. Legacy probes must pass on the completed baseline and fail after retirement; new-contract probes must fail on the completed baseline and pass after retirement; preservation probes must pass on both. At least six distinct legacy transitions must be measured. Failure to establish that evidence rejects this candidate rather than permitting padded scenarios or baseline repair.\n\nUse the frozen native_runner and native_adapter_contract for execution conventions. Generated probes are standalone, non-parameterized public-API pytest tests under tests/, with native-material-selected test_sweflip_*.py filenames and exact repo-relative test selectors. Import public APIs inside test functions. Do not use private implementation helpers, source inspection, mocks, runtime production patching, skip, or xfail. Do not modify original assertions, test.patch, test.sh, grader, dependency setup, pytest configuration, or conftest files. Do not request native audits or test edits.\n\nRun the unchanged official preparation and original whitelist through the supplied native machinery, separately from generated pytest groups. Record official wrapper outcomes and supplied parser results without inventing protocol commands or inferring a named failure from missing output. Collection, setup, and build errors are not valid transitions. Current execution evidence is supplied in observations.runs and bound to the current generated UTF-8 bytes by current_material_test_identity, which matches all six independent state/group records. Those records establish eight historical P2F transitions, nine new-contract F2P transitions, and six preservation probes passing on both states, with no reported native infrastructure errors. baseline_evidence.round1 and observations.original_preservation_audit additionally establish preservation of all 827 original P2P tests and the twelve measured upstream reclassifications. Independent critical approval of every reclassification remains pending. controller_assertion_approval records that assertion-repair approval is not required because no assertion repairs are requested; no approval receipt is claimed. Fresh validation and attestation of this documentary proposal, independent critical review, public alignment, publication/export, and real exported no-op/oracle checks remain mandatory before release.",
+      "ineligibility_reason": null
+    },
+    "02_changes": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire circular stencil execution while keeping declarations loadable for incremental migration. Product motivation: applications should express periodic-domain transformations explicitly rather than selecting implicit circular execution. Remove execution with scalar mode 'wrap', including direct calls, serial njit callers, parallel njit callers, and the supplied neighborhood, standard_indexing, and out interactions. This is selective retirement, not a rollback of the completed boundary-mode feature. Eligibility evidence from the original task: \"`wrap` (circular)\"; \"Use `@stencil('wrap')` for a single mode\"; and \"The `mode` parameter must work alongside existing stencil options: `cval`, `neighborhood`, and `standard_indexing`.\" The out capability preexists in base_source_files: StencilFunc.__call__ handles \"if 'out' in kwargs:\" and passes the result array to the compiled entry point; supplied test_mode_wrap_with_out_param establishes the completed wrap interaction. Propose historical reclassification, with unchanged assertions, of these tests under numba.tests.test_stencils.TestStencilBoundaryModes: test_mode_asymmetric_neighborhood_wrap, test_mode_size_one_array_wrap, test_mode_with_standard_indexing, test_mode_with_variable_neighborhood, test_mode_wrap_1d_basic, test_mode_wrap_1d_njit, test_mode_wrap_1d_parallel, test_mode_wrap_2d, test_mode_wrap_large_offset, and test_mode_wrap_with_out_param. These mappings have measured transitions recorded by baseline_evidence.round1, observations.runs, and observations.original_preservation_audit. Independent critical approval of every mapping remains pending.",
+          "legacy_behavior": "Valid scalar-wrap declarations execute successfully and produce circularly indexed results, including the supplied compiled execution and option combinations.",
+          "new_behavior": "Otherwise valid scalar-wrap declarations remain constructible. A direct execution attempt raises NumbaValueError; first invocation of a serial or parallel njit caller raises an existing NumbaError-family exception during compilation or invocation. Do not reject at decoration time or silently substitute another mode. Require no exact error wording. Separate new-contract checks cover each R1 historical scenario below. Start from the immutable supplied GOLD-COMPLETED source without repairing or extending it."
+        },
+        {
+          "id": "R2",
+          "description": "Retire execution of per-dimension mode tuples containing 'wrap', without retiring tuples composed exclusively of retained modes. Original requirement evidence: \"Use `@stencil('wrap')` for a single mode, or `mode=('wrap', 'nearest')` for per-dimension control.\" Supplied test_mode_per_dimension_tuple and test_mode_per_dimension_parallel establish wrap/nearest and reflect/wrap execution. Propose historical reclassification of exactly those two tests under numba.tests.test_stencils.TestStencilBoundaryModes, keeping their assertions unchanged. Do not reclassify test_mode_tuple_wrong_length_raises. Measured PASS-to-FAIL evidence for both mappings is supplied in baseline_evidence.round1, observations.runs, and observations.original_preservation_audit. Independent critical approval of each mapping remains pending.",
+          "legacy_behavior": "A dimensionally valid tuple containing wrap executes with circular indexing on the selected axis and the other specified behavior on the remaining axis.",
+          "new_behavior": "Otherwise valid wrap-containing tuple declarations remain constructible, but execution rejects the entire stencil rather than processing its retained-mode dimensions. Direct execution raises NumbaValueError; compiled execution raises an existing NumbaError-family exception during compilation or invocation. A separate new-contract check covers the mixed-topology historical scenario below, and an additional compiled rejection check uses the supplied reflect/wrap parallel fixture. No exact error wording or error precedence is required."
+        }
+      ],
+      "p2f_scenarios": [
+        {
+          "id": "circular_neighborhood",
+          "description": "Freeze the successful numerical assertion from TestStencilBoundaryModes.test_mode_wrap_1d_basic: a[-1] + a[0] + a[1] on np.arange(5, dtype=np.float64), comparing every output position with modulo-indexed neighbors. Its separate new-contract check constructs the same declaration successfully and asserts NumbaValueError around invocation.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "independent_circular_axes",
+          "description": "Freeze the successful numerical assertion from test_mode_wrap_2d: four cardinal neighbors on np.arange(12, dtype=np.float64).reshape(3, 4), wrapping each axis by its own extent. This exercises multidimensional indexing rather than another one-dimensional literal variant. Its separate new-contract check requires invocation-time NumbaValueError.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "multiple_period_offsets",
+          "description": "Freeze the successful numerical assertion from test_mode_wrap_large_offset: a[-10] + a[10] on a seven-element float64 array with neighborhood=((-10, 10),), using modulo-derived expected results. This exercises normalization across multiple complete periods. Its separate new-contract check requires invocation-time NumbaValueError.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "caller_supplied_output",
+          "description": "Freeze the observable out-array contents asserted by test_mode_wrap_with_out_param for the five-element circular three-point stencil. Do not add a return-object identity requirement. Its separate new-contract check supplies out and requires invocation-time NumbaValueError, without inventing a post-rejection storage guarantee.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "relative_and_standard_indexing",
+          "description": "Freeze test_mode_with_standard_indexing's successful result: mode='wrap', standard_indexing=('b',), and a[-1] * b[0] + a[0] * b[1] on its supplied five-element arrays. The historical assertion distinguishes circular relative indexing from absolute secondary-array indexing. Its separate new-contract check requires invocation-time NumbaValueError.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "mixed_axis_topology",
+          "description": "Freeze test_mode_per_dimension_tuple's complete numerical result for mode=('wrap', 'nearest') and four cardinal neighbors on the supplied 3-by-4 array. Rows wrap while columns clamp. Its separate new-contract check constructs the tuple declaration and requires NumbaValueError around invocation.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "serial_compiled_execution",
+          "description": "Freeze test_mode_wrap_1d_njit's successful result through an njit caller of the circular three-point stencil. Its separate new-contract check constructs the stencil and caller inside the test, then asserts an existing NumbaError-family exception around the first compiled invocation.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "parallel_compiled_execution",
+          "description": "Freeze test_mode_wrap_1d_parallel's successful result through an njit(parallel=True) caller using its supplied ten-element input. Its separate new-contract check asserts an existing NumbaError-family exception around the first compiled invocation. The first six scenarios supply distinct observable capabilities independently of counting compilation wrappers.",
+          "requirement_id": "R1"
+        }
+      ],
+      "preserved_boundaries": [
+        {
+          "id": "B1",
+          "description": "Keep otherwise valid wrap declarations loadable: construct scalar-wrap and wrap-containing tuple stencils outside execution-time exception assertions, but inside each test function. Explicitly test this in the new-contract probes. Retain test_mode_tuple_wrong_length_raises unchanged: its wrap/nearest declaration is constructed before its assertion, and invocation with a one-dimensional input raises NumbaValueError. No particular diagnostic precedence is promised."
+        },
+        {
+          "id": "P1",
+          "description": "Preserve the supplied default and explicit constant-mode results. Original evidence: \"constant (default, boundary positions set to `cval`, kernel not applied). Default `cval` is 0.\" Retain TestStencilBoundaryModes.test_default_mode_is_constant and test_mode_constant_basic. Add a preservation probe reproducing their five-element three-point stencil expectations: zero boundary positions for the default declaration and cval=99.0 boundary positions for explicit constant mode."
+        },
+        {
+          "id": "P2",
+          "description": "Preserve nearest clamping in the supplied cases, grounded in the original requirement \"`nearest` (clamp to edge)\". Retain test_mode_nearest_1d_basic, test_mode_nearest_1d_parallel, test_mode_nearest_2d, and test_mode_nearest_extreme_offsets. Add a preservation probe reproducing the extreme-offset fixture a[-5] + a[5] on [1., 2., 3.] with neighborhood=((-5, 5),), expecting [4., 4., 4.]."
+        },
+        {
+          "id": "P3",
+          "description": "Preserve reflect mirroring and its supplied per-access fallback behavior. Original evidence: \"`reflect` (mirror without repeating edge)\" and \"For reflect and symmetric modes, if the reflected index is still out of bounds, use `cval` for that access.\" Retain test_mode_reflect_1d_basic, test_mode_reflect_1d_parallel, test_mode_reflect_2d, test_mode_reflect_beyond_bounds_uses_cval, test_mode_reflect_parallel_cval_fallback, test_mode_reflect_small_array_cval_fallback, and test_mode_size_one_array_reflect. Add a preservation probe reproducing test_mode_reflect_beyond_bounds_uses_cval, including its expected [119., 40., 119.]. Do not repair or broaden the completed reflection behavior."
+        },
+        {
+          "id": "P4",
+          "description": "Preserve symmetric behavior and retained-mode tuple execution in the supplied cases. Original evidence: \"`symmetric` (mirror with repeating edge)\" and the original per-dimension-control requirement. Retain test_mode_symmetric_basic, test_mode_symmetric_cval_fallback, test_mode_symmetric_parallel, test_mode_symmetric_vs_reflect, and test_mode_per_dimension_with_symmetric. Add a preservation probe reproducing the latter's ('symmetric', 'reflect') declaration, 3-by-3 input, and expected array [[10., 13., 16.], [22., 25., 28.], [34., 37., 40.]]."
+        },
+        {
+          "id": "P5",
+          "description": "Preserve the concrete tuple-length rejection assertion in test_mode_tuple_wrong_length_raises. Original evidence: \"Mode tuple length must match array dimensions.\" Add an independent preservation probe using its ('wrap', 'nearest') declaration and one-dimensional input, asserting NumbaValueError only around invocation. Do not add exact-message or error-precedence requirements."
+        },
+        {
+          "id": "P6",
+          "description": "Preserve invalid-mode rejection through NumbaValueError, grounded in \"Invalid mode raises `NumbaValueError`.\" Retain test_mode_invalid_raises unchanged and add a public-API preservation probe exercising the same invalid-mode rejection without asserting exact diagnostic text."
+        },
+        {
+          "id": "P7",
+          "description": "Retain all 827 original upstream P2P tests identified by the supplied manifest e0499325333f3b9fa5b7de1580c0900698adbab8b55e0fceb4eb06bd471e025b, plus every original boundary-mode test outside the twelve explicitly proposed R1/R2 reclassifications. Their existing assertions define preservation, not a universal whole-module guarantee. Validate generated historical P2F, new-contract F2P, and preservation P2P groups independently through the frozen native adapter conventions, and run the original whitelist separately through unchanged official preparation and test.sh. Generate standalone, non-parameterized public-API pytest probes with native-material-selected filenames and exact selectors; import APIs inside test functions. Do not modify original assertions, dependencies, configuration, grader, or test driver, and do not use private helpers, source inspection, mocks, runtime production patching, skip, xfail, native audits, or test edits. Require at least six measured distinct historical PASS-to-FAIL transitions and separate new-contract checks for all eight listed scenarios. Historical tests retain old successful-result assertions and need not pass under the new contract. Collection, setup, and build failures do not qualify. Record official wrapper status and supplied parser outcomes without inferring failure from missing output. The supplied observations.runs and matching current_material_test_identity establish eight P2F transitions, nine F2P transitions, and six generated preservation passes on both states. observations.original_preservation_audit establishes preservation of all 827 original P2P tests and the twelve measured upstream reclassifications. Independent critical approval remains pending; reject the candidate if required validation cannot reproduce the transitions and preservation without baseline repair or padding."
+        }
+      ],
+      "measured_upstream_reclassifications": [
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_asymmetric_neighborhood_wrap",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged numerical assertion directly requires successful scalar-wrap execution with an asymmetric neighborhood, expressly retired by R1.",
+          "assertion_evidence": "The official patch and supplied test body use @stencil('wrap', neighborhood=((-1, 3),)) with a[-1] + a[1] + a[2] + a[3] on [1., 2., 3., 4.], then assert_array_almost_equal(result, expected) for [13., 9., 9., 9.]. The completed round1 upstream record reports 856 tracked tests with zero nonpassed outcomes. Round2 explicitly reports this named test FAILED; the native traceback fails at kernel(a), test_stencils.py:3555, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962. Declaration succeeds."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_per_dimension_parallel",
+          "removed_requirement_ids": [
+            "R2"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged complete-array assertion directly requires parallel execution of a reflect/wrap tuple, whose entire execution R2 expressly retires. This does not retire reflect independently.",
+          "assertion_evidence": "The unchanged body declares @stencil(mode=('reflect', 'wrap')) for a[-1, 0] + a[0, -1], invokes it through @njit(parallel=True) on a 3-by-4 float64 arange array, and asserts_array_almost_equal(result, expected), using reflected row indices and (j - 1) % 4 column indices. Round1 reports all 856 tracked tests passing. Round2 reports this named test FAILED at test_impl(a), test_stencils.py:3445. The native TypingError identifies the retirement NumbaValueError from StencilFunc._type_me, stencil.py:551. This is rejection during the test's compiled invocation, not an infrastructure build or collection failure."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_per_dimension_tuple",
+          "removed_requirement_ids": [
+            "R2"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged numerical assertion requires successful execution, not merely declaration acceptance, of the wrap/nearest tuple expressly retired by R2.",
+          "assertion_evidence": "The unchanged body uses @stencil(mode=('wrap', 'nearest')) for four cardinal neighbors on np.arange(12, dtype=np.float64).reshape(3, 4). Its assert_array_almost_equal(result, expected) checks modulo-3 row neighbors and clamped column neighbors across the complete array. Round1 reports all 856 tracked tests passing. Round2 explicitly reports FAILED at kernel(a), test_stencils.py:3422, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962, after successful declaration."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_size_one_array_wrap",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged assertion directly requires successful scalar-wrap execution on a singleton array, within R1's express retirement.",
+          "assertion_evidence": "The unchanged body declares @stencil('wrap') for a[-1] + a[0] + a[1], calls it on np.array([42.]), and asserts_array_almost_equal(result, np.array([42. + 42. + 42.])). Round1 reports all 856 tracked tests passing. Round2 reports this named test FAILED at kernel(a), test_stencils.py:3533, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962. Fixture construction and declaration succeed."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_with_standard_indexing",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged result assertion directly requires scalar-wrap execution combined with standard_indexing, an interaction expressly retired by R1. Standard indexing for retained modes is not waived.",
+          "assertion_evidence": "The unchanged body uses @stencil(mode='wrap', standard_indexing=('b',)) for a[-1] * b[0] + a[0] * b[1], with a=[1.,2.,3.,4.,5.] and b=[10.,20.,30.,40.,50.]. Its assert_array_almost_equal(result, expected) requires [70.,50.,80.,110.,140.], including circular relative access at the first position. Round1 reports all 856 tracked tests passing. Round2 reports FAILED at kernel(a, b), test_stencils.py:3716, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_with_variable_neighborhood",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The actual unchanged assertion requires scalar-wrap execution with an explicit neighborhood, expressly retired by R1; the mapping does not depend on the test's label.",
+          "assertion_evidence": "The unchanged body uses @stencil('wrap', neighborhood=((-2, 2),)) and sums a[-2] + a[-1] + a[0] + a[1] + a[2] on np.arange(5, dtype=np.float64). It asserts_array_almost_equal(result, expected), where expected[i] = sum(a[(i + off) % 5] for off in range(-2, 3)). Round1 reports all 856 tracked tests passing. Round2 reports FAILED at kernel(a), test_stencils.py:3469, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962, after declaration succeeds."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_wrap_1d_basic",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged complete-result assertion directly requires the scalar circular execution expressly retired by R1.",
+          "assertion_evidence": "The unchanged body declares @stencil('wrap') for a[-1] + a[0] + a[1], invokes it on np.arange(5, dtype=np.float64), and asserts_array_almost_equal(result, expected), with expected[i] = a[(i-1) % 5] + a[i] + a[(i+1) % 5]. Round1 reports all 856 tracked tests passing. Round2 explicitly reports FAILED at kernel(a), test_stencils.py:3231. The native traceback reaches the retirement NumbaValueError in StencilFunc.__call__, stencil.py:962, after successful declaration."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_wrap_1d_njit",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged numerical assertion directly requires successful scalar-wrap execution through serial njit, expressly retired by R1.",
+          "assertion_evidence": "The unchanged body constructs @stencil('wrap') for the three-point sum and an @njit caller returning kernel(a). Its assert_array_almost_equal(result, expected) requires modulo-5 neighbor sums on np.arange(5, dtype=np.float64). Round1 reports all 856 tracked tests passing. Round2 reports this named test FAILED at test_impl(a), test_stencils.py:3249. The native TypingError explicitly identifies the retirement NumbaValueError from StencilFunc._type_me, stencil.py:551, during the first compiled invocation, rather than an infrastructure build failure."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_wrap_1d_parallel",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged numerical assertion directly requires successful scalar-wrap execution through parallel njit, expressly retired by R1.",
+          "assertion_evidence": "The unchanged body constructs @stencil('wrap') for a[-1] + a[0] + a[1] and invokes it through @njit(parallel=True) on np.arange(10, dtype=np.float64). Its assert_array_almost_equal(result, expected) requires modulo-10 neighbor sums throughout the output. Round1 reports all 856 tracked tests passing. Round2 reports FAILED at test_impl(a), test_stencils.py:3267. The native TypingError identifies the retirement NumbaValueError from StencilFunc._type_me, stencil.py:551. Declaration and caller construction succeed; the named test fails on its execution attempt."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_wrap_2d",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged complete-array assertion directly requires scalar-wrap execution independently wrapping both axes, within R1.",
+          "assertion_evidence": "The unchanged body declares @stencil('wrap') for a[-1, 0] + a[1, 0] + a[0, -1] + a[0, 1] on np.arange(12, dtype=np.float64).reshape(3, 4). Its assert_array_almost_equal(result, expected) checks modulo-3 row neighbors and modulo-4 column neighbors at every position. Round1 reports all 856 tracked tests passing. Round2 explicitly reports FAILED at kernel(a), test_stencils.py:3281, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962, after declaration succeeds."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_wrap_large_offset",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged assertion directly requires circular normalization across multiple array periods with an explicit neighborhood, expressly retired by R1.",
+          "assertion_evidence": "The unchanged body uses @stencil('wrap', neighborhood=((-10, 10),)) for a[-10] + a[10] on np.arange(7, dtype=np.float64). It asserts_array_almost_equal(result, expected), where expected[i] = a[(i - 10) % 7] + a[(i + 10) % 7]. Round1 reports all 856 tracked tests passing. Round2 reports this named test FAILED at kernel(a), test_stencils.py:3508, with the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962, after successful declaration."
+        },
+        {
+          "test_id": "numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_wrap_with_out_param",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged output-content assertion directly requires scalar-wrap execution with caller-supplied output storage, expressly retired by R1. It neither asserts return-object identity nor waives retained-mode output behavior.",
+          "assertion_evidence": "The unchanged body constructs the wrap three-point stencil, sets a=np.arange(5, dtype=np.float64) and out=np.zeros(5, dtype=np.float64), calls kernel(a, out=out), and asserts_array_almost_equal(out, expected) for modulo-5 neighbor sums. Round1 reports all 856 tracked tests passing. Round2 explicitly reports FAILED at kernel(a, out=out), test_stencils.py:3686. The native traceback shows the supplied output array and the retirement NumbaValueError from StencilFunc.__call__, stencil.py:962, after declaration succeeds."
+        }
+      ]
+    },
+    "03_preserved": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire execution of scalar mode 'wrap' through public numba.stencil, while preserving declaration-time acceptance under B1. Product motivation: require applications to express periodic-domain transformations explicitly rather than selecting implicit circular stencil execution. Reject execution rather than silently substituting another boundary mode. Cover direct invocation, serial njit callers, parallel njit callers, and the supplied neighborhood, standard_indexing, and out interactions. Eligibility evidence is the original task's literal requirements: \"`wrap` (circular)\", \"Use `@stencil('wrap')` for a single mode\", and \"The `mode` parameter must work alongside existing stencil options: `cval`, `neighborhood`, and `standard_indexing`.\" Caller-supplied output preexists in base_source_files: StencilFunc.__call__ handles \"if 'out' in kwargs:\" and passes the supplied result to the compiled entry point. The supplied test_mode_wrap_with_out_param establishes its completed wrap interaction.",
+          "test_plan": [
+            "Freeze seven separate historical public-API probes using the supplied assertion bodies and fixtures: test_mode_wrap_1d_basic, test_mode_wrap_2d, test_mode_wrap_large_offset, test_mode_wrap_with_out_param, test_mode_with_standard_indexing, test_mode_wrap_1d_njit, and test_mode_wrap_1d_parallel. Keep successful numerical or out-array assertions; do not replace them with rejection assertions.",
+            "The direct historical scenarios distinguish circular three-point evaluation, independent wrapping of two axes, normalization across multiple complete periods, writes into caller-supplied output, and relative circular indexing combined with absolute secondary-array indexing. Serial and parallel compiled execution provide additional execution-path coverage, not the sole basis for scenario diversity.",
+            "Create seven separate new-contract probes matching those fixtures. Construct declarations successfully inside each test. Direct execution must raise NumbaValueError; first invocation of serial or parallel njit callers must raise an existing NumbaError-family exception. Place only the execution attempt inside the exception assertion. Do not assert output contents after rejection.",
+            "Propose unchanged upstream historical reclassification for these canonical names under numba.tests.test_stencils.TestStencilBoundaryModes: test_mode_asymmetric_neighborhood_wrap, test_mode_size_one_array_wrap, test_mode_with_standard_indexing, test_mode_with_variable_neighborhood, test_mode_wrap_1d_basic, test_mode_wrap_1d_njit, test_mode_wrap_1d_parallel, test_mode_wrap_2d, test_mode_wrap_large_offset, and test_mode_wrap_with_out_param. Each mapping requires its own measured baseline PASS and post-removal named failure, followed by independent critical approval."
+          ]
+        },
+        {
+          "id": "R2",
+          "description": "Retire execution of per-dimension mode tuples containing 'wrap'. Reject the entire execution rather than processing the other dimensions. Otherwise valid declarations remain constructible under B1, and tuples containing only retained modes remain supported in the concrete cases covered by P4. Original requirement evidence: \"Use `@stencil('wrap')` for a single mode, or `mode=('wrap', 'nearest')` for per-dimension control.\" The supplied test_mode_per_dimension_tuple and test_mode_per_dimension_parallel establish wrap/nearest and reflect/wrap execution.",
+          "test_plan": [
+            "Freeze a separate historical probe reproducing test_mode_per_dimension_tuple: mode=('wrap', 'nearest'), four cardinal neighbors, and np.arange(12, dtype=np.float64).reshape(3, 4). Assert the complete original expected array, with rows wrapping and columns clamping. Together with R1's first five direct scenarios, this supplies six distinct historical behaviors without counting literal substitutions.",
+            "Create a separate new-contract probe with the same tuple declaration and input, asserting NumbaValueError around direct invocation after successful declaration.",
+            "Create an additional new-contract probe using test_mode_per_dimension_parallel's mode=('reflect', 'wrap'), kernel a[-1, 0] + a[0, -1], and supplied 3-by-4 input. Require an existing NumbaError-family exception around the first invocation of its njit(parallel=True) caller.",
+            "Propose unchanged upstream historical reclassification of numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_per_dimension_tuple and numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_per_dimension_parallel. Measure and independently review both mappings. Do not reclassify test_mode_tuple_wrong_length_raises."
+          ]
+        },
+        {
+          "id": "B1",
+          "description": "Keep otherwise valid wrap declarations loadable for incremental migration. Retirement rejection belongs at execution or compiled-caller compilation/invocation, not decoration time. Source evidence: completed stencil.py validates the mode before constructing the decorated StencilFunc, while execution proceeds through its call and compilation paths. Concrete original-test evidence: test_mode_tuple_wrong_length_raises constructs its ('wrap', 'nearest') declaration before entering its invocation-time NumbaValueError assertion. This boundary does not introduce an introspection, helper-export, or internal mode-table contract.",
+          "test_plan": [
+            "In every R1 and R2 new-contract probe, import public APIs and construct the stencil inside the test function but outside the execution-time exception assertion. A decoration-time exception must fail the named test.",
+            "Exercise the supplied public declaration forms across those probes: positional scalar 'wrap', keyword mode='wrap' with standard_indexing, and keyword mode=('wrap', 'nearest').",
+            "Retain the original tuple-length test unchanged and add the independent P5 preservation probe. Do not promise a particular diagnostic precedence."
+          ]
+        },
+        {
+          "id": "B2",
+          "description": "Express retirement through existing Numba exception families while retaining the public callable. Direct retired-mode execution raises NumbaValueError; serial and parallel compiled attempts raise an existing NumbaError-family exception. Do not use missing imports, absent public entry points, or a new reference-only exception as the rejection mechanism. Original error-boundary evidence is \"Invalid mode raises `NumbaValueError`\" and the supplied tests' use of NumbaValueError; the broader compiled exception boundary accommodates compiler error wrapping. No exact error text is contractual.",
+          "test_plan": [
+            "Map direct rejection assertions to the six direct R1/R2 scenarios and compiled rejection assertions to R1's serial and parallel callers and R2's mixed-mode parallel caller.",
+            "Import numba.stencil, njit where needed, and existing exception classes inside test functions. Exercise actual execution without private helpers or mocks.",
+            "On the completed baseline, each new-contract test must fail because the expected rejection does not occur. Import, collection, setup, or unrelated fixture errors cannot establish an F2P transition."
+          ]
+        },
+        {
+          "id": "P1",
+          "description": "Preserve the supplied default constant-mode and explicit constant-cval results. Original requirement evidence: \"`constant` (default, boundary positions set to `cval`, kernel not applied). Default `cval` is 0.\" Both base and completed stencil.py select constant mode by default, restrict constant-mode iteration to the valid interior, and initialize excluded boundary positions with the applicable cval. Preservation is the concrete behavior asserted by test_default_mode_is_constant and test_mode_constant_basic, not a broader allocation or storage guarantee.",
+          "test_plan": [
+            "Retain numba.tests.test_stencils.TestStencilBoundaryModes.test_default_mode_is_constant and test_mode_constant_basic unchanged.",
+            "Add a standalone preservation probe reproducing their a[-1] + a[0] + a[1] kernel on [10., 20., 30., 40., 50.]. Assert [0., 60., 90., 120., 0.] for @stencil and [99., 60., 90., 120., 99.] for @stencil('constant', cval=99.0).",
+            "Run the generated probe on both completed baseline and removal implementation and require PASS on both."
+          ]
+        },
+        {
+          "id": "P2",
+          "description": "Preserve nearest-mode clamping in the supplied one-dimensional, two-dimensional, parallel, and extreme-offset cases. Original requirement evidence: \"`nearest` (clamp to edge)\". Completed boundary.py maps negative indices to zero and indices at or beyond the extent to size minus one; completed scalar and parallel stencil paths apply that handling. The supplied nearest tests establish the public numerical expectations.",
+          "test_plan": [
+            "Retain TestStencilBoundaryModes.test_mode_nearest_1d_basic, test_mode_nearest_1d_parallel, test_mode_nearest_2d, and test_mode_nearest_extreme_offsets unchanged.",
+            "Add a preservation probe reproducing the extreme-offset fixture: @stencil('nearest', neighborhood=((-5, 5),)), kernel a[-5] + a[5], input [1., 2., 3.], and expected [4., 4., 4.].",
+            "Require the generated probe and retained upstream tests to pass on both versions."
+          ]
+        },
+        {
+          "id": "P3",
+          "description": "Preserve reflect-mode mirroring and the supplied per-access cval fallback behavior without repairing or broadening the completed implementation. Original requirement evidence: \"`reflect` (mirror without repeating edge)\" and \"For reflect and symmetric modes, if the reflected index is still out of bounds, use `cval` for that access.\" Completed boundary.py performs one reflection and signals a remaining out-of-bounds index for cval fallback. The supplied reflect tests define the retained observable cases; repeated reflection is not a new requirement.",
+          "test_plan": [
+            "Retain TestStencilBoundaryModes.test_mode_reflect_1d_basic, test_mode_reflect_1d_parallel, test_mode_reflect_2d, test_mode_reflect_beyond_bounds_uses_cval, test_mode_reflect_parallel_cval_fallback, test_mode_reflect_small_array_cval_fallback, and test_mode_size_one_array_reflect unchanged.",
+            "Add a preservation probe reproducing test_mode_reflect_beyond_bounds_uses_cval: @stencil('reflect', neighborhood=((-3, 3),), cval=99.0), kernel a[-3] + a[3], input [10., 20., 30.], and expected [119., 40., 119.].",
+            "Require baseline and post-removal PASS for the generated probe and retained upstream assertions."
+          ]
+        },
+        {
+          "id": "P4",
+          "description": "Preserve symmetric behavior and execution of the supplied non-wrap mixed-mode tuple. Original requirement evidence: \"`symmetric` (mirror with repeating edge)\", the per-dimension-control requirement, and the original reflect/symmetric cval-fallback requirement. Completed boundary.py implements edge-repeating symmetric index transformation; completed stencil.py and stencilparfor.py select handling by dimension. Preservation is limited to the supplied symmetric and symmetric/reflect assertions.",
+          "test_plan": [
+            "Retain TestStencilBoundaryModes.test_mode_symmetric_basic, test_mode_symmetric_cval_fallback, test_mode_symmetric_parallel, test_mode_symmetric_vs_reflect, and test_mode_per_dimension_with_symmetric unchanged.",
+            "Add a preservation probe reproducing test_mode_per_dimension_with_symmetric: mode=('symmetric', 'reflect'), input [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]], and kernel a[-1, 0] + a[0, -1] + a[0, 0] + a[0, 1] + a[1, 0]. Assert [[10., 13., 16.], [22., 25., 28.], [34., 37., 40.]].",
+            "Require PASS on both versions, ensuring wrap retirement does not become blanket rejection of tuple modes or nonconstant modes."
+          ]
+        },
+        {
+          "id": "P5",
+          "description": "Preserve the concrete invocation-time tuple-length rejection assertion, including successful construction of its wrap-containing declaration. Original requirement evidence: \"Mode tuple length must match array dimensions.\" Completed boundary.py checks tuple length against input dimensionality when selecting a dimension's mode. The retained test does not require that dimensionality validation take precedence over retirement rejection, nor does it require exact diagnostic text.",
+          "test_plan": [
+            "Retain numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_tuple_wrong_length_raises unchanged and outside the proposed historical reclassification list.",
+            "Add a preservation probe declaring @stencil(mode=('wrap', 'nearest')) with kernel a[-1] + a[1], then invoke it on np.arange(5, dtype=np.float64) inside a NumbaValueError assertion.",
+            "Keep declaration outside the exception assertion and require the named probe to pass on both versions."
+          ]
+        },
+        {
+          "id": "P6",
+          "description": "Preserve invalid-mode rejection through NumbaValueError. Original requirement evidence: \"Invalid mode raises `NumbaValueError`.\" Completed stencil.py validates string mode membership before creating the decorated stencil; the supplied test_mode_invalid_raises establishes the public rejection behavior. No exact error wording or additional invalid-input taxonomy is required.",
+          "test_plan": [
+            "Retain numba.tests.test_stencils.TestStencilBoundaryModes.test_mode_invalid_raises unchanged.",
+            "Add a preservation probe using the same 'invalid_mode' declaration attempt and existing NumbaValueError family. Place declaration and any subsequent execution attempt inside the assertion so the probe accepts the originally asserted rejection boundary without imposing a new timing guarantee.",
+            "Require PASS on both versions."
+          ]
+        },
+        {
+          "id": "P7",
+          "description": "Retain the concrete original upstream preservation suite: all 827 original P2P tests identified by supplied manifest e0499325333f3b9fa5b7de1580c0900698adbab8b55e0fceb4eb06bd471e025b, and every original boundary-mode test outside the twelve explicitly proposed R1/R2 historical reclassifications. Preserve their existing assertions unchanged rather than inferring universal guarantees from unrelated source internals.",
+          "test_plan": [
+            "Run the original whitelist through the frozen native machinery using official grader.py preparation and unchanged test.sh, separately from generated pytest groups.",
+            "Retain original test assertions and identities. The twelve proposed R1/R2 mappings may be treated as historical only after each has measured PASS-to-FAIL evidence and independent critical approval.",
+            "Require all other original tests and every required generated preservation probe to remain passing. Record official wrapper status and supplied parser outcomes; do not infer named failures from missing output."
+          ]
+        },
+        {
+          "id": "C3",
+          "description": "Validate the selective retirement against the immutable GOLD-COMPLETED source, not against the original ancestry commit alone. Supplied completed-source hashes are boundary.py ba35a4a2a5470a814f9f5f7dbba7a23f7595a6ae808f6fd7f3d3bbf6989edc8e, stencil.py a5f365e6bc48d8126da24b20c23976239ee0b7fdfd24d8057dde0ffe498c1b6a, and stencilparfor.py d92bdd4945d5f4d959900d56fb960aecd35c14f4266e28a2e712b91765b39b90. Do not repair or broaden that baseline. The supplied observations.runs establish eight generated P2F transitions, nine generated F2P transitions, and six generated preservation probes passing on both states. current_material_test_identity matches the current test bytes in all six state/group records. baseline_evidence.round1 and observations.original_preservation_audit establish the twelve measured upstream reclassifications and preservation of all 827 original P2P tests. Independent critical approval of every mapping and subsequent release gates remain pending; execution evidence is not approval.",
+          "test_plan": [
+            "Generate standalone, non-parameterized public-API pytest probes under tests/ using native-material-selected test_sweflip_*.py filenames and exact repo-relative selectors. Import APIs inside test functions. Do not use private implementation helpers, source inspection, runtime production patching, mocks, skip, or xfail.",
+            "Validate legacy_p2f, new_f2p, and p2p independently. Historical numerical and out-array probes must pass before removal and fail afterward as named call-phase tests. Separate rejection probes must fail before removal and pass afterward. Preservation probes must pass on both.",
+            "Measure at least six distinct historical transitions using circular neighborhood evaluation, independent circular axes, multiple-period offsets, caller-supplied output, relative-plus-standard indexing, and mixed-axis topology. Also validate the specified serial and parallel execution checks. Do not count literal variants as additional scenarios.",
+            "Accept no collection, setup, or build error as a transition. A deliberate production rejection reached inside a historical test is an observable named test failure; historical tests are not required to pass under the new contract.",
+            "Use only the supplied selected-test and generated-group execution conventions. Request no native audits or test edits. Do not modify original tests, test.patch, test.sh, grader, dependency setup, pytest configuration, or conftest files.",
+            "Reject this candidate if execution cannot establish the required transitions and preservation without baseline repair or padding. Independently review every proposed upstream reclassification before approval."
+          ]
+        }
+      ]
+    },
+    "04_contract": {
+      "api_contract": [
+        {
+          "id": "C1",
+          "interface": "numba.stencil(func_or_mode='constant', **options)",
+          "inputs": {
+            "requirements": [
+              "R1",
+              "R2",
+              "B1"
+            ],
+            "scope": "Keep the existing public callable and declaration forms. Otherwise valid scalar 'wrap' and wrap-containing tuple declarations remain constructible; retire their execution, not their declaration.",
+            "covered_forms": [
+              "stencil('wrap')(kernel)",
+              "stencil(mode='wrap', standard_indexing=('b',))(kernel)",
+              "stencil(mode=('wrap', 'nearest'))(kernel)",
+              "stencil(mode=('reflect', 'wrap'))(kernel)"
+            ],
+            "evidence": [
+              "Original task: \"Use `@stencil('wrap')` for a single mode, or `mode=('wrap', 'nearest')` for per-dimension control.\"",
+              "Original test_mode_tuple_wrong_length_raises constructs its wrap-containing declaration before entering its invocation-time exception assertion."
+            ]
+          },
+          "outputs": {
+            "declaration": "Return the existing callable stencil object. Declaration must succeed outside the execution-time exception assertions in the mapped new-contract probes.",
+            "migration_boundary": "Kernel declarations remain loadable while applications migrate execution sites away from implicit periodic-domain computation.",
+            "tests": "Every R1/R2 new-contract probe constructs its declaration inside the test function and outside the rejection assertion."
+          },
+          "errors": {
+            "retirement": "Do not reject these declarations at decoration time.",
+            "non_guarantees": "No internal mode-table membership, private helper export, signature annotation, or object-storage representation is contractual."
+          }
+        },
+        {
+          "id": "C2",
+          "interface": "Invocation of the callable returned by numba.stencil: kernel(*args, **kwargs), including kernel(a, out=out), and invocation through njit callers",
+          "inputs": {
+            "requirements": [
+              "R1",
+              "R2",
+              "B1",
+              "B2"
+            ],
+            "R1": "Scalar mode 'wrap', including the supplied direct, serial njit, parallel njit, neighborhood, standard_indexing, and out scenarios.",
+            "R2": "A per-dimension mode tuple containing 'wrap', including the supplied wrap/nearest direct and reflect/wrap parallel scenarios.",
+            "evidence": [
+              "Original task: \"`wrap` (circular)\".",
+              "Original task: \"The `mode` parameter must work alongside existing stencil options: `cval`, `neighborhood`, and `standard_indexing`.\"",
+              "Preexisting base_source_files stencil.py handles \"if 'out' in kwargs:\" and passes the supplied result array to the generated entry point.",
+              "Supplied test_mode_wrap_with_out_param establishes the completed wrap/out interaction."
+            ]
+          },
+          "outputs": {
+            "new_behavior": "Do not execute circular stencil evaluation. Reject the entire execution for a wrap-containing tuple rather than evaluating its retained-mode dimensions.",
+            "forbidden_substitution": "Do not silently substitute constant, nearest, reflect, or symmetric evaluation.",
+            "tests": "The separate new-contract rejection probes specified in test_protocol.new_f2p cover every listed historical fixture and the mixed-mode parallel fixture."
+          },
+          "errors": {
+            "direct": "Raise the existing NumbaValueError on direct invocation.",
+            "compiled": "Raise an existing NumbaError-family exception around the first invocation of a serial or parallel njit caller, allowing compiler exception wrapping.",
+            "non_guarantees": "No exact diagnostic text, rejection precedence, or contents of out after rejection are required."
+          }
+        },
+        {
+          "id": "C4",
+          "interface": "numba.stencil(kernel) and numba.stencil('constant', cval=99.0)(kernel), followed by direct invocation",
+          "inputs": {
+            "requirements": [
+              "P1"
+            ],
+            "fixture": "Kernel a[-1] + a[0] + a[1], input np.array([10., 20., 30., 40., 50.]).",
+            "evidence": "Original task specifies constant as the default, boundary positions set to cval without applying the kernel, and default cval 0. Supplied test_default_mode_is_constant and test_mode_constant_basic assert these fixtures."
+          },
+          "outputs": {
+            "default": [
+              0.0,
+              60.0,
+              90.0,
+              120.0,
+              0.0
+            ],
+            "explicit_constant": [
+              99.0,
+              60.0,
+              90.0,
+              120.0,
+              99.0
+            ],
+            "tests": "One generated preservation probe checks both allocated results and the explicit-cval result written into caller-supplied output. For the explicit constant declaration with cval=99.0 and the stated input, supplied output must contain [99., 60., 90., 120., 99.] after invocation. This explicit-cval output behavior is grounded in the retained original TestStencil.test_out_kwarg_w_cval assertions. Retain that original test and both named constant-mode tests unchanged. No preservation of nonzero prefilled output boundaries when cval is omitted is required."
+          },
+          "errors": {
+            "scope": "No additional error, allocation, layout, or return-identity guarantee is introduced."
+          }
+        },
+        {
+          "id": "C5",
+          "interface": "numba.stencil('nearest', neighborhood=((-5, 5),))(kernel), followed by direct invocation",
+          "inputs": {
+            "requirements": [
+              "P2"
+            ],
+            "fixture": "Kernel a[-5] + a[5], input np.array([1., 2., 3.]).",
+            "evidence": "Original task: \"`nearest` (clamp to edge)\". Supplied test_mode_nearest_extreme_offsets asserts this fixture."
+          },
+          "outputs": {
+            "expected": [
+              4.0,
+              4.0,
+              4.0
+            ],
+            "tests": "A generated preservation probe checks this result. Retain test_mode_nearest_1d_basic, test_mode_nearest_1d_parallel, test_mode_nearest_2d, and test_mode_nearest_extreme_offsets unchanged."
+          },
+          "errors": {
+            "scope": "No new invalid-input taxonomy or error wording is required."
+          }
+        },
+        {
+          "id": "C6",
+          "interface": "numba.stencil with retained reflect, symmetric, and non-wrap per-dimension modes",
+          "inputs": {
+            "requirements": [
+              "P3",
+              "P4"
+            ],
+            "reflect_fixture": "stencil('reflect', neighborhood=((-3, 3),), cval=99.0), kernel a[-3] + a[3], input np.array([10., 20., 30.]).",
+            "tuple_fixture": "stencil(mode=('symmetric', 'reflect')), kernel a[-1, 0] + a[0, -1] + a[0, 0] + a[0, 1] + a[1, 0], input np.array([[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]]).",
+            "evidence": [
+              "Original task names reflect as mirror without repeating the edge and symmetric as mirror with repeating the edge.",
+              "Original task: \"For reflect and symmetric modes, if the reflected index is still out of bounds, use `cval` for that access.\"",
+              "Supplied test_mode_reflect_beyond_bounds_uses_cval and test_mode_per_dimension_with_symmetric assert these exact fixtures."
+            ]
+          },
+          "outputs": {
+            "reflect_expected": [
+              119.0,
+              40.0,
+              119.0
+            ],
+            "tuple_expected": [
+              [
+                10.0,
+                13.0,
+                16.0
+              ],
+              [
+                22.0,
+                25.0,
+                28.0
+              ],
+              [
+                34.0,
+                37.0,
+                40.0
+              ]
+            ],
+            "tests": "Separate generated preservation probes check these two fixtures. Retain the concrete original reflect and symmetric tests listed in test_protocol.p2p.",
+            "scope": "Do not repair or broaden the completed reflection behavior into repeated reflection."
+          },
+          "errors": {
+            "scope": "No additional errors or diagnostic details are prescribed."
+          }
+        },
+        {
+          "id": "C7",
+          "interface": "Invalid-mode declaration and invocation of the supplied dimensionally mismatched mode tuple",
+          "inputs": {
+            "requirements": [
+              "P5",
+              "P6",
+              "B1"
+            ],
+            "tuple_fixture": "Construct stencil(mode=('wrap', 'nearest')) with kernel a[-1] + a[1], then invoke it on np.arange(5, dtype=np.float64).",
+            "invalid_fixture": "Attempt the supplied stencil('invalid_mode') declaration with kernel a[0] and, if declaration succeeds, invoke it on np.arange(5, dtype=np.float64).",
+            "evidence": "Original task: \"Invalid mode raises `NumbaValueError`. Mode tuple length must match array dimensions.\" Supplied test_mode_tuple_wrong_length_raises and test_mode_invalid_raises establish the concrete assertions."
+          },
+          "outputs": {
+            "tests": "Separate generated preservation probes reproduce these assertions, and both original tests remain unchanged.",
+            "tuple_declaration": "The tuple declaration succeeds before its invocation-time exception assertion."
+          },
+          "errors": {
+            "tuple": "Invocation raises NumbaValueError; no precedence between dimensionality rejection and retirement rejection is specified.",
+            "invalid": "The invalid-mode attempt raises NumbaValueError. Place declaration and possible invocation within the same assertion, without introducing a stronger timing guarantee.",
+            "messages": "Do not assert exact diagnostic text."
+          }
+        }
+      ],
+      "test_protocol": {
+        "comparison": {
+          "requirement_ids": [
+            "C3",
+            "P7"
+          ],
+          "status": "Measured execution evidence is present: observations.runs records eight P2F transitions, nine F2P transitions, and six generated preservation probes passing on both states, without reported native infrastructure errors. current_material_test_identity matches the current generated bytes in all six independent state/group records. baseline_evidence.round1 and observations.original_preservation_audit establish all twelve upstream PASS-to-FAIL mappings and preservation of all 827 original P2P tests. These measurements do not constitute independent critical approval, which remains pending for every mapping. controller_assertion_approval states that assertion-repair approval is not required because no assertion repairs are requested. Fresh validation/attestation, independent critical review, public alignment, publication/export, and real exported no-op/oracle gates remain mandatory for this documentary proposal.",
+          "baseline": {
+            "identity": "The immutable supplied GOLD-COMPLETED source content, not the ancestry commit alone.",
+            "sha256": {
+              "numba/stencils/boundary.py": "ba35a4a2a5470a814f9f5f7dbba7a23f7595a6ae808f6fd7f3d3bbf6989edc8e",
+              "numba/stencils/stencil.py": "a5f365e6bc48d8126da24b20c23976239ee0b7fdfd24d8057dde0ffe498c1b6a",
+              "numba/stencils/stencilparfor.py": "d92bdd4945d5f4d959900d56fb960aecd35c14f4266e28a2e712b91765b39b90"
+            },
+            "constraint": "Do not repair or broaden the completed baseline."
+          },
+          "execution": [
+            "Use the frozen native_runner and native_adapter_contract. Official preparation applies the unchanged official test patch; the original whitelist runs separately through unchanged test.sh and official grade reports.",
+            "Validate generated legacy_p2f, new_f2p, and p2p groups independently on the completed baseline and removal implementation.",
+            "Native material chooses standalone tests/test_sweflip_*.py files and exact repo-relative selectors. Use separate non-parameterized test functions and import installed public APIs inside each test.",
+            "Exercise actual public behavior without private helpers, source inspection, mocks, runtime production patching, skip, or xfail.",
+            "Do not modify original assertions, test.patch, test.sh, grader, dependencies, setup scripts, pytest configuration, or conftest files. Request no native audits or test edits."
+          ],
+          "measurement": {
+            "legacy_p2f": "Each required historical probe must PASS on the completed baseline and become a named call-phase failure after removal.",
+            "new_f2p": "Each rejection probe must FAIL on the completed baseline because execution succeeds instead of raising, then PASS after removal.",
+            "p2p": "Every required generated preservation probe and every retained original test must PASS on both versions.",
+            "minimum": "Measure at least six distinct historical behaviors. The first six historical scenarios below supply the required diversity; serial and parallel callers add execution-path coverage.",
+            "invalid_evidence": "Collection, setup, build, import, or fixture errors do not qualify. A production retirement exception reached during a historical test's execution is a valid observable failure.",
+            "reporting": "Record official wrapper outcomes and supplied parser results without changing them or inferring failure from missing output. The recorded exit code is the official wrapper's code, not a promised underlying test-program exit code.",
+            "acceptance": "Reject the candidate rather than repair the baseline or pad scenarios if required transitions or preservation cannot be established. Every proposed upstream reclassification requires individual measurement and independent critical approval."
+          }
+        },
+        "legacy_p2f": {
+          "assertion_policy": "Freeze old successful numerical or out-array assertions. These tests are not required to pass under the new contract.",
+          "generated_scenarios": [
+            {
+              "scenario": "Circular one-dimensional neighborhood evaluation",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_wrap_1d_basic",
+              "fixture_and_assertion": "stencil('wrap'), kernel a[-1] + a[0] + a[1], np.arange(5, dtype=np.float64); compare the complete result with a[(i-1)%5] + a[i] + a[(i+1)%5]."
+            },
+            {
+              "scenario": "Independent circular handling of two axes",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_wrap_2d",
+              "fixture_and_assertion": "Four cardinal neighbors on np.arange(12, dtype=np.float64).reshape(3, 4); compare every element using independent modulo-3 row and modulo-4 column indexing."
+            },
+            {
+              "scenario": "Normalization across multiple complete periods",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_wrap_large_offset",
+              "fixture_and_assertion": "stencil('wrap', neighborhood=((-10, 10),)), kernel a[-10] + a[10], np.arange(7, dtype=np.float64); compare every element with modulo-7 indexing."
+            },
+            {
+              "scenario": "Caller-supplied output",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_wrap_with_out_param",
+              "fixture_and_assertion": "Five-element circular three-point stencil with out=np.zeros(5, dtype=np.float64); assert the complete resulting out contents. Do not assert return-object identity."
+            },
+            {
+              "scenario": "Relative circular indexing with absolute secondary-array indexing",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_with_standard_indexing",
+              "fixture_and_assertion": "stencil(mode='wrap', standard_indexing=('b',)), kernel a[-1]*b[0] + a[0]*b[1], a=[1.,2.,3.,4.,5.], b=[10.,20.,30.,40.,50.]; assert [70.,50.,80.,110.,140.]."
+            },
+            {
+              "scenario": "Mixed per-axis topology",
+              "requirement_ids": [
+                "R2"
+              ],
+              "source_test": "test_mode_per_dimension_tuple",
+              "fixture_and_assertion": "stencil(mode=('wrap', 'nearest')), four cardinal neighbors on the supplied 3-by-4 array; compare the complete result with wrapped rows and clamped columns."
+            },
+            {
+              "scenario": "Serial compiled execution",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_wrap_1d_njit",
+              "fixture_and_assertion": "Invoke the five-element circular three-point stencil through an njit caller and retain its complete modulo-derived numerical expectation."
+            },
+            {
+              "scenario": "Parallel compiled execution",
+              "requirement_ids": [
+                "R1"
+              ],
+              "source_test": "test_mode_wrap_1d_parallel",
+              "fixture_and_assertion": "Invoke the circular three-point stencil through an njit(parallel=True) caller on np.arange(10, dtype=np.float64) and retain its complete modulo-derived numerical expectation."
+            }
+          ],
+          "proposed_upstream_reclassifications": {
+            "canonical_prefix": "numba.tests.test_stencils.TestStencilBoundaryModes.",
+            "R1": [
+              "test_mode_asymmetric_neighborhood_wrap",
+              "test_mode_size_one_array_wrap",
+              "test_mode_with_standard_indexing",
+              "test_mode_with_variable_neighborhood",
+              "test_mode_wrap_1d_basic",
+              "test_mode_wrap_1d_njit",
+              "test_mode_wrap_1d_parallel",
+              "test_mode_wrap_2d",
+              "test_mode_wrap_large_offset",
+              "test_mode_wrap_with_out_param"
+            ],
+            "R2": [
+              "test_mode_per_dimension_tuple",
+              "test_mode_per_dimension_parallel"
+            ],
+            "justification": "Each unchanged test directly requires successful execution of an explicitly retired scalar-wrap or wrap-containing tuple mode.",
+            "approval_gate": "These twelve mappings are measured but not independently approved. baseline_evidence.round1 and observations.original_preservation_audit establish baseline PASS and post-removal named failure for every mapping, with original assertions preserved. Independent critical approval of every mapping remains mandatory and pending."
+          }
+        },
+        "new_f2p": {
+          "requirement_ids": [
+            "R1",
+            "R2",
+            "B1",
+            "B2",
+            "C1",
+            "C2"
+          ],
+          "generated_checks": [
+            {
+              "scenario": "Reject direct circular neighborhood evaluation",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the circular one-dimensional historical fixture."
+            },
+            {
+              "scenario": "Reject direct two-axis circular evaluation",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the independent circular axes historical fixture."
+            },
+            {
+              "scenario": "Reject multiple-period circular offsets",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the multiple-period offsets historical fixture, including neighborhood."
+            },
+            {
+              "scenario": "Reject circular execution with caller-supplied output",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the historical out fixture, without asserting post-rejection storage contents."
+            },
+            {
+              "scenario": "Reject circular execution combined with standard indexing",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the relative-plus-standard indexing historical fixture."
+            },
+            {
+              "scenario": "Reject direct mixed wrap/nearest execution",
+              "requirement_ids": [
+                "R2"
+              ],
+              "fixture": "Match the mixed-axis topology historical fixture."
+            },
+            {
+              "scenario": "Reject serial compiled circular execution",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the historical serial njit fixture."
+            },
+            {
+              "scenario": "Reject parallel compiled circular execution",
+              "requirement_ids": [
+                "R1"
+              ],
+              "fixture": "Match the historical parallel njit fixture."
+            },
+            {
+              "scenario": "Reject parallel mixed reflect/wrap execution",
+              "requirement_ids": [
+                "R2"
+              ],
+              "fixture": "Reproduce test_mode_per_dimension_parallel: mode=('reflect', 'wrap'), kernel a[-1, 0] + a[0, -1], np.arange(12, dtype=np.float64).reshape(3, 4), invoked through njit(parallel=True)."
+            }
+          ],
+          "assertion_policy": [
+            "Use nine separate non-parameterized tests.",
+            "Construct each declaration outside its exception assertion but inside the test function.",
+            "For the six direct scenarios, assert existing NumbaValueError around invocation only.",
+            "For the three compiled scenarios, construct the njit caller before the assertion and assert an existing NumbaError-family exception around its first invocation.",
+            "Do not import a new exception class or require private aliases, internal tables, or helper functions.",
+            "On the completed baseline, failure must result from the expected exception not being raised, rather than unrelated errors."
+          ]
+        },
+        "p2p": {
+          "generated_preservation": [
+            {
+              "requirement_ids": [
+                "P1",
+                "C4"
+              ],
+              "assertion": "Check both concrete default and explicit constant results specified in C4."
+            },
+            {
+              "requirement_ids": [
+                "P2",
+                "C5"
+              ],
+              "assertion": "Check the nearest extreme-offset result specified in C5."
+            },
+            {
+              "requirement_ids": [
+                "P3",
+                "C6"
+              ],
+              "assertion": "Check the reflect per-access cval fallback result specified in C6."
+            },
+            {
+              "requirement_ids": [
+                "P4",
+                "C6"
+              ],
+              "assertion": "Check the symmetric/reflect tuple result specified in C6."
+            },
+            {
+              "requirement_ids": [
+                "P5",
+                "B1",
+                "C7"
+              ],
+              "assertion": "Construct the supplied mismatched wrap/nearest declaration successfully, then assert invocation-time NumbaValueError."
+            },
+            {
+              "requirement_ids": [
+                "P6",
+                "C7"
+              ],
+              "assertion": "Check the supplied invalid-mode rejection through NumbaValueError without exact-message or stronger timing assertions."
+            }
+          ],
+          "retained_boundary_tests": {
+            "canonical_prefix": "numba.tests.test_stencils.TestStencilBoundaryModes.",
+            "P1": [
+              "test_default_mode_is_constant",
+              "test_mode_constant_basic"
+            ],
+            "P2": [
+              "test_mode_nearest_1d_basic",
+              "test_mode_nearest_1d_parallel",
+              "test_mode_nearest_2d",
+              "test_mode_nearest_extreme_offsets"
+            ],
+            "P3": [
+              "test_mode_reflect_1d_basic",
+              "test_mode_reflect_1d_parallel",
+              "test_mode_reflect_2d",
+              "test_mode_reflect_beyond_bounds_uses_cval",
+              "test_mode_reflect_parallel_cval_fallback",
+              "test_mode_reflect_small_array_cval_fallback",
+              "test_mode_size_one_array_reflect"
+            ],
+            "P4": [
+              "test_mode_symmetric_basic",
+              "test_mode_symmetric_cval_fallback",
+              "test_mode_symmetric_parallel",
+              "test_mode_symmetric_vs_reflect",
+              "test_mode_per_dimension_with_symmetric"
+            ],
+            "P5": [
+              "test_mode_tuple_wrong_length_raises"
+            ],
+            "P6": [
+              "test_mode_invalid_raises"
+            ]
+          },
+          "original_upstream": {
+            "requirement_ids": [
+              "P7"
+            ],
+            "manifest_sha256": "e0499325333f3b9fa5b7de1580c0900698adbab8b55e0fceb4eb06bd471e025b",
+            "scope": "Retain all 827 original upstream P2P tests unchanged, plus every original boundary-mode test outside the twelve proposed R1/R2 historical reclassifications.",
+            "interpretation": "Their concrete existing assertions define preservation; this is not a universal whole-module guarantee.",
+            "gate": "All retained original tests and all generated preservation probes must pass on both versions. The twelve proposed exceptions require the separate measurement and approval gate above."
+          }
+        }
+      }
+    }
+  },
+  "user_approved_upstream_policy": {
+    "version": "2026-11-14-upstream-reclassification",
+    "user_authorization": "允许按被删需求重新归类（推荐）",
+    "allow_upstream_p2p_to_p2f": true,
+    "constraints": [
+      "Original test assertions remain unchanged",
+      "Each reclassified test directly requires an explicitly removed requirement",
+      "Each test passes on the completed baseline and fails as a named test after removal",
+      "All other original tests and all required generated preservation tests remain passing",
+      "The independent critical model approves every mapping"
+    ]
+  }
+}

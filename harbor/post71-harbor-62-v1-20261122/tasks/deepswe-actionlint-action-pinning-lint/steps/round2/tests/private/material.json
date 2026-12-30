@@ -1,0 +1,914 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_local_runtime.py": "import json\nimport os\nimport re\nfrom pathlib import Path\nimport subprocess\nimport tempfile\n\nimport pytest\n\n\n@pytest.fixture(scope='session')\ndef cli(tmp_path_factory):\n    root = Path.cwd()\n    binary = tmp_path_factory.mktemp('sweflip_build') / 'actionlint'\n    env = dict(os.environ, GOPROXY='off', GOSUMDB='off')\n    result = subprocess.run(['go', 'build', '-o', str(binary), './cmd/actionlint'], cwd=root, env=env, text=True, capture_output=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n    return binary\n\n\ndef invoke(cli, tmp_path, runs, assets=(), extra='', call='', follow='', name=True, description=True, raw=None):\n    root = Path(tempfile.mkdtemp(dir=tmp_path))\n    (root / '.git').mkdir()\n    workflows = root / '.github' / 'workflows'\n    workflows.mkdir(parents=True)\n    action = root / 'local'\n    action.mkdir()\n    for asset in assets:\n        target = action / asset\n        target.parent.mkdir(parents=True, exist_ok=True)\n        target.write_text('fixture\\n')\n    metadata = ('name: Fixture\\n' if name else '') + ('description: Fixture action\\n' if description else '')\n    metadata += extra + 'runs:\\n' + ''.join('  ' + key + ': ' + value + '\\n' for key, value in runs.items())\n    (action / 'action.yml').write_text(metadata if raw is None else raw)\n    workflow = workflows / 'test.yaml'\n    workflow.write_text('on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - uses: ./local\\n        id: local_action\\n' + call + follow)\n    return subprocess.run([str(cli), '-shellcheck=', '-pyflakes=', '-no-color', '-oneline', str(workflow)], cwd=root, text=True, capture_output=True)\n\n\ndef clean(result):\n    assert result.returncode == 0, result.stdout + result.stderr\n    assert not result.stdout.strip(), result.stdout\n    assert not result.stderr.strip(), result.stderr\n\n\ndef diagnostic(result, *fragments, kind='action'):\n    assert result.returncode == 1, result.stdout + result.stderr\n    matching = [line for line in result.stdout.splitlines() if '[' + kind + ']' in line and all(fragment in line for fragment in fragments)]\n    assert matching, result.stdout + result.stderr\n\n\ndef scenarios(requirement):\n    if requirement == 'R1':\n        return [({}, (), ('runs.using', 'missing')), ({'using': 'unrecognized-runtime'}, (), ('invalid runner name',)), ({'using': 'node999', 'main': 'index.js'}, ('index.js',), ('invalid runner name',))]\n    if requirement == 'R2':\n        return [({'using': runtime}, (), ('\"' + prop + '\"', 'required', 'runs')) for runtime, prop in [('node20', 'main'), ('docker', 'image'), ('composite', 'steps')]]\n    if requirement == 'R3':\n        cases = []\n        for prop in ['main', 'pre', 'post']:\n            runs = {'using': 'node20', 'main': 'index.js'}\n            runs[prop] = 'absent.js'\n            cases.append((runs, ('index.js',), ('does not exist', '\"' + prop + '\"')))\n        cases.append(({'using': 'docker', 'image': 'Dockerfile'}, (), ('does not exist', '\"image\"')))\n        for prop in ['pre-entrypoint', 'entrypoint', 'post-entrypoint']:\n            cases.append(({'using': 'docker', 'image': 'docker://alpine:3.18', prop: 'absent.sh'}, (), ('does not exist', '\"' + prop + '\"')))\n        return cases\n    if requirement == 'R4':\n        return [({'using': 'node20', 'main': 'index.js', hook + '-if': 'success()'}, ('index.js',), ('\"' + hook + '\"', 'required', '\"' + hook + '-if\"')) for hook in ['pre', 'post']]\n    if requirement == 'R5':\n        incompatible = {\n            'docker': ['main', 'pre', 'pre-if', 'post', 'post-if', 'steps'],\n            'composite': ['main', 'pre', 'pre-if', 'post', 'post-if', 'image', 'pre-entrypoint', 'entrypoint', 'post-entrypoint', 'args', 'env'],\n            'node20': ['steps', 'image', 'pre-entrypoint', 'entrypoint', 'post-entrypoint', 'args', 'env'],\n        }\n        values = {'main': 'index.js', 'pre': 'pre.js', 'post': 'post.js', 'pre-if': 'success()', 'post-if': 'success()', 'steps': '[{run: \"echo hello\", shell: bash}]', 'image': 'docker://alpine:3.18', 'pre-entrypoint': 'pre.sh', 'entrypoint': 'main.sh', 'post-entrypoint': 'post.sh', 'args': '[hello]', 'env': '{FIXTURE: hello}'}\n        cases = []\n        for runtime, properties in incompatible.items():\n            for prop in properties:\n                runs = {'using': runtime}\n                if runtime == 'node20':\n                    runs['main'] = 'index.js'\n                elif runtime == 'docker':\n                    runs['image'] = 'docker://alpine:3.18'\n                else:\n                    runs['steps'] = values['steps']\n                runs[prop] = values[prop]\n                if prop == 'pre-if':\n                    runs['pre'] = 'pre.js'\n                if prop == 'post-if':\n                    runs['post'] = 'post.js'\n                cases.append((runs, ('index.js', 'pre.js', 'post.js', 'pre.sh', 'main.sh', 'post.sh'), ('\"' + prop + '\"', 'not allowed', 'runs')))\n        return cases\n    if requirement == 'R6':\n        return [({'using': 'docker', 'image': 'Containerfile'}, ('Containerfile',), ('must be named', 'Dockerfile'))]\n    raise AssertionError(requirement)\n\n\ndef historical(cli, tmp_path, requirement):\n    observed = [(runs, fragments, invoke(cli, tmp_path, runs, assets)) for runs, assets, fragments in scenarios(requirement)]\n    checks = []\n    for index, (runs, fragments, result) in enumerate(observed):\n        matching = [line for line in result.stdout.splitlines() if '[action]' in line and all(fragment in line for fragment in fragments)]\n        passed = result.returncode == 1 and bool(matching)\n        print(requirement, index, runs, 'historical_check=', passed, 'status=', result.returncode, 'stdout=', result.stdout, 'stderr=', result.stderr)\n        checks.append(passed)\n    assert all(checks), requirement + ': historical diagnostics missing; see every recorded fixture result above'\n\n\ndef retired(cli, tmp_path, requirement):\n    observed = [(runs, invoke(cli, tmp_path, runs, assets)) for runs, assets, fragments in scenarios(requirement)]\n    checks = []\n    for index, (runs, result) in enumerate(observed):\n        passed = result.returncode == 0 and not result.stdout.strip() and not result.stderr.strip()\n        print(requirement, index, runs, 'retired_check=', passed, 'status=', result.returncode, 'stdout=', result.stdout, 'stderr=', result.stderr)\n        checks.append(passed)\n    assert all(checks), requirement + ': retired-only acceptance failed; see every recorded fixture result above'\n\n\ndef test_old_runtime_selection(cli, tmp_path):\n    historical(cli, tmp_path, 'R1')\n\n\ndef test_old_required_properties(cli, tmp_path):\n    historical(cli, tmp_path, 'R2')\n\n\ndef test_old_asset_existence(cli, tmp_path):\n    historical(cli, tmp_path, 'R3')\n\n\ndef test_old_hook_dependencies(cli, tmp_path):\n    historical(cli, tmp_path, 'R4')\n\n\ndef test_old_runtime_compatibility(cli, tmp_path):\n    historical(cli, tmp_path, 'R5')\n\n\ndef test_old_docker_basename(cli, tmp_path):\n    historical(cli, tmp_path, 'R6')\n\n\ndef valid(cli, tmp_path, **kwargs):\n    return invoke(cli, tmp_path, {'using': 'node20', 'main': 'index.js'}, ('index.js',), **kwargs)\n\n\ndef test_preserve_name(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, name=False), 'name', 'required')\n\n\ndef test_preserve_description(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, description=False), 'description', 'required')\n    diagnostic(invoke(cli, tmp_path, {'using': 'node20'}, description=False), 'description', 'required')\n\n\ndef test_preserve_branding_icon(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, extra='branding:\\n  icon: not-a-real-icon\\n'), 'icon', 'incorrect')\n    clean(valid(cli, tmp_path, extra='branding:\\n  icon: edit\\n  color: white\\n'))\n\n\ndef test_preserve_branding_color(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, extra='branding:\\n  color: not-a-real-color\\n'), 'color', 'incorrect')\n\n\ndef test_preserve_unknown_input(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, extra='inputs:\\n  supported:\\n    description: Supported\\n', call='        with:\\n          unknown: hello\\n'), 'unknown', 'not defined')\n\n\ndef test_preserve_required_input(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, extra='inputs:\\n  supported:\\n    description: Supported\\n    required: true\\n'), 'supported', 'missing input')\n\n\ndef test_preserve_deprecated_input(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, extra='inputs:\\n  old:\\n    description: Old\\n    deprecationMessage: Use the replacement\\n', call='        with:\\n          old: hello\\n'), 'old', 'deprecated')\n    for runs in [{'using': 'node20'}, {'using': 'unrecognized-runtime'}]:\n        result = invoke(cli, tmp_path, runs, extra='inputs:\\n  old:\\n    description: Old\\n    deprecationMessage: Use the replacement\\n', call='        with:\\n          old: hello\\n')\n        diagnostic(result, 'old', 'deprecated')\n\n\ndef test_preserve_valid_input(cli, tmp_path, record_property):\n    clean(valid(cli, tmp_path, extra='inputs:\\n  supported:\\n    description: Supported\\n    required: true\\n', call='        with:\\n          supported: hello\\n'))\n    source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo \"${{ matrix.missing }}\"\\n      - uses: third-party/tool\\n'\n    flags = [str(cli), '-shellcheck=', '-pyflakes=', '-no-color']\n    result = subprocess.run(flags + ['-format', '{{json .}}', '-'], input=source, cwd=tmp_path, text=True, capture_output=True)\n    assert result.returncode == 1 and not result.stderr.strip(), result.stdout + result.stderr\n    rows = json.loads(result.stdout)\n    assert [row['kind'] for row in rows] == ['expression', 'action'], rows\n    positions = [(row['line'], row['column']) for row in rows]\n    assert positions == sorted(positions), rows\n    for row, expected_line, token in zip(rows, [6, 7], ['matrix.missing', 'third-party/tool']):\n        line = source.splitlines()[expected_line - 1]\n        token_start = line.index(token) + 1\n        assert row['line'] == expected_line, rows\n        assert token_start <= row['column'] < token_start + len(token), rows\n    filtered = subprocess.run(flags + ['-oneline', '-ignore', '.*not defined.*', '-'], input=source, cwd=tmp_path, text=True, capture_output=True)\n    diagnostic(filtered, kind='action')\n    assert len([line for line in filtered.stdout.splitlines() if line.strip()]) == 1, filtered.stdout\n    assert '[expression]' not in filtered.stdout + filtered.stderr, filtered.stdout + filtered.stderr\n    clean_source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo hello\\n'\n    clean(subprocess.run(flags + ['-'], input=clean_source, cwd=tmp_path, text=True, capture_output=True))\n    unknown_option = subprocess.run(flags + ['-this-option-does-not-exist'], cwd=tmp_path, text=True, capture_output=True)\n    assert unknown_option.returncode == 2 and unknown_option.stderr.strip(), unknown_option.stdout + unknown_option.stderr\n    invalid_value = subprocess.run(flags + ['-action-pinning-level', 'invalid', '-'], input=clean_source, cwd=tmp_path, text=True, capture_output=True)\n    assert invalid_value.returncode in (2, 3) and invalid_value.stderr.strip(), invalid_value.stdout + invalid_value.stderr\n    assert '[action-pinning]' not in invalid_value.stdout, invalid_value.stdout\n    # Caller-level controls for source-established required/default,\n    # case-insensitive input, and deprecated-required-input semantics.\n    clean(valid(cli, tmp_path, extra=\"inputs:\\n  Supported:\\n    description: Supported\\n    required: true\\n    default: fallback\\n\"))\n    clean(valid(cli, tmp_path, extra='inputs:\\n  Supported:\\n    description: Supported\\n    required: true\\n', call='        with:\\n          sUPPORTED: hello\\n'))\n    clean(valid(cli, tmp_path, extra='inputs:\\n  old:\\n    description: Old\\n    required: true\\n    deprecationMessage: Use the replacement\\n', call='        with:\\n          old: hello\\n'))\n    # Exercise repository discovery and the no-file-argument CLI path.\n    repository_result = valid(cli, tmp_path, extra='inputs:\\n  supported:\\n    description: Supported\\n')\n    clean(repository_result)\n    workflow = Path(repository_result.args[-1])\n    root = workflow.parents[2]\n    repository_args = repository_result.args[:-1]\n    clean(subprocess.run(repository_args, cwd=root, text=True, capture_output=True))\n    workflow.write_text(workflow.read_text() + '        with:\\n          unknown: hello\\n')\n    repository_problem = subprocess.run(repository_args, cwd=root, text=True, capture_output=True)\n    diagnostic(repository_problem, 'unknown', 'not defined')\n    assert not repository_problem.stderr.strip(), repository_problem.stderr\n    assert len([line for line in repository_problem.stdout.splitlines() if line.strip()]) == 1, repository_problem.stdout\n    # No CLI level override: the empty configuration object must select semver,\n    # not the weaker major-minor policy or the stronger commit-sha policy.\n    config = root / '.github' / 'actionlint.yaml'\n    config.write_text('action-pinning: {}\\n')\n    pinning_source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - uses: third-party/tool@v4.2\\n'\n    workflow.write_text(pinning_source)\n    default_args = repository_args + ['-config-file', str(config), str(workflow)]\n    minor_only = subprocess.run(default_args, cwd=root, text=True, capture_output=True)\n    diagnostic(minor_only, kind='action-pinning')\n    minor_json = subprocess.run(default_args[:-1] + ['-format', '{{json .}}', str(workflow)], cwd=root, text=True, capture_output=True)\n    assert minor_json.returncode == 1 and not minor_json.stderr.strip(), minor_json.stdout + minor_json.stderr\n    minor_rows = json.loads(minor_json.stdout)\n    assert len(minor_rows) == 1 and minor_rows[0]['kind'] == 'action-pinning', minor_rows\n    assert minor_rows[0]['line'] == 6, minor_rows\n    assert 1 <= minor_rows[0]['column'] <= len(pinning_source.splitlines()[5]) + 1, minor_rows\n    assert not minor_only.stderr.strip(), minor_only.stderr\n    assert len([line for line in minor_only.stdout.splitlines() if line.strip()]) == 1, minor_only.stdout\n    workflow.write_text(pinning_source.replace('third-party/tool@v4.2', 'third-party/tool@v4.2.1'))\n    clean(subprocess.run(default_args, cwd=root, text=True, capture_output=True))\n    # Exact semver permits build metadata and rejects extra numeric components.\n    workflow.write_text(pinning_source.replace('third-party/tool@v4.2', 'third-party/tool@v4.2.1+build.9'))\n    clean(subprocess.run(default_args, cwd=root, text=True, capture_output=True))\n    workflow.write_text(pinning_source.replace('third-party/tool@v4.2', 'third-party/tool@v4.2.1.5'))\n    diagnostic(subprocess.run(default_args, cwd=root, text=True, capture_output=True), kind='action-pinning')\n    # The CLI flag enables the original rule even with explicit null config.\n    config.write_text('action-pinning: null\\n')\n    workflow.write_text(pinning_source.replace('third-party/tool@v4.2', 'third-party/tool@v4'))\n    clean(subprocess.run(default_args, cwd=root, text=True, capture_output=True))\n    enabled_args = default_args[:-1] + ['-action-pinning-level', 'semver', default_args[-1]]\n    diagnostic(subprocess.run(enabled_args, cwd=root, text=True, capture_output=True), kind='action-pinning')\n    # Only allowed-owner case folding is an explicit original obligation.\n    config.write_text('action-pinning:\\n  allowed-owners: [THIRD-PARTY]\\n')\n    clean(subprocess.run(default_args, cwd=root, text=True, capture_output=True))\n    for list_name in ('allowed-actions', 'denied-actions'):\n        config.write_text('action-pinning:\\n  ' + list_name + ': [owner/repo/subpath]\\n')\n        rejected = subprocess.run(default_args, cwd=root, text=True, capture_output=True)\n        assert rejected.returncode in (2, 3) and rejected.stderr.strip(), rejected.stdout + rejected.stderr\n        assert '[action-pinning]' not in rejected.stdout, rejected.stdout\n\n    # A matching per-path denied action revokes a global allowance only\n    # for that path. Exercise both public uses categories and pinned controls.\n    config.write_text('action-pinning:\\n  level: commit-sha\\n  allowed-owners: [flip-trusted]\\npaths:\\n  \".github/workflows/test.yaml\":\\n    action-pinning:\\n      denied-actions: [flip-trusted/target]\\n')\n    step_source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - uses: flip-trusted/target@main\\n      - uses: flip-trusted/neighbor@main\\n'\n    call_source = 'on: push\\njobs:\\n  target:\\n    uses: flip-trusted/target/.github/workflows/ci.yml@main\\n  neighbor:\\n    uses: flip-trusted/neighbor/.github/workflows/ci.yml@main\\n'\n    nonmatching_workflow = workflow.with_name('other.yaml')\n    for category, policy_source in [('action', step_source), ('workflow', call_source)]:\n        workflow.write_text(policy_source)\n        json_args = default_args[:-1] + ['-format', '{{json .}}', str(workflow)]\n        denied = subprocess.run(json_args, cwd=root, text=True, capture_output=True)\n        assert denied.returncode == 1 and not denied.stderr.strip(), denied.stdout + denied.stderr\n        denied_rows = json.loads(denied.stdout)\n        assert len(denied_rows) == 1, denied_rows\n        row = denied_rows[0]\n        assert row['kind'] == 'action-pinning', denied_rows\n        target_line = next(i for i, text in enumerate(policy_source.splitlines(), 1) if 'uses:' in text and 'flip-trusted/target' in text)\n        assert row['line'] == target_line, denied_rows\n        assert 1 <= row['column'] <= len(policy_source.splitlines()[target_line - 1]) + 1, denied_rows\n        assert Path(row['filepath']).name == workflow.name, denied_rows\n        assert isinstance(row['message'], str) and row['message'].strip(), denied_rows\n        record_property('sweflip_actionlint_dynamic_diagnostic', json.dumps(dict(\n            route='cli', scenario='mutable_denied', category=category,\n            source=policy_source, kind=row['kind'], message=row['message'])))\n        # A nonmatching filename must not inherit this denial globally.\n        nonmatching_workflow.write_text(policy_source)\n        clean(subprocess.run(default_args[:-1] + [str(nonmatching_workflow)], cwd=root, text=True, capture_output=True))\n        # Denial restores pinning checks; it does not prohibit the action.\n        pinned_source = policy_source.replace('@main', '@0123456789abcdef0123456789abcdef01234567', 1)\n        workflow.write_text(pinned_source)\n        clean(subprocess.run(default_args, cwd=root, text=True, capture_output=True))\n\n    # Capture actual public messages for the independent semantic gate.\n    # No finite vocabulary predicate stands in for diagnostic meaning.\n    config.write_text('action-pinning: {}\\n')\n    dynamic_step = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - uses: third-party/tool@${{ github.ref }}\\n'\n    dynamic_workflow = 'on: push\\njobs:\\n  call:\\n    uses: third-party/tool/.github/workflows/test.yml@${{ github.ref }}\\n'\n    for category, dynamic_source in [('action', dynamic_step), ('workflow', dynamic_workflow)]:\n        workflow.write_text(dynamic_source)\n        json_args = default_args[:-1] + ['-format', '{{json .}}', default_args[-1]]\n        result = subprocess.run(json_args, cwd=root, text=True, capture_output=True)\n        assert result.returncode == 1 and not result.stderr.strip(), result.stdout + result.stderr\n        all_rows = json.loads(result.stdout)\n        rows = [row for row in all_rows if row['kind'] == 'action-pinning']\n        assert len(rows) == 1, all_rows\n        assert isinstance(rows[0]['message'], str) and rows[0]['message'].strip(), rows\n        record_property('sweflip_actionlint_dynamic_diagnostic', json.dumps(dict(route='cli', category=category, source=dynamic_source, kind=rows[0]['kind'], message=rows[0]['message'])))\n\n    # Exact original fixtures, through the same public Linter API and config.\n    api_main = tmp_path / 'meaning_probe.go'\n    api_main.write_text('package main\\nimport (\"encoding/json\"; \"io\"; \"os\"; actionlint \"github.com/rhysd/actionlint\")\\nfunc main() {\\n    l, err := actionlint.NewLinter(io.Discard, &actionlint.LinterOptions{ConfigFile: os.Args[1]}); if err != nil { panic(err) }\\n    source, err := os.ReadFile(os.Args[2]); if err != nil { panic(err) }\\n    errors, err := l.Lint(\"test.yaml\", source, nil); if err != nil { panic(err) }\\n    if err := json.NewEncoder(os.Stdout).Encode(errors); err != nil { panic(err) }\\n}\\n')\n    config.write_text('action-pinning:\\n  level: semver\\n')\n    original_fixtures = [('action', 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - uses: actions/checkout@${{ inputs.version }}\\n'), ('workflow', 'on: push\\njobs:\\n  call-workflow:\\n    uses: external-org/shared-workflows/.github/workflows/ci.yml@${{ inputs.ref }}\\n')]\n    for category, dynamic_source in original_fixtures:\n        workflow.write_text(dynamic_source)\n        api = subprocess.run(['go', 'run', str(api_main), str(config), str(workflow)], cwd=Path.cwd(), env=dict(os.environ, GOPROXY='off', GOSUMDB='off'), text=True, capture_output=True)\n        assert api.returncode == 0 and not api.stderr.strip(), api.stdout + api.stderr\n        api_rows = [row for row in json.loads(api.stdout) if row['Kind'] == 'action-pinning']\n        assert len(api_rows) == 1, api.stdout\n        message = api_rows[0]['Message']\n        assert isinstance(message, str) and message.strip(), api.stdout\n        record_property('sweflip_actionlint_dynamic_diagnostic', json.dumps(dict(route='api', category=category, source=dynamic_source, kind=api_rows[0]['Kind'], message=message)))\n\n\ndef test_preserve_declared_output(cli, tmp_path):\n    clean(valid(cli, tmp_path, extra='outputs:\\n  result:\\n    description: Result\\n', follow='      - run: echo \"${{ steps.local_action.outputs.result }}\"\\n'))\n    result = invoke(cli, tmp_path, {'using': 'node20', 'main': 'absent.js'}, extra='inputs:\\n  supported:\\n    description: Supported\\noutputs:\\n  result:\\n    description: Result\\n', call='        with:\\n          unknown: hello\\n', follow='      - run: echo \"${{ steps.local_action.outputs.result }}\"\\n')\n    diagnostic(result, 'unknown', 'not defined')\n    assert '[expression]' not in result.stdout + result.stderr, result.stdout + result.stderr\n\n\ndef test_preserve_unknown_output(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, extra='outputs:\\n  result:\\n    description: Result\\n', follow='      - run: echo \"${{ steps.local_action.outputs.unknown }}\"\\n'), 'unknown', kind='expression')\n\n\ndef test_preserve_malformed_metadata(cli, tmp_path):\n    diagnostic(valid(cli, tmp_path, raw='name: [unterminated\\n'), kind='action')\n    for body in ['inputs: []\\n', 'outputs: scalar\\n', 'runs:\\n  using: node20\\n  steps: not-a-sequence\\n']:\n        result = valid(cli, tmp_path, raw='name: Fixture\\ndescription: Fixture action\\n' + body)\n        diagnostic(result, kind='action')\n    result = valid(cli, tmp_path, extra='inputs:\\n  supported:\\n    description: Supported\\n', call='        with:\\n          unknown: hello\\n')\n    diagnostic(result, 'unknown', 'not defined')\n    root = Path(result.args[-1]).parents[2]\n    metadata = root / 'local' / 'action.yml'\n    alternate = metadata.with_name('action.yaml')\n    metadata.rename(alternate)\n    diagnostic(subprocess.run(result.args, cwd=root, text=True, capture_output=True), 'unknown', 'not defined')\n    alternate.unlink()\n    clean(subprocess.run(result.args, cwd=root, text=True, capture_output=True))\n\n\ndef test_preserve_unknown_input_without_main(cli, tmp_path):\n    result = invoke(cli, tmp_path, {'using': 'node20'}, extra='inputs:\\n  supported:\\n    description: Supported\\n', call='        with:\\n          unknown: hello\\n')\n    diagnostic(result, 'unknown', 'not defined')\n\n\ndef test_preserve_required_input_with_unknown_runtime(cli, tmp_path):\n    result = invoke(cli, tmp_path, {'using': 'unrecognized-runtime'}, extra='inputs:\\n  supported:\\n    description: Supported\\n    required: true\\n')\n    diagnostic(result, 'supported', 'missing input')\n\n\ndef test_preserve_output_typing_with_absent_asset(cli, tmp_path):\n    result = invoke(cli, tmp_path, {'using': 'node20', 'main': 'absent.js'}, extra='outputs:\\n  result:\\n    description: Result\\n', follow='      - run: echo \"${{ steps.local_action.outputs.unknown }}\"\\n')\n    diagnostic(result, 'unknown', kind='expression')\n\n\ndef test_preserve_name_without_main(cli, tmp_path):\n    result = invoke(cli, tmp_path, {'using': 'node20'}, name=False)\n    diagnostic(result, 'name', 'required')\n\n\ndef test_preserve_empty_deprecation_message(cli, tmp_path):\n    result = valid(cli, tmp_path, extra=\"inputs:\\n  old:\\n    description: Old\\n    deprecationMessage: ''\\n\")\n    diagnostic(result, 'old', 'deprecationMessage', 'empty')\n",
+    "tests/test_sweflip_local_runtime_new.py": "import importlib.util\nfrom pathlib import Path\n\n\n_support_path = Path(__file__).with_name('test_sweflip_local_runtime.py')\n_support_spec = importlib.util.spec_from_file_location('sweflip_runtime_support', _support_path)\n_support = importlib.util.module_from_spec(_support_spec)\n_support_spec.loader.exec_module(_support)\ncli = _support.cli\n\n\ndef test_new_runtime_selection(cli, tmp_path):\n    _support.retired(cli, tmp_path, 'R1')\n    source = 'on: push\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo hello\\n'\n    result = _support.subprocess.run([str(cli), '-shellcheck=', '-pyflakes=', '-no-color', '-action-pinning-level', 'invalid', '-'], input=source, cwd=tmp_path, text=True, capture_output=True)\n    assert result.returncode in (2, 3), result.stdout + result.stderr\n    assert result.stderr.strip(), result.stdout + result.stderr\n    assert '[action-pinning]' not in result.stdout + result.stderr, result.stdout + result.stderr\n\n\ndef test_new_required_properties(cli, tmp_path):\n    _support.retired(cli, tmp_path, 'R2')\n\n\ndef test_new_asset_existence(cli, tmp_path):\n    _support.retired(cli, tmp_path, 'R3')\n    _support.clean(_support.invoke(cli, tmp_path, {'using': 'node20', 'main': 'absent.js'}, extra='outputs:\\n  result:\\n    description: Result\\n', follow='      - run: echo \"${{ steps.local_action.outputs.result }}\"\\n'))\n\n\ndef test_new_hook_dependencies(cli, tmp_path):\n    _support.retired(cli, tmp_path, 'R4')\n\n\ndef test_new_runtime_compatibility(cli, tmp_path):\n    _support.retired(cli, tmp_path, 'R5')\n\n\ndef test_new_docker_basename(cli, tmp_path):\n    _support.retired(cli, tmp_path, 'R6')\n\n\ndef only_diagnostic(result, *fragments, kind='action'):\n    _support.diagnostic(result, *fragments, kind=kind)\n    lines = [line for line in result.stdout.splitlines() if line.strip()]\n    assert len(lines) == 1, result.stdout + result.stderr\n    assert not result.stderr.strip(), result.stderr\n    assert '[' + kind + ']' in lines[0], lines[0]\n    assert all(fragment in lines[0] for fragment in fragments), lines[0]\n\n\ndef test_new_unknown_input_without_main_retained_only(cli, tmp_path):\n    result = _support.invoke(cli, tmp_path, {'using': 'node20'}, extra='inputs:\\n  supported:\\n    description: Supported\\n', call='        with:\\n          unknown: hello\\n')\n    only_diagnostic(result, 'unknown', 'not defined')\n\n\ndef test_new_required_input_unknown_runtime_retained_only(cli, tmp_path):\n    result = _support.invoke(cli, tmp_path, {'using': 'unrecognized-runtime'}, extra='inputs:\\n  supported:\\n    description: Supported\\n    required: true\\n')\n    only_diagnostic(result, 'supported', 'missing input')\n    for runs in [{'using': 'node20'}, {'using': 'unrecognized-runtime'}]:\n        result = _support.invoke(cli, tmp_path, runs, extra='inputs:\\n  old:\\n    description: Old\\n    deprecationMessage: Use the replacement\\n', call='        with:\\n          old: hello\\n')\n        only_diagnostic(result, 'old', 'deprecated')\n\n\ndef test_new_unknown_output_absent_asset_retained_only(cli, tmp_path):\n    result = _support.invoke(cli, tmp_path, {'using': 'node20', 'main': 'absent.js'}, extra='outputs:\\n  result:\\n    description: Result\\n', follow='      - run: echo \"${{ steps.local_action.outputs.unknown }}\"\\n')\n    only_diagnostic(result, 'unknown', kind='expression')\n\n\ndef test_new_name_without_main_retained_only(cli, tmp_path):\n    result = _support.invoke(cli, tmp_path, {'using': 'node20'}, name=False)\n    only_diagnostic(result, 'name', 'required')\n    result = _support.invoke(cli, tmp_path, {'using': 'node20'}, description=False)\n    only_diagnostic(result, 'description', 'required')\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "F3-public-config-lintWithYAMLConfig",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func lintWithYAMLConfig(t *testing.T, workflow string, configYAML string) []*Error {\n\tt.Helper()\n\tcfg, err := ParseConfig([]byte(configYAML))\n\tif err != nil {\n\t\tt.Fatalf(\"Failed to parse config YAML: %v\", err)\n\t}\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = cfg\n\terrs, err := l.Lint(\"test.yaml\", []byte(workflow), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\treturn errs\n}\n\n",
+      "new": "func newLinterFromPublicYAMLConfig(t *testing.T, configYAML string) *Linter {\n\tt.Helper()\n\tpath := filepath.Join(t.TempDir(), \"actionlint.yaml\")\n\tif err := os.WriteFile(path, []byte(configYAML), 0644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl, err := NewLinter(io.Discard, &LinterOptions{ConfigFile: path})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\treturn l\n}\n\nfunc lintWithYAMLConfig(t *testing.T, workflow string, configYAML string) []*Error {\n\tt.Helper()\n\tcfg, err := ParseConfig([]byte(configYAML))\n\tif err != nil {\n\t\tt.Fatalf(\"Failed to parse config YAML: %v\", err)\n\t}\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = cfg\n\tl = newLinterFromPublicYAMLConfig(t, configYAML)\n\terrs, err := l.Lint(\"test.yaml\", []byte(workflow), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\treturn errs\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathOverrideLevel",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathOverrideLevel(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"deploy.yaml should require commit-sha level (per-path override), but semver passed\")\n\t}\n\n\terrs2, err := l.Lint(\"ci.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"ci.yaml should use default semver level (exact semver should pass), got: %v\", pinErrs2)\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathOverrideLevel(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"deploy.yaml should require commit-sha level (per-path override), but semver passed\")\n\t}\n\n\terrs2, err := l.Lint(\"ci.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"ci.yaml should use default semver level (exact semver should pass), got: %v\", pinErrs2)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathOverrideAllowedOwners",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathOverrideAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"trusted.yaml\":\n    action-pinning:\n      allowed-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"trusted.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in trusted.yaml via per-path allowed-owners\")\n\t\t}\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\thasActionsErr := false\n\tfor _, e := range pinErrs2 {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasActionsErr = true\n\t\t}\n\t}\n\tif !hasActionsErr {\n\t\tt.Error(\"actions/checkout should NOT be exempt in other.yaml (no per-path override)\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathOverrideAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"trusted.yaml\":\n    action-pinning:\n      allowed-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"trusted.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in trusted.yaml via per-path allowed-owners\")\n\t\t}\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\thasActionsErr := false\n\tfor _, e := range pinErrs2 {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasActionsErr = true\n\t\t}\n\t}\n\tif !hasActionsErr {\n\t\tt.Error(\"actions/checkout should NOT be exempt in other.yaml (no per-path override)\")\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningMultiGlobMerge",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningMultiGlobMerge(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"*.yaml\":\n    action-pinning:\n      allowed-owners:\n        - org-a\n  \"deploy*.yaml\":\n    action-pinning:\n      allowed-owners:\n        - org-b\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org-a/action@main\n      - uses: org-b/action@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) > 0 {\n\t\tt.Errorf(\"deploy.yaml matches both *.yaml and deploy*.yaml globs, both org-a and org-b should be exempt via merged per-path overrides, got %d errors: %v\", len(pinErrs), pinErrs)\n\t}\n}\n\n",
+      "new": "func TestActionPinningMultiGlobMerge(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"*.yaml\":\n    action-pinning:\n      allowed-owners:\n        - org-a\n  \"deploy*.yaml\":\n    action-pinning:\n      allowed-owners:\n        - org-b\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org-a/action@main\n      - uses: org-b/action@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) > 0 {\n\t\tt.Errorf(\"deploy.yaml matches both *.yaml and deploy*.yaml globs, both org-a and org-b should be exempt via merged per-path overrides, got %d errors: %v\", len(pinErrs), pinErrs)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathOverrideAllowedActions",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathOverrideAllowedActions(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"internal.yaml\":\n    action-pinning:\n      allowed-actions:\n        - myorg/tool\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: myorg/tool@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"internal.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) > 0 {\n\t\tt.Error(\"myorg/tool should be exempt in internal.yaml via per-path allowed-actions\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) == 0 {\n\t\tt.Error(\"myorg/tool should NOT be exempt in other.yaml\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathOverrideAllowedActions(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"internal.yaml\":\n    action-pinning:\n      allowed-actions:\n        - myorg/tool\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: myorg/tool@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"internal.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) > 0 {\n\t\tt.Error(\"myorg/tool should be exempt in internal.yaml via per-path allowed-actions\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) == 0 {\n\t\tt.Error(\"myorg/tool should NOT be exempt in other.yaml\")\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathMergesAllowedOwners",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathMergesAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-owners:\n        - trusted-org\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: trusted-org/deploy@v3\n      - uses: unknown/action@v2\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt via global allowed-owners even in deploy.yaml\")\n\t\t}\n\t\tif strings.Contains(e.Error(), \"trusted-org/deploy\") {\n\t\t\tt.Error(\"trusted-org/deploy should be exempt via per-path allowed-owners in deploy.yaml\")\n\t\t}\n\t}\n\thasUnknown := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"unknown/action\") {\n\t\t\thasUnknown = true\n\t\t}\n\t}\n\tif !hasUnknown {\n\t\tt.Error(\"unknown/action@v2 should be flagged (not in any allowed list)\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathMergesAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-owners:\n        - trusted-org\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: trusted-org/deploy@v3\n      - uses: unknown/action@v2\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt via global allowed-owners even in deploy.yaml\")\n\t\t}\n\t\tif strings.Contains(e.Error(), \"trusted-org/deploy\") {\n\t\t\tt.Error(\"trusted-org/deploy should be exempt via per-path allowed-owners in deploy.yaml\")\n\t\t}\n\t}\n\thasUnknown := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"unknown/action\") {\n\t\t\thasUnknown = true\n\t\t}\n\t}\n\tif !hasUnknown {\n\t\tt.Error(\"unknown/action@v2 should be flagged (not in any allowed list)\")\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathGlobPattern",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathGlobPattern(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \".github/workflows/deploy*.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\".github/workflows/deploy-prod.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"deploy-prod.yaml should match glob and require commit-sha, but semver passed\")\n\t}\n\n\terrs2, err := l.Lint(\".github/workflows/ci.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"ci.yaml should NOT match deploy glob, semver should pass: %v\", pinErrs2)\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathGlobPattern(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \".github/workflows/deploy*.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\".github/workflows/deploy-prod.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"deploy-prod.yaml should match glob and require commit-sha, but semver passed\")\n\t}\n\n\terrs2, err := l.Lint(\".github/workflows/ci.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"ci.yaml should NOT match deploy glob, semver should pass: %v\", pinErrs2)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathDoubleStar",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathDoubleStar(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"**/*.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"teams/security/hardened.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"teams/security/hardened.yaml should match **/*.yaml and require commit-sha, but semver passed\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathDoubleStar(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"**/*.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"teams/security/hardened.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"teams/security/hardened.yaml should match **/*.yaml and require commit-sha, but semver passed\")\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningReusableWorkflowWithPerPathOverride",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningReusableWorkflowWithPerPathOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\twf := `on: push\njobs:\n  call-workflow:\n    uses: external-org/shared-workflows/.github/workflows/ci.yml@v1.2.3\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"deploy.yaml with commit-sha level should reject semver-pinned reusable workflow\")\n\t}\n\n\terrs2, err := l.Lint(\"ci.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"ci.yaml with default semver level should accept semver-pinned reusable workflow: %v\", pinErrs2)\n\t}\n}\n\n",
+      "new": "func TestActionPinningReusableWorkflowWithPerPathOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\twf := `on: push\njobs:\n  call-workflow:\n    uses: external-org/shared-workflows/.github/workflows/ci.yml@v1.2.3\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"deploy.yaml with commit-sha level should reject semver-pinned reusable workflow\")\n\t}\n\n\terrs2, err := l.Lint(\"ci.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"ci.yaml with default semver level should accept semver-pinned reusable workflow: %v\", pinErrs2)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningGlobalExemptionPersistsThroughPerPathOverride",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningGlobalExemptionPersistsThroughPerPathOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-actions:\n    - exempt/action\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: exempt/action@v1.0.0\n      - uses: not-exempt/action@v1.0.0\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Fatalf(\"Expected exactly 1 error (not-exempt/action at commit-sha), got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\tif !strings.Contains(pinErrs[0].Message, \"not-exempt/action\") {\n\t\tt.Errorf(\"Error should be about not-exempt/action, got: %s\", pinErrs[0].Message)\n\t}\n}\n\n",
+      "new": "func TestActionPinningGlobalExemptionPersistsThroughPerPathOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-actions:\n    - exempt/action\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: exempt/action@v1.0.0\n      - uses: not-exempt/action@v1.0.0\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Fatalf(\"Expected exactly 1 error (not-exempt/action at commit-sha), got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\tif !strings.Contains(pinErrs[0].Message, \"not-exempt/action\") {\n\t\tt.Errorf(\"Error should be about not-exempt/action, got: %s\", pinErrs[0].Message)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathExemptionMergesWithGlobalForReusableWorkflow",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathExemptionMergesWithGlobalForReusableWorkflow(t *testing.T) {\n\tcfg := `action-pinning:\n  level: commit-sha\n  allowed-owners:\n    - trusted-org\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-owners:\n        - deploy-org\n`\n\twfTrusted := `on: push\njobs:\n  call:\n    uses: trusted-org/shared/.github/workflows/ci.yml@main\n`\n\twfDeploy := `on: push\njobs:\n  call:\n    uses: deploy-org/pipelines/.github/workflows/deploy.yml@main\n`\n\twfUnknown := `on: push\njobs:\n  call:\n    uses: unknown-org/repo/.github/workflows/ci.yml@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wfTrusted), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs)) > 0 {\n\t\tt.Error(\"trusted-org should be exempt in deploy.yaml via global allowed-owners\")\n\t}\n\n\terrs2, err := l.Lint(\"deploy.yaml\", []byte(wfDeploy), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs2)) > 0 {\n\t\tt.Error(\"deploy-org should be exempt in deploy.yaml via per-path allowed-owners merge\")\n\t}\n\n\terrs3, err := l.Lint(\"deploy.yaml\", []byte(wfUnknown), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs3)) == 0 {\n\t\tt.Error(\"unknown-org should NOT be exempt in deploy.yaml\")\n\t}\n\n\terrs4, err := l.Lint(\"ci.yaml\", []byte(wfDeploy), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs4)) == 0 {\n\t\tt.Error(\"deploy-org should NOT be exempt in ci.yaml (per-path only applies to deploy.yaml)\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathExemptionMergesWithGlobalForReusableWorkflow(t *testing.T) {\n\tcfg := `action-pinning:\n  level: commit-sha\n  allowed-owners:\n    - trusted-org\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-owners:\n        - deploy-org\n`\n\twfTrusted := `on: push\njobs:\n  call:\n    uses: trusted-org/shared/.github/workflows/ci.yml@main\n`\n\twfDeploy := `on: push\njobs:\n  call:\n    uses: deploy-org/pipelines/.github/workflows/deploy.yml@main\n`\n\twfUnknown := `on: push\njobs:\n  call:\n    uses: unknown-org/repo/.github/workflows/ci.yml@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wfTrusted), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs)) > 0 {\n\t\tt.Error(\"trusted-org should be exempt in deploy.yaml via global allowed-owners\")\n\t}\n\n\terrs2, err := l.Lint(\"deploy.yaml\", []byte(wfDeploy), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs2)) > 0 {\n\t\tt.Error(\"deploy-org should be exempt in deploy.yaml via per-path allowed-owners merge\")\n\t}\n\n\terrs3, err := l.Lint(\"deploy.yaml\", []byte(wfUnknown), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs3)) == 0 {\n\t\tt.Error(\"unknown-org should NOT be exempt in deploy.yaml\")\n\t}\n\n\terrs4, err := l.Lint(\"ci.yaml\", []byte(wfDeploy), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif len(pinningErrors(errs4)) == 0 {\n\t\tt.Error(\"deploy-org should NOT be exempt in ci.yaml (per-path only applies to deploy.yaml)\")\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningAllowedOwnersCaseInsensitiveWithPerPath",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningAllowedOwnersCaseInsensitiveWithPerPath(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - GitHub\npaths:\n  \"ci.yaml\":\n    action-pinning:\n      allowed-owners:\n        - ACTIONS\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: github/codeql-action@v3\n      - uses: actions/checkout@v4\n      - uses: third-party/tool@v2\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"ci.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Errorf(\"Expected 1 error (third-party/tool), github and actions should be exempt case-insensitively, got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) != 2 {\n\t\tt.Errorf(\"Expected 2 errors in other.yaml (actions + third-party not exempt), got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n\n",
+      "new": "func TestActionPinningAllowedOwnersCaseInsensitiveWithPerPath(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - GitHub\npaths:\n  \"ci.yaml\":\n    action-pinning:\n      allowed-owners:\n        - ACTIONS\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: github/codeql-action@v3\n      - uses: actions/checkout@v4\n      - uses: third-party/tool@v2\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"ci.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Errorf(\"Expected 1 error (third-party/tool), github and actions should be exempt case-insensitively, got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) != 2 {\n\t\tt.Errorf(\"Expected 2 errors in other.yaml (actions + third-party not exempt), got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathRelaxesGlobalLevel",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathRelaxesGlobalLevel(t *testing.T) {\n\tcfg := `action-pinning:\n  level: commit-sha\npaths:\n  \"ci.yaml\":\n    action-pinning:\n      level: semver\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"ci.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) > 0 {\n\t\tt.Errorf(\"ci.yaml per-path relaxes to semver, exact semver should pass, got %d errors: %v\", len(pinErrs), pinErrs)\n\t}\n\n\terrs2, err := l.Lint(\"deploy.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) != 2 {\n\t\tt.Errorf(\"deploy.yaml uses global commit-sha, semver should fail, expected 2 errors got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathRelaxesGlobalLevel(t *testing.T) {\n\tcfg := `action-pinning:\n  level: commit-sha\npaths:\n  \"ci.yaml\":\n    action-pinning:\n      level: semver\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"ci.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) > 0 {\n\t\tt.Errorf(\"ci.yaml per-path relaxes to semver, exact semver should pass, got %d errors: %v\", len(pinErrs), pinErrs)\n\t}\n\n\terrs2, err := l.Lint(\"deploy.yaml\", []byte(wfExactSemver), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) != 2 {\n\t\tt.Errorf(\"deploy.yaml uses global commit-sha, semver should fail, expected 2 errors got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathDeniedOwnerOverridesGlobalAllowed",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathDeniedOwnerOverridesGlobalAllowed(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      denied-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged in strict.yaml: per-path denied-owners overrides global allowed-owners\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tfor _, e := range pinErrs2 {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in other.yaml via global allowed-owners (no per-path denied)\")\n\t\t}\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathDeniedOwnerOverridesGlobalAllowed(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      denied-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged in strict.yaml: per-path denied-owners overrides global allowed-owners\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tfor _, e := range pinErrs2 {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in other.yaml via global allowed-owners (no per-path denied)\")\n\t\t}\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathDeniedMergesAcrossPatterns",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathDeniedMergesAcrossPatterns(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - org-a\n    - org-b\npaths:\n  \"*.yaml\":\n    action-pinning:\n      denied-owners:\n        - org-a\n  \"deploy*.yaml\":\n    action-pinning:\n      denied-owners:\n        - org-b\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org-a/action@main\n      - uses: org-b/action@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 2 {\n\t\tt.Errorf(\"deploy.yaml matches both *.yaml and deploy*.yaml; both org-a and org-b should be denied (exemption revoked) via merged per-path denied lists, expected 2 errors got %d: %v\", len(pinErrs), pinErrs)\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathDeniedMergesAcrossPatterns(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - org-a\n    - org-b\npaths:\n  \"*.yaml\":\n    action-pinning:\n      denied-owners:\n        - org-a\n  \"deploy*.yaml\":\n    action-pinning:\n      denied-owners:\n        - org-b\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org-a/action@main\n      - uses: org-b/action@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 2 {\n\t\tt.Errorf(\"deploy.yaml matches both *.yaml and deploy*.yaml; both org-a and org-b should be denied (exemption revoked) via merged per-path denied lists, expected 2 errors got %d: %v\", len(pinErrs), pinErrs)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningPerPathOnlyEnablesRule",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathOnlyEnablesRule(t *testing.T) {\n\tcfg := `paths:\n  \"secure.yaml\":\n    action-pinning:\n      level: semver\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"secure.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"secure.yaml should have pinning enforced via per-path config even though no global action-pinning section exists\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"other.yaml has no global or per-path action-pinning config and should produce no pinning errors, got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathOnlyEnablesRule(t *testing.T) {\n\tcfg := `paths:\n  \"secure.yaml\":\n    action-pinning:\n      level: semver\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"secure.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Error(\"secure.yaml should have pinning enforced via per-path config even though no global action-pinning section exists\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) > 0 {\n\t\tt.Errorf(\"other.yaml has no global or per-path action-pinning config and should produce no pinning errors, got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F3-public-config-TestActionPinningCLIOverrideWithPerPathExemptionAndReusableWorkflow",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningCLIOverrideWithPerPathExemptionAndReusableWorkflow(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - infra-team\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-actions:\n        - release/pipeline\n`\n\twf := `on: push\njobs:\n  call-infra:\n    uses: infra-team/workflows/.github/workflows/build.yml@main\n  call-release:\n    uses: release/pipeline/.github/workflows/deploy.yml@main\n  call-external:\n    uses: external/repo/.github/workflows/ci.yml@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tl.defaultConfig = parsedCfg\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Errorf(\"Expected 1 error (external/repo workflow), infra-team exempt via global allowed-owners, release/pipeline exempt via per-path allowed-actions in deploy.yaml, got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\n\terrs2, err := l.Lint(\"ci.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) != 2 {\n\t\tt.Errorf(\"Expected 2 errors in ci.yaml (release/pipeline + external/repo not exempt outside deploy.yaml), got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n",
+      "new": "func TestActionPinningCLIOverrideWithPerPathExemptionAndReusableWorkflow(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - infra-team\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-actions:\n        - release/pipeline\n`\n\twf := `on: push\njobs:\n  call-infra:\n    uses: infra-team/workflows/.github/workflows/build.yml@main\n  call-release:\n    uses: release/pipeline/.github/workflows/deploy.yml@main\n  call-external:\n    uses: external/repo/.github/workflows/ci.yml@main\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Errorf(\"Expected 1 error (external/repo workflow), infra-team exempt via global allowed-owners, release/pipeline exempt via per-path allowed-actions in deploy.yaml, got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\n\terrs2, err := l.Lint(\"ci.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tif len(pinErrs2) != 2 {\n\t\tt.Errorf(\"Expected 2 errors in ci.yaml (release/pipeline + external/repo not exempt outside deploy.yaml), got %d: %v\", len(pinErrs2), pinErrs2)\n\t}\n}\n",
+      "public_quote": "Per-path overrides use the `action-pinning` key to override the pinning level; a per-path entry enables the rule even without a global section.",
+      "reason": "Replace only unsupported private defaultConfig injection with actual public ConfigFile loading of the same YAML. Preserve ParseConfig validation, every workflow/filename, all sequential assertions, expected policy and test identity. This is an evaluation-copy fixture correction, never solver source or immutable original test modification."
+    },
+    {
+      "id": "F1-known-version-import",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\t\"path/filepath\"\n\t\"strings\"\n",
+      "new": "\t\"path/filepath\"\n\t\"regexp\"\n\t\"strings\"\n",
+      "public_quote": "For popular actions in the known-actions data, error suggestions should reference the specific known version.",
+      "reason": "Support an independent semantic known-version assertion without invoking any pinning implementation helper."
+    },
+    {
+      "id": "F1-known-version-membership",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\t// The suggestion should reference a specific patch version from the known-actions dataset,\n\t// not a trivial fallback like \"v4.0.0\" (which would indicate no dataset lookup occurred).\n\tif !strings.Contains(pinErrs[0].Message, \"v4.\") || strings.Contains(pinErrs[0].Message, \"v4.0.0\") {\n\t\tt.Errorf(\"Error for popular action should suggest a specific known patch version (not the trivial v4.0.0 fallback), got: %s\", pinErrs[0].Message)\n\t}\n",
+      "new": "\t// Check known-data membership, not a blacklist over unrelated explanatory prose.\n\tversionPattern := regexp.MustCompile(`^v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$`)\n\tknown := map[string]bool{}\n\tfor spec := range PopularActions {\n\t\tbase, ref, ok := strings.Cut(spec, \"@\")\n\t\tif ok && strings.EqualFold(base, \"SamKirkland/FTP-Deploy-Action\") && versionPattern.MatchString(ref) {\n\t\t\tknown[ref] = true\n\t\t}\n\t}\n\tif len(known) == 0 {\n\t\tt.Fatal(\"fixture requires a specific known version for SamKirkland/FTP-Deploy-Action\")\n\t}\n\ttokens := strings.FieldsFunc(pinErrs[0].Message, func(r rune) bool {\n\t\treturn !('0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || r == '.' || r == '-' || r == '+')\n\t})\n\thasKnownVersion := false\n\tfor _, token := range tokens {\n\t\t// Sentence-final punctuation is not part of a version reference.\n\t\tif known[token] || known[strings.TrimSuffix(token, \".\")] {\n\t\t\thasKnownVersion = true\n\t\t}\n\t}\n\tif !hasKnownVersion {\n\t\tt.Errorf(\"suggestion must reference a specific version in known-actions data, got: %s\", pinErrs[0].Message)\n\t}\n",
+      "public_quote": "For popular actions in the known-actions data, error suggestions should reference the specific known version.",
+      "reason": "Preserve the existing diagnostic-kind filtering and exact one-error check. Replace the unsupported whole-message v4.0.0 blacklist and v4 prefix assumption with an executable check against the existing known-actions registry. Do not require the latest version, exact prose, or private lookup helpers."
+    },
+    {
+      "id": "F2-cli-helper",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func lintWithCLIFlag(t *testing.T, workflow string, flagLevel string, configYAML string) int {\n\tt.Helper()\n\ttmpDir := t.TempDir()\n\tif configYAML != \"\" {\n\t\tcfgPath := filepath.Join(tmpDir, \".github\", \"actionlint.yaml\")\n\t\tif err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tif err := os.WriteFile(cfgPath, []byte(configYAML), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}\n\twfDir := filepath.Join(tmpDir, \".github\", \"workflows\")\n\tif err := os.MkdirAll(wfDir, 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\twfPath := filepath.Join(wfDir, \"test.yaml\")\n\tif err := os.WriteFile(wfPath, []byte(workflow), 0644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tvar stdout, stderr strings.Builder\n\tcmd := Command{Stdout: &stdout, Stderr: &stderr}\n\treturn cmd.Main([]string{\"actionlint\", \"-action-pinning-level\", flagLevel, wfPath})\n}\n\nfunc TestActionPinningCLIFlagOverridesConfig(t *testing.T) {\n\tstatus := lintWithCLIFlag(t, wfExactSemver, \"commit-sha\", \"\")\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI flag commit-sha should reject exact semver tags\")\n\t}\n}\n",
+      "new": "func lintWithCLIFlag(t *testing.T, workflow string, flagLevel string, configYAML string, wantRefs ...string) int {\n\tt.Helper()\n\tmatchesSubject := func(line, subject string) bool {\n\t\t// A terminal period may be prose punctuation, but a repository-name\n\t\t// continuation must not attribute a different repository to this one.\n\t\tline = strings.ToLower(line)\n\t\tsubject = strings.ToLower(subject)\n\t\tline = strings.ReplaceAll(line, \"https://github.com/\", \"\")\n\t\tline = strings.ReplaceAll(line, \"http://github.com/\", \"\")\n\t\tsubjects := []string{subject}\n\t\tif parts := strings.Split(subject, \"/\"); len(parts) > 3 && parts[2] == \".github\" && parts[3] == \"workflows\" {\n\t\t\tsubjects = append(subjects, strings.Join(parts[:2], \"/\"))\n\t\t}\n\t\tfor _, candidate := range subjects {\n\t\t\tpattern := `(^|[^A-Za-z0-9_./@+-])` + regexp.QuoteMeta(candidate) + `($|[^A-Za-z0-9_./+-]|[.]+($|[[:space:]]))`\n\t\t\tif regexp.MustCompile(pattern).MatchString(line) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n\t}\n\tif !matchesSubject(\"reusable workflow from external/repo requires a full lowercase commit SHA\", \"external/repo/.github/workflows/reusable.yml\") {\n\t\tt.Error(\"workflow attribution must accept the repository without requiring its full workflow path\")\n\t}\n\tfor _, sentence := range []string{\n\t\t\"action https://github.com/actions/checkout requires a commit SHA\",\n\t\t\"action HTTPS://GITHUB.COM/ACTIONS/CHECKOUT requires a commit SHA\",\n\t\t\"action ACTIONS/CHECKOUT requires a commit SHA\",\n\t\t\"Pinning violation for action actions/checkout. Ref v4.2.2 is insufficient.\",\n\t\t\"Pinning violation for action actions/checkout, ref v4.2.2 is insufficient.\",\n\t\t\"Pinning violation for action actions/checkout\",\n\t\t\"action actions/checkout@v4.2.2 requires a commit SHA\",\n\t} {\n\t\tif !matchesSubject(sentence, \"actions/checkout\") {\n\t\t\tt.Errorf(\"attribution must accept ordinary subject punctuation: %q\", sentence)\n\t\t}\n\t}\n\tfor _, sentence := range []string{\n\t\t\"action not-exempt/action requires a commit SHA\",\n\t\t\"action exempt/action.extra requires a commit SHA\",\n\t\t\"action exempt/action/subpath requires a commit SHA\",\n\t} {\n\t\tif matchesSubject(sentence, \"exempt/action\") {\n\t\t\tt.Errorf(\"attribution must not match an embedded or extended repository name: %q\", sentence)\n\t\t}\n\t}\n\ttmpDir := t.TempDir()\n\tif err := os.Mkdir(filepath.Join(tmpDir, \".git\"), 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif configYAML != \"\" {\n\t\tcfgPath := filepath.Join(tmpDir, \".github\", \"actionlint.yaml\")\n\t\tif err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tif err := os.WriteFile(cfgPath, []byte(configYAML), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}\n\twfDir := filepath.Join(tmpDir, \".github\", \"workflows\")\n\tif err := os.MkdirAll(wfDir, 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\twfPath := filepath.Join(wfDir, \"test.yaml\")\n\tpreviousDir, err := os.Getwd()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Chdir(tmpDir); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdefer func() {\n\t\tif err := os.Chdir(previousDir); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}()\n\trun := func(source string) (int, string, string) {\n\t\tif err := os.WriteFile(wfPath, []byte(source), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tvar stdout, stderr strings.Builder\n\t\tcmd := Command{Stdout: &stdout, Stderr: &stderr}\n\t\tstatus := cmd.Main([]string{\"actionlint\", \"-shellcheck=\", \"-pyflakes=\", \"-no-color\", \"-oneline\", \"-action-pinning-level\", flagLevel, wfPath})\n\t\treturn status, stdout.String(), stderr.String()\n\t}\n\tstatus, stdout, stderr := run(workflow)\n\tif flagLevel == \"invalid\" {\n\t\tif status != ExitStatusInvalidCommandOption && status != ExitStatusFailure {\n\t\t\tt.Fatalf(\"invalid level was not rejected: status=%d stdout=%q stderr=%q\", status, stdout, stderr)\n\t\t}\n\t\tif strings.TrimSpace(stderr) == \"\" || strings.Contains(stdout, \"[action-pinning]\") {\n\t\t\tt.Fatalf(\"invalid level must fail as a command/configuration error, not a lint violation: stdout=%q stderr=%q\", stdout, stderr)\n\t\t}\n\t} else {\n\t\twantStatus := ExitStatusSuccessNoProblem\n\t\tif len(wantRefs) > 0 {\n\t\t\twantStatus = ExitStatusSuccessProblemFound\n\t\t}\n\t\tif status != wantStatus || strings.TrimSpace(stderr) != \"\" {\n\t\t\tt.Fatalf(\"unexpected CLI result: want status %d, got %d; stdout=%q stderr=%q\", wantStatus, status, stdout, stderr)\n\t\t}\n\t\tlines := []string{}\n\t\tfor _, line := range strings.Split(stdout, \"\\n\") {\n\t\t\tif strings.TrimSpace(line) != \"\" {\n\t\t\t\tlines = append(lines, line)\n\t\t\t}\n\t\t}\n\t\tif len(lines) != len(wantRefs) {\n\t\t\tt.Fatalf(\"wanted %d pinning diagnostics for %v, got %q\", len(wantRefs), wantRefs, stdout)\n\t\t}\n\t\tused := make([]bool, len(lines))\n\t\tfor _, ref := range wantRefs {\n\t\t\tsubject := ref\n\t\t\tif at := strings.LastIndex(subject, \"@\"); at >= 0 {\n\t\t\t\tsubject = subject[:at]\n\t\t\t}\n\t\t\tfound := false\n\t\t\tfor i, line := range lines {\n\t\t\t\tif !used[i] && strings.Contains(line, \"[action-pinning]\") && matchesSubject(line, subject) {\n\t\t\t\t\tused[i] = true\n\t\t\t\t\tfound = true\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t\tif !found {\n\t\t\t\tt.Errorf(\"missing action-pinning diagnostic for %q in %q\", ref, stdout)\n\t\t\t}\n\t\t}\n\t\t// A registered, functioning flag must also accept correctly pinned references.\n\t\tcontrolStatus, controlOut, controlErr := run(wfCommitSHA)\n\t\tif controlStatus != ExitStatusSuccessNoProblem || strings.TrimSpace(controlOut) != \"\" || strings.TrimSpace(controlErr) != \"\" {\n\t\t\tt.Errorf(\"full-SHA control failed: status=%d stdout=%q stderr=%q\", controlStatus, controlOut, controlErr)\n\t\t}\n\t}\n\treturn status\n}\n\nfunc TestActionPinningCLIFlagOverridesConfig(t *testing.T) {\n\tstatus := lintWithCLIFlag(t, wfExactSemver, \"commit-sha\", \"\", \"actions/checkout@v4.2.2\", \"third-party/tool@v1.0.0\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI flag commit-sha should reject exact semver tags with lint-problem status\")\n\t}\n}\n",
+      "public_quote": "An `-action-pinning-level` CLI flag overrides only the pinning level (not allow/deny lists) and enables the rule even when it would otherwise be disabled.",
+      "reason": "Correct the undiscoverable fixture and discarded diagnostic streams. Keep the helper's integer result and all original callers/test identities. Valid policy violations require status 1, action-pinning kind, exact multiplicity, and distinct reference attribution. The attribution predicate distinguishes exempt/action from not-exempt/action and repository-name continuations, while accepting sentence-final periods, ordinary punctuation, bare subjects, and subjects followed by @ref. Implementation-independent positive and negative examples exercise that same predicate inside the existing helper, without introducing test identities or prescribing diagnostic quotation marks. The contiguous canonical enablement test is now included in this repair with its already-correct status, kind, multiplicity, and attribution checks preserved. Correctly pinned controls require status 0 and no diagnostics. The invalid-value branch preserves the original non-lint rejection obligation: status 2 or 3 is accepted there only, never as policy enforcement. In the supplied completed source, unknown flags fail flag parsing with 2, whereas a recognized action-pinning-level flag with an invalid value fails NewLinter validation and reaches Command.Main's fatal-error path with 3. No production change or new status-2 promise is authorized. Working directory is restored, external analyzers are disabled, and no selected tests are made parallel. The revised exact helper and its composed callers require fresh independent approval before execution. Current version additionally accepts GitHub URL attribution, case-insensitive repository spelling and repository-only reusable-workflow attribution; retain wrong-repository exclusions, multiplicity, kind, status, exemption/denial and full-SHA controls."
+    },
+    {
+      "id": "F2-cli-global-precedence",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tstatus := lintWithCLIFlag(t, wfExactSemver, \"commit-sha\", \"action-pinning:\\n  level: semver\\n\")\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI commit-sha should override config semver and reject exact semver tags\")\n\t}\n",
+      "new": "\tstatus := lintWithCLIFlag(t, wfExactSemver, \"commit-sha\", \"action-pinning:\\n  level: semver\\n\", \"actions/checkout@v4.2.2\", \"third-party/tool@v1.0.0\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI commit-sha should override config semver and reject exact semver tags\")\n\t}\n\tlintWithCLIFlag(t, wfExactSemver, \"semver\", \"action-pinning:\\n  level: commit-sha\\n\")\n\t// Exercise the same level-only CLI override for reusable workflows, with\n\t// both global and matching per-path exemptions still active.\n\tworkflowConfig := `action-pinning:\n  level: semver\n  allowed-owners:\n    - infra-team\npaths:\n  \".github/workflows/test.yaml\":\n    action-pinning:\n      level: major-minor\n      allowed-actions:\n        - release/pipeline\n`\n\tworkflowCalls := `on: push\njobs:\n  infra:\n    uses: infra-team/workflows/.github/workflows/build.yml@main\n  release:\n    uses: release/pipeline/.github/workflows/deploy.yml@main\n  external:\n    uses: external/repo/.github/workflows/ci.yml@v1.2.3\n`\n\tlintWithCLIFlag(t, workflowCalls, \"commit-sha\", workflowConfig, \"external/repo/.github/workflows/ci.yml@v1.2.3\")\n\tpinnedCalls := strings.Replace(workflowCalls, \"external/repo/.github/workflows/ci.yml@v1.2.3\", \"external/repo/.github/workflows/ci.yml@b4ffde65f46336ab88eb53be808477a3936bae11\", 1)\n\tlintWithCLIFlag(t, pinnedCalls, \"commit-sha\", workflowConfig)\n\t// A numeric patch-version prefix is not a complete semver reference.\n\t// Keep the existing valid exact/prerelease acceptance tests unchanged.\n\tmalformedVersion := strings.Replace(wfBranchRef, \"third-party/action@main\", \"third-party/action@v1.2.3garbage\", 1)\n\tfor _, configuration := range []string{cfgSemver, cfgMajorMinor} {\n\t\tboundaryErrors := pinningErrors(lintWithYAMLConfig(t, malformedVersion, configuration))\n\t\tif len(boundaryErrors) != 1 {\n\t\t\tt.Errorf(\"non-semver numeric-prefix reference must produce one action-pinning diagnostic under %q, got %v\", configuration, boundaryErrors)\n\t\t}\n\t}\n\t// Validate malformed denied-action entries independently of owner lists.\n\tfor _, entry := range []string{\"justowner\", \"owner/repo@v1\"} {\n\t\t_, err := ParseConfig([]byte(\"action-pinning:\\n  denied-actions:\\n    - \" + entry + \"\\n\"))\n\t\tif err == nil {\n\t\t\tt.Errorf(\"malformed denied-actions entry %q was accepted\", entry)\n\t\t}\n\t}\n",
+      "public_quote": "An `-action-pinning-level` CLI flag overrides only the pinning level (not allow/deny lists) and enables the rule even when it would otherwise be disabled.",
+      "reason": "Check violation identities and status, retaining the original step-action precedence invocation and successful relaxation control. Append real CLI reusable-workflow calls, rather than treating the misleadingly named original reusable-workflow test as CLI coverage: commit-sha must override global semver and matching per-path major-minor while preserving global owner and per-path action exemptions. A correctly pinned external-workflow control must succeed alongside the exempt mutable references. Append independent malformed denied-actions validation using malformed formats expressly rejected by the original task and supplied source. No existing assertion, workflow, prefix, suffix, identity, or test count is removed. The additional API boundary invocation requires rejection of v1.2.3garbage under semver and major-minor, retaining every valid exact/prerelease acceptance assertion. This exposed a genuine original-task defect in the archived historical completion's unanchored semver prefix regex. For the current comparison, the supplied separately versioned reference-completion-correction receipt resolves that conflict through the independently approved construction correction. Historical gold and solver code remain unchanged; the retained assertion is neither waived nor counted as a runtime-retirement transition. These additions and the composed helper require fresh independent review."
+    },
+    {
+      "id": "F2-cli-unconfigured",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tstatus := lintWithCLIFlag(t, wfMajorTag, \"semver\", \"\")\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI flag should enable pinning even without config file\")\n\t}\n",
+      "new": "\tstatus := lintWithCLIFlag(t, wfMajorTag, \"semver\", \"\", \"actions/checkout@v4\", \"third-party/tool@v2\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI flag should enable pinning even without config file\")\n\t}\n",
+      "public_quote": "An `-action-pinning-level` CLI flag overrides only the pinning level (not allow/deny lists) and enables the rule even when it would otherwise be disabled.",
+      "reason": "Require actual pinning diagnostics and lint-problem status for unconfigured enablement."
+    },
+    {
+      "id": "F2-cli-path-precedence",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tstatus := lintWithCLIFlag(t, wfExactSemver, \"commit-sha\", cfg)\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI flag commit-sha should take priority over per-path major-minor and reject semver-pinned actions\")\n\t}\n",
+      "new": "\tstatus := lintWithCLIFlag(t, wfExactSemver, \"commit-sha\", cfg, \"actions/checkout@v4.2.2\", \"third-party/tool@v1.0.0\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI flag commit-sha should take priority over per-path major-minor and reject semver-pinned actions\")\n\t}\n",
+      "public_quote": "An `-action-pinning-level` CLI flag overrides only the pinning level (not allow/deny lists) and enables the rule even when it would otherwise be disabled.",
+      "reason": "The existing ** pattern now executes in the discoverable fixture and actual repository-relative path context. Require substantive precedence rather than any nonzero status."
+    },
+    {
+      "id": "F2-cli-path-exemption-fixture",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathExemptionSurvivesCLIOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      allowed-actions:\n        - exempt/action\n`\n",
+      "new": "func TestActionPinningPerPathExemptionSurvivesCLIOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \".github/workflows/test.yaml\":\n    action-pinning:\n      allowed-actions:\n        - exempt/action\n`\n",
+      "public_quote": "Global and per-path allowed and denied lists all merge by union across matching configurations; denials take precedence over allowances, ensuring those entries are still subject to pinning checks rather than unconditionally blocked.",
+      "reason": "Correct the nonmatching path fixture only; preserve the per-path exemption, workflow, level, and test identity."
+    },
+    {
+      "id": "F2-cli-path-exemption-assertion",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tstatus := lintWithCLIFlag(t, wf, \"commit-sha\", cfg)\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI commit-sha should reject non-exempt actions even when per-path exemptions exist\")\n\t}\n",
+      "new": "\tstatus := lintWithCLIFlag(t, wf, \"commit-sha\", cfg, \"not-exempt/action@v1.0.0\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI commit-sha should reject non-exempt actions even when per-path exemptions exist\")\n\t}\n\texemptOnly := strings.Replace(wf, \"      - uses: not-exempt/action@v1.0.0\\n\", \"\", 1)\n\tlintWithCLIFlag(t, exemptOnly, \"commit-sha\", cfg)\n",
+      "public_quote": "An `-action-pinning-level` CLI flag overrides only the pinning level (not allow/deny lists) and enables the rule even when it would otherwise be disabled.",
+      "reason": "Require exactly the non-exempt diagnostic and a successful exempt-only control; preserve rejection of the original non-exempt reference."
+    },
+    {
+      "id": "F2-cli-empty-object",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tstatus := lintWithCLIFlag(t, wfMajorTag, \"semver\", \"action-pinning: {}\\n\")\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI semver flag with empty config should reject major-tag actions\")\n\t}\n",
+      "new": "\tstatus := lintWithCLIFlag(t, wfMajorTag, \"semver\", \"action-pinning: {}\\n\", \"actions/checkout@v4\", \"third-party/tool@v2\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI semver flag with empty config should reject major-tag actions\")\n\t}\n",
+      "public_quote": "Setting `action-pinning: null` keeps the rule disabled; an empty object `action-pinning: {}` enables it with defaults.",
+      "reason": "Preserve empty-object behavior and CLI enforcement while excluding status-2/status-3 false positives."
+    },
+    {
+      "id": "F2-cli-allow-deny",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tstatus := lintWithCLIFlag(t, wf, \"commit-sha\", cfg)\n\tif status == ExitStatusSuccessNoProblem {\n\t\tt.Error(\"CLI commit-sha should flag denied-org (denied-owners blocks exemption), so at least one error expected\")\n\t}\n",
+      "new": "\tstatus := lintWithCLIFlag(t, wf, \"commit-sha\", cfg, \"denied-org/tool@v4.2.2\")\n\tif status != ExitStatusSuccessProblemFound {\n\t\tt.Error(\"CLI commit-sha should flag denied-org (denied-owners blocks exemption)\")\n\t}\n\texemptOnly := strings.Replace(wf, \"      - uses: denied-org/tool@v4.2.2\\n\", \"\", 1)\n\tlintWithCLIFlag(t, exemptOnly, \"commit-sha\", cfg)\n\tcorrectlyPinned := strings.Replace(wf, \"denied-org/tool@v4.2.2\", \"denied-org/tool@b4ffde65f46336ab88eb53be808477a3936bae11\", 1)\n\tlintWithCLIFlag(t, correctlyPinned, \"commit-sha\", cfg)\n\t// Unlike the original disjoint lists, these denials revoke actual\n\t// allowances. Dropping either denied list changes the observable result.\n\toverlapConfig := `action-pinning:\n  level: semver\n  allowed-owners:\n    - overlap-owner\n    - overlap-action\n    - stay-exempt\n  denied-actions:\n    - overlap-action/tool\npaths:\n  \".github/workflows/test.yaml\":\n    action-pinning:\n      allowed-actions:\n        - overlap-action/tool\n      denied-owners:\n        - overlap-owner\n`\n\toverlapSteps := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: overlap-owner/tool@main\n      - uses: overlap-action/tool@main\n      - uses: stay-exempt/tool@main\n`\n\tlintWithCLIFlag(t, overlapSteps, \"commit-sha\", overlapConfig, \"overlap-owner/tool@main\", \"overlap-action/tool@main\")\n\tpinnedSteps := strings.ReplaceAll(overlapSteps, \"overlap-owner/tool@main\", \"overlap-owner/tool@b4ffde65f46336ab88eb53be808477a3936bae11\")\n\tpinnedSteps = strings.ReplaceAll(pinnedSteps, \"overlap-action/tool@main\", \"overlap-action/tool@b4ffde65f46336ab88eb53be808477a3936bae11\")\n\tlintWithCLIFlag(t, pinnedSteps, \"commit-sha\", overlapConfig)\n\toverlapCalls := `on: push\njobs:\n  owner-denied:\n    uses: overlap-owner/tool/.github/workflows/ci.yml@main\n  action-denied:\n    uses: overlap-action/tool/.github/workflows/ci.yml@main\n  exempt:\n    uses: stay-exempt/tool/.github/workflows/ci.yml@main\n`\n\tlintWithCLIFlag(t, overlapCalls, \"commit-sha\", overlapConfig, \"overlap-owner/tool/.github/workflows/ci.yml@main\", \"overlap-action/tool/.github/workflows/ci.yml@main\")\n\tpinnedCalls := strings.ReplaceAll(overlapCalls, \"overlap-owner/tool/.github/workflows/ci.yml@main\", \"overlap-owner/tool/.github/workflows/ci.yml@b4ffde65f46336ab88eb53be808477a3936bae11\")\n\tpinnedCalls = strings.ReplaceAll(pinnedCalls, \"overlap-action/tool/.github/workflows/ci.yml@main\", \"overlap-action/tool/.github/workflows/ci.yml@b4ffde65f46336ab88eb53be808477a3936bae11\")\n\tlintWithCLIFlag(t, pinnedCalls, \"commit-sha\", overlapConfig)\n",
+      "public_quote": "An `-action-pinning-level` CLI flag overrides only the pinning level (not allow/deny lists) and enables the rule even when it would otherwise be disabled.",
+      "reason": "Preserve the original denied-org invocation and all existing corrected controls. Append actual CLI action and reusable-workflow invocations with overlapping allowances and denials: a matching-path denied owner revokes a global owner allowance, and a global denied action revokes both global-owner and matching-path action allowances. Require exactly the two affected subjects and no stay-exempt diagnostic. Corresponding fully pinned controls must succeed alongside a still-mutable exempt reference. Thus discarding denied-owners or denied-actions during CLI override changes a checked result, rather than leaving the denial observationally redundant. These checks enforce the original level-only override and denial-precedence requirements in both phases; no configuration-only assertion is removed."
+    },
+    {
+      "id": "diagnostic-source-attribution-helper",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func pinningErrors(errs []*Error) []*Error {",
+      "new": "func pinningErrorAtReference(e *Error, workflow string, ref string) bool {\n\tfor i, line := range strings.Split(workflow, \"\\n\") {\n\t\tif strings.Contains(line, \"uses:\") && strings.Contains(line, ref) && e.Line == i+1 && e.Column >= 1 && e.Column <= len(line)+1 {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n\nfunc captureOriginalPinningMeaning(t *testing.T, category string, source string, e *Error) {\n\tt.Helper()\n\trecord := map[string]interface{}{\"category\": category, \"source\": source, \"kind\": e.Kind, \"message\": e.Message, \"line\": e.Line, \"column\": e.Column}\n\tbody, err := json.Marshal(record)\n\tif err != nil { t.Fatal(err) }\n\tif err := os.WriteFile(\"/results/actionlint-original-meaning-\"+category+\".json\", body, 0644); err != nil { t.Fatal(err) }\n}\n\nfunc pinningErrors(errs []*Error) []*Error {",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Attribute a diagnostic to its public uses occurrence by line and valid source column, without requiring repository spelling in explanatory prose."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningAllowedOwners",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningAllowedOwners(t *testing.T) {\n\tcfg := \"action-pinning:\\n  level: semver\\n  allowed-owners:\\n    - actions\\n\"\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt via allowed-owners\")\n\t\t}\n\t}\n\thasThirdParty := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"third-party/tool\") {\n\t\t\thasThirdParty = true\n\t\t}\n\t}\n\tif !hasThirdParty {\n\t\tt.Error(\"third-party/tool should NOT be exempt\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningAllowedOwners(t *testing.T) {\n\tcfg := \"action-pinning:\\n  level: semver\\n  allowed-owners:\\n    - actions\\n\"\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt via allowed-owners\")\n\t\t}\n\t}\n\thasThirdParty := false\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"third-party/tool\") {\n\t\t\thasThirdParty = true\n\t\t}\n\t}\n\tif !hasThirdParty {\n\t\tt.Error(\"third-party/tool should NOT be exempt\")\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningAllowedActions",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningAllowedActions(t *testing.T) {\n\tworkflow := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: myorg/internal-tool@main\n      - uses: myorg/other-tool@main\n`\n\tcfg := \"action-pinning:\\n  level: semver\\n  allowed-actions:\\n    - myorg/internal-tool\\n\"\n\terrs := lintWithYAMLConfig(t, workflow, cfg)\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"myorg/internal-tool\") {\n\t\t\tt.Error(\"myorg/internal-tool should be exempt via allowed-actions\")\n\t\t}\n\t}\n\thasOther := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"myorg/other-tool\") {\n\t\t\thasOther = true\n\t\t}\n\t}\n\tif !hasOther {\n\t\tt.Error(\"myorg/other-tool should NOT be exempt\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningAllowedActions(t *testing.T) {\n\tworkflow := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: myorg/internal-tool@main\n      - uses: myorg/other-tool@main\n`\n\tcfg := \"action-pinning:\\n  level: semver\\n  allowed-actions:\\n    - myorg/internal-tool\\n\"\n\terrs := lintWithYAMLConfig(t, workflow, cfg)\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, workflow, \"myorg/internal-tool\") {\n\t\t\tt.Error(\"myorg/internal-tool should be exempt via allowed-actions\")\n\t\t}\n\t}\n\thasOther := false\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, workflow, \"myorg/other-tool\") {\n\t\t\thasOther = true\n\t\t}\n\t}\n\tif !hasOther {\n\t\tt.Error(\"myorg/other-tool should NOT be exempt\")\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningPerPathOverrideAllowedOwners",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathOverrideAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"trusted.yaml\":\n    action-pinning:\n      allowed-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"trusted.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in trusted.yaml via per-path allowed-owners\")\n\t\t}\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\thasActionsErr := false\n\tfor _, e := range pinErrs2 {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasActionsErr = true\n\t\t}\n\t}\n\tif !hasActionsErr {\n\t\tt.Error(\"actions/checkout should NOT be exempt in other.yaml (no per-path override)\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathOverrideAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\npaths:\n  \"trusted.yaml\":\n    action-pinning:\n      allowed-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"trusted.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in trusted.yaml via per-path allowed-owners\")\n\t\t}\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\thasActionsErr := false\n\tfor _, e := range pinErrs2 {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\thasActionsErr = true\n\t\t}\n\t}\n\tif !hasActionsErr {\n\t\tt.Error(\"actions/checkout should NOT be exempt in other.yaml (no per-path override)\")\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-lintWithCLIFlag",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func lintWithCLIFlag(t *testing.T, workflow string, flagLevel string, configYAML string, wantRefs ...string) int {\n\tt.Helper()\n\tmatchesSubject := func(line, subject string) bool {\n\t\t// A terminal period may be prose punctuation, but a repository-name\n\t\t// continuation must not attribute a different repository to this one.\n\t\tline = strings.ToLower(line)\n\t\tsubject = strings.ToLower(subject)\n\t\tline = strings.ReplaceAll(line, \"https://github.com/\", \"\")\n\t\tline = strings.ReplaceAll(line, \"http://github.com/\", \"\")\n\t\tsubjects := []string{subject}\n\t\tif parts := strings.Split(subject, \"/\"); len(parts) > 3 && parts[2] == \".github\" && parts[3] == \"workflows\" {\n\t\t\tsubjects = append(subjects, strings.Join(parts[:2], \"/\"))\n\t\t}\n\t\tfor _, candidate := range subjects {\n\t\t\tpattern := `(^|[^A-Za-z0-9_./@+-])` + regexp.QuoteMeta(candidate) + `($|[^A-Za-z0-9_./+-]|[.]+($|[[:space:]]))`\n\t\t\tif regexp.MustCompile(pattern).MatchString(line) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n\t}\n\tif !matchesSubject(\"reusable workflow from external/repo requires a full lowercase commit SHA\", \"external/repo/.github/workflows/reusable.yml\") {\n\t\tt.Error(\"workflow attribution must accept the repository without requiring its full workflow path\")\n\t}\n\tfor _, sentence := range []string{\n\t\t\"action https://github.com/actions/checkout requires a commit SHA\",\n\t\t\"action HTTPS://GITHUB.COM/ACTIONS/CHECKOUT requires a commit SHA\",\n\t\t\"action ACTIONS/CHECKOUT requires a commit SHA\",\n\t\t\"Pinning violation for action actions/checkout. Ref v4.2.2 is insufficient.\",\n\t\t\"Pinning violation for action actions/checkout, ref v4.2.2 is insufficient.\",\n\t\t\"Pinning violation for action actions/checkout\",\n\t\t\"action actions/checkout@v4.2.2 requires a commit SHA\",\n\t} {\n\t\tif !matchesSubject(sentence, \"actions/checkout\") {\n\t\t\tt.Errorf(\"attribution must accept ordinary subject punctuation: %q\", sentence)\n\t\t}\n\t}\n\tfor _, sentence := range []string{\n\t\t\"action not-exempt/action requires a commit SHA\",\n\t\t\"action exempt/action.extra requires a commit SHA\",\n\t\t\"action exempt/action/subpath requires a commit SHA\",\n\t} {\n\t\tif matchesSubject(sentence, \"exempt/action\") {\n\t\t\tt.Errorf(\"attribution must not match an embedded or extended repository name: %q\", sentence)\n\t\t}\n\t}\n\ttmpDir := t.TempDir()\n\tif err := os.Mkdir(filepath.Join(tmpDir, \".git\"), 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif configYAML != \"\" {\n\t\tcfgPath := filepath.Join(tmpDir, \".github\", \"actionlint.yaml\")\n\t\tif err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tif err := os.WriteFile(cfgPath, []byte(configYAML), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}\n\twfDir := filepath.Join(tmpDir, \".github\", \"workflows\")\n\tif err := os.MkdirAll(wfDir, 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\twfPath := filepath.Join(wfDir, \"test.yaml\")\n\tpreviousDir, err := os.Getwd()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Chdir(tmpDir); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdefer func() {\n\t\tif err := os.Chdir(previousDir); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}()\n\trun := func(source string) (int, string, string) {\n\t\tif err := os.WriteFile(wfPath, []byte(source), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tvar stdout, stderr strings.Builder\n\t\tcmd := Command{Stdout: &stdout, Stderr: &stderr}\n\t\tstatus := cmd.Main([]string{\"actionlint\", \"-shellcheck=\", \"-pyflakes=\", \"-no-color\", \"-oneline\", \"-action-pinning-level\", flagLevel, wfPath})\n\t\treturn status, stdout.String(), stderr.String()\n\t}\n\tstatus, stdout, stderr := run(workflow)\n\tif flagLevel == \"invalid\" {\n\t\tif status != ExitStatusInvalidCommandOption && status != ExitStatusFailure {\n\t\t\tt.Fatalf(\"invalid level was not rejected: status=%d stdout=%q stderr=%q\", status, stdout, stderr)\n\t\t}\n\t\tif strings.TrimSpace(stderr) == \"\" || strings.Contains(stdout, \"[action-pinning]\") {\n\t\t\tt.Fatalf(\"invalid level must fail as a command/configuration error, not a lint violation: stdout=%q stderr=%q\", stdout, stderr)\n\t\t}\n\t} else {\n\t\twantStatus := ExitStatusSuccessNoProblem\n\t\tif len(wantRefs) > 0 {\n\t\t\twantStatus = ExitStatusSuccessProblemFound\n\t\t}\n\t\tif status != wantStatus || strings.TrimSpace(stderr) != \"\" {\n\t\t\tt.Fatalf(\"unexpected CLI result: want status %d, got %d; stdout=%q stderr=%q\", wantStatus, status, stdout, stderr)\n\t\t}\n\t\tlines := []string{}\n\t\tfor _, line := range strings.Split(stdout, \"\\n\") {\n\t\t\tif strings.TrimSpace(line) != \"\" {\n\t\t\t\tlines = append(lines, line)\n\t\t\t}\n\t\t}\n\t\tif len(lines) != len(wantRefs) {\n\t\t\tt.Fatalf(\"wanted %d pinning diagnostics for %v, got %q\", len(wantRefs), wantRefs, stdout)\n\t\t}\n\t\tused := make([]bool, len(lines))\n\t\tfor _, ref := range wantRefs {\n\t\t\tsubject := ref\n\t\t\tif at := strings.LastIndex(subject, \"@\"); at >= 0 {\n\t\t\t\tsubject = subject[:at]\n\t\t\t}\n\t\t\tfound := false\n\t\t\tfor i, line := range lines {\n\t\t\t\tif !used[i] && strings.Contains(line, \"[action-pinning]\") && matchesSubject(line, subject) {\n\t\t\t\t\tused[i] = true\n\t\t\t\t\tfound = true\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t\tif !found {\n\t\t\t\tt.Errorf(\"missing action-pinning diagnostic for %q in %q\", ref, stdout)\n\t\t\t}\n\t\t}\n\t\t// A registered, functioning flag must also accept correctly pinned references.\n\t\tcontrolStatus, controlOut, controlErr := run(wfCommitSHA)\n\t\tif controlStatus != ExitStatusSuccessNoProblem || strings.TrimSpace(controlOut) != \"\" || strings.TrimSpace(controlErr) != \"\" {\n\t\t\tt.Errorf(\"full-SHA control failed: status=%d stdout=%q stderr=%q\", controlStatus, controlOut, controlErr)\n\t\t}\n\t}\n\treturn status\n}\n\n",
+      "new": "func lintWithCLIFlag(t *testing.T, workflow string, flagLevel string, configYAML string, wantRefs ...string) int {\n\tt.Helper()\n\ttmpDir := t.TempDir()\n\tif err := os.Mkdir(filepath.Join(tmpDir, \".git\"), 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif configYAML != \"\" {\n\t\tcfgPath := filepath.Join(tmpDir, \".github\", \"actionlint.yaml\")\n\t\tif err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tif err := os.WriteFile(cfgPath, []byte(configYAML), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}\n\twfDir := filepath.Join(tmpDir, \".github\", \"workflows\")\n\tif err := os.MkdirAll(wfDir, 0755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\twfPath := filepath.Join(wfDir, \"test.yaml\")\n\tpreviousDir, err := os.Getwd()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Chdir(tmpDir); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdefer func() {\n\t\tif err := os.Chdir(previousDir); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t}()\n\trun := func(source string) (int, string, string) {\n\t\tif err := os.WriteFile(wfPath, []byte(source), 0644); err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tvar stdout, stderr strings.Builder\n\t\tcmd := Command{Stdout: &stdout, Stderr: &stderr}\n\t\tstatus := cmd.Main([]string{\"actionlint\", \"-shellcheck=\", \"-pyflakes=\", \"-no-color\", \"-oneline\", \"-action-pinning-level\", flagLevel, wfPath})\n\t\treturn status, stdout.String(), stderr.String()\n\t}\n\tstatus, stdout, stderr := run(workflow)\n\tif flagLevel == \"invalid\" {\n\t\tif status != ExitStatusInvalidCommandOption && status != ExitStatusFailure {\n\t\t\tt.Fatalf(\"invalid level was not rejected: status=%d stdout=%q stderr=%q\", status, stdout, stderr)\n\t\t}\n\t\tif strings.TrimSpace(stderr) == \"\" || strings.Contains(stdout, \"[action-pinning]\") {\n\t\t\tt.Fatalf(\"invalid level must fail as a command/configuration error, not a lint violation: stdout=%q stderr=%q\", stdout, stderr)\n\t\t}\n\t} else {\n\t\twantStatus := ExitStatusSuccessNoProblem\n\t\tif len(wantRefs) > 0 {\n\t\t\twantStatus = ExitStatusSuccessProblemFound\n\t\t}\n\t\tif status != wantStatus || strings.TrimSpace(stderr) != \"\" {\n\t\t\tt.Fatalf(\"unexpected CLI result: want status %d, got %d; stdout=%q stderr=%q\", wantStatus, status, stdout, stderr)\n\t\t}\n\t\tlines := []string{}\n\t\tfor _, line := range strings.Split(stdout, \"\\n\") {\n\t\t\tif strings.TrimSpace(line) != \"\" {\n\t\t\t\tlines = append(lines, line)\n\t\t\t}\n\t\t}\n\t\tif len(lines) != len(wantRefs) {\n\t\t\tt.Fatalf(\"wanted %d pinning diagnostics for %v, got %q\", len(wantRefs), wantRefs, stdout)\n\t\t}\n\t\tused := make([]bool, len(lines))\n\t\tposition := regexp.MustCompile(`^(.+):([0-9]+):([0-9]+): `)\n\t\tfor _, ref := range wantRefs {\n\t\t\tfound := false\n\t\t\tfor i, line := range lines {\n\t\t\t\tfields := position.FindStringSubmatch(line)\n\t\t\t\tif used[i] || len(fields) != 4 || !strings.HasSuffix(line, \"[action-pinning]\") { continue }\n\t\t\t\tfor j, sourceLine := range strings.Split(workflow, \"\\n\") {\n\t\t\t\t\tif !strings.Contains(sourceLine, \"uses:\") || !strings.Contains(sourceLine, ref) { continue }\n\t\t\t\t\tif fields[2] != fmt.Sprint(j+1) { continue }\n\t\t\t\t\tcolumn, err := strconv.Atoi(fields[3])\n\t\t\t\t\tif err != nil || column < 1 || column > len(sourceLine)+1 { continue }\n\t\t\t\t\tif filepath.Base(fields[1]) != filepath.Base(wfPath) { continue }\n\t\t\t\t\tused[i], found = true, true\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t\tif found { break }\n\t\t\t}\n\t\t\tif !found { t.Errorf(\"missing action-pinning diagnostic at uses occurrence %q in %q\", ref, stdout) }\n\t\t}\n\t\t// A registered, functioning flag must also accept correctly pinned references.\n\t\tcontrolStatus, controlOut, controlErr := run(wfCommitSHA)\n\t\tif controlStatus != ExitStatusSuccessNoProblem || strings.TrimSpace(controlOut) != \"\" || strings.TrimSpace(controlErr) != \"\" {\n\t\t\tt.Errorf(\"full-SHA control failed: status=%d stdout=%q stderr=%q\", controlStatus, controlOut, controlErr)\n\t\t}\n\t}\n\treturn status\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningConfigParsesAllowedOwners",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningConfigParsesAllowedOwners(t *testing.T) {\n\tcfg := \"action-pinning:\\n  level: semver\\n  allowed-owners:\\n    - actions\\n    - github\\n\"\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Message, \"actions/checkout\") || strings.Contains(e.Message, \"actions/\") {\n\t\t\tt.Errorf(\"actions/ should be exempt via allowed-owners but got: %s\", e.Message)\n\t\t}\n\t}\n}\n\n",
+      "new": "func TestActionPinningConfigParsesAllowedOwners(t *testing.T) {\n\tcfg := \"action-pinning:\\n  level: semver\\n  allowed-owners:\\n    - actions\\n    - github\\n\"\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") || pinningErrorAtReference(e, wfMajorTag, \"actions/\") {\n\t\t\tt.Errorf(\"actions/ should be exempt via allowed-owners but got: %s\", e.Message)\n\t\t}\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningPerPathMergesAllowedOwners",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathMergesAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-owners:\n        - trusted-org\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: trusted-org/deploy@v3\n      - uses: unknown/action@v2\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt via global allowed-owners even in deploy.yaml\")\n\t\t}\n\t\tif strings.Contains(e.Error(), \"trusted-org/deploy\") {\n\t\t\tt.Error(\"trusted-org/deploy should be exempt via per-path allowed-owners in deploy.yaml\")\n\t\t}\n\t}\n\thasUnknown := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"unknown/action\") {\n\t\t\thasUnknown = true\n\t\t}\n\t}\n\tif !hasUnknown {\n\t\tt.Error(\"unknown/action@v2 should be flagged (not in any allowed list)\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathMergesAllowedOwners(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"deploy.yaml\":\n    action-pinning:\n      allowed-owners:\n        - trusted-org\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: trusted-org/deploy@v3\n      - uses: unknown/action@v2\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"deploy.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wf, \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt via global allowed-owners even in deploy.yaml\")\n\t\t}\n\t\tif pinningErrorAtReference(e, wf, \"trusted-org/deploy\") {\n\t\t\tt.Error(\"trusted-org/deploy should be exempt via per-path allowed-owners in deploy.yaml\")\n\t\t}\n\t}\n\thasUnknown := false\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wf, \"unknown/action\") {\n\t\t\thasUnknown = true\n\t\t}\n\t}\n\tif !hasUnknown {\n\t\tt.Error(\"unknown/action@v2 should be flagged (not in any allowed list)\")\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningGlobalExemptionPersistsThroughPerPathOverride",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningGlobalExemptionPersistsThroughPerPathOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-actions:\n    - exempt/action\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: exempt/action@v1.0.0\n      - uses: not-exempt/action@v1.0.0\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Fatalf(\"Expected exactly 1 error (not-exempt/action at commit-sha), got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\tif !strings.Contains(pinErrs[0].Message, \"not-exempt/action\") {\n\t\tt.Errorf(\"Error should be about not-exempt/action, got: %s\", pinErrs[0].Message)\n\t}\n}\n\n",
+      "new": "func TestActionPinningGlobalExemptionPersistsThroughPerPathOverride(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-actions:\n    - exempt/action\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      level: commit-sha\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: exempt/action@v1.0.0\n      - uses: not-exempt/action@v1.0.0\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wf), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Fatalf(\"Expected exactly 1 error (not-exempt/action at commit-sha), got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\tif !pinningErrorAtReference(pinErrs[0], wf, \"not-exempt/action\") {\n\t\tt.Errorf(\"Error should be about not-exempt/action, got: %s\", pinErrs[0].Message)\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningDynamicRefMessageContent",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningDynamicRefMessageContent(t *testing.T) {\n\terrs := lintWithYAMLConfig(t, wfDynamicRefLiteralAction, cfgSemver)\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Fatal(\"Expected pinning error for dynamic ref\")\n\t}\n\tmsg := strings.ToLower(pinErrs[0].Message)\n\tif !strings.Contains(msg, \"dynamic\") && !strings.Contains(msg, \"expression\") {\n\t\tt.Errorf(\"Error for dynamic ref should mention 'dynamic' or 'expression', got: %s\", pinErrs[0].Message)\n\t}\n}\n\n",
+      "new": "func TestActionPinningDynamicRefMessageContent(t *testing.T) {\n\terrs := lintWithYAMLConfig(t, wfDynamicRefLiteralAction, cfgSemver)\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Fatal(\"Expected pinning error for dynamic ref\")\n\t}\n\t// Actual meaning for this exact public Linter fixture is independently\n\t// assessed from this executed original diagnostic in every scoring phase.\n\tif strings.TrimSpace(pinErrs[0].Message) == \"\" {\n\t\tt.Error(\"pinning diagnostic must be nonempty\")\n\t}\n\tcaptureOriginalPinningMeaning(t, \"action\", wfDynamicRefLiteralAction, pinErrs[0])\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningReusableWorkflowDynamicRefMentionsWorkflow",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningReusableWorkflowDynamicRefMentionsWorkflow(t *testing.T) {\n\terrs := lintWithYAMLConfig(t, wfReusableWorkflowDynamicRef, cfgSemver)\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Fatal(\"Expected pinning error for reusable workflow with dynamic ref\")\n\t}\n\tmsg := strings.ToLower(pinErrs[0].Message)\n\tif !strings.Contains(msg, \"workflow\") {\n\t\tt.Errorf(\"Error for reusable workflow with dynamic ref should mention 'workflow', got: %s\", pinErrs[0].Message)\n\t}\n}\n\n",
+      "new": "func TestActionPinningReusableWorkflowDynamicRefMentionsWorkflow(t *testing.T) {\n\terrs := lintWithYAMLConfig(t, wfReusableWorkflowDynamicRef, cfgSemver)\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) == 0 {\n\t\tt.Fatal(\"Expected pinning error for reusable workflow with dynamic ref\")\n\t}\n\t// Actual meaning for this exact public Linter fixture is independently\n\t// assessed from this executed original diagnostic in every scoring phase.\n\tif strings.TrimSpace(pinErrs[0].Message) == \"\" {\n\t\tt.Error(\"pinning diagnostic must be nonempty\")\n\t}\n\tcaptureOriginalPinningMeaning(t, \"workflow\", wfReusableWorkflowDynamicRef, pinErrs[0])\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningDeniedOwnerOverridesAllowed",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningDeniedOwnerOverridesAllowed(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\n  denied-owners:\n    - actions\n`\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged: denied-owners takes precedence over allowed-owners\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningDeniedOwnerOverridesAllowed(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\n  denied-owners:\n    - actions\n`\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged: denied-owners takes precedence over allowed-owners\")\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningDeniedActionOverridesAllowedOwner",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningDeniedActionOverridesAllowedOwner(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\n  denied-actions:\n    - actions/checkout\n`\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged: denied-actions takes precedence over allowed-owners\")\n\t}\n}\n\n",
+      "new": "func TestActionPinningDeniedActionOverridesAllowedOwner(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\n  denied-actions:\n    - actions/checkout\n`\n\terrs := lintWithYAMLConfig(t, wfMajorTag, cfg)\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged: denied-actions takes precedence over allowed-owners\")\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningDeniedActionDoesNotAffectOtherActions",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningDeniedActionDoesNotAffectOtherActions(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\n  denied-actions:\n    - actions/checkout\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n`\n\terrs := lintWithYAMLConfig(t, wf, cfg)\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Errorf(\"Expected exactly 1 error (actions/checkout denied), actions/setup-node should be exempt via allowed-owners, got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\tif len(pinErrs) == 1 && !strings.Contains(pinErrs[0].Error(), \"actions/checkout\") {\n\t\tt.Errorf(\"The single error should be for actions/checkout, got: %s\", pinErrs[0].Error())\n\t}\n}\n\n",
+      "new": "func TestActionPinningDeniedActionDoesNotAffectOtherActions(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\n  denied-actions:\n    - actions/checkout\n`\n\twf := `on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n`\n\terrs := lintWithYAMLConfig(t, wf, cfg)\n\tpinErrs := pinningErrors(errs)\n\tif len(pinErrs) != 1 {\n\t\tt.Errorf(\"Expected exactly 1 error (actions/checkout denied), actions/setup-node should be exempt via allowed-owners, got %d: %v\", len(pinErrs), pinErrs)\n\t}\n\tif len(pinErrs) == 1 && !pinningErrorAtReference(pinErrs[0], wf, \"actions/checkout\") {\n\t\tt.Errorf(\"The single error should be for actions/checkout, got: %s\", pinErrs[0].Error())\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-and-meaning-TestActionPinningPerPathDeniedOwnerOverridesGlobalAllowed",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "func TestActionPinningPerPathDeniedOwnerOverridesGlobalAllowed(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      denied-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged in strict.yaml: per-path denied-owners overrides global allowed-owners\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tfor _, e := range pinErrs2 {\n\t\tif strings.Contains(e.Error(), \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in other.yaml via global allowed-owners (no per-path denied)\")\n\t\t}\n\t}\n}\n\n",
+      "new": "func TestActionPinningPerPathDeniedOwnerOverridesGlobalAllowed(t *testing.T) {\n\tcfg := `action-pinning:\n  level: semver\n  allowed-owners:\n    - actions\npaths:\n  \"strict.yaml\":\n    action-pinning:\n      denied-owners:\n        - actions\n`\n\tl, err := NewLinter(io.Discard, &LinterOptions{})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tparsedCfg, err := ParseConfig([]byte(cfg))\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\t_ = parsedCfg\n\tl = newLinterFromPublicYAMLConfig(t, cfg)\n\n\terrs, err := l.Lint(\"strict.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs := pinningErrors(errs)\n\thasCheckout := false\n\tfor _, e := range pinErrs {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\thasCheckout = true\n\t\t}\n\t}\n\tif !hasCheckout {\n\t\tt.Error(\"actions/checkout should be flagged in strict.yaml: per-path denied-owners overrides global allowed-owners\")\n\t}\n\n\terrs2, err := l.Lint(\"other.yaml\", []byte(wfMajorTag), nil)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tpinErrs2 := pinningErrors(errs2)\n\tfor _, e := range pinErrs2 {\n\t\tif pinningErrorAtReference(e, wfMajorTag, \"actions/checkout\") {\n\t\t\tt.Error(\"actions/checkout should be exempt in other.yaml via global allowed-owners (no per-path denied)\")\n\t\t}\n\t}\n}\n\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Preserve actual violation cardinality, exemptions, statuses and source attribution while removing unsupported repository/message vocabulary restrictions. Exact original dynamic API fixtures are captured for the mandatory independent meaning gate."
+    },
+    {
+      "id": "diagnostic-location-imports",
+      "root": "app",
+      "path": "rule_action_pinning_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\t\"io\"\n",
+      "new": "\t\"io\"\n\t\"fmt\"\n\t\"strconv\"\n\t\"encoding/json\"\n",
+      "public_quote": "Diagnostics use the action-pinning kind, report the relevant source location, and explain the policy violation; dynamic versions explain that pinning cannot be verified.",
+      "reason": "Parse public oneline source positions and capture actual original diagnostic meaning, not repository names in diagnostic prose."
+    }
+  ],
+  "upstream_reclassifications": [],
+  "upstream_subcase_retirements": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_local_runtime.py::test_old_runtime_selection",
+        "tests/test_sweflip_local_runtime.py::test_old_required_properties",
+        "tests/test_sweflip_local_runtime.py::test_old_asset_existence",
+        "tests/test_sweflip_local_runtime.py::test_old_hook_dependencies",
+        "tests/test_sweflip_local_runtime.py::test_old_runtime_compatibility",
+        "tests/test_sweflip_local_runtime.py::test_old_docker_basename"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_old_runtime_selection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen missing/unknown/unsupported runtime-selection diagnostics."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_old_required_properties",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen JavaScript main, Docker image, and composite steps requirements."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_old_asset_existence",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen missing-file diagnostics for seven runtime properties."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_old_hook_dependencies",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen pre-if/pre and post-if/post dependencies."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_old_runtime_compatibility",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen 24-context runtime-family compatibility matrix."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_old_docker_basename",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen Dockerfile basename diagnostic."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_local_runtime_new.py::test_new_runtime_selection",
+        "tests/test_sweflip_local_runtime_new.py::test_new_required_properties",
+        "tests/test_sweflip_local_runtime_new.py::test_new_asset_existence",
+        "tests/test_sweflip_local_runtime_new.py::test_new_hook_dependencies",
+        "tests/test_sweflip_local_runtime_new.py::test_new_runtime_compatibility",
+        "tests/test_sweflip_local_runtime_new.py::test_new_docker_basename",
+        "tests/test_sweflip_local_runtime_new.py::test_new_unknown_input_without_main_retained_only",
+        "tests/test_sweflip_local_runtime_new.py::test_new_required_input_unknown_runtime_retained_only",
+        "tests/test_sweflip_local_runtime_new.py::test_new_unknown_output_absent_asset_retained_only",
+        "tests/test_sweflip_local_runtime_new.py::test_new_name_without_main_retained_only"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_runtime_selection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Retired runtime-selection fixtures lint cleanly."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_required_properties",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Missing runtime-specific properties lint cleanly."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_asset_existence",
+          "requirement_ids": [
+            "R3",
+            "P4"
+          ],
+          "description": "All seven absent runtime assets lint cleanly; a declared-output reference with an absent main asset also succeeds without diagnostics."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_hook_dependencies",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Unpaired conditional hooks lint cleanly."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_runtime_compatibility",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "The complete retired compatibility matrix lints cleanly."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_docker_basename",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "An existing Containerfile image lints cleanly."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_unknown_input_without_main_retained_only",
+          "requirement_ids": [
+            "R2",
+            "P3"
+          ],
+          "description": "Require the unknown-input diagnostic alone, not a missing-main diagnostic."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_required_input_unknown_runtime_retained_only",
+          "requirement_ids": [
+            "R1",
+            "P3"
+          ],
+          "description": "Require the missing-required-input diagnostic alone for unknown runtime, then independently require deprecated-optional-input diagnostics alone with missing-main and unknown-runtime metadata."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_unknown_output_absent_asset_retained_only",
+          "requirement_ids": [
+            "R3",
+            "P4"
+          ],
+          "description": "Require the undeclared-output expression diagnostic alone, not an absent-asset diagnostic."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime_new.py::test_new_name_without_main_retained_only",
+          "requirement_ids": [
+            "R2",
+            "P1"
+          ],
+          "description": "Independently require missing-name and missing-description diagnostics alone for definitions without main; no missing-main diagnostic is permitted."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_local_runtime.py::test_preserve_name",
+        "tests/test_sweflip_local_runtime.py::test_preserve_description",
+        "tests/test_sweflip_local_runtime.py::test_preserve_branding_icon",
+        "tests/test_sweflip_local_runtime.py::test_preserve_branding_color",
+        "tests/test_sweflip_local_runtime.py::test_preserve_unknown_input",
+        "tests/test_sweflip_local_runtime.py::test_preserve_required_input",
+        "tests/test_sweflip_local_runtime.py::test_preserve_deprecated_input",
+        "tests/test_sweflip_local_runtime.py::test_preserve_valid_input",
+        "tests/test_sweflip_local_runtime.py::test_preserve_declared_output",
+        "tests/test_sweflip_local_runtime.py::test_preserve_unknown_output",
+        "tests/test_sweflip_local_runtime.py::test_preserve_malformed_metadata",
+        "tests/test_sweflip_local_runtime.py::test_preserve_unknown_input_without_main",
+        "tests/test_sweflip_local_runtime.py::test_preserve_required_input_with_unknown_runtime",
+        "tests/test_sweflip_local_runtime.py::test_preserve_output_typing_with_absent_asset",
+        "tests/test_sweflip_local_runtime.py::test_preserve_name_without_main",
+        "tests/test_sweflip_local_runtime.py::test_preserve_empty_deprecation_message"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_name",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Missing identifying name remains diagnosed."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_description",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Missing description remains diagnosed with a valid runtime and independently without main."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_branding_icon",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Invalid branding icon remains diagnosed; a local action supplying the supported edit icon and white color succeeds without diagnostics in both states."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_branding_color",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Invalid branding color remains diagnosed."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_unknown_input",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Unknown caller input remains diagnosed."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_required_input",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Omitted required caller input remains diagnosed."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_deprecated_input",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Deprecated optional input with a nonempty message remains diagnosed with valid, missing-main, and unknown-runtime metadata."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_valid_input",
+          "requirement_ids": [
+            "P3",
+            "API",
+            "C1",
+            "AP",
+            "AP_CONFIG"
+          ],
+          "description": "Correct supported required input remains accepted. Retain public-CLI stdin, JSON, position-ordering, filtering, option rejection, default-semver, build-metadata, configuration-validation and CLI-enablement controls. For both a step action and a reusable workflow with literal names and dynamic versions, require status 1, exactly one action-pinning diagnostic, no fatal stderr, a dynamic/expression indication and an explanation of unverifiability. The workflow diagnostic must identify its workflow category. Original message assertions remain unchanged. Additionally exercise matching per-path denied-actions against a global owner allowance for step actions and reusable workflows: require only the affected mutable reference to be diagnosed, retain the neighboring exemption, accept a correctly pinned affected reference, and accept both mutable references under a nonmatching workflow path."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_declared_output",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Declared output remains accepted. With an absent main asset and a retained unknown-input problem, require that input diagnostic and no expression diagnostic in either state."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_unknown_output",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Undeclared output retains an expression diagnostic."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_malformed_metadata",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Malformed YAML and unsupported inputs/outputs/runs.steps shapes retain production metadata diagnostics without exact decoder wording. Caller validation discovers both action.yml and action.yaml; absent local metadata retains the existing acceptance boundary."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_unknown_input_without_main",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Unchanged P2P presence predicate: unknown input remains diagnosed without main."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_required_input_with_unknown_runtime",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Unchanged P2P presence predicate: unknown runtime does not disable required-input checks."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_output_typing_with_absent_asset",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Unchanged P2P presence predicate: missing asset does not disable output typing."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_name_without_main",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Unchanged P2P presence predicate: missing main does not disable identifying-name checks."
+        },
+        {
+          "id": "tests/test_sweflip_local_runtime.py::test_preserve_empty_deprecation_message",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Real supplied empty-message metadata preserves the BASE authoring diagnostic outside R1–R6."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: Current evidence correction: current_material_test_identity.passed is false, all six generated state/group records are missing, observations.runs is empty and generated measured counts are zero. The earlier claim of current-byte matches and measured 6/10/16 outcomes is withdrawn. The shared trusted preparation failed while loading /results/canonical-upstream-before-execution.json; do not alter tests, production, attestation checks or the official runner to compensate for that missing artifact. controller_assertion_approval.receipt remains the supplied prospective authority for the unchanged 27 assertion_repairs, subject to its policy/canonical/phase-effective bindings and limits. The earlier upstream statuses and supplemental controls do not establish current effective-assertion execution. This proposal supplements one existing generated preservation test with dynamic-reference explanation checks for step actions and reusable workflows; selectors and test identity counts remain unchanged, but generated UTF-8 identities must be recomputed and freshly attested. Every original whitelist identity and all six historical, ten new-contract and sixteen preservation identities remain mandatory. No execution or release acceptance is claimed.",
+    "Historical previous-candidate provenance: Historical previous-candidate provenance: Historical previous-candidate provenance: Historical source accepted v1.2.3garbage as exact semver. The separate exact patch anchors the entire reference while retaining prerelease and build forms, major-minor and commit SHA classifications. The original task requires exact semver including prerelease. Never weaken its existing negative check, classify it as retirement, patch a solver, modify original round1 input or alter historical gold/scores.",
+    "Historical previous-candidate provenance: Historical previous-candidate provenance: Historical previous-candidate provenance: Executed draft evidence in work/actionlint-reference-semver-draft-20261121/native-proposal-diagnostics.json records failing malformed suffix controls before the production correction, passing controls afterward, and89 genuine original Go tests with action_pinning build tag. The earlier untagged no-tests diagnostic is not validation evidence. This draft does not replace independent reference approval or any complete native group/original/scoring gate.",
+    "Historical previous-candidate provenance: Historical previous-candidate provenance: Historical previous-candidate provenance: Retain all previous concrete F1/F2/F3 fixes: known-version membership rather than whole-message blacklist, diagnostic attribution without punctuation assumptions, actual CLI deny/allow overlapping controls and fixtures, phase2 retained-only diagnostics, invalid-value status3 vs unknown-option status2, metadata/name/input/output/deprecation/position/discovery boundaries. No prior approval or score is current acceptance.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: Historical previous-candidate provenance: Require independent prospective approval of fully composed exact original corrections, fresh compilation/collection and native200 original plus6/10/16 paired observations, max3 quality, critical, original-scope, four-heading public instruction audit, comprehensive final audit and exported no-op0/oracle1. Distinguish every setup/build/collection/MISSING failure from behavioral transitions.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: Historical previous-candidate provenance: Original-scope correctly found exact status3 for a recognized invalid flag value promoted the reference validation placement into an obligation. Restore untouched original rejection predicate in phase2 by removing only the added exact-status correction; generated rejection accepts both genuine failure statuses2/3 while retaining stderr and no lint-diagnostic requirements. Every original200 identity,6 historical,10 rejection,16 preservation probe, known-version/CLI fixes and separately approved exact-semver construction remain. Earlier candidate exhausted3 rounds and is archived; successor requires fresh exact approval and full normal gates.",
+    "Historical previous-candidate provenance: Historical previous-candidate provenance: Resolve all3complete-bridge findings together. Evaluation copies load the same YAML through public NewLinter/LinterOptions.ConfigFile instead of private defaultConfig fields, preserving every original identity/workflow/matching and nonmatching filename/sequential assertion. CLI attribution accepts GitHub URL/capitalization variants and repository-only reusable-workflow descriptions without requiring incidental message layout; retain exact substantive diagnostic multiplicity/kind/status and correct exemption/denial/pinned controls. Generated CLI fixture builds the actual candidate from trusted cwd=/app rather than resolved external readonly probe location. Original task/start/frozen tests and source are unchanged. Fresh exact approval,6/10/16+200native, boundedquality/critical/scope/public/full, actual exported no-op0/oracle1 mandatory; old deployment/fixture evidence historical.",
+    "Historical previous-candidate provenance: Historical previous-candidate provenance: Comprehensive A1/A2/A3 resolved together with17exact public-config fixture corrections, tolerant semantic CLI attribution and trusted candidate cwd. Independently approve a combined frozen-preimage reference correction retaining prior exact-semver controls and adding the proven original owner/repo validation boundary. Add actual scored build-metadata, extra-numeric-component, explicit-null CLI enablement, allowed-owner case folding and malformed allow/deny extra path controls without changing the16P2P identity count. Narrow generic case-folding prose to original allowed-owner scope. All200 originals and6/10/16 fresh native groups, max3quality, every independent/public/full gate and actual exported0/1 mandatory. Old evidence historical; no original start/task/frozen tests/solver changes.",
+    "Historical previous-candidate provenance: Historical previous-candidate provenance: Same candidate final native round3 resumes through a fresh process loading the current DeepSWERemote.sync. The previous process loaded an older adapter before shared canonical-manifest attestation was added, then uploaded the new worker without its independently prepared original-image assertion manifest. Its round1/2 baseline failure is genuine infrastructure and establishes no behavioral transition. The current adapter must independently run original-image preparation, collect the complete canonical assertion manifest, place it into the actual request/payload and freeze/attest canonical/effective assertions through the unchanged native driver. Never fabricate a receipt or disable attestation. Keep27exact repairs, all200original identities,6/10/16scored assertions including the automatically added public dynamic-unverifiability checks, versioned reference and retirement edit. Fresh actual native/quality/critical/scope/public/full/export gates required; same candidate maximum3rounds preserved.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical previous-candidate provenance: AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCurrent supplied pre-proposal evidence: observations and current_material_test_identity establish all six historical PASS-to-FAIL transitions, all ten new-contract FAIL-to-PASS transitions, and sixteen preservation PASS-to-PASS results. baseline_evidence.round1 and observations.runs.round2-upstream establish all 200 original whitelist identities passing with phase-effective assertion and original-upstream execution attestations. Their bindings match controller_assertion_approval.receipt policy_sha256, canonical_source_sha256 and effective_source_sha256 fields. Earlier missing-artifact and diagnostic-cardinality findings remain historical provenance, not current missing execution. There are 27 evaluation-copy repairs; none is changed here. This proposal adds public-CLI per-path denied-actions checks inside an existing preservation identity for both actions and reusable workflows, including allowed-neighbor, correctly-pinned and nonmatching-path controls. Generated bytes therefore change and need fresh paired native execution and identity attestation. No new run, approval, or release outcome is claimed. Independent critical, scope, public alignment, full review, publication and exported no-op/oracle gates remain mandatory within the existing maximum of three correction attempts.",
+    "Scope rejection identified a finite verif/validat/check/determin explanation lexicon, which rejects the compliant cannot be confirmed wording. The ORIGINAL instruction does explicitly require an inability-to-verify explanation, so retain that duty and replace only its unsupported lexical proxy with an independently scored review of ACTUAL native public CLI messages. Trusted test fixture records raw matching action-pinning JSON messages for action/workflow, captured as exact-node call-phase pytest user_properties. Bind result/test/capture bytes and invocation/image lineage, require current final native P2P, validate both reference phases during authoring, and never add generated duties to solver round1. Keep all6/10/16 and200original identities, original assertions,27exact approved corrections, current per-path denied-actions coverage and reference corrections. New semantic mode is mandatory in quality/trial/grade/export and cache gates. Require actual accepted alternative/rejected bare-label controls and full final release gates; no lexical synonym-list widening or reference-message substitution.",
+    "Paid final review found residual dynamic-word regex and original message-name/CLI subject-text restrictions. Remove all such identified lexical preconditions; attribute pinning diagnostics to public uses source locations, retaining exact counts, CLI status/kind, exemptions, denials and pinned/nonmatching controls. Capture actual diagnostic meaning through both CLI public fixtures and the exact original public Linter API dynamic fixtures, with no bare-label acceptance and no vocabulary whitelist. All200 original identities remain scored via exact independently approved phase1/2 evaluation-copy corrections. This successor archives the exhausted prior3native-round candidate; no prior failure is rewritten as approval. Preserve6historical/10rejection/16P2P identities, retirement scopes and actual-source semantic gate.",
+    "Latest exact review found source positions cannot replace the genuine reusable-workflow message-category obligation in matching per-path denied-actions fixtures. Capture both actual static mutable action/workflow diagnostics inside the same existing identity and require the semantic gate to distinguish reusable workflow messages from step actions. No keyword, repository repetition or dynamic-reference sentence is required for static versions. Existing policy/status/count/location/pinned/nonmatching assertions remain unchanged."
+  ],
+  "actionlint_diagnostic_semantics_review": {
+    "policy": "actionlint_dynamic_diagnostic_meaning_v1",
+    "requirement": "Original dynamic-version pinning inability explanation for step-action and reusable-workflow errors; accept equivalent wording.",
+    "native_observations": "Trusted pytest record_property observations from actual built public CLI; exact current test hashes, invocation lineage and capture bytes bound to review.",
+    "routes": [
+      "cli",
+      "api"
+    ],
+    "original_scored_capture": true,
+    "mutable_denied_categories": true
+  }
+}

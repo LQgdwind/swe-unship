@@ -1,0 +1,1152 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Build `jp`: a JMESPath JSON query command-line tool\n\nImplement a command-line program named **`jp`** that evaluates a [JMESPath](https://jmespath.org)\nexpression against a JSON document and prints the resulting JSON. JMESPath is a query language for\nJSON (the same language used by the AWS CLI's `--query`): an expression navigates, filters, projects,\nand transforms a JSON input into a JSON output.\n\n## Language and build\n\n- Write the program in **Go, using only the Go standard library**. Do not add any third-party module\n  dependencies (no `require` entries beyond the standard library). `encoding/json` is available and\n  is the expected way to parse and emit JSON.\n- Provide an executable shell script **`/app/setup.sh`** that builds your program to the path\n  **`/app/jp`**. For example, if your `package main` is at the module root, `setup.sh` contains:\n  `go build -o /app/jp .`\n- The build runs **offline** (`GOPROXY=off`), so everything must compile from the standard library\n  with no network access.\n\n## Command-line interface\n\n```\njp [options] <expression>\n```\n\n- The single positional argument is the JMESPath **expression**.\n- By default the JSON **input** is read from **stdin**. Options may appear before or after the\n  expression.\n\nOptions:\n\n- `-c`, `--compact` — emit compact JSON (no insignificant whitespace) instead of the default\n  pretty-printed form.\n- `-u`, `--unquoted` — if the final result is a JSON **string**, print it without the surrounding\n  double quotes. For any non-string result this option has no effect (normal JSON is printed).\n- File input is deferred to round two. In this round read JSON from stdin; do not implement `-f` or `--filename`.\n\n### Output format\n\n- The result is serialized as JSON followed by a single trailing newline (`\\n`).\n- **Default (pretty):** indent nested structures by **two spaces** per level, matching Go's\n  `encoding/json` `MarshalIndent(v, \"\", \"  \")`. For example, the result `[1,2]` prints as:\n\n  ```\n  [\n    1,\n    2\n  ]\n  ```\n\n- **Compact (`-c`):** a single line with no extra whitespace, e.g. `[1,2]`.\n- **Object keys are emitted in sorted (lexicographic) order** in both modes — e.g. the object\n  `{\"b\":1,\"a\":2}` prints compactly as `{\"a\":2,\"b\":1}`. (This is the standard `encoding/json` object\n  ordering.)\n- Numbers print in canonical JSON form: an integral value has no decimal point (`6`, `3`), a\n  fractional value keeps its fraction (`1.5`, `3.5`).\n- A JSON `null` result prints as `null`.\n\n### Exit status and errors\n\n- On success, exit **0**.\n- A valid expression that simply matches nothing (e.g. selecting a field that does not exist)\n  is **not** an error: the result is JSON `null` and the exit code is `0`.\n- On any error, exit with a **non-zero** status and write a diagnostic message to **stderr**. Errors\n  include: a syntactically invalid expression, a reference to an unknown function, a function called\n  with the wrong number of arguments or an argument of the wrong type, JSON input that fails to\n  parse, and invoking the tool with no expression argument. The exact wording of diagnostics is not\n  constrained.\n\n## JMESPath semantics to implement\n\nImplement standard JMESPath evaluation. The behaviors below are all exercised and must match exactly.\n\n### Identifiers and sub-expressions\n\n- A bare identifier selects a field of the current object: `a`. Chaining with `.` walks deeper:\n  `a.b.c`.\n- An identifier containing characters outside `[A-Za-z0-9_]` (spaces, dots, non-ASCII, etc.) must be\n  written as a **double-quoted** identifier, parsed as a JSON string: `\"foo bar\"`, `a.\"b.c\"`,\n  `\"café\"`.\n- Selecting a field that is absent, or indexing/sub-expression on `null`, yields `null`.\n\n### Index and slice expressions\n\n- `a[N]` indexes into an array. Negative indices count from the end (`a[-1]` is the last element).\n  An out-of-range index yields `null`.\n- Slices use `[start:stop:step]`, following Python-like semantics: any of the three may be omitted\n  (`[:2]`, `[2:]`, `[::2]`), `step` may be negative to reverse with explicit bounds (`[4:1:-1]`,\n  `[::-2]`), negative bounds count from the end (`[-2:]`), and out-of-range bounds are clamped\n  (`[1:10]` on a 3-element array yields elements 1..2). Slicing is defined for arrays only; slicing\n  any non-array yields `null`.\n\n### Wildcards, projections, and flatten\n\n- `a[*]` is a **list projection**: the expression to its right is applied to every element and the\n  results are collected into a new array. Elements for which the right-hand expression yields `null`\n  are **dropped** from the result. Example: `a[*].b`. A list wildcard applied to a value that is\n  **not an array** yields `null`.\n- `*` is an **object projection**: it projects the right-hand expression over the *values* of an\n  object. Examples: `*.b`, `*`. The **order** of the projected values is unspecified (just as for\n  `keys`/`values`).\n- A **filter** `[?...]` (see below) also starts a projection: the sub-expressions after it are\n  applied to each surviving element. Example: `a[?x].y.z`.\n- `[]` is the **flatten** operator: it merges one level of nested arrays into a single array and\n  starts a projection over the merged elements. Example: `a[].b`. Flatten composes both inside a\n  projection (`a[*].b[].c`) and when chained (`a[].b[].c`).\n- A projection **continues** through following sub-expressions, index expressions, slices,\n  wildcards, filters, and multiselect expressions — each is applied element-wise, and any\n  element for which the continuation yields `null` is dropped. In particular indexing applies\n  *within* a running projection: `a[*].b[0]` indexes into each projected `b` (and drops an element\n  whose `b` is empty). A projection nested inside a projection **nests** rather than flattens:\n  `a[*].b[*]` returns an array of arrays, and `a[*].[b,c]` / `a[*].b[0:2]` likewise produce one\n  array per element. A bare `[*]` or `[]` at the start of an expression projects over / flattens the\n  top-level input array (`[]` on `[[1,2],[3,[4]]]` yields `[1,2,3,[4]]`; chaining `[][]` flattens a\n  second level).\n- A **pipe** `|` **stops** the current projection and feeds the whole collected result to the\n  right-hand expression as a single value. Contrast `a[*].b[0]` (index each element) with\n  `a[*].b | [0]` (index the assembled array).\n\n### Filter expressions\n\n- `a[?<comparison>]` keeps the elements of array `a` for which the comparison is truthy.\n- Comparators: `==`, `!=`, `<`, `<=`, `>`, `>=`.\n  - `==` / `!=` compare any two values by deep equality and are **type-sensitive**: the number `2`\n    and the string `\"2\"` are not equal.\n  - The ordering comparators `<`, `<=`, `>`, `>=` are defined **only for two numbers**. If either\n    operand is not a number the comparison yields no match (the element is filtered out), e.g.\n    `a[?b<'m']` matches nothing when `b` is a string.\n- Boolean operators: `&&` (and), `||` (or), and unary `!` (not). `&&` binds tighter than `||`.\n  `||` and `&&` return one of their **operands** (not a coerced boolean): `x || y` is `x` if `x` is\n  truthy else `y`; `x && y` is `x` if `x` is falsy else `y`. Parentheses group sub-expressions.\n- **Truthiness:** `null`, `false`, an empty string, an empty array, and an empty object are falsy;\n  everything else is truthy — in particular the number `0` and non-empty containers are truthy.\n  `a[?b]` keeps elements whose `b` is truthy.\n- A filter comparison may call functions (`a[?contains(tags, 'x')]`) and may compare against literals\n  including the JSON `null` literal (`a[?b == \\`null\\`]`).\n\n### Multiselect\n\n- **Multiselect list** `[expr1, expr2, ...]` evaluates each expression against the current node and\n  returns an array of the results: `[a, b]`.\n- **Multiselect hash** `{key1: expr1, key2: expr2, ...}` returns a new object mapping each key to its\n  evaluated expression: `{x: a, y: b}`. A multiselect hash may be applied within a projection\n  (`people[*].{f: first, l: last}`).\n\n### Or / and / not / grouping\n\n- `x || y` returns `x` if it is truthy, otherwise `y`.\n- `x && y` returns `x` if it is falsy, otherwise `y`.\n- `!x` returns the boolean negation of the truthiness of `x`.\n- Parentheses control precedence: `(a || b).c`.\n\n### Literals and the current node\n\n- **JSON literals** are written in backticks and **must contain valid JSON**: `` `[1, 2]` ``,\n  `` `true` ``, `` `null` ``, `` `3.0` ``, and JSON strings as `` `\"foo\"` ``. A backtick literal\n  whose contents are not valid JSON (for example a bare word `` `foo` ``) is an **error** — bare\n  words are not implicitly quoted.\n- **Raw string literals** are written in single quotes and are taken verbatim as strings: `'foo'`,\n  `'a, b'`. Use these (or a quoted JSON string literal) for string operands, e.g.\n  `starts_with(s, 'foo')`.\n- `@` refers to the **current node** (the whole input at the top level).\n\n### Built-in functions\n\nThese functions are called from within the JMESPath expression passed to the CLI (for example\n`jp 'sort_by(a, &age)'` or `jp 'length(@)'`), so they are part of the tool's observable behavior.\nImplement them with standard JMESPath semantics:\n\n- `length(subject)` — number of elements in an array or object, or Unicode characters in a string.\n- `starts_with(subject, prefix)` / `ends_with(subject, suffix)` — boolean string tests.\n- `contains(subject, search)` — for an array, whether `search` is an element; for a string, whether\n  `search` is a substring. Returns a boolean.\n- `join(glue, string_array)` — join an array of strings with the `glue` string.\n- `reverse(subject)` — reverse an array or a string.\n- `to_string(arg)` — the JSON string form of `arg` (a string argument is returned unchanged).\n- `to_number(arg)` — parse a numeric string to a number; returns `null` if it is not a valid number.\n- `abs`, `ceil`, `floor` — numeric functions on a single number. `ceil`/`floor` return integral\n  values.\n- `avg(number_array)` — arithmetic mean (a number). `sum(number_array)` — sum (0 for an empty array).\n- `max(array)` / `min(array)` — the maximum / minimum of an array of **numbers or strings** (strings\n  compared lexicographically).\n- `sort(array)` — a new array sorted ascending (numbers numerically, strings lexicographically).\n- `sort_by(array, &expr)` — sort the array by the value that `&expr` produces for each element. The\n  sort is **stable**: elements whose keys compare equal keep their original relative order.\n- `max_by(array, &expr)` / `min_by(array, &expr)` — the element whose `&expr` value is greatest /\n  least.\n- `map(&expr, array)` — apply the expression `&expr` to each element, returning an array of results.\n  Unlike a projection, `map` **keeps** every result, so an element whose `&expr` is `null` yields a\n  `null` entry (the output length always equals the input length).\n- `type(arg)` — the JMESPath type name of `arg`, one of `\"string\"`, `\"number\"`, `\"boolean\"`,\n  `\"array\"`, `\"object\"`, `\"null\"`.\n- `keys(obj)` / `values(obj)` — arrays of the object's keys / values. **The order of the returned\n  array is unspecified.**\n- `merge(obj1, obj2, ...)` — a single object combining all arguments; keys from later arguments\n  override earlier ones.\n- `not_null(arg1, arg2, ...)` — the first argument that is not `null`.\n- `to_array(arg)` — `arg` unchanged if it is already an array, otherwise a single-element array\n  containing `arg`.\n\nAn `&expr` argument (used by `sort_by`, `max_by`, `min_by`, `map`) is an **expression reference**:\nthe expression is evaluated against each element rather than immediately.\n",
+  "round1_deliverable": "Build the full original offline Go JMESPath CLI over stdin, including slices, projections, filters, functions and output modes; omit only the file-input flags and file-reading branch until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire CLI bracket slice intervals, including omitted, negative and clamped bounds. Ordinary indexes remain supported.",
+      "origin": "original",
+      "original_quote": "Slices use `[start:stop:step]`, following Python-like semantics",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Retire positive and negative slice strides, including reverse traversal. The reverse function remains supported.",
+      "origin": "original",
+      "original_quote": "`step` may be negative to reverse with explicit bounds",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retire slices inside projections and slice-started continuations, retaining projections, indexes, filters, flattening and pipes.",
+      "origin": "original",
+      "original_quote": "A projection **continues** through following sub-expressions, index expressions, slices,",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Reject retired slice syntax also on non-array runtime subjects, rather than returning successful null.",
+      "origin": "original",
+      "original_quote": "Slicing is defined for arrays only; slicing\n  any non-array yields `null`.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Preserve ordinary positive, negative, and out-of-range array indexes. An explicit generated P2P probe must check a[2], a[-1], a[10], and a[-10] on {\"a\":[10,20,30]}, requiring status 0 and decoded results 30, 30, null, and null respectively. This separately preserves the negative-index assertion within the proposed retirement of test_negative_step_slices_and_bound_clamping. Original evidence: \"Negative indices count from the end (`a[-1]` is the last element).\" and \"An out-of-range index yields `null`.\"",
+      "origin": "original",
+      "original_quote": "An out-of-range index yields `null`.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Preserve list-projection null dropping and nested-projection shape. An explicit generated P2P probe must check a[*].b on {\"a\":[{\"b\":1},{\"c\":9},{\"b\":3}]} returns [1,3], and a[*].b[*] on {\"a\":[{\"b\":[1,2]},{\"b\":[3]}]} returns [[1,2],[3]], both with status 0. Original evidence: \"A projection nested inside a projection **nests** rather than flattens\".",
+      "origin": "original",
+      "original_quote": "A projection nested inside a projection **nests** rather than flattens",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Preserve the boundary between indexing within a projection and indexing after a pipe. An explicit generated P2P probe must use {\"a\":[{\"b\":[1,2]},{\"b\":[3,4]}]} and check that a[*].b[0] returns [1,3], while a[*].b | [0] returns [1,2], both with status 0. Original evidence: \"A **pipe** `|` **stops** the current projection\".",
+      "origin": "original",
+      "original_quote": "A **pipe** `|` **stops** the current projection",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Preserve filters and flattening within projection workflows. An explicit generated P2P probe must check a[*].b[?c>`1`].c on {\"a\":[{\"b\":[{\"c\":1},{\"c\":2}]},{\"b\":[{\"c\":3}]}]} returns [[2],[3]], and a[*].b[].c on {\"a\":[{\"b\":[{\"c\":1}]},{\"b\":[{\"c\":2},{\"c\":3}]}]} returns [1,2,3], both with status 0. Original evidence: \"Flatten composes both inside a projection (`a[*].b[].c`) and when chained\".",
+      "origin": "original",
+      "original_quote": "Flatten composes both inside a",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Preserve non-slice uses of colons. An explicit generated P2P probe must check {x: a, y: b} on {\"a\":1,\"b\":2} returns {\"x\":1,\"y\":2}, and the double-quoted identifier \"a:b\" on {\"a:b\":7} returns 7, both with status 0. Original evidence: \"**Multiselect hash** `{key1: expr1, key2: expr2, ...}` returns a new object\" and \"An identifier containing characters outside `[A-Za-z0-9_]` (spaces, dots, non-ASCII, etc.) must be written as a **double-quoted** identifier\". A blanket rejection of colon characters is therefore insufficient.",
+      "origin": "original",
+      "original_quote": "**Multiselect hash** `{key1: expr1, key2: expr2, ...}` returns a new object",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve all unretired canonical assertions. File input is deferred only in round one and restored in round two. For the mixed negative-step parent, remove only slice assertions in round two and retain its canonical out-of-range negative-index assertion. Other formatting, language, function and error tests remain unchanged.",
+      "origin": "original",
+      "original_quote": "Write the program in **Go, using only the Go standard library**.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Add the originally requested file input options -f and --filename, before or after the expression, selecting file JSON instead of stdin; use the same evaluator, output modes and errors as stdin.",
+      "origin": "original",
+      "original_quote": "`-f`, `--filename <path>` — read the input JSON from the given file instead of stdin.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P6"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- `-f`, `--filename <path>` — read the input JSON from the given file instead of stdin.\n",
+      "new": "- File input is deferred to round two. In this round read JSON from stdin; do not implement `-f` or `--filename`.\n",
+      "reason": "Defer a separable original input source; stdin remains a complete JSON producer."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted Flip R1-R4: retire CLI bracket slices, including bounds/strides, nested/continuation and non-array cases.",
+    "expanded_scope": "Unchanged accepted deletion scope. No new removal boundaries or stricter diagnostic, internal-call or side-effect guarantees.",
+    "capabilities": [
+      {
+        "id": "R1",
+        "requirement_ids": [
+          "R1"
+        ],
+        "description": "Retire CLI bracket slice intervals, including omitted, negative and clamped bounds. Ordinary indexes remain supported."
+      },
+      {
+        "id": "R2",
+        "requirement_ids": [
+          "R2"
+        ],
+        "description": "Retire positive and negative slice strides, including reverse traversal. The reverse function remains supported."
+      },
+      {
+        "id": "R3",
+        "requirement_ids": [
+          "R3"
+        ],
+        "description": "Retire slices inside projections and slice-started continuations, retaining projections, indexes, filters, flattening and pipes."
+      },
+      {
+        "id": "R4",
+        "requirement_ids": [
+          "R4"
+        ],
+        "description": "Reject retired slice syntax also on non-array runtime subjects, rather than returning successful null."
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "cmd/jp/main.go",
+        "old": "\tfilename := \"\"\n",
+        "new": "",
+        "requirement_ids": [
+          "D1"
+        ],
+        "reason": "Omit only original file-input functionality in round one; stdin and all output/evaluator dependencies remain."
+      },
+      {
+        "path": "cmd/jp/main.go",
+        "old": "\t\tcase \"-f\", \"--filename\":\n\t\t\ti++\n\t\t\tif i >= len(rest) {\n\t\t\t\treturn errMsg(\"Missing value for -f\")\n\t\t\t}\n\t\t\tfilename = rest[i]\n",
+        "new": "",
+        "requirement_ids": [
+          "D1"
+        ],
+        "reason": "Omit only original file-input functionality in round one; stdin and all output/evaluator dependencies remain."
+      },
+      {
+        "path": "cmd/jp/main.go",
+        "old": "\tvar dec *json.Decoder\n\tif filename != \"\" {\n\t\tf, err := os.Open(filename)\n\t\tif err != nil {\n\t\t\treturn errMsg(\"Error opening input file: %s\", err)\n\t\t}\n\t\tdec = json.NewDecoder(f)\n\t} else {\n\t\tdec = json.NewDecoder(os.Stdin)\n\t}\n",
+        "new": "\tdec := json.NewDecoder(os.Stdin)\n",
+        "requirement_ids": [
+          "D1"
+        ],
+        "reason": "Omit only original file-input functionality in round one; stdin and all output/evaluator dependencies remain."
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_jmespath.py::test_field_access_and_subexpressions",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_missing_field_returns_null",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_index_positive_negative_and_out_of_range",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_array_slices",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_slice_on_non_array_is_null",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_list_wildcard_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_object_wildcard_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_flatten_operator",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_projection_index_and_pipe_stops_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_wildcard_then_multiselect_hash",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_comparisons",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_truthiness_and_null_literal",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_with_string_functions_and_raw_string_literal",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_literals_json_raw_and_current_node",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_json_literal_must_be_valid_json",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_multiselect_list_and_hash",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_or_and_not_and_grouping",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_string_functions",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_to_number_valid_and_invalid",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_numeric_functions",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_sort_and_reverse_array",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_sort_by_max_by_min_by_with_expression",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_map_function_with_expression",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_type_function",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_keys_and_values_are_order_independent",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_merge_not_null_to_array",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_contains_on_array_and_string",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_number_formatting_integer_vs_float",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_pretty_default_array_formatting",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_pretty_default_object_key_sorting",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_compact_scalar_and_string_output",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_unquoted_string_flag",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_file_input_flag",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_realistic_filter_project_sort_pipe",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_realistic_multiselect_hash_with_projection_and_length",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_json_string_literal_comparison_in_filter",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_error_on_syntax_error",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_error_on_bad_function_calls",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_error_on_invalid_input_json",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_error_on_missing_argument",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_nested_list_projections_are_not_flattened",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_flatten_within_and_across_projections",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_projection_continues_into_subexpression",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_projection_on_non_array_yields_null",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_pipe_after_filter_projection_then_index",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_map_preserves_nulls_unlike_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_ordering_comparators_require_numbers",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_equality_is_type_sensitive",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_boolean_operator_precedence",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_max_min_sort_operate_on_strings",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_length_counts_unicode_code_points",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_sort_by_is_stable_for_equal_keys",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_functions_on_empty_object",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_functions_on_empty_array",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_negative_step_slices_and_bound_clamping",
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "round2-retire-only-slice-assertions"
+        ]
+      },
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_realistic_flatten_across_nested_filter_projections",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_realistic_sort_by_multiselect_pipe_index",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_inside_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_multiselect_list_inside_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_slice_inside_projection",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_top_level_and_double_flatten",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_projection_piped_to_function",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_on_piped_projection_result",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_index_in_projection_skips_empty_arrays",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_filter_with_current_node_inside_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_projection_continues_through_nested_fields",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_sort_by_and_max_by_then_pipe",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_deep_projection_through_multiple_nested_fields",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_negative_index_inside_projection",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    },
+    {
+      "id": "test_jmespath.py::test_truthiness_filter_inside_projection_zero_is_truthy",
+      "requirement_ids": [
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {},
+      "reason": "Only file input is deferred; only accepted slice obligations are retired. Mixed parents retain all non-slice assertions."
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_bounded_interval",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_end_relative_bound",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_positive_stride",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_reverse_interval",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_clamped_bound",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_elementwise_slice",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_non_array_slice",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_legacy.py::test_historical_slice_projection_continuation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_bounded_and_omitted_intervals",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_end_relative_bound",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_positive_stride",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_reverse_intervals",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_clamped_bound",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_elementwise_slice",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_non_array_slice",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_slice_projection_continuation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_slice_inside_empty_projection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_contract.py::test_reject_slice_in_short_circuited_operand",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_preservation.py::test_preserve_array_indexes",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_preservation.py::test_preserve_projection_null_dropping_and_nesting",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_preservation.py::test_preserve_projection_pipe_boundary",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_preservation.py::test_preserve_filters_and_flattening",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_slices_preservation.py::test_preserve_non_slice_colons",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "round2-retire-only-slice-assertions",
+      "root": "official_tests",
+      "path": "test_jmespath.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_jmespath.py::test_negative_step_slices_and_bound_clamping"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "old": "def test_negative_step_slices_and_bound_clamping():\n    \"\"\"Slices support negative steps with explicit bounds, and clamp out-of-range bounds.\"\"\"\n    assert val(\"[4:1:-1]\", \"[0,1,2,3,4,5]\") == [4, 3, 2]\n    assert val(\"[::-2]\", \"[0,1,2,3,4]\") == [4, 2, 0]\n    assert val(\"[1:10]\", \"[0,1,2]\") == [1, 2]\n    assert val(\"a[-10]\", '{\"a\":[1,2,3]}') is None",
+      "new": "def test_negative_step_slices_and_bound_clamping():\n    \"\"\"Slices support negative steps with explicit bounds, and clamp out-of-range bounds.\"\"\"\n    assert val(\"a[-10]\", '{\"a\":[1,2,3]}') is None",
+      "public_quote": "Remove support for bracket slice syntax containing slice separators.",
+      "reason": "Remove only the three now-retired slice assertions; keep the original negative out-of-range index assertion in its canonical test.",
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert val(\"a[-10]\", '{\"a\":[1,2,3]}') is None",
+          "effective_quote": "    assert val(\"a[-10]\", '{\"a\":[1,2,3]}') is None"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "purpose": "retired_assertion"
+    }
+  ]
+}

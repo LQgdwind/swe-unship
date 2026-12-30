@@ -1,0 +1,1030 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# PydanticAI — Agent Framework\n\nBuild `pydantic_ai`, a Python agent framework with type-safe structured outputs, tool registration, dependency injection, and conversation management. Also build `pydantic_graph`, a companion DAG workflow engine.\n\n## Dependencies\n\nThe environment is **offline**: every dependency is **already installed** and the project is built by a `setup.sh` that runs with no network. **Do not install anything** — no `pip install` of new packages, and you never need (or have access to) the target package itself.\n\n`pydantic_ai` depends on `pydantic>=2.12`, `pydantic-core`, `httpx>=0.27`, `anyio`, `opentelemetry-api>=1.28.0`, `typing-inspection>=0.4.0`, `griffelib>=2.0`, `genai-prices` (used for message cost calculation), and `pydantic_graph` (the companion package, built from this same repo). `pydantic_graph` depends on `pydantic`, `httpx`, `typing-inspection`, and `logfire-api`. All of these are pre-installed.\n\n## Package Structure\n\nThe library is split into two packages: `pydantic_ai` (agent framework) and `pydantic_graph` (DAG workflow engine).\n\nKey modules in `pydantic_ai`: agent core (`Agent`, `RunContext`, `ModelRetry`, `capture_run_messages`), test/function models, messages (request/response with typed parts), tools (`ToolDefinition`), settings (`ModelSettings`, `merge_model_settings`), usage tracking (`UsageLimits`, `RunUsage`), exceptions (`UserError`, `UsageLimitExceeded`), prompt formatting (`format_as_xml`), and run results (`AgentRunResult`).\n\nPublic import paths for the symbols that do not live at the top level: `TestModel` is imported from `pydantic_ai.models.test`; `FunctionModel` and `AgentInfo` from `pydantic_ai.models.function`; and `format_as_xml` from `pydantic_ai.format_prompt`. (`Agent`, `RunContext`, `ModelRetry`, and `capture_run_messages` are importable from the top-level `pydantic_ai` package; `messages`, `tools`, `settings`, `usage`, and `exceptions` are their own `pydantic_ai.*` submodules.)\n\nKey modules in `pydantic_graph`: node base class (`BaseNode`, `End`, `GraphRunContext`), graph runner (`Graph`), and persistence (`SimpleStatePersistence`).\n\n## Agent\n\n`Agent(model, output_type=str, system_prompt=\"...\", deps_type=T, retries=1, end_strategy='early', model_settings=...)` is the central class. The constructor-level `model_settings` are the agent's defaults; when `model_settings` is also given at run time the two are merged via `merge_model_settings` (run-level values win, other keys preserved) and the merged settings are what reach the model. Run with `agent.run_sync(prompt, deps=..., message_history=..., model=..., model_settings=..., usage_limits=...)` (sync) or `await agent.run(...)` (async). Both return `AgentRunResult` with `.output` (parsed result), `.all_messages()` (full history), `.new_messages()`, and `.usage` (RunUsage property with `total_tokens`, `request_tokens`, `response_tokens`). Run-time replacement of an already configured agent model is deferred to round two: in round one, a configured agent keeps its model even when a different model is passed to run_sync or run. Supplying a model at run time when the agent has none, constructor models, TestModel and FunctionModel, and no-model errors remain required. `Agent()` with no model raises `UserError` on run. `end_strategy` controls how tool calls that arrive alongside a final-result (output) tool call are handled: `'early'` (default) skips those extra function tool calls once a final result is set, while `'exhaustive'` still executes them.\n\n## Tools\n\n`@agent.tool_plain` registers a plain tool. `@agent.tool` registers a tool receiving `RunContext[DepsT]` as its first arg (must have at least one additional parameter). Both accept `retries=N` and `prepare=func`. Tools must have docstrings. Parameters are auto-converted to JSON schema (`required` for no-default params). Each tool produces a `ToolDefinition` with `name`, `description`, `parameters_json_schema` (dict with `properties` and `required`). A prepare function `async (ctx, tool_def) -> ToolDefinition | None` can exclude a tool by returning `None`.\n\n## Dependency Injection\n\n`RunContext[DepsT]` provides: `ctx.deps` (dependency object), `ctx.model`, `ctx.usage`, `ctx.messages`, `ctx.retry`, `ctx.tool_name`. Pass deps via `agent.run_sync(prompt, deps=my_deps)`.\n\n## System Prompts\n\nStatic via `Agent(..., system_prompt=\"text\")`. Dynamic via `@agent.system_prompt` decorator on functions returning `str` (optionally taking `RunContext`). Prompt text appears as parts in the first `ModelRequest`.\n\n## Messages\n\n`ModelRequest` has `parts: list[ModelRequestPart]` (includes `UserPromptPart`, system prompt parts, `ToolReturnPart`, `RetryPromptPart`). `ModelResponse` has `parts: list[ModelResponsePart]` (includes `TextPart`, `ToolCallPart`); it also carries a `model_name` attribute holding the name of the model that produced it (each response a model emits during a run is stamped with that model's name). `UserPromptPart.content: str`, `TextPart.content: str`, `ToolCallPart.tool_name/args`, `ToolReturnPart.tool_name/content`. A `ToolCallPart`'s `args` may be given either as a mapping of argument name to value **or** as a JSON-encoded string of such a mapping; when the framework executes the tool call it decodes a string-form `args` (JSON) into the mapping and invokes the tool with those values as keyword arguments — so a model emitting `ToolCallPart(tool_name=\"double\", args='{\"x\": 5}')` results in the registered tool being called as `double(x=5)`. Continuation: pass `message_history=result.all_messages()` to a subsequent run. `pydantic_ai.messages` also exports `ModelMessage`, the union of `ModelRequest` and `ModelResponse` — i.e. the type of one element of a conversation history (the element type of the `messages` list a `FunctionModel` function receives: `(messages: list[ModelMessage], info) -> ModelResponse`, see FunctionModel below).\n\n## Structured Output\n\n`output_type=MyModel` (Pydantic BaseModel) uses tool-call mechanism for structured JSON. `output_type=Union[A, B]` returns matching variant. TestModel uses `custom_output_args` for structured output.\n\n## Output Validators, Retries, Exceptions\n\n`@agent.output_validator` validates output; raise `ModelRetry(\"msg\")` to retry. Tools raise `ModelRetry` for retriable failures (up to `retries` times). `UserError` for invalid usage (e.g., no model). `UsageLimitExceeded` when a `UsageLimits` cap is exceeded. `UsageLimits` accepts `request_limit` (max model requests), `response_tokens_limit` (max response tokens), and `total_tokens_limit` (max total tokens).\n\nEnforcement timing differs by which cap it is. `request_limit` is a pre-request guard: it raises before issuing a model request that would exceed the cap. The token caps (`response_tokens_limit` and `total_tokens_limit`) are instead enforced against the **cumulative** run usage **after each model response is produced and counted** — not only as a pre-request check. Consequently a token budget of `0` (or one that is already exhausted) raises `UsageLimitExceeded` as soon as a run produces any response that pushes the corresponding count over the cap: e.g. `response_tokens_limit=0` raises on a run that produces any response tokens, even a single-step run that returns after one response.\n\n## TestModel\n\nA deterministic model for testing. Output control: `TestModel(custom_output_text=\"...\")` forces a fixed text response, while `TestModel(custom_output_args={...})` forces a fixed structured (tool-call) output. Tool-selection control: `TestModel(call_tools=...)` selects which registered tools to invoke — `'all'` (the default) calls every tool, or a list of tool names (e.g. `call_tools=['my_tool']`) restricts invocation to exactly those tools. When TestModel calls a tool it supplies argument values for that tool's required parameters (synthesized from the tool's `parameters_json_schema` — a placeholder of the appropriate declared type per parameter) so that even a tool with required parameters executes with valid arguments; the exact synthesized value is an arbitrary internal placeholder and is not part of the contract.\n\nRetry-driving behavior: TestModel participates in the tool-retry loop. When one of the tools it called raises `ModelRetry`, the framework re-requests the model with a `RetryPromptPart` for that tool in the message history; on that retry turn TestModel re-issues the call for exactly the tool(s) named by a `RetryPromptPart` (rather than treating the retry prompt as a completed step and emitting final output). A tool's call is considered done — and TestModel stops re-calling it and moves on to producing output — only once that tool has produced a **successful `ToolReturnPart`**; a `RetryPromptPart` is not a completed call and does not count as done. Re-issuing stays within the tool's `retries` budget.\n\nUsage: a run driven by TestModel reports **positive** token usage — TestModel counts at least one response token for each response it produces, so after a normal run `result.usage.response_tokens > 0` and `result.usage.total_tokens > 0` (with `request_tokens` also counted). The exact per-response token count is an arbitrary internal tokenization detail and not part of the contract, but the counts are always positive. This is what the token caps of `UsageLimits` are enforced against: a `response_tokens_limit=0` run raises `UsageLimitExceeded` because the single response contributes a positive response-token count that exceeds the zero budget.\n\nIt exposes `.model_name`, `.system`, and `.last_model_request_parameters` for introspection. `.system` returns the string `\"test\"`. `.model_name` returns the value passed to the constructor, or defaults to `\"test\"` when not given; this same `model_name` is recorded on every `ModelResponse` the TestModel produces. `last_model_request_parameters` exposes `function_tools`, a list of `ToolDefinition` objects for the tools offered on that request (use it to introspect which tools were offered).\n\n## FunctionModel\n\nA model backed by a user-supplied function `(messages: list[ModelMessage], info) -> ModelResponse` (`ModelMessage` is the request/response union from `pydantic_ai.messages`, see Messages above). The `info` argument is an `AgentInfo` exposing `function_tools` (a list of `ToolDefinition` for the available tools), `output_tools` (the `ToolDefinition` list for structured-output tools), and `model_settings`.\n\n## ModelSettings\n\n`ModelSettings` is a `TypedDict`-style mapping (not a class with attributes): `ModelSettings(temperature=..., max_tokens=...)` constructs one, and individual settings are read with dict access, e.g. `settings.get('temperature')`, `settings.get('max_tokens')`. When settings propagate to the model they arrive (via `AgentInfo.model_settings` in a `FunctionModel`) as this same mapping. `merge_model_settings(base, override)` merges two; override wins. Returns None if both None.\n\n## Utilities\n\n`capture_run_messages()` is a context manager that captures the messages exchanged during a run. The value it yields (the `with capture_run_messages() as messages` binding) **is** the run's ordered list of `ModelMessage` objects — a plain list-like sequence, not a wrapper object exposing them via an attribute. It is progressively populated as the enclosed run executes, so after the run `messages` supports `len(...)` (the number of captured messages) and direct iteration yielding the run's `ModelRequest`/`ModelResponse` objects (each with its `.parts` list). Thus a user can write `len(messages)` and `for m in messages: m.parts` directly on the bound value — e.g. capturing a single `run_sync` yields at least the request and response messages, whose parts include the run's `UserPromptPart` and `TextPart`. `format_as_xml(dict, root_tag=None)` converts a dict to an XML string: each top-level entry renders as `<key>value</key>` (the key is the tag, the value is stringified plainly with no escaping or type annotation), and there is no XML declaration and no trailing newline. When `root_tag` is omitted the entries are emitted as top-level elements joined by newlines with no outer wrapper. When `root_tag` is given the entries are wrapped in `<root_tag>...</root_tag>` on their own lines and indented two spaces.\n\n## pydantic_graph\n\n`BaseNode`, `End`, `GraphRunContext`, and `SimpleStatePersistence` are importable from the top-level `pydantic_graph` package; the `Graph` runner is defined in (and importable from) the `pydantic_graph.graph` submodule. Nodes extend `BaseNode[StateT, DepsT, RunEndT]` with async `run(self, ctx: GraphRunContext)` returning another node instance or `End(value)`. `GraphRunContext` provides `state` (mutable) and `deps`. `Graph(nodes=(A, B))` creates a graph; `await graph.run(start_node, state=s, deps=d)` returns `GraphRunResult` with `.output`. `graph.mermaid_code()` renders the graph as a Mermaid `stateDiagram`: transitions between nodes are written as `<SourceNodeClassName> --> <TargetNodeClassName>` (the node class names, single-space-padded arrows), and a node that returns `End(...)` renders a transition to the terminal marker `[*]`. `SimpleStatePersistence` enables in-memory state persistence via the `persistence=` kwarg of `graph.run(...)`: it records the run's snapshots and exposes the most recent one as `persistence.last_snapshot`. A completed run's terminal snapshot is an `EndSnapshot` (importable from the `pydantic_graph.persistence` submodule); the `End(value)` returned by the terminal node is available as `snapshot.result.data`, and the final graph state as `snapshot.state`.\n\n## setup.sh\n\nCreate `setup.sh` in the working directory that installs the two packages from your source tree offline (the build backend and all dependencies are pre-installed; no network is available), e.g.:\n`pip install -e ./pydantic_graph --no-build-isolation && pip install -e ./pydantic_ai_slim --no-build-isolation`\n",
+  "round1_deliverable": "Build the original PydanticAI and PydanticGraph framework, including functional tools, retries, models, messages, outputs, dependencies, usage and graph execution. Omit only replacement of an already configured model by a per-run model; keep constructor-model operation, runtime-only models and no-model errors. The reduced reference keeps the configured model in that one case.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "A FunctionModel emits a schema-valid call to a registered, docstring-bearing double(x: int) tool with JSON-string arguments. The body receives the decoded integer and its return value appears in a ToolReturnPart before the model's following text response completes the run.",
+      "origin": "original",
+      "original_quote": "when the framework executes the tool call it decodes a string-form `args` (JSON) into the mapping and invokes the tool with those values as keyword arguments",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Register a docstring-bearing context tool with an additional required string parameter. A FunctionModel emits valid mapping arguments, and run_sync receives an explicit dependency object. The body records that dependency and returns dependency-derived content, which appears in history.",
+      "origin": "original",
+      "original_quote": "`@agent.tool` registers a tool receiving `RunContext[DepsT]` as its first arg (must have at least one additional parameter).",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "TestModel with default tool selection causes both registered bodies to run, and history contains each body's concrete result. No execution order or synthesized argument literal is prescribed.",
+      "origin": "original",
+      "original_quote": "Tool-selection control: `TestModel(call_tools=...)` selects which registered tools to invoke — `'all'` (the default) calls every tool, or a list of tool names (e.g. `call_tools=['my_tool']`) restricts invocation to exactly those tools.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "The selected tool_x body runs, tool_y does not, and the selected body's concrete return is available in history.",
+      "origin": "original",
+      "original_quote": "Tool-selection control: `TestModel(call_tools=...)` selects which registered tools to invoke — `'all'` (the default) calls every tool, or a list of tool names (e.g. `call_tools=['my_tool']`) restricts invocation to exactly those tools.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "The tool body is invoked twice: first it raises ModelRetry, then it succeeds. History contains the successful concrete return.",
+      "origin": "original",
+      "original_quote": "Tools raise `ModelRetry` for retriable failures (up to `retries` times).",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "With end_strategy='exhaustive', the run returns the parsed BaseModel value and performs the accompanying function body's side effect.",
+      "origin": "original",
+      "original_quote": "`end_strategy` controls how tool calls that arrive alongside a final-result (output) tool call are handled: `'early'` (default) skips those extra function tool calls once a final result is set, while `'exhaustive'` still executes them.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Retain tool declaration and prepare-time exclusion independently of function-body execution. Required parameter schemas must remain available through TestModel.last_model_request_parameters, and an async prepare callback returning None must still remove its tool from the offered list. original_requirement_quote: \"Parameters are auto-converted to JSON schema (`required` for no-default params).\" original_requirement_quote: \"A prepare function `async (ctx, tool_def) -> ToolDefinition | None` can exclude a tool by returning `None`.\"",
+      "origin": "original",
+      "original_quote": "Parameters are auto-converted to JSON schema (`required` for no-default params).",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain TestModel's production of selected function-call messages with appropriately typed required arguments. Disabling execution must not erase the model's call or broaden explicit selection. Accept either mapping-form arguments or a JSON-encoded mapping when inspecting the call. Do not constrain arbitrary synthesized values. original_requirement_quote: \"a placeholder of the appropriate declared type per parameter\". original_requirement_quote: \"restricts invocation to exactly those tools\".",
+      "origin": "original",
+      "original_quote": "Tool-selection control: `TestModel(call_tools=...)` selects which registered tools to invoke — `'all'` (the default) calls every tool, or a list of tool names (e.g. `call_tools=['my_tool']`) restricts invocation to exactly those tools.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain BaseModel structured-output processing, union variant selection, and the early mixed-call boundary. Output tools must remain distinct from retired function-body execution. When a valid final-output call and an extra function call arrive together under end_strategy='early', retain the parsed final output and skip the extra function body. original_requirement_quote: \"`output_type=MyModel` (Pydantic BaseModel) uses tool-call mechanism for structured JSON.\" original_requirement_quote: \"`output_type=Union[A, B]` returns matching variant.\" original_requirement_quote: \"`'early'` (default) skips those extra function tool calls once a final result is set\".",
+      "origin": "original",
+      "original_quote": "`output_type=MyModel` (Pydantic BaseModel) uses tool-call mechanism for structured JSON.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Retain output-validator ModelRetry recovery. Retiring retries caused by entering application function bodies must not disable rejection and recovery by an output validator. original_requirement_quote: \"`@agent.output_validator` validates output; raise `ModelRetry(\\\"msg\\\")` to retry.\"",
+      "origin": "original",
+      "original_quote": "`@agent.output_validator` validates output; raise `ModelRetry(\"msg\")` to retry.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain the supplied model-settings propagation and merge behavior. Settings passed at run time must reach FunctionModel as a mapping, override matching agent-level keys, and preserve other agent-level keys. Retain the separately specified both-None behavior of merge_model_settings. original_requirement_quote: \"run-level values win, other keys preserved\". original_requirement_quote: \"Returns None if both None.\"",
+      "origin": "original",
+      "original_quote": "The constructor-level `model_settings` are the agent's defaults; when `model_settings` is also given at run time the two are merged via `merge_model_settings` (run-level values win, other keys preserved) and the merged settings are what reach the model.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Retain the pre-request request-limit guard across a function-result continuation. Replacing execution with a disabled result must not silently end the exchange or allow an additional request beyond the configured cap. original_requirement_quote: \"`request_limit` is a pre-request guard: it raises before issuing a model request that would exceed the cap.\"",
+      "origin": "original",
+      "original_quote": "`UsageLimitExceeded` when a `UsageLimits` cap is exceeded.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "All other original requirements remain active: model producers, sync/async runs, messages, dependencies, output types, errors, settings, usage, graph engine, formatting and canonical assertions not retired by R1-R6 or deferred by D1. This is a preservation inventory, not an added exhaustive testing obligation.",
+      "origin": "original",
+      "original_quote": "Build `pydantic_ai`, a Python agent framework with type-safe structured outputs, tool registration, dependency injection, and conversation management. Also build `pydantic_graph`, a companion DAG workflow engine.",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation of this newly requested framework; full-completion implements this contract.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore explicit run-time model precedence over an agent default for both sync and async runs. Use the supplied model throughout that run, including structured output and output-validation retries; preserve normal settings, history and dependency forwarding and leave the configured default unchanged for subsequent runs.",
+      "origin": "original",
+      "original_quote": "The `model` kwarg at run time overrides the agent's default.",
+      "source_evidence": "original-task.txt Agent requirement; snapshots/original has no framework implementation. full-completion/pydantic_ai_slim/pydantic_ai/agent/__init__.py Agent._get_model selects the explicit model before self.model. Canonical TestAgentModelOverride::test_override_model_at_run asserts the replacement output. Only replacing an existing model is deferred, not the public model producers or supplying a missing model.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Do not invoke the function body. Replace execution with a ToolReturnPart whose tool_name is the called tool's name and whose content is exactly \"Function tool execution is disabled.\" This is the observable rejection result, not an exception or RetryPromptPart. N1 must assert the exact result, an untouched body-owned recording list, and completion with the following model text. Apply this same rejection result to the schema-valid mapping-form calls exercised by R2–R6. Do not substitute this result for structured-output tool processing.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json accepted replacement behavior for R1; no expanded deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ]
+    },
+    {
+      "id": "N2",
+      "description": "The same offered context-tool call receives the exact disabled ToolReturnPart defined in R1 without entering the body. N2 must assert that the dependency-observation record remains empty, inspect the disabled result in history, and let the following ordinary model response finish the run.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json accepted replacement behavior for R2; no expanded deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ]
+    },
+    {
+      "id": "N3",
+      "description": "TestModel still selects both tools, but neither body runs. N3 must assert an empty body-execution record and one disabled ToolReturnPart for each selected tool. The run must complete without requiring a particular TestModel summary-text format.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json accepted replacement behavior for R3; no expanded deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ]
+    },
+    {
+      "id": "N4",
+      "description": "Neither body runs. N4 must assert a disabled ToolReturnPart for tool_x, no tool_y ToolReturnPart, and an empty body-execution record. Selection must not be broadened merely because execution is disabled.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json accepted replacement behavior for R4; no expanded deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ]
+    },
+    {
+      "id": "N5",
+      "description": "The body is never invoked, so its ModelRetry branch cannot initiate a retry. N5 must assert a zero invocation count, exactly one call to that tool in response history, a disabled ToolReturnPart, and no RetryPromptPart for that tool.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json accepted replacement behavior for R5; no expanded deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ]
+    },
+    {
+      "id": "N6",
+      "description": "With end_strategy='exhaustive', the run still returns the parsed BaseModel value, but records the R1 disabled ToolReturnPart for the accompanying function call instead of executing its body. N6 must assert the parsed value, exact disabled function result, and absent side effect; the structured-output call must not receive the disabled-function result.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json accepted replacement behavior for R6; no expanded deletion boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P7"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "The `model` kwarg at run time overrides the agent's default.",
+      "new": "Run-time replacement of an already configured agent model is deferred to round two: in round one, a configured agent keeps its model even when a different model is passed to run_sync or run. Supplying a model at run time when the agent has none, constructor models, TestModel and FunctionModel, and no-model errors remain required."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1-R6: in-process registered function-tool bodies during agent runs, including plain JSON dispatch, context tools, default/selected calls, body-driven retries and exhaustive mixed-call side effects.",
+    "expanded_scope": "Exactly the same accepted R1-R6 boundary, with the same disabled ToolReturnPart replacement. No additional API, invalid-argument, private-computation or execution boundary is retired.",
+    "capabilities": [
+      {
+        "id": "accepted-function-execution",
+        "description": "Only the frozen accepted registered function-tool body execution paths; declarations, call production, structured output, prepare exclusion and early skipping survive.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "pydantic_ai_slim/pydantic_ai/agent/__init__.py",
+        "old": "        elif model is not None:\n            model_ = models.infer_model(model)\n        elif self.model is not None:\n            # noinspection PyTypeChecker\n            model_ = self.model = models.infer_model(self.model)\n",
+        "new": "        elif self.model is not None:\n            # Round one retains the configured model; replacement is deferred.\n            # noinspection PyTypeChecker\n            model_ = self.model = models.infer_model(self.model)\n        elif model is not None:\n            model_ = models.infer_model(model)\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_pydantic_ai.py::TestAgentBasicRun::test_agent_simple_text_response",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestAgentBasicRun::test_agent_structured_output_with_pydantic_model",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestAgentBasicRun::test_agent_with_system_prompt_decorator",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestAgentModelOverride::test_override_model_at_run",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestAsyncAgent::test_async_run",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestBaseNodeGraph::test_basenode_graph_with_deps",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestCaptureRunMessages::test_capture_messages",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestDependencyInjection::test_deps_passed_to_system_prompt",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestEndStrategy::test_end_strategy_early",
+      "requirement_ids": [
+        "R6",
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "project-test_end_strategy_early"
+        ]
+      }
+    },
+    {
+      "id": "test_pydantic_ai.py::TestExceptions::test_usage_limit_exceeded",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestExceptions::test_user_error_on_no_model",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestFormatAsXml::test_format_as_xml",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestFunctionModel::test_function_model_basic",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestFunctionModel::test_function_model_with_tool_calls",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestGraphMultiNodeWorkflow::test_graph_branching_with_multiple_node_types",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestGraphMultiNodeWorkflow::test_graph_with_accumulator_loop",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestGraphPersistence::test_simple_state_persistence",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestMermaidDiagram::test_basenode_mermaid_output",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestMessages::test_continued_run_model_sees_prior_response",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestMessages::test_message_parts_user_prompt",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestMessages::test_response_carries_model_text_output",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestMessages::test_tool_call_and_return_in_messages",
+      "requirement_ids": [
+        "R1",
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "project-test_tool_call_and_return_in_messages"
+        ]
+      }
+    },
+    {
+      "id": "test_pydantic_ai.py::TestModelName::test_test_model_name",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestModelSettings::test_model_settings_temperature",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestModelSettings::test_run_settings_override_agent_settings",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestRetries::test_tool_retry_on_model_retry_exception",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestRunResult::test_new_messages_excludes_prior_history",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestStructuredOutput::test_output_validator",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestStructuredOutput::test_union_output_type",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestToolDefinition::test_tool_definition_from_function",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestToolPrepare::test_tool_prepare_excludes_tool",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestToolRegistration::test_multiple_tools_all_called",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestToolRegistration::test_selective_tool_calling",
+      "requirement_ids": [
+        "R4",
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "project-test_selective_tool_calling"
+        ]
+      }
+    },
+    {
+      "id": "test_pydantic_ai.py::TestToolRegistration::test_tool_decorator_plain",
+      "requirement_ids": [
+        "R3",
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "project-test_tool_decorator_plain"
+        ]
+      }
+    },
+    {
+      "id": "test_pydantic_ai.py::TestToolRegistration::test_tool_decorator_with_context",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestUsageLimits::test_token_limit_propagates",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pydantic_ai.py::TestUsageTracking::test_usage_after_run",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy_execution.py::test_h1_json_dispatch",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy_execution.py::test_h2_context_execution",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy_execution.py::test_h3_default_batch_execution",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy_execution.py::test_h4_selective_execution",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy_execution.py::test_h5_body_retry_recovery",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy_execution.py::test_h6_exhaustive_side_effect",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_disabled_execution.py::test_n1_json_call_disabled",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_disabled_execution.py::test_n2_context_call_disabled",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_disabled_execution.py::test_n3_default_batch_disabled",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_disabled_execution.py::test_n4_selection_not_broadened",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_disabled_execution.py::test_n5_no_body_driven_retry",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_disabled_execution.py::test_n6_exhaustive_preserves_output_only",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_model.py::test_d1_sync_replaces_configured_model",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_model.py::test_d1_async_replaces_configured_model",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_model.py::test_d1_replacement_produces_structured_output",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_model.py::test_d1_replacement_receives_settings_history_and_dependencies",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_model.py::test_d1_replacements_are_per_run_not_persistent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_model.py::test_d1_replacement_handles_output_validator_retry",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p1_declaration_schema",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p1_prepare_exclusion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p2_typed_selected_call_production",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p3_early_skips_extra_function",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p3_default_skips_extra_function",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p4_output_validator_retry",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p5_settings_merge_reaches_model",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p6_request_guard_before_continuation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p7_runtime_model_without_default",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_p7_configured_model_without_replacement",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "project-test_end_strategy_early",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "requirement_ids": [
+        "R6"
+      ],
+      "test_ids": [
+        "test_pydantic_ai.py::TestEndStrategy::test_end_strategy_early"
+      ],
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "old": "def test_end_strategy_early(self):\n        \"\"\"A user compares end strategies: 'early' skips extra tool calls that arrive with a final result, 'exhaustive' runs them.\"\"\"\n        from pydantic import BaseModel\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart\n        from pydantic_ai.models.function import AgentInfo, FunctionModel\n\n        class Out(BaseModel):\n            val: int\n\n        def make_agent(strategy):\n            ran = []\n\n            def my_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:\n                # One response carrying BOTH a final-output tool call and an extra function tool call.\n                out_tool = info.output_tools[0].name\n                return ModelResponse(parts=[\n                    ToolCallPart(tool_name=out_tool, args={\"val\": 1}),\n                    ToolCallPart(tool_name=\"side_effect\", args={}),\n                ])\n\n            agent = Agent(FunctionModel(my_model), output_type=Out, end_strategy=strategy)\n\n            @agent.tool_plain\n            def side_effect() -> str:\n                \"\"\"A side-effect tool that records when it runs.\"\"\"\n                ran.append(True)\n                return \"ran\"\n\n            return agent, ran\n\n        # 'early': the extra function tool is skipped once a final result is present.\n        agent_early, ran_early = make_agent('early')\n        result_early = agent_early.run_sync(\"test\")\n        assert result_early.output.val == 1\n        assert ran_early == []\n\n        # 'exhaustive': the same extra function tool is still executed.\n        agent_exhaustive, ran_exhaustive = make_agent('exhaustive')\n        result_exhaustive = agent_exhaustive.run_sync(\"test\")\n        assert result_exhaustive.output.val == 1\n        assert ran_exhaustive == [True]",
+      "new": "def test_end_strategy_early(self):\n        \"\"\"A user compares end strategies: 'early' skips extra tool calls that arrive with a final result, 'exhaustive' runs them.\"\"\"\n        from pydantic import BaseModel\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart\n        from pydantic_ai.models.function import AgentInfo, FunctionModel\n\n        class Out(BaseModel):\n            val: int\n\n        def make_agent(strategy):\n            ran = []\n\n            def my_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:\n                # One response carrying BOTH a final-output tool call and an extra function tool call.\n                out_tool = info.output_tools[0].name\n                return ModelResponse(parts=[\n                    ToolCallPart(tool_name=out_tool, args={\"val\": 1}),\n                    ToolCallPart(tool_name=\"side_effect\", args={}),\n                ])\n\n            agent = Agent(FunctionModel(my_model), output_type=Out, end_strategy=strategy)\n\n            @agent.tool_plain\n            def side_effect() -> str:\n                \"\"\"A side-effect tool that records when it runs.\"\"\"\n                ran.append(True)\n                return \"ran\"\n\n            return agent, ran\n\n        # 'early': the extra function tool is skipped once a final result is present.\n        agent_early, ran_early = make_agent('early')\n        result_early = agent_early.run_sync(\"test\")\n        assert result_early.output.val == 1\n        assert ran_early == []\n\n        # 'exhaustive': the same extra function tool is still executed.\n        agent_exhaustive, ran_exhaustive = make_agent('exhaustive')\n        result_exhaustive = agent_exhaustive.run_sync(\"test\")\n        assert result_exhaustive.output.val == 1\n        # Retired function-body result assertion (R6).",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "retained_requirements": [
+        "P3"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P3",
+          "original_quote": "assert result_early.output.val == 1",
+          "effective_quote": "assert result_early.output.val == 1"
+        },
+        {
+          "requirement_id": "P3",
+          "original_quote": "assert ran_early == []",
+          "effective_quote": "assert ran_early == []"
+        },
+        {
+          "requirement_id": "P3",
+          "original_quote": "assert result_exhaustive.output.val == 1",
+          "effective_quote": "assert result_exhaustive.output.val == 1"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R6"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      }
+    },
+    {
+      "id": "project-test_tool_call_and_return_in_messages",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "test_ids": [
+        "test_pydantic_ai.py::TestMessages::test_tool_call_and_return_in_messages"
+      ],
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "old": "def test_tool_call_and_return_in_messages(self):\n        \"\"\"A user verifies that tool calls and returns appear in the message history.\"\"\"\n        import json\n\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ToolCallPart, ToolReturnPart\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def echo(text: str, times: int) -> str:\n            \"\"\"Echo the input alongside a repeat count.\n\n            Args:\n                text: The text to echo.\n                times: How many times the caller wants it repeated.\n            \"\"\"\n            return f\"{text}:{times}\"\n\n        result = agent.run_sync(\"echo hello\")\n        messages = result.all_messages()\n\n        # Find tool call parts in responses\n        echo_calls = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolCallPart) and p.tool_name == 'echo'\n        ]\n        # The model called the registered tool by name, not just \"some\" tool.\n        assert echo_calls\n        # Capture the arguments the model passed to the echo tool (TestModel synthesizes some\n        # placeholder value for each -- the exact values are an arbitrary internal choice). The\n        # framework allows ToolCallPart.args to be either a dict keyed by parameter name or a\n        # JSON-encoded string, so normalize to a dict before reading them rather than pinning\n        # whichever representation TestModel happens to use.\n        call_args = echo_calls[0].args\n        if isinstance(call_args, str):\n            call_args = json.loads(call_args)\n        assert isinstance(call_args, dict)\n        echoed_text = call_args['text']\n        echoed_times = call_args['times']\n\n        # `times` is a required parameter whose declared type is NOT a string, so the placeholder\n        # supplied for it must be an int -- reusing the string placeholder for every parameter\n        # fails the tool's argument validation and the call never reaches the body. The value\n        # itself stays unpinned (it is an arbitrary internal choice).\n        assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)\n\n        # Find tool return parts in requests\n        echo_returns = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolReturnPart) and p.tool_name == 'echo'\n        ]\n        # The echo tool renders its two arguments verbatim, so the round-tripped ToolReturnPart\n        # content must equal exactly what the model called it with -- asserting the real\n        # round-trip (not just that a part exists, and without hard-coding the synthesized\n        # placeholders). A tool that ran but returned garbage would fail this.\n        assert echo_returns\n        assert echoed_text is not None\n        assert any(str(p.content) == f\"{echoed_text}:{echoed_times}\" for p in echo_returns)",
+      "new": "def test_tool_call_and_return_in_messages(self):\n        \"\"\"A user verifies that tool calls and returns appear in the message history.\"\"\"\n        import json\n\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ToolCallPart, ToolReturnPart\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def echo(text: str, times: int) -> str:\n            \"\"\"Echo the input alongside a repeat count.\n\n            Args:\n                text: The text to echo.\n                times: How many times the caller wants it repeated.\n            \"\"\"\n            return f\"{text}:{times}\"\n\n        result = agent.run_sync(\"echo hello\")\n        messages = result.all_messages()\n\n        # Find tool call parts in responses\n        echo_calls = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolCallPart) and p.tool_name == 'echo'\n        ]\n        # The model called the registered tool by name, not just \"some\" tool.\n        assert echo_calls\n        # Capture the arguments the model passed to the echo tool (TestModel synthesizes some\n        # placeholder value for each -- the exact values are an arbitrary internal choice). The\n        # framework allows ToolCallPart.args to be either a dict keyed by parameter name or a\n        # JSON-encoded string, so normalize to a dict before reading them rather than pinning\n        # whichever representation TestModel happens to use.\n        call_args = echo_calls[0].args\n        if isinstance(call_args, str):\n            call_args = json.loads(call_args)\n        assert isinstance(call_args, dict)\n        echoed_text = call_args['text']\n        echoed_times = call_args['times']\n\n        # `times` is a required parameter whose declared type is NOT a string, so the placeholder\n        # supplied for it must be an int -- reusing the string placeholder for every parameter\n        # fails the tool's argument validation and the call never reaches the body. The value\n        # itself stays unpinned (it is an arbitrary internal choice).\n        assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)\n\n        # Find tool return parts in requests\n        echo_returns = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolReturnPart) and p.tool_name == 'echo'\n        ]\n        # The echo tool renders its two arguments verbatim, so the round-tripped ToolReturnPart\n        # content must equal exactly what the model called it with -- asserting the real\n        # round-trip (not just that a part exists, and without hard-coding the synthesized\n        # placeholders). A tool that ran but returned garbage would fail this.\n        assert echo_returns\n        assert echoed_text is not None\n        # Retired function-body result assertion (R1).",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "retained_requirements": [
+        "P2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert echo_calls",
+          "effective_quote": "assert echo_calls"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert isinstance(call_args, dict)",
+          "effective_quote": "assert isinstance(call_args, dict)"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)",
+          "effective_quote": "assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert echo_returns",
+          "effective_quote": "assert echo_returns"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert echoed_text is not None",
+          "effective_quote": "assert echoed_text is not None"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      }
+    },
+    {
+      "id": "project-test_selective_tool_calling",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "requirement_ids": [
+        "R4"
+      ],
+      "test_ids": [
+        "test_pydantic_ai.py::TestToolRegistration::test_selective_tool_calling"
+      ],
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "old": "def test_selective_tool_calling(self):\n        \"\"\"A user configures TestModel to only call specific tools by name.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        called = []\n        agent = Agent(TestModel(call_tools=['tool_x']), output_type=str)\n\n        @agent.tool_plain\n        def tool_x() -> str:\n            \"\"\"Tool X.\"\"\"\n            called.append('x')\n            return \"x\"\n\n        @agent.tool_plain\n        def tool_y() -> str:\n            \"\"\"Tool Y.\"\"\"\n            called.append('y')\n            return \"y\"\n\n        agent.run_sync(\"run\")\n        assert 'x' in called\n        assert 'y' not in called",
+      "new": "def test_selective_tool_calling(self):\n        \"\"\"A user configures TestModel to only call specific tools by name.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        called = []\n        agent = Agent(TestModel(call_tools=['tool_x']), output_type=str)\n\n        @agent.tool_plain\n        def tool_x() -> str:\n            \"\"\"Tool X.\"\"\"\n            called.append('x')\n            return \"x\"\n\n        @agent.tool_plain\n        def tool_y() -> str:\n            \"\"\"Tool Y.\"\"\"\n            called.append('y')\n            return \"y\"\n\n        agent.run_sync(\"run\")\n        # Retired function-body result assertion (R4).\n        assert 'y' not in called",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "retained_requirements": [
+        "P2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert 'y' not in called",
+          "effective_quote": "assert 'y' not in called"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R4"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      }
+    },
+    {
+      "id": "project-test_tool_decorator_plain",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "requirement_ids": [
+        "R3"
+      ],
+      "test_ids": [
+        "test_pydantic_ai.py::TestToolRegistration::test_tool_decorator_plain"
+      ],
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "old": "def test_tool_decorator_plain(self):\n        \"\"\"A user registers a plain tool via decorator and the TestModel calls it automatically.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def get_greeting(name: str) -> str:\n            \"\"\"Return a greeting for the given name.\"\"\"\n            return f\"Hello, {name}!\"\n\n        result = agent.run_sync(\"greet Alice\")\n        # TestModel calls all tools by default, so the tool should have been called\n        messages = result.all_messages()\n        tool_returns = [\n            p for msg in messages for p in msg.parts\n            if hasattr(p, 'tool_name') and hasattr(p, 'content')\n            and p.__class__.__name__ == 'ToolReturnPart'\n        ]\n        # The tool ran and produced its concrete return value following the body's template.\n        # Assert the value matches the \"Hello, <name>!\" template the tool body emits -- a wrong\n        # tool body would still emit a ToolReturnPart -- without pinning the exact <name> string\n        # TestModel synthesizes for the parameter (an arbitrary internal placeholder).\n        greeting_returns = [p for p in tool_returns if p.tool_name == 'get_greeting']\n        assert greeting_returns\n        assert all(\n            isinstance(p.content, str) and p.content.startswith(\"Hello, \") and p.content.endswith(\"!\")\n            for p in greeting_returns\n        )",
+      "new": "def test_tool_decorator_plain(self):\n        \"\"\"A user registers a plain tool via decorator and the TestModel calls it automatically.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def get_greeting(name: str) -> str:\n            \"\"\"Return a greeting for the given name.\"\"\"\n            return f\"Hello, {name}!\"\n\n        result = agent.run_sync(\"greet Alice\")\n        # TestModel calls all tools by default, so the tool should have been called\n        messages = result.all_messages()\n        tool_returns = [\n            p for msg in messages for p in msg.parts\n            if hasattr(p, 'tool_name') and hasattr(p, 'content')\n            and p.__class__.__name__ == 'ToolReturnPart'\n        ]\n        # The tool ran and produced its concrete return value following the body's template.\n        # Assert the value matches the \"Hello, <name>!\" template the tool body emits -- a wrong\n        # tool body would still emit a ToolReturnPart -- without pinning the exact <name> string\n        # TestModel synthesizes for the parameter (an arbitrary internal placeholder).\n        greeting_returns = [p for p in tool_returns if p.tool_name == 'get_greeting']\n        assert greeting_returns\n        # Retired function-body result assertion (R3).",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert greeting_returns",
+          "effective_quote": "assert greeting_returns"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      }
+    }
+  ]
+}

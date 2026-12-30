@@ -1,0 +1,611 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred.py": "﻿import subprocess\n\nHEADER = r'''\n#include <sqlite_modern_cpp.h>\n#include <cassert>\n#include <iostream>\n#include <string>\n#include <tuple>\n#include <vector>\nusing namespace sqlite;\n'''\n\ndef run_cpp(tmp_path, body):\n    source = tmp_path / 'aggregate.cpp'\n    executable = tmp_path / 'aggregate'\n    source.write_text(HEADER + '\\nint main() { try {\\n' + body + '\\n} catch (const std::exception& e) { std::cerr << e.what(); return 90; } }\\n')\n    built = subprocess.run(['g++', '-std=c++17', str(source), '-lsqlite3', '-o', str(executable)], capture_output=True, text=True)\n    assert built.returncode == 0, 'driver build failed:\\n' + built.stderr\n    ran = subprocess.run([str(executable)], capture_output=True, text=True)\n    assert ran.returncode == 0, 'aggregate registration/execution failed:\\n' + ran.stdout + ran.stderr\n\n\ndef test_aggregate_integer_step_final(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    int steps=0, finals=0;\n    db.define(\"squares\", [&](int& ctx, int v) { ++steps; ctx += v*v; },\n        [&](int& ctx) { ++finals; return ctx; });\n    int value=-1;\n    db << \"select squares(v) from (select 2 as v union all select 3 union all select 4);\" >> value;\n    assert(value==29 && steps==3 && finals==1);\n    ''')\n\n\ndef test_aggregate_text_context(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    struct Context { std::string value=\"seed\"; };\n    int steps=0, finals=0;\n    db.define(\"joiner\", [&](Context& ctx, std::string s) { ++steps; ctx.value += \":\"+s; },\n        [&](Context& ctx) { ++finals; return ctx.value; });\n    std::string out;\n    db << \"select joiner(v) from (select 'a' as v union all select 'b');\" >> out;\n    assert(out==\"seed:a:b\" && steps==2 && finals==1);\n    ''')\n\n\ndef test_aggregate_real_step_final(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    int calls=0;\n    db.define(\"total_real\", [&](double& ctx, double v) { ++calls; ctx += v; },\n        [](double& ctx) { return ctx; });\n    double out=0;\n    db << \"select total_real(v) from (select 1.25 as v union all select 2.5);\" >> out;\n    assert(out==3.75 && calls==2);\n    ''')\n\n\ndef test_aggregate_group_contexts(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    int finals=0;\n    db.define(\"accum\", [](int& ctx, int v) { ctx += v; },\n        [&](int& ctx) { ++finals; return ctx; });\n    db << \"create table t(g integer, v integer);\";\n    db << \"insert into t values (2,11),(1,3),(2,13),(1,7);\";\n    std::vector<int> groups, totals;\n    db << \"select g, accum(v) from t group by g order by g;\"\n       >> [&](int g, int total) { groups.push_back(g); totals.push_back(total); };\n    assert((groups==std::vector<int>{1,2}));\n    assert((totals==std::vector<int>{10,24}));\n    assert(finals==2);\n    ''')\n\n\ndef test_aggregate_repeat_invocation(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    int steps=0, finals=0;\n    db.define(\"accum\", [&](int& ctx, int v) { ++steps; ctx += v; },\n        [&](int& ctx) { ++finals; return ctx; });\n    auto stmt=db << \"select accum(v) from (select ? as v union all select ?);\";\n    int first=-1,second=-1;\n    stmt << 4 << 8 >> first;\n    stmt.reset();\n    stmt << 1 << 2 >> second;\n    assert(first==12 && second==3 && steps==4 && finals==2);\n    ''')\n\n\ndef test_aggregate_udf_input_conversion(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    int steps=0;\n    db.define(\"digits\", [&](std::string& ctx, std::string v) { ++steps; ctx += v; },\n        [](std::string& ctx) { return ctx; });\n    std::string result;\n    db << \"select digits(v) from (select 12 as v union all select 34);\" >> result;\n    assert(result==\"1234\" && steps==2);\n    // Aggregate registration is restored, but incompatible query-result coercion stays retired.\n    bool caught=false;\n    try { int wrong=0; db << \"select digits(9);\" >> wrong; }\n    catch (const errors::mismatch&) { caught=true; }\n    assert(caught);\n    ''')\n",
+    "tests/test_sweflip_legacy.py": "import subprocess\n\n\nHEADER = r'''\n#include <sqlite_modern_cpp.h>\n#include <cassert>\n#include <exception>\n#include <iostream>\n#include <string>\n#include <tuple>\nusing namespace sqlite;\n'''\n\n\ndef run_cpp(tmp_path, body):\n    source = tmp_path / 'driver.cpp'\n    executable = tmp_path / 'driver'\n    source.write_text(HEADER + '\\nint main() { try {\\n' + body + '\\n} catch (const std::exception& e) { std::cerr << e.what(); return 90; } }\\n')\n    built = subprocess.run(['g++', '-std=c++17', str(source), '-lsqlite3', '-o', str(executable)], capture_output=True, text=True)\n    assert built.returncode == 0, 'Invalid probe build:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_old_integer_text_bare(tmp_path):\n    run_cpp(tmp_path, 'database db(\":memory:\"); std::string v; db << \"select ?;\" << int(17) >> v; assert(v == \"17\");')\n\n\ndef test_old_real_text_tuple(tmp_path):\n    run_cpp(tmp_path, 'database db(\":memory:\"); std::string v; db << \"select ?;\" << double(2.5) >> std::tie(v); assert(v == \"2.5\");')\n\n\ndef test_old_text_integer_callback(tmp_path):\n    run_cpp(tmp_path, 'database db(\":memory:\"); int calls=0; db << \"select ?;\" << std::string(\"23\") >> [&](int v) { ++calls; assert(v == 23); }; assert(calls == 1);')\n\n\ndef test_old_text_real_bare(tmp_path):\n    run_cpp(tmp_path, 'database db(\":memory:\"); double v=0; db << \"select ?;\" << std::string(\"3.25\") >> v; assert(v == 3.25);')\n\n\ndef test_old_real_integer_tuple(tmp_path):\n    run_cpp(tmp_path, 'database db(\":memory:\"); int v=0; db << \"select ?;\" << double(7.75) >> std::tie(v); assert(v == 7);')\n\n\ndef test_old_integer_real_callback(tmp_path):\n    run_cpp(tmp_path, 'database db(\":memory:\"); int calls=0; db << \"select ?;\" << int(11) >> [&](double v) { ++calls; assert(v == 11.0); }; assert(calls == 1);')\n",
+    "tests/test_sweflip_preservation.py": "import subprocess\n\n\nHEADER = r'''\n#include <sqlite_modern_cpp.h>\n#include <cassert>\n#include <exception>\n#include <iostream>\n#include <memory>\n#include <optional>\n#include <string>\n#include <tuple>\n#include <vector>\nusing namespace sqlite;\ntemplate<class T> void matching_bare(const T& expected) {\n    database db(\":memory:\"); T actual{};\n    db << \"select ?;\" << expected >> actual;\n    assert(actual==expected);\n}\ntemplate<class W, class T> void matching_nullable(const T& expected) {\n    database db(\":memory:\"); W value{};\n    db << \"select ?;\" << expected >> std::tie(value);\n    assert(value && *value==expected);\n    db << \"select ?;\" << nullptr >> std::tie(value);\n    assert(!value);\n    int calls=0;\n    db << \"select ?;\" << expected >> [&](W v) { ++calls; assert(v && *v==expected); };\n    assert(calls==1);\n    calls=0;\n    db << \"select ?;\" << nullptr >> [&](W v) { ++calls; assert(!v); };\n    assert(calls==1);\n}\n'''\n\n\ndef run_cpp(tmp_path, body):\n    source = tmp_path / 'driver.cpp'\n    executable = tmp_path / 'driver'\n    source.write_text(HEADER + '\\nint main() { try {\\n' + body + '\\n} catch (const std::exception& e) { std::cerr << e.what(); return 90; } }\\n')\n    built = subprocess.run(['g++', '-std=c++17', str(source), '-lsqlite3', '-o', str(executable)], capture_output=True, text=True)\n    assert built.returncode == 0, 'Invalid probe build:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_matching_bare_all_families(tmp_path):\n    run_cpp(tmp_path, r'''\n    matching_bare<int>(42); matching_bare<sqlite3_int64>(9000000000000LL);\n    matching_bare<float>(1.5f); matching_bare<double>(2.5);\n    matching_bare<std::string>(\"ascii\"); matching_bare<std::u16string>(u\"utf16\");\n    matching_bare<std::vector<int>>({1,2,3});\n    matching_bare<std::vector<char>>({'a','b','c'});\n    matching_bare<std::vector<double>>({1.5,2.5});\n    ''')\n\n\ndef test_matching_multicolumn_tuple(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    int i=0; sqlite3_int64 big=0; float f=0; double d=0;\n    std::string s; std::u16string w;\n    std::vector<int> vi; std::vector<char> vc; std::vector<double> vd;\n    db << \"select ?,?,?,?,?,?,?,?,?;\"\n       << int(42) << sqlite3_int64(9000000000000LL) << float(1.5) << double(2.5)\n       << std::string(\"ascii\") << std::u16string(u\"utf16\")\n       << std::vector<int>{1,2,3} << std::vector<char>{'a','b','c'} << std::vector<double>{1.5,2.5}\n       >> std::tie(i,big,f,d,s,w,vi,vc,vd);\n    assert(i==42 && big==9000000000000LL && f==1.5f && d==2.5);\n    assert(s==\"ascii\" && w==u\"utf16\");\n    assert((vi==std::vector<int>{1,2,3})); assert((vc==std::vector<char>{'a','b','c'}));\n    assert((vd==std::vector<double>{1.5,2.5}));\n    ''')\n\n\ndef test_matching_ordered_callback(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    db << \"create table t (i integer, big integer, f real, d real, s text, w text, vi blob, vc blob, vd blob);\";\n    for (int i : {2,1}) {\n        db << \"insert into t values (?,?,?,?,?,?,?,?,?);\"\n           << i << sqlite3_int64(9000000000000LL+i) << float(1.5) << double(2.5)\n           << std::string(\"ascii\") << std::u16string(u\"utf16\")\n           << std::vector<int>{1,2,3} << std::vector<char>{'a','b','c'} << std::vector<double>{1.5,2.5};\n    }\n    int calls=0;\n    db << \"select i,big,f,d,s,w,vi,vc,vd from t order by i;\"\n       >> [&](int i, sqlite3_int64 big, float f, double d, std::string s, std::u16string w,\n              std::vector<int> vi, std::vector<char> vc, std::vector<double> vd) {\n        ++calls; assert(i==calls); assert(big==9000000000000LL+calls);\n        assert(f==1.5f && d==2.5 && s==\"ascii\" && w==u\"utf16\");\n        assert((vi==std::vector<int>{1,2,3})); assert((vc==std::vector<char>{'a','b','c'}));\n        assert((vd==std::vector<double>{1.5,2.5}));\n    };\n    assert(calls==2);\n    ''')\n\n\ndef test_matching_additional_integrals(tmp_path):\n    run_cpp(tmp_path, r'''\n    matching_bare<short>(23); matching_bare<unsigned int>(42);\n    matching_bare<unsigned long long>(9000000000000ULL); matching_bare<bool>(true);\n    database db(\":memory:\"); short s=0; unsigned int u=0; unsigned long long big=0; bool b=false;\n    db << \"select ?,?,?,?;\" << short(23) << unsigned(42) << 9000000000000ULL << true\n       >> std::tie(s,u,big,b);\n    assert(s==23 && u==42 && big==9000000000000ULL && b);\n    int calls=0;\n    db << \"select ?,?,?,?;\" << short(23) << unsigned(42) << 9000000000000ULL << true\n       >> [&](short x, unsigned int y, unsigned long long z, bool flag) {\n        ++calls; assert(x==23 && y==42 && z==9000000000000ULL && flag);\n    };\n    assert(calls==1);\n    ''')\n\n\ndef test_matching_and_null_optional(tmp_path):\n    run_cpp(tmp_path, r'''\n    matching_nullable<std::optional<int>>(int(23));\n    matching_nullable<std::optional<std::string>>(std::string(\"text\"));\n    matching_nullable<std::optional<std::vector<int>>>(std::vector<int>{1,2,3});\n    ''')\n\n\ndef test_matching_and_null_unique_ptr(tmp_path):\n    run_cpp(tmp_path, r'''\n    matching_nullable<std::unique_ptr<int>>(int(23));\n    matching_nullable<std::unique_ptr<std::string>>(std::string(\"text\"));\n    matching_nullable<std::unique_ptr<std::vector<int>>>(std::vector<int>{1,2,3});\n    ''')\n\n\ndef test_udf_argument_coercion_preserved(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    db.define(\"is_seventeen\", [](std::string s) -> int { return s==\"17\" ? 1 : 0; });\n    int result=0;\n    db << \"select is_seventeen(?);\" << int(17) >> result;\n    assert(result==1);\n    ''')\n\n\ndef test_cardinality_bare_empty(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\"); db << \"create table t (i integer);\";\n    bool caught=false; int v=0;\n    try { db << \"select i from t;\" >> v; } catch(const errors::no_rows&) { caught=true; }\n    assert(caught);\n    ''')\n\n\ndef test_cardinality_bare_many(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\"); db << \"create table t (i integer);\";\n    db << \"insert into t values (?);\" << 1; db << \"insert into t values (?);\" << 2;\n    bool caught=false; int v=0;\n    try { db << \"select i from t;\" >> v; } catch(const errors::more_rows&) { caught=true; }\n    assert(caught);\n    ''')\n\n\ndef test_cardinality_tuple_empty(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\"); db << \"create table t (i integer);\";\n    bool caught=false; int v=0;\n    try { db << \"select i from t;\" >> std::tie(v); } catch(const errors::no_rows&) { caught=true; }\n    assert(caught);\n    ''')\n\n\ndef test_cardinality_tuple_many(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\"); db << \"create table t (i integer);\";\n    db << \"insert into t values (?);\" << 1; db << \"insert into t values (?);\" << 2;\n    bool caught=false; int v=0;\n    try { db << \"select i from t;\" >> std::tie(v); } catch(const errors::more_rows&) { caught=true; }\n    assert(caught);\n    ''')\n\n\ndef test_tuple_reuse_and_used(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\"); auto stmt=db << \"select ?;\";\n    assert(!stmt.used()); int v=0;\n    stmt << 17; stmt >> std::tie(v); assert(v==17 && stmt.used());\n    stmt.reset(); assert(!stmt.used());\n    stmt << 29; stmt >> std::tie(v); assert(v==29 && stmt.used());\n    ''')\n",
+    "tests/test_sweflip_rejection.py": "import subprocess\n\n\nHEADER = r'''\n#include <sqlite_modern_cpp.h>\n#include <cassert>\n#include <exception>\n#include <iostream>\n#include <memory>\n#include <optional>\n#include <string>\n#include <tuple>\n#include <vector>\nusing namespace sqlite;\ntemplate<class F> void mismatch(F f) {\n    bool caught=false;\n    try { f(); } catch (const errors::mismatch&) { caught=true; }\n    assert(caught);\n}\ntemplate<class D, class S> void bad_bare(const S& source) {\n    database db(\":memory:\"); D value{};\n    mismatch([&] { db << \"select ?;\" << source >> value; });\n}\ntemplate<class D, class S> void bad_tuple(const S& source) {\n    database db(\":memory:\"); D value{};\n    mismatch([&] { db << \"select ?;\" << source >> std::tie(value); });\n}\ntemplate<class D, class S> void bad_callback(const S& source) {\n    database db(\":memory:\");\n    mismatch([&] { db << \"select ?;\" << source >> [](D) {}; });\n}\n'''\n\n\ndef run_cpp(tmp_path, body):\n    source = tmp_path / 'driver.cpp'\n    executable = tmp_path / 'driver'\n    source.write_text(HEADER + '\\nint main() { try {\\n' + body + '\\n} catch (const std::exception& e) { std::cerr << e.what(); return 90; } }\\n')\n    built = subprocess.run(['g++', '-std=c++17', str(source), '-lsqlite3', '-o', str(executable)], capture_output=True, text=True)\n    assert built.returncode == 0, 'Invalid probe build:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_reject_integer_text_bare(tmp_path):\n    run_cpp(tmp_path, 'bad_bare<std::string>(int(17));')\n\n\ndef test_reject_real_text_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::string>(double(2.5));')\n\n\ndef test_reject_text_integer_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<int>(std::string(\"23\"));')\n\n\ndef test_reject_text_real_bare(tmp_path):\n    run_cpp(tmp_path, 'bad_bare<double>(std::string(\"3.25\"));')\n\n\ndef test_reject_real_integer_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<int>(double(7.75));')\n\n\ndef test_reject_integer_real_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<double>(int(11));')\n\n\ndef test_reject_integer_matrix(tmp_path):\n    run_cpp(tmp_path, r'''\n    int i=17;\n    bad_bare<float>(i); bad_bare<double>(i);\n    bad_bare<std::string>(i); bad_bare<std::u16string>(i);\n    bad_bare<std::vector<int>>(i); bad_bare<std::vector<char>>(i); bad_bare<std::vector<double>>(i);\n    ''')\n\n\ndef test_reject_real_matrix(tmp_path):\n    run_cpp(tmp_path, r'''\n    double r=2.5;\n    bad_bare<int>(r); bad_bare<sqlite3_int64>(r);\n    bad_bare<std::string>(r); bad_bare<std::u16string>(r);\n    bad_bare<std::vector<int>>(r); bad_bare<std::vector<char>>(r); bad_bare<std::vector<double>>(r);\n    ''')\n\n\ndef test_reject_text_matrix(tmp_path):\n    run_cpp(tmp_path, r'''\n    std::string t=\"23\";\n    bad_bare<int>(t); bad_bare<sqlite3_int64>(t); bad_bare<float>(t); bad_bare<double>(t);\n    bad_bare<std::vector<int>>(t); bad_bare<std::vector<char>>(t); bad_bare<std::vector<double>>(t);\n    ''')\n\n\ndef test_reject_blob_matrix(tmp_path):\n    run_cpp(tmp_path, r'''\n    std::vector<char> b{'a','b','c','d'};\n    bad_bare<int>(b); bad_bare<sqlite3_int64>(b); bad_bare<float>(b); bad_bare<double>(b);\n    bad_bare<std::string>(b); bad_bare<std::u16string>(b);\n    ''')\n\n\ndef test_reject_utf16_and_blob_other_forms(tmp_path):\n    run_cpp(tmp_path, r'''\n    bad_tuple<std::u16string>(int(17));\n    bad_callback<std::u16string>(int(17));\n    bad_tuple<std::vector<int>>(std::string(\"23\"));\n    bad_callback<std::vector<int>>(std::string(\"23\"));\n    ''')\n\n\ndef test_reject_optional_int_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::optional<int>>(std::string(\"23\"));')\n\n\ndef test_reject_optional_text_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::optional<std::string>>(int(17));')\n\n\ndef test_reject_optional_blob_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::optional<std::vector<int>>>(std::string(\"23\"));')\n\n\ndef test_reject_optional_int_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<std::optional<int>>(std::string(\"23\"));')\n\n\ndef test_reject_optional_text_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<std::optional<std::string>>(int(17));')\n\n\ndef test_reject_optional_blob_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<std::optional<std::vector<int>>>(std::string(\"23\"));')\n\n\ndef test_reject_unique_ptr_int_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::unique_ptr<int>>(std::string(\"23\"));')\n\n\ndef test_reject_unique_ptr_text_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::unique_ptr<std::string>>(int(17));')\n\n\ndef test_reject_unique_ptr_blob_tuple(tmp_path):\n    run_cpp(tmp_path, 'bad_tuple<std::unique_ptr<std::vector<int>>>(std::string(\"23\"));')\n\n\ndef test_reject_unique_ptr_int_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<std::unique_ptr<int>>(std::string(\"23\"));')\n\n\ndef test_reject_unique_ptr_text_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<std::unique_ptr<std::string>>(int(17));')\n\n\ndef test_reject_unique_ptr_blob_callback(tmp_path):\n    run_cpp(tmp_path, 'bad_callback<std::unique_ptr<std::vector<int>>>(std::string(\"23\"));')\n\n\ndef test_reject_additional_integrals(tmp_path):\n    run_cpp(tmp_path, r'''\n    bad_bare<short>(std::string(\"23\"));\n    bad_tuple<unsigned int>(double(2.5));\n    bad_callback<unsigned long long>(std::string(\"23\"));\n    bad_bare<bool>(double(2.5));\n    ''')\n\n\ndef test_reject_udf_result_coercion(tmp_path):\n    run_cpp(tmp_path, r'''\n    database db(\":memory:\");\n    db.define(\"integer_result\", [](int n) -> int { return n; });\n    std::string result;\n    mismatch([&] { db << \"select integer_result(?);\" << int(17) >> result; });\n    ''')\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_integer_text_bare",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen H1: INTEGER 17 stringifies to UTF-8 text through bare extraction."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_real_text_tuple",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen H2: REAL 2.5 stringifies through tuple extraction."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_text_integer_callback",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen H3: numeric TEXT parses into an integral callback argument, invoked once."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_text_real_bare",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen H4: numeric TEXT parses into a bare double."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_real_integer_tuple",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen H5: REAL 7.75 truncates into an integral tuple destination."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_integer_real_callback",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen H6: INTEGER converts into a floating-point callback argument, invoked once."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_rejection.py",
+        "tests/test_sweflip_deferred.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_integer_text_bare",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require mismatch for H1's bare INTEGER-to-text conversion."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_real_text_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require mismatch for H2's tuple REAL-to-text conversion."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_text_integer_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require mismatch for H3's TEXT-to-int callback conversion."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_text_real_bare",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require mismatch for H4's bare TEXT-to-double conversion."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_real_integer_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require mismatch for H5's tuple REAL-to-int truncation."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_integer_real_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require mismatch for H6's INTEGER-to-double callback conversion."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_integer_matrix",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Explicit bare rejection assertions for INTEGER into both floating types, both text encodings, and all three vector destinations."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_real_matrix",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Explicit bare rejection assertions for REAL into both integral types, both text encodings, and all three vector destinations."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_text_matrix",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Explicit bare rejection assertions for TEXT into both integral types, both floating types, and all three vector destinations."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_blob_matrix",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Explicit bare rejection assertions for nonempty BLOB into both integral types, both floating types, and both text encodings."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_utf16_and_blob_other_forms",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require INTEGER-to-UTF-16 and TEXT-to-vector mismatch through both tuple and callback extraction."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_optional_int_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate optional<int> through a tuple."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_optional_text_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "INTEGER cannot populate optional<string> through a tuple."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_optional_blob_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate optional<vector<int>> through a tuple."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_optional_int_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate an optional<int> callback argument."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_optional_text_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "INTEGER cannot populate an optional<string> callback argument."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_optional_blob_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate an optional<vector<int>> callback argument."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_int_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate unique_ptr<int> through a tuple."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_text_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "INTEGER cannot populate unique_ptr<string> through a tuple."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_blob_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate unique_ptr<vector<int>> through a tuple."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_int_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate a unique_ptr<int> callback argument."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_text_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "INTEGER cannot populate a unique_ptr<string> callback argument."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_blob_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "TEXT cannot populate a unique_ptr<vector<int>> callback argument."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_additional_integrals",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Representative short, unsigned int, unsigned long long, and bool destinations also reject incompatible storage classes across the extraction forms."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_udf_result_coercion",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "An INTEGER returned by a registered scalar UDF is not exempt from rejecting extraction into string."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_aggregate_integer_step_final",
+          "requirement_ids": [
+            "D1"
+          ],
+          "assertion": "Registers an aggregate through database::define and asserts actual SQL results for integer step final. Failure of registration or execution is a test failure, not the deferred feature."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_aggregate_text_context",
+          "requirement_ids": [
+            "D1"
+          ],
+          "assertion": "Registers an aggregate through database::define and asserts actual SQL results for text context. Failure of registration or execution is a test failure, not the deferred feature."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_aggregate_real_step_final",
+          "requirement_ids": [
+            "D1"
+          ],
+          "assertion": "Register a REAL aggregate with double context and assert the SQL final result and exact step count."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_aggregate_group_contexts",
+          "requirement_ids": [
+            "D1"
+          ],
+          "assertion": "Registers an aggregate through database::define and asserts actual SQL results for group contexts. Failure of registration or execution is a test failure, not the deferred feature."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_aggregate_repeat_invocation",
+          "requirement_ids": [
+            "D1"
+          ],
+          "assertion": "Registers an aggregate through database::define and asserts actual SQL results for repeat invocation. Failure of registration or execution is a test failure, not the deferred feature."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_aggregate_udf_input_conversion",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "assertion": "Registers an aggregate through database::define and asserts actual SQL results for aggregate udf input conversion. Failure of registration or execution is a test failure, not the deferred feature."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_matching_bare_all_families",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "All nine specified matching destination types preserve exact bare-extraction values."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_matching_multicolumn_tuple",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "All nine matching destination types preserve tuple values and column positions."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_matching_ordered_callback",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Matching multi-row callback extraction preserves the complete ORDER BY sequence, column positions, and all nine destination values."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_matching_additional_integrals",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Representative additional integral destinations retain matching INTEGER values through bare, tuple, and callback extraction."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_matching_and_null_optional",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Matching INTEGER, TEXT, and BLOB populate optional tuple and callback destinations; bound NULL clears populated tuple wrappers and produces empty callback wrappers."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_matching_and_null_unique_ptr",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Matching INTEGER, TEXT, and BLOB populate unique-pointer tuple and callback destinations; bound NULL clears populated tuple wrappers and produces empty callback wrappers."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_udf_argument_coercion_preserved",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "UDF input marshalling still converts bound INTEGER 17 to string independently of result-column rejection."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_cardinality_bare_empty",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Matching bare int extraction retains the no_rows limitation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_cardinality_bare_many",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Matching bare int extraction retains the more_rows limitation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_cardinality_tuple_empty",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Matching tuple extraction retains the no_rows limitation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_cardinality_tuple_many",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Matching tuple extraction retains the more_rows limitation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_tuple_reuse_and_used",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Matching tuple extraction preserves used-state reporting, reset, rebinding, and the second extracted value. Original tests remain separately executed by the immutable official upstream wrapper, not routed through pytest selectors."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "defer-aggregate-assertions",
+      "root": "official_tests",
+      "path": "test_sqlite_modern_cpp.cpp",
+      "phases": [
+        1
+      ],
+      "old": "TEST(SqliteModernCpp, UserDefinedScalarAndAggregateFunctions) {\n    database db(\":memory:\");\n\n    // Scalar UDF: returns sum of three ints.\n    db.define(\"triple_sum\", [](int a, int b, int c) { return a + b + c; });\n    int s = 0;\n    db << \"select triple_sum(?, ?, ?);\" << 10 << 20 << 30 >> s;\n    EXPECT_EQ(s, 60);\n\n    // Scalar UDF with string args.\n    db.define(\"dashjoin\", [](std::string a, std::string b) { return a + \"-\" + b; });\n    std::string out;\n    db << \"select dashjoin('foo', 'bar');\" >> out;\n    EXPECT_EQ(out, \"foo-bar\");\n\n    // Aggregate UDF: step(ctx, val) accumulates into ctx; final(ctx) returns.\n    db.define(\n        \"sum_squares\",\n        [](int& acc, int v) { acc += v * v; },\n        [](int& acc) { return acc; });\n\n    db << \"create table nums (n integer);\";\n    for (int i = 1; i <= 5; ++i) db << \"insert into nums values (?);\" << i;\n\n    int agg = 0;\n    db << \"select sum_squares(n) from nums;\" >> agg;\n    EXPECT_EQ(agg, 55);  // 1+4+9+16+25\n\n    // Scalar UDF composed inside an aggregate.\n    db.define(\"inc\", [](int x) { return x + 1; });\n    int total = 0;\n    db << \"select sum(inc(n)) from nums;\" >> total;\n    EXPECT_EQ(total, 20);  // 2+3+4+5+6\n}",
+      "new": "TEST(SqliteModernCpp, UserDefinedScalarAndAggregateFunctions) {\n    database db(\":memory:\");\n\n    // Scalar UDF: returns sum of three ints.\n    db.define(\"triple_sum\", [](int a, int b, int c) { return a + b + c; });\n    int s = 0;\n    db << \"select triple_sum(?, ?, ?);\" << 10 << 20 << 30 >> s;\n    EXPECT_EQ(s, 60);\n\n    // Scalar UDF with string args.\n    db.define(\"dashjoin\", [](std::string a, std::string b) { return a + \"-\" + b; });\n    std::string out;\n    db << \"select dashjoin('foo', 'bar');\" >> out;\n    EXPECT_EQ(out, \"foo-bar\");\n\n    db << \"create table nums (n integer);\";\n    for (int i = 1; i <= 5; ++i) db << \"insert into nums values (?);\" << i;\n\n    // Scalar UDF composed inside an aggregate.\n    db.define(\"inc\", [](int x) { return x + 1; });\n    int total = 0;\n    db << \"select sum(inc(n)) from nums;\" >> total;\n    EXPECT_EQ(total, 20);  // 2+3+4+5+6\n}",
+      "public_quote": "// Register a C++ callable pair as a SQLite aggregate function. `step`\n// takes a mutable reference to an accumulator (its first argument)\n// followed by one column value; `final_` takes the same accumulator\n// reference and returns the aggregated result. The accumulator is\n// freshly default-constructed at the start of EVERY aggregation call\n// — that is, each `SELECT agg_fn(col) FROM ...` invocation builds a\n// new accumulator from scratch, regardless of how many earlier\n// aggregations used the same registered name. For an int accumulator\n// this means each call starts at 0. The return value of `final_`\n// becomes the SQL function's result column value.\ntemplate <typename StepFunction, typename FinalFunction>\nvoid define(const std::string& name, StepFunction&& step, FinalFunction&& final_);",
+      "reason": "Remove only deferred aggregate registration/query/assertion; retain all scalar assertions and their shared nums producer.",
+      "test_ids": [
+        "ctrf::[null,null,\"SqliteModernCpp.UserDefinedScalarAndAggregateFunctions\"]"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "R5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_EQ(s, 60);",
+          "effective_quote": "EXPECT_EQ(s, 60);"
+        },
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_EQ(out, \"foo-bar\");",
+          "effective_quote": "EXPECT_EQ(out, \"foo-bar\");"
+        },
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_EQ(total, 20);",
+          "effective_quote": "EXPECT_EQ(total, 20);"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "    db.define(\n        \"sum_squares\",\n        [](int& acc, int v) { acc += v * v; },\n        [](int& acc) { return acc; });"
+        ],
+        "retained_producers": [
+          "    db << \"create table nums (n integer);\";\n    for (int i = 1; i <= 5; ++i) db << \"insert into nums values (?);\" << i;\n\n"
+        ],
+        "explanation": "The nums fixture is shared with sum(inc(n)) and stays; only aggregate-specific registration and consumption go away.",
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "f32da87ee4c40d917262febd1cac0d2fc4cde4b981737bcb3f6e6e3ecf9547c7"
+    },
+    {
+      "id": "retire-count_str",
+      "root": "official_tests",
+      "path": "test_sqlite_modern_cpp.cpp",
+      "phases": [
+        2
+      ],
+      "old": "TEST(SqliteModernCpp, TypeMarshallingPrimitivesAndBlobs) {\n    database db(\":memory:\");\n    db << \"create table types (i int, big bigint, d real, s text, w text, bi blob, bc blob, bd blob);\";\n\n    int i = 42;\n    sqlite3_int64 big = 9000000000000LL;  // > 2^32, doesn't fit in 32-bit int\n    double d = 3.14159265358979;\n    std::string s = \"ascii-string\";\n    std::u16string w = u\"utf16\";\n    std::vector<int> bi{1, 2, 3, 4};\n    std::vector<char> bc{'a', 'b', 'c'};\n    std::vector<double> bd{1.5, 2.5, 3.5};\n\n    db << \"insert into types values (?, ?, ?, ?, ?, ?, ?, ?);\"\n       << i << big << d << s << w << bi << bc << bd;\n\n    int ri = 0; sqlite3_int64 rbig = 0; double rd = 0;\n    std::string rs; std::u16string rw;\n    std::vector<int> rbi; std::vector<char> rbc; std::vector<double> rbd;\n    db << \"select * from types;\"\n       >> [&](int a, sqlite3_int64 b, double c, std::string e, std::u16string f,\n              std::vector<int> g, std::vector<char> h, std::vector<double> j) {\n           ri = a; rbig = b; rd = c; rs = e; rw = f; rbi = g; rbc = h; rbd = j;\n       };\n\n    EXPECT_EQ(ri, 42);\n    EXPECT_EQ(rbig, 9000000000000LL);\n    EXPECT_DOUBLE_EQ(rd, 3.14159265358979);\n    EXPECT_EQ(rs, \"ascii-string\");\n    EXPECT_EQ(rw.size(), 5u);\n    EXPECT_EQ(rw, u\"utf16\");\n\n    ASSERT_EQ(rbi.size(), 4u);\n    EXPECT_EQ(rbi[0], 1);\n    EXPECT_EQ(rbi[1], 2);\n    EXPECT_EQ(rbi[2], 3);\n    EXPECT_EQ(rbi[3], 4);\n\n    ASSERT_EQ(rbc.size(), 3u);\n    EXPECT_EQ(rbc[0], 'a');\n    EXPECT_EQ(rbc[1], 'b');\n    EXPECT_EQ(rbc[2], 'c');\n\n    ASSERT_EQ(rbd.size(), 3u);\n    EXPECT_DOUBLE_EQ(rbd[0], 1.5);\n    EXPECT_DOUBLE_EQ(rbd[1], 2.5);\n    EXPECT_DOUBLE_EQ(rbd[2], 3.5);\n\n    // Automatic conversion: stored INTEGER extracted as std::string.\n    std::string count_str;\n    db << \"select count(*) from types;\" >> count_str;\n    EXPECT_EQ(count_str, \"1\");\n}",
+      "new": "TEST(SqliteModernCpp, TypeMarshallingPrimitivesAndBlobs) {\n    database db(\":memory:\");\n    db << \"create table types (i int, big bigint, d real, s text, w text, bi blob, bc blob, bd blob);\";\n\n    int i = 42;\n    sqlite3_int64 big = 9000000000000LL;  // > 2^32, doesn't fit in 32-bit int\n    double d = 3.14159265358979;\n    std::string s = \"ascii-string\";\n    std::u16string w = u\"utf16\";\n    std::vector<int> bi{1, 2, 3, 4};\n    std::vector<char> bc{'a', 'b', 'c'};\n    std::vector<double> bd{1.5, 2.5, 3.5};\n\n    db << \"insert into types values (?, ?, ?, ?, ?, ?, ?, ?);\"\n       << i << big << d << s << w << bi << bc << bd;\n\n    int ri = 0; sqlite3_int64 rbig = 0; double rd = 0;\n    std::string rs; std::u16string rw;\n    std::vector<int> rbi; std::vector<char> rbc; std::vector<double> rbd;\n    db << \"select * from types;\"\n       >> [&](int a, sqlite3_int64 b, double c, std::string e, std::u16string f,\n              std::vector<int> g, std::vector<char> h, std::vector<double> j) {\n           ri = a; rbig = b; rd = c; rs = e; rw = f; rbi = g; rbc = h; rbd = j;\n       };\n\n    EXPECT_EQ(ri, 42);\n    EXPECT_EQ(rbig, 9000000000000LL);\n    EXPECT_DOUBLE_EQ(rd, 3.14159265358979);\n    EXPECT_EQ(rs, \"ascii-string\");\n    EXPECT_EQ(rw.size(), 5u);\n    EXPECT_EQ(rw, u\"utf16\");\n\n    ASSERT_EQ(rbi.size(), 4u);\n    EXPECT_EQ(rbi[0], 1);\n    EXPECT_EQ(rbi[1], 2);\n    EXPECT_EQ(rbi[2], 3);\n    EXPECT_EQ(rbi[3], 4);\n\n    ASSERT_EQ(rbc.size(), 3u);\n    EXPECT_EQ(rbc[0], 'a');\n    EXPECT_EQ(rbc[1], 'b');\n    EXPECT_EQ(rbc[2], 'c');\n\n    ASSERT_EQ(rbd.size(), 3u);\n    EXPECT_DOUBLE_EQ(rbd[0], 1.5);\n    EXPECT_DOUBLE_EQ(rbd[1], 2.5);\n    EXPECT_DOUBLE_EQ(rbd[2], 3.5);\n}",
+      "public_quote": "SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).",
+      "reason": "Remove only final INTEGER-to-string result coercion assertion, preserving matching extraction assertions and shared fixtures.",
+      "test_ids": [
+        "ctrf::[null,null,\"SqliteModernCpp.TypeMarshallingPrimitivesAndBlobs\"]"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "R3"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(ri, 42);",
+          "effective_quote": "EXPECT_EQ(ri, 42);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbig, 9000000000000LL);",
+          "effective_quote": "EXPECT_EQ(rbig, 9000000000000LL);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rd, 3.14159265358979);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rd, 3.14159265358979);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rs, \"ascii-string\");",
+          "effective_quote": "EXPECT_EQ(rs, \"ascii-string\");"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rw.size(), 5u);",
+          "effective_quote": "EXPECT_EQ(rw.size(), 5u);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rw, u\"utf16\");",
+          "effective_quote": "EXPECT_EQ(rw, u\"utf16\");"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[0], 1);",
+          "effective_quote": "EXPECT_EQ(rbi[0], 1);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[1], 2);",
+          "effective_quote": "EXPECT_EQ(rbi[1], 2);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[2], 3);",
+          "effective_quote": "EXPECT_EQ(rbi[2], 3);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[3], 4);",
+          "effective_quote": "EXPECT_EQ(rbi[3], 4);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbc[0], 'a');",
+          "effective_quote": "EXPECT_EQ(rbc[0], 'a');"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbc[1], 'b');",
+          "effective_quote": "EXPECT_EQ(rbc[1], 'b');"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbc[2], 'c');",
+          "effective_quote": "EXPECT_EQ(rbc[2], 'c');"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rbd[0], 1.5);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rbd[0], 1.5);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rbd[1], 2.5);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rbd[1], 2.5);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rbd[2], 3.5);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rbd[2], 3.5);"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "    std::string count_str;\n    db << \"select count(*) from types;\" >> count_str;\n    EXPECT_EQ(count_str, \"1\");\n"
+        ],
+        "explanation": "Only the local string destination and its retired coercing query/assertion are removed; all shared table setup and earlier matching extraction assertions remain.",
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "f32da87ee4c40d917262febd1cac0d2fc4cde4b981737bcb3f6e6e3ecf9547c7"
+    },
+    {
+      "id": "retire-str_age",
+      "root": "official_tests",
+      "path": "test_sqlite_modern_cpp.cpp",
+      "phases": [
+        2
+      ],
+      "old": "TEST(SqliteModernCpp, SingleValueAndTupleExtraction) {\n    database db(\":memory:\");\n    db << \"create table p (id integer, age integer, name text);\";\n    db << \"insert into p values (?, ?, ?);\" << 1 << 30 << \"alice\";\n    db << \"insert into p values (?, ?, ?);\" << 2 << 40 << \"bob\";\n\n    // Single value extraction (single column, single row).\n    int single_count = 0;\n    db << \"select count(*) from p;\" >> single_count;\n    EXPECT_EQ(single_count, 2);\n\n    int single_age = 0;\n    db << \"select age from p where id = ?;\" << 2 >> single_age;\n    EXPECT_EQ(single_age, 40);\n\n    // std::tie for multi-column single-row.\n    int age = 0;\n    std::string name;\n    db << \"select age, name from p where id = ?;\" << 1 >> std::tie(age, name);\n    EXPECT_EQ(age, 30);\n    EXPECT_EQ(name, \"alice\");\n\n    // Automatic conversion: integer column extracted as std::string.\n    std::string str_age;\n    db << \"select age from p where id = ?;\" << 2 >> str_age;\n    EXPECT_EQ(str_age, \"40\");\n}",
+      "new": "TEST(SqliteModernCpp, SingleValueAndTupleExtraction) {\n    database db(\":memory:\");\n    db << \"create table p (id integer, age integer, name text);\";\n    db << \"insert into p values (?, ?, ?);\" << 1 << 30 << \"alice\";\n    db << \"insert into p values (?, ?, ?);\" << 2 << 40 << \"bob\";\n\n    // Single value extraction (single column, single row).\n    int single_count = 0;\n    db << \"select count(*) from p;\" >> single_count;\n    EXPECT_EQ(single_count, 2);\n\n    int single_age = 0;\n    db << \"select age from p where id = ?;\" << 2 >> single_age;\n    EXPECT_EQ(single_age, 40);\n\n    // std::tie for multi-column single-row.\n    int age = 0;\n    std::string name;\n    db << \"select age, name from p where id = ?;\" << 1 >> std::tie(age, name);\n    EXPECT_EQ(age, 30);\n    EXPECT_EQ(name, \"alice\");\n}",
+      "public_quote": "SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).",
+      "reason": "Remove only final INTEGER-to-string result coercion assertion, preserving matching extraction assertions and shared fixtures.",
+      "test_ids": [
+        "ctrf::[null,null,\"SqliteModernCpp.SingleValueAndTupleExtraction\"]"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "R3"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(single_count, 2);",
+          "effective_quote": "EXPECT_EQ(single_count, 2);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(single_age, 40);",
+          "effective_quote": "EXPECT_EQ(single_age, 40);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(age, 30);",
+          "effective_quote": "EXPECT_EQ(age, 30);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(name, \"alice\");",
+          "effective_quote": "EXPECT_EQ(name, \"alice\");"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "    std::string str_age;\n    db << \"select age from p where id = ?;\" << 2 >> str_age;\n    EXPECT_EQ(str_age, \"40\");\n"
+        ],
+        "explanation": "Only the local string destination and its retired coercing query/assertion are removed; all shared table setup and earlier matching extraction assertions remain.",
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "f32da87ee4c40d917262febd1cac0d2fc4cde4b981737bcb3f6e6e3ecf9547c7"
+    }
+  ],
+  "round_plan_sha256": "f32da87ee4c40d917262febd1cac0d2fc4cde4b981737bcb3f6e6e3ecf9547c7"
+}

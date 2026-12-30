@@ -1,0 +1,807 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# pytest-cases\n\nBuild `pytest-cases`, a `pytest` plugin that lets people **separate test code from\ntest cases** and adds a much more powerful parametrization / fixture toolkit on top\nof `pytest`. A user writes ordinary \"case functions\" that each return some input\ndata (or a value to assert against), and a single test function is automatically\nparametrized over all of them. On top of that the library generalizes\n`pytest.mark.parametrize` and `pytest.fixture` so that fixtures can be used as\nparameter values, parameters can be turned into fixtures, fixtures can be unioned,\nand tuples can be unpacked.\n\nThe package must be importable as `pytest_cases` and must work as an **installed\npytest plugin**: once installed (`pip install -e .`), all of its features must be\nactive in any `pytest` session *without* the user passing `-p` or editing\n`conftest.py`. (Register a `pytest11` entry point for this.)\n\n## Example use case\n\nYou write one test function plus several small \"case\" functions that each supply the inputs for one scenario, and `parametrize_with_cases` fans the test out over every case (one test item per case).\n\n```python\nfrom pytest_cases import parametrize_with_cases, case\n\ndef case_domestic():\n    return 3, 5.00      # (weight_kg, rate)\n\ndef case_express():\n    return 1, 12.00\n\n@case(id=\"freight\")\ndef case_bulk():\n    return 200, 0.40\n\n@parametrize_with_cases(\"weight,rate\", cases=\".\")   # \".\" = this module\ndef test_total(weight, rate):\n    assert weight * rate >= 0\n# collects test_total[domestic], test_total[express], test_total[freight]\n```\n\n## Target environment & dependencies\n\n- **The environment is offline.** Every dependency is already installed — do **not**\n  attempt to install anything (there is no network).\n- **Python 3** and **`pytest` 8.4.x** (the grader runs `pytest==8.4.1`). The plugin\n  hooks deeply into `pytest` collection internals, so target this version.\n- The following libraries are pre-installed and available to your implementation:\n  **`pytest`**, **`makefun`** (create functions with a programmatically-built\n  signature), **`decopatch`** (authoring decorators), and **`packaging`**. You may\n  use any of them (or none) — only the observable behaviour below is graded. Do\n  not rely on any other third-party package, since none can be installed offline.\n- Your project must be installable offline by a `setup.sh` — provide a standard\n  `pyproject.toml` / `setup.py` so it is installable with\n  `pip install -e . --no-build-isolation` against the pre-installed dependencies.\n  Declare `makefun`, `decopatch`, and `packaging` as your runtime dependencies (they\n  are already present); do not add dependencies that are not pre-installed.\n\nOrganize the internals however you like (module layout, helper classes, which\nhooks you use) as long as the public import paths and the observable behaviour\nbelow match exactly.\n\n---\n\n## 1. Cases and `parametrize_with_cases` — the headline feature\n\n```python\nfrom pytest_cases import parametrize_with_cases, case, THIS_MODULE\n```\n\nA **case function** is a plain function whose name starts with a prefix (default\n`\"case_\"`). It returns the data for one case. `@parametrize_with_cases(argnames,\ncases=...)` decorates a test function (or a fixture) and parametrizes it once per\ncollected case.\n\n```python\ndef case_simple():\n    return 42\n\n@parametrize_with_cases(\"v\", cases=\".\")\ndef test_x(v):\n    ...\n```\n\n### `parametrize_with_cases(argnames, cases=AUTO, prefix=\"case_\", glob=None, has_tag=None, filter=None, ids=None, idstyle=None, scope=\"function\", import_fixtures=False, debug=False)`\n\n- `argnames`: a comma-separated string like `pytest.mark.parametrize` uses (e.g.\n  `\"a,b\"`). When several names are given, each case must return a tuple that is\n  unpacked positionally into them.\n- `cases` selects where cases come from. It accepts a single item or a list of:\n  - `\".\"` or the `THIS_MODULE` sentinel → the module of the decorated test.\n  - a module object, or a module **name string** (importable).\n  - a **class**; when a class is passed explicitly it may have any name and every\n    method matching the prefix is collected.\n  - an explicit case **function**.\n  - `AUTO` (the default) → see §1.3.\n- `prefix` (default `\"case_\"`): only functions/methods whose name starts with this\n  are collected. You can use other prefixes (e.g. `\"data_\"`, `\"user_\"`).\n- `glob`, `has_tag`, `filter`: selection filters, see §1.2.\n- `ids`: optional custom ids — either an iterable of id strings, or a **callable**\n  that receives each (original) case function and returns its id string. E.g.\n  `ids=lambda f: \"ID_\" + get_case_id(f)` yields ids like `ID_one`, `ID_two`.\n- `scope`: fixture scope to use when a case has to be turned into a fixture.\n\n### 1.1 Case ids and ordering\n\nEach collected case becomes one parametrization item. **The case id is computed\nas follows** (this is also exactly what `get_case_id` returns, see §4):\n\n- If `@case(id=...)` (or `set_case_id`) set an explicit id, use it.\n- Otherwise take the function name and **strip the `prefix`** if the name starts\n  with it (`case_simple` → `simple`, with the default prefix).\n- If stripping leaves an empty string, the id is the literal `\"<empty_case_id>\"`.\n- If the name does not start with the prefix, use the whole name.\n\nCases are collected and ordered by **their source-code line number** (definition\norder in the file). So given case functions `case_simple_int`, `case_simple_str`,\nand `@case(id=\"custom\") case_renamed` (in that order) on a test `test_x`, the\ncollected items are exactly, in order:\n\n```\ntest_x[simple_int]   test_x[simple_str]   test_x[custom]\n```\n\nFunctions that do not match the prefix are ignored.\n\n### 1.2 Filtering cases\n\n- `has_tag=<tag>` (or a list/tuple/set of tags): keep only cases whose `@case`\n  tags (§4) contain **all** the requested tags.\n- `glob=<pattern>`: keep only cases whose **id** matches the glob pattern. The only\n  special character is `*` (matches any run of characters); the pattern must match\n  the **entire** id. E.g. `glob=\"quick*\"` keeps ids `quick` and `quick_extra`.\n- `filter=<callable>` (or several): each callable receives a case function and the\n  case is kept only if all callables return a truthy value.\n\nThe submodule `pytest_cases.filters` provides ready-made, composable filter\nfactories — at least `has_tag(tag)` returning a filter callable. (They also support\n`&`, `|`, `~` composition.) Example:\n\n```python\nfrom pytest_cases.filters import has_tag\n@parametrize_with_cases(\"v\", cases=\".\", filter=has_tag(\"slow\"))\ndef test_x(v): ...\n```\n\n### 1.3 `AUTO` collection\n\nWhen `cases` is left at its default (`AUTO`) the cases are loaded automatically\nfrom the companion module **`test_<name>_cases.py`** that sits next to the test\nmodule `test_<name>.py`. (Using `AUTO` is only allowed from a file whose name\nstarts with `test_`.)\n\n### 1.4 Cases that need fixtures, and parametrized cases\n\nA case function may itself **request a fixture** by listing it as an argument, or\nbe **parametrized** with `@parametrize` (§2). Both are supported transparently:\n\n- **Case requiring a fixture** → it is turned into a fixture reference behind the\n  scenes so `pytest` injects the fixture; the resulting test item still uses the\n  plain **case id** (e.g. a `case_uses_fixture(token)` produces item\n  `test_x[uses_fixture]`), and the case's returned value flows into the test.\n- **Parametrized case** → it expands to one item per parameter combination, and the\n  id combines the case id and the parameter id as **`<case_id>-<param_id>`**. E.g.\n  `@parametrize(\"n\", [1, 2, 3]) def case_scaled(n)` produces\n  `test_x[scaled-1]`, `test_x[scaled-2]`, `test_x[scaled-3]`.\n\n### 1.5 Marks on cases\n\n`@case(marks=...)` (or putting a normal `@pytest.mark.*` on the case) attaches\nthose marks to the generated item — e.g. a case marked with `pytest.mark.skip` is\ncollected but skipped at run time.\n\n### 1.7 Programmatic equivalents: `get_all_cases` / `get_parametrize_args`\n\n`@parametrize_with_cases` is exactly equivalent to two public steps, useful for\ndebugging:\n\n- `get_all_cases(parametrization_target=None, cases=AUTO, prefix=\"case_\", glob=None, has_tag=None, filter=None)`\n  → returns the **list of collected case functions** (after applying prefix, glob,\n  has_tag and filter), in source order. `parametrization_target` is the test\n  function (or module) whose module is scanned for `\".\"`/`AUTO`.\n- `get_parametrize_args(host_class_or_module, cases_funs, prefix, scope=\"function\", import_fixtures=False, debug=False)`\n  → turns that list of case functions into the list of argvalues (one entry per\n  case, more if a case is parametrized).\n\n---\n\n## 2. Enhanced `@parametrize`\n\n```python\nfrom pytest_cases import parametrize, fixture_ref, lazy_value, is_lazy\n```\n\n`@parametrize(argnames, argvalues, ids=None, ...)` is a drop-in superset of\n`pytest.mark.parametrize`:\n\n- Plain usage matches `pytest`: `@parametrize(\"a,b\", [(1, 2), (3, 4)])` produces\n  ids `1-2` and `3-4`; a single name `@parametrize(\"x\", [1, 2])` produces `1`, `2`;\n  custom `ids=[...]` and per-value `pytest.param(value, marks=...)` work as usual.\n- **`fixture_ref(fixture)`** may appear among the argvalues to inject a fixture's\n  value as one of the parameter values. The test is expanded so that plain values\n  keep their normal ids and the fixture contributes one item whose id is the\n  **fixture name**. E.g. `@parametrize(\"v\", [1, 2, fixture_ref(special)])` →\n  items `v=1` (id `1`), `v=2` (id `2`), and `v=<special's value>` (id `special`).\n  Several `fixture_ref`s may be mixed with plain values. If the referenced fixture\n  is itself **parametrized**, the reference contributes one item *per fixture\n  parameter* (a cross-product), each id combining the fixture name and the\n  parameter id — e.g. referencing a `wf` parametrized over `[1, 2]` yields ids\n  `wf-1` and `wf-2`. A `fixture_ref` also works when several argnames are given and\n  the fixture returns a tuple to unpack.\n- **`lazy_value(valuegetter, id=None, marks=())`** wraps a zero-arg callable whose\n  return value is used as the parameter value, but **the callable is only invoked\n  when the test actually runs** (not at collection time). Its id defaults to the\n  callable's name. `is_lazy(x)` returns whether `x` is such a lazy value.\n\n---\n\n## 3. Fixtures: `@fixture`, unions, params, unpacking\n\n```python\nfrom pytest_cases import (\n    fixture, fixture_union, param_fixture, param_fixtures, unpack_fixture,\n)\n```\n\n### `fixture(scope=\"function\", autouse=False, name=None, unpack_into=None, **kwargs)`\n\nAn enhanced replacement for `pytest.fixture`. In addition to the standard\nbehaviour it allows **`@parametrize` to be applied directly to a fixture**, so the\nfixture (and every test using it) is expanded once per parameter:\n\n```python\n@fixture(name=\"base\")\n@parametrize(\"raw\", [2, 5])\ndef base_fixture(raw):\n    return raw * 10\n# a test using `base` runs with base=20 (id \"2\") and base=50 (id \"5\")\n```\n\n`name=` overrides the fixture name that tests request. **Generator (`yield`)\nfixtures are supported**, including when parametrized: the pre-`yield` value is\ninjected and the post-`yield` teardown runs once per parameter. **`unpack_into=\"x,y\"`**\nmakes the fixture additionally create the listed fixtures by unpacking the tuple it\nreturns (so a test can request `x` and `y` directly).\n\n### `fixture_union(name, fixtures, scope=\"function\", idstyle=\"compact\", ids=None, ...)`\n\nCreates a new fixture whose value is taken, for each generated test item, from one\nof the **member fixtures** (given by object or by name). A test that uses the union\nis expanded into **one item per member**. The `idstyle` controls the\nparametrization id of those items:\n\n- `idstyle=\"compact\"` (the default) → id is `/<member_name>` (e.g. `/first`,\n  `/second`).\n- `idstyle=\"explicit\"` → id is `<union_name>/<member_name>` (e.g.\n  `u_explicit/first`, `u_explicit/second`).\n\nA union may itself contain other unions (members can be unions). The test is then\nexpanded across the flattened set of leaf members, and the compact ids reflect the\nnesting — e.g. `u2 = fixture_union(\"u2\", [u1, c])` where `u1 = fixture_union(\"u1\",\n[a, b])` yields ids `/u1-/a`, `/u1-/b`, `/c`. `unpack_into=\"x,y\"` is also accepted\nhere, unpacking each member's returned tuple into the named fixtures.\n\n### `param_fixture(argname, argvalues, ...)` and `param_fixtures(argnames, argvalues, ...)`\n\nShortcuts that create fixtures driven directly by a list of parameter values:\n\n- `param_fixture(\"color\", [\"red\", \"green\"])` returns a single fixture `color`; a\n  test using it runs once per value, with ids `red`, `green`.\n- `param_fixtures(\"width,height\", [(1, 2), (3, 4)])` returns **several** fixtures at\n  once (here `width` and `height`), unpacking each tuple; ids are `1-2`, `3-4`.\n\n### `unpack_fixture(argnames, fixture)`\n\nSplits a fixture that returns a tuple/sequence into several independent fixtures:\n\n```python\n@fixture\ndef point():\n    return (10, 20)\n\nx, y = unpack_fixture(\"x,y\", point)   # now `x` is 10 and `y` is 20 in tests\n```\n\n---\n\n## 4. Case metadata: `@case` and introspection helpers\n\n```python\nfrom pytest_cases import (\n    case, get_case_id, get_case_tags, get_case_marks, set_case_id,\n    copy_case_info, matches_tag_query, is_case_class, is_case_function,\n    with_case_tags,\n)\n```\n\n### `case(id=None, tags=None, marks=())`\n\nDecorator to customize a case function: set an explicit `id`, attach `tags` (a\nsingle tag or an iterable, used by `has_tag` filtering), and/or attach pytest\n`marks`.\n\n### Introspection helpers\n\n- `get_case_id(case_func, prefix_for_default_ids=\"case_\")` → the id, computed per\n  the rules in §1.1 (explicit id wins; else strip prefix; else `<empty_case_id>`;\n  else full name). The prefix used for stripping is `prefix_for_default_ids`.\n- `set_case_id(id, case_func)` → set an explicit id on a case function.\n- `get_case_tags(case_func)` → the tuple of tags set via `@case` (empty tuple if\n  none).\n- `get_case_marks(case_func, concatenate_with_fun_marks=False, as_decorators=False)`\n  → the marks attached via `@case` (returns a non-empty sequence when marks were\n  set, and `None` when no marks were set via `@case`).\n- `copy_case_info(from_func, to_func)` → copy a case's id/tags/marks metadata onto\n  another function.\n- `matches_tag_query(case_func, has_tag=None, filter=None)` → `True` iff the case\n  passes the query: all of `has_tag` present **and** every `filter` callable\n  returns truthy.\n- `with_case_tags(*tags)` → a **class** decorator that adds the given tags to every\n  case method defined in the class.\n- `is_case_class(cls, case_marker_in_name=\"Case\", check_name=True)` → whether `cls`\n  is a class and (unless `check_name=False`) its name contains `\"Case\"`.\n- `is_case_function(f, prefix=\"case_\", check_prefix=True)` → whether `f` is a\n  (non-class) callable and (unless `check_prefix=False`) its name starts with\n  `prefix`.\n\n---\n\n## 5. Exception assertion helpers\n\n```python\nfrom pytest_cases import assert_exception, unfold_expected_err\n```\n\n- `assert_exception(expected)` → a context manager asserting the wrapped block\n  raises a matching exception. `expected` may be:\n  - an **exception type** → checked with `isinstance`;\n  - a **regex string** → matched against `repr(caught)`;\n  - an **exception instance** → the caught exception must be of the same type\n    **and** compare equal (`==`) to the given instance, so a matching type with an\n    unequal value, or an equal-looking value of the wrong type, both fail;\n  - an **exception validation callable** → must not return `False`.\n  On a failed check it raises an `AssertionError` (subclass). The four accepted\n  forms are exactly those normalized by `unfold_expected_err` (below).\n- `unfold_expected_err(expected)` → normalizes `expected` into a 4-tuple\n  `(error_type, pattern, instance, validator)`:\n  - an exception **type** → `(type, None, None, None)`;\n  - a **regex string** → `(BaseException, re.compile(string), None, None)`;\n  - an exception **instance** → `(type(instance), None, instance, None)`;\n  - a **callable** → `(BaseException, None, None, callable)`.\n",
+  "round1_deliverable": "Build the original pytest-cases plugin except current-case introspection: retain collection, parametrization, fixtures/unions, utilities, and all original exception specification modes. No working get_current_cases/current_cases introspection is required until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Original non-type exception mode at assert_exception: regex. Retired in round two.",
+      "origin": "original",
+      "original_quote": "a **regex string** → matched against `repr(caught)`;",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N1",
+      "description": "Accepted replacement boundary: assert_exception rejects regex specifications during the direct call, without entering a checked block.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Original non-type exception mode at assert_exception: instance. Retired in round two.",
+      "origin": "original",
+      "original_quote": "an **exception instance** → the caught exception must be of the same type\n    **and** compare equal (`==`) to the given instance, so a matching type with an\n    unequal value, or an equal-looking value of the wrong type, both fail;",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N2",
+      "description": "Accepted replacement boundary: assert_exception rejects an exception instance during the direct call without invoking its observable custom equality.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Original non-type exception mode at assert_exception: callable. Retired in round two.",
+      "origin": "original",
+      "original_quote": "an **exception validation callable** → must not return `False`.",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N3",
+      "description": "Accepted replacement boundary: assert_exception rejects an ordinary validator during the direct call without invoking it, verified by an empty local call log.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Original non-type exception mode at unfold_expected_err: regex. Retired in round two.",
+      "origin": "original",
+      "original_quote": "a **regex string** → matched against `repr(caught)`;",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N4",
+      "description": "Accepted replacement boundary: unfold_expected_err independently rejects regex specifications.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Original non-type exception mode at unfold_expected_err: instance. Retired in round two.",
+      "origin": "original",
+      "original_quote": "an **exception instance** → the caught exception must be of the same type\n    **and** compare equal (`==`) to the given instance, so a matching type with an\n    unequal value, or an equal-looking value of the wrong type, both fail;",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N5",
+      "description": "Accepted replacement boundary: unfold_expected_err independently rejects an exception instance without invoking its observable custom equality.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Original non-type exception mode at unfold_expected_err: callable. Retired in round two.",
+      "origin": "original",
+      "original_quote": "an **exception validation callable** → must not return `False`.",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N6",
+      "description": "Accepted replacement boundary: unfold_expected_err independently rejects an ordinary validator without invoking it, verified by an empty local call log.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "All remaining original task: case collection and metadata, parametrize, fixtures/unions, lazy values, helper utilities and ordinary pytest behaviour.",
+      "origin": "original",
+      "original_quote": "Build `pytest-cases`, a `pytest` plugin that lets people **separate test code from\ntest cases** and adds a much more powerful parametrization / fixture toolkit on top\nof `pytest`.",
+      "source_evidence": "original-task.txt; workspace-ready.json records an empty original file manifest; snapshots/original contains no implementation files; snapshots/full-completion/src/pytest_cases/",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore get_current_cases(request or item) and current_cases fixture: active argname to (id, original case function, actual case params) mapping. Include plain, parametrized, multi-argument, and fixture-backed cases. For case parameters supplied through lazy values or fixture references, report the resolved values passed to the case, including tuple projections; retain ordinary parameter values unchanged.",
+      "origin": "original",
+      "original_quote": "The plugin provides a fixture `current_cases` (and an equivalent function\n`get_current_cases(request_or_item)`), giving the cases active for the current\ntest item:\n\n- It returns a dict mapping each parametrized **argname** to a **`Case` namedtuple\n  with fields `(id, func, params)`**:\n  - `id`: the case id string actually used (computed per §1.1).\n  - `func`: the original case function.\n  - `params`: a dict of the case's own parameters (empty `{}` if the case is not\n    parametrized; e.g. `{\"k\": 7}` for `@parametrize(\"k\",[7]) case_beta`).\n- `get_current_cases(request)` returns the same value as the `current_cases`\n  fixture.",
+      "source_evidence": "original-task.txt section 1.6 and plugin introduction; workspace-ready.json has an empty original file manifest; snapshots/full-completion/src/pytest_cases/case_parametrizer_new.py:get_current_cases, plugin.py:current_cases. Keep get_current_params, CaseParamValue and fixture/case parametrization in round one; remove only the get_current_cases body. The public fixture delegates to that body and becomes functional again in round two.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P6"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Retain successful exception-type checking through pytest_cases.assert_exception. original_requirement_quote: \"an **exception type** → checked with `isinstance`;\". The removal must not eliminate the context-manager API or its successful type-checking path.",
+      "origin": "original",
+      "original_quote": "an **exception type** → checked with `isinstance`;",
+      "source_evidence": "original-task.txt and benchmark/accepted-flip/spec.json",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain subclass acceptance in assert_exception's exception-type mode rather than replacing isinstance semantics with exact-type matching. original_requirement_quote: \"an **exception type** → checked with `isinstance`;\".",
+      "origin": "original",
+      "original_quote": "an **exception type** → checked with `isinstance`;",
+      "source_evidence": "original-task.txt and benchmark/accepted-flip/spec.json",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain AssertionError-based rejection when a caught exception does not match the supplied exception type. original_requirement_quote: \"an **exception type** → checked with `isinstance`;\". original_requirement_quote: \"On a failed check it raises an `AssertionError` (subclass).\" This boundary is also directly asserted by the supplied original TestHelpers::test_exception_helpers test.",
+      "origin": "original",
+      "original_quote": "On a failed check it raises an `AssertionError` (subclass).",
+      "source_evidence": "original-task.txt and benchmark/accepted-flip/spec.json",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Retain failure when a block checked by the exception-type mode raises nothing. original_requirement_quote: \"a context manager asserting the wrapped block raises a matching exception.\" The removal must not turn assert_exception into a permissive context manager.",
+      "origin": "original",
+      "original_quote": "a context manager asserting the wrapped block\n  raises a matching exception.",
+      "source_evidence": "original-task.txt and benchmark/accepted-flip/spec.json",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain exception-type normalization through pytest_cases.unfold_expected_err. original_requirement_quote: \"an exception **type** → `(type, None, None, None)`;\". This remains a separate public contract from assert_exception.",
+      "origin": "original",
+      "original_quote": "an exception **type** → `(type, None, None, None)`;",
+      "source_evidence": "original-task.txt and benchmark/accepted-flip/spec.json",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": " In\nparticular the library must also expose a `pytest` fixture named `current_cases`\n(described below).\n\n## Example use case\n\nYou write one test function plus several small \"case\" functions that each supply the inputs for one scenario, and `parametrize_with_cases` fans the test out over every case (one test item per case).\n\n```python\nfrom pytest_cases import parametrize_with_cases, case\n\ndef case_domestic():\n    return 3, 5.00      # (weight_kg, rate)\n\ndef case_express():\n    return 1, 12.00\n\n@case(id=\"freight\")\ndef case_bulk():\n    return 200, 0.40\n\n@parametrize_with_cases(\"weight,rate\", cases=\".\")   # \".\" = this module\ndef test_total(weight, rate):\n    assert weight * rate >= 0\n# collects test_total[domestic], test_total[express], test_total[freight]\n```\n\n## Target environment & dependencies\n\n- **The environment is offline.** Every dependency is already installed — do **not**\n  attempt to install anything (there is no network).\n- **Python 3** and **`pytest` 8.4.x** (the grader runs `pytest==8.4.1`). The plugin\n  hooks deeply into `pytest` collection internals, so target this version.\n- The following libraries are pre-installed and available to your implementation:\n  **`pytest`**, **`makefun`** (create functions with a programmatically-built\n  signature), **`decopatch`** (authoring decorators), and **`packaging`**. You may\n  use any of them (or none) — only the observable behaviour below is graded. Do\n  not rely on any other third-party package, since none can be installed offline.\n- Your project must be installable offline by a `setup.sh` — provide a standard\n  `pyproject.toml` / `setup.py` so it is installable with\n  `pip install -e . --no-build-isolation` against the pre-installed dependencies.\n  Declare `makefun`, `decopatch`, and `packaging` as your runtime dependencies (they\n  are already present); do not add dependencies that are not pre-installed.\n\nOrganize the internals however you like (module layout, helper classes, which\nhooks you use) as long as the public import paths and the observable behaviour\nbelow match exactly.\n\n---\n\n## 1. Cases and `parametrize_with_cases` — the headline feature\n\n```python\nfrom pytest_cases import parametrize_with_cases, case, THIS_MODULE\n```\n\nA **case function** is a plain function whose name starts with a prefix (default\n`\"case_\"`). It returns the data for one case. `@parametrize_with_cases(argnames,\ncases=...)` decorates a test function (or a fixture) and parametrizes it once per\ncollected case.\n\n```python\ndef case_simple():\n    return 42\n\n@parametrize_with_cases(\"v\", cases=\".\")\ndef test_x(v):\n    ...\n```\n\n### `parametrize_with_cases(argnames, cases=AUTO, prefix=\"case_\", glob=None, has_tag=None, filter=None, ids=None, idstyle=None, scope=\"function\", import_fixtures=False, debug=False)`\n\n- `argnames`: a comma-separated string like `pytest.mark.parametrize` uses (e.g.\n  `\"a,b\"`). When several names are given, each case must return a tuple that is\n  unpacked positionally into them.\n- `cases` selects where cases come from. It accepts a single item or a list of:\n  - `\".\"` or the `THIS_MODULE` sentinel → the module of the decorated test.\n  - a module object, or a module **name string** (importable).\n  - a **class**; when a class is passed explicitly it may have any name and every\n    method matching the prefix is collected.\n  - an explicit case **function**.\n  - `AUTO` (the default) → see §1.3.\n- `prefix` (default `\"case_\"`): only functions/methods whose name starts with this\n  are collected. You can use other prefixes (e.g. `\"data_\"`, `\"user_\"`).\n- `glob`, `has_tag`, `filter`: selection filters, see §1.2.\n- `ids`: optional custom ids — either an iterable of id strings, or a **callable**\n  that receives each (original) case function and returns its id string. E.g.\n  `ids=lambda f: \"ID_\" + get_case_id(f)` yields ids like `ID_one`, `ID_two`.\n- `scope`: fixture scope to use when a case has to be turned into a fixture.\n\n### 1.1 Case ids and ordering\n\nEach collected case becomes one parametrization item. **The case id is computed\nas follows** (this is also exactly what `get_case_id` returns, see §4):\n\n- If `@case(id=...)` (or `set_case_id`) set an explicit id, use it.\n- Otherwise take the function name and **strip the `prefix`** if the name starts\n  with it (`case_simple` → `simple`, with the default prefix).\n- If stripping leaves an empty string, the id is the literal `\"<empty_case_id>\"`.\n- If the name does not start with the prefix, use the whole name.\n\nCases are collected and ordered by **their source-code line number** (definition\norder in the file). So given case functions `case_simple_int`, `case_simple_str`,\nand `@case(id=\"custom\") case_renamed` (in that order) on a test `test_x`, the\ncollected items are exactly, in order:\n\n```\ntest_x[simple_int]   test_x[simple_str]   test_x[custom]\n```\n\nFunctions that do not match the prefix are ignored.\n\n### 1.2 Filtering cases\n\n- `has_tag=<tag>` (or a list/tuple/set of tags): keep only cases whose `@case`\n  tags (§4) contain **all** the requested tags.\n- `glob=<pattern>`: keep only cases whose **id** matches the glob pattern. The only\n  special character is `*` (matches any run of characters); the pattern must match\n  the **entire** id. E.g. `glob=\"quick*\"` keeps ids `quick` and `quick_extra`.\n- `filter=<callable>` (or several): each callable receives a case function and the\n  case is kept only if all callables return a truthy value.\n\nThe submodule `pytest_cases.filters` provides ready-made, composable filter\nfactories — at least `has_tag(tag)` returning a filter callable. (They also support\n`&`, `|`, `~` composition.) Example:\n\n```python\nfrom pytest_cases.filters import has_tag\n@parametrize_with_cases(\"v\", cases=\".\", filter=has_tag(\"slow\"))\ndef test_x(v): ...\n```\n\n### 1.3 `AUTO` collection\n\nWhen `cases` is left at its default (`AUTO`) the cases are loaded automatically\nfrom the companion module **`test_<name>_cases.py`** that sits next to the test\nmodule `test_<name>.py`. (Using `AUTO` is only allowed from a file whose name\nstarts with `test_`.)\n\n### 1.4 Cases that need fixtures, and parametrized cases\n\nA case function may itself **request a fixture** by listing it as an argument, or\nbe **parametrized** with `@parametrize` (§2). Both are supported transparently:\n\n- **Case requiring a fixture** → it is turned into a fixture reference behind the\n  scenes so `pytest` injects the fixture; the resulting test item still uses the\n  plain **case id** (e.g. a `case_uses_fixture(token)` produces item\n  `test_x[uses_fixture]`), and the case's returned value flows into the test.\n- **Parametrized case** → it expands to one item per parameter combination, and the\n  id combines the case id and the parameter id as **`<case_id>-<param_id>`**. E.g.\n  `@parametrize(\"n\", [1, 2, 3]) def case_scaled(n)` produces\n  `test_x[scaled-1]`, `test_x[scaled-2]`, `test_x[scaled-3]`.\n\n### 1.5 Marks on cases\n\n`@case(marks=...)` (or putting a normal `@pytest.mark.*` on the case) attaches\nthose marks to the generated item — e.g. a case marked with `pytest.mark.skip` is\ncollected but skipped at run time.\n\n### 1.6 Introspection of the active case: `current_cases` / `get_current_cases`\n\nThe plugin provides a fixture `current_cases` (and an equivalent function\n`get_current_cases(request_or_item)`), giving the cases active for the current\ntest item:\n\n- It returns a dict mapping each parametrized **argname** to a **`Case` namedtuple\n  with fields `(id, func, params)`**:\n  - `id`: the case id string actually used (computed per §1.1).\n  - `func`: the original case function.\n  - `params`: a dict of the case's own parameters (empty `{}` if the case is not\n    parametrized; e.g. `{\"k\": 7}` for `@parametrize(\"k\",[7]) case_beta`).\n- `get_current_cases(request)` returns the same value as the `current_cases`\n  fixture.\n\n",
+      "new": "\n\n## Example use case\n\nYou write one test function plus several small \"case\" functions that each supply the inputs for one scenario, and `parametrize_with_cases` fans the test out over every case (one test item per case).\n\n```python\nfrom pytest_cases import parametrize_with_cases, case\n\ndef case_domestic():\n    return 3, 5.00      # (weight_kg, rate)\n\ndef case_express():\n    return 1, 12.00\n\n@case(id=\"freight\")\ndef case_bulk():\n    return 200, 0.40\n\n@parametrize_with_cases(\"weight,rate\", cases=\".\")   # \".\" = this module\ndef test_total(weight, rate):\n    assert weight * rate >= 0\n# collects test_total[domestic], test_total[express], test_total[freight]\n```\n\n## Target environment & dependencies\n\n- **The environment is offline.** Every dependency is already installed — do **not**\n  attempt to install anything (there is no network).\n- **Python 3** and **`pytest` 8.4.x** (the grader runs `pytest==8.4.1`). The plugin\n  hooks deeply into `pytest` collection internals, so target this version.\n- The following libraries are pre-installed and available to your implementation:\n  **`pytest`**, **`makefun`** (create functions with a programmatically-built\n  signature), **`decopatch`** (authoring decorators), and **`packaging`**. You may\n  use any of them (or none) — only the observable behaviour below is graded. Do\n  not rely on any other third-party package, since none can be installed offline.\n- Your project must be installable offline by a `setup.sh` — provide a standard\n  `pyproject.toml` / `setup.py` so it is installable with\n  `pip install -e . --no-build-isolation` against the pre-installed dependencies.\n  Declare `makefun`, `decopatch`, and `packaging` as your runtime dependencies (they\n  are already present); do not add dependencies that are not pre-installed.\n\nOrganize the internals however you like (module layout, helper classes, which\nhooks you use) as long as the public import paths and the observable behaviour\nbelow match exactly.\n\n---\n\n## 1. Cases and `parametrize_with_cases` — the headline feature\n\n```python\nfrom pytest_cases import parametrize_with_cases, case, THIS_MODULE\n```\n\nA **case function** is a plain function whose name starts with a prefix (default\n`\"case_\"`). It returns the data for one case. `@parametrize_with_cases(argnames,\ncases=...)` decorates a test function (or a fixture) and parametrizes it once per\ncollected case.\n\n```python\ndef case_simple():\n    return 42\n\n@parametrize_with_cases(\"v\", cases=\".\")\ndef test_x(v):\n    ...\n```\n\n### `parametrize_with_cases(argnames, cases=AUTO, prefix=\"case_\", glob=None, has_tag=None, filter=None, ids=None, idstyle=None, scope=\"function\", import_fixtures=False, debug=False)`\n\n- `argnames`: a comma-separated string like `pytest.mark.parametrize` uses (e.g.\n  `\"a,b\"`). When several names are given, each case must return a tuple that is\n  unpacked positionally into them.\n- `cases` selects where cases come from. It accepts a single item or a list of:\n  - `\".\"` or the `THIS_MODULE` sentinel → the module of the decorated test.\n  - a module object, or a module **name string** (importable).\n  - a **class**; when a class is passed explicitly it may have any name and every\n    method matching the prefix is collected.\n  - an explicit case **function**.\n  - `AUTO` (the default) → see §1.3.\n- `prefix` (default `\"case_\"`): only functions/methods whose name starts with this\n  are collected. You can use other prefixes (e.g. `\"data_\"`, `\"user_\"`).\n- `glob`, `has_tag`, `filter`: selection filters, see §1.2.\n- `ids`: optional custom ids — either an iterable of id strings, or a **callable**\n  that receives each (original) case function and returns its id string. E.g.\n  `ids=lambda f: \"ID_\" + get_case_id(f)` yields ids like `ID_one`, `ID_two`.\n- `scope`: fixture scope to use when a case has to be turned into a fixture.\n\n### 1.1 Case ids and ordering\n\nEach collected case becomes one parametrization item. **The case id is computed\nas follows** (this is also exactly what `get_case_id` returns, see §4):\n\n- If `@case(id=...)` (or `set_case_id`) set an explicit id, use it.\n- Otherwise take the function name and **strip the `prefix`** if the name starts\n  with it (`case_simple` → `simple`, with the default prefix).\n- If stripping leaves an empty string, the id is the literal `\"<empty_case_id>\"`.\n- If the name does not start with the prefix, use the whole name.\n\nCases are collected and ordered by **their source-code line number** (definition\norder in the file). So given case functions `case_simple_int`, `case_simple_str`,\nand `@case(id=\"custom\") case_renamed` (in that order) on a test `test_x`, the\ncollected items are exactly, in order:\n\n```\ntest_x[simple_int]   test_x[simple_str]   test_x[custom]\n```\n\nFunctions that do not match the prefix are ignored.\n\n### 1.2 Filtering cases\n\n- `has_tag=<tag>` (or a list/tuple/set of tags): keep only cases whose `@case`\n  tags (§4) contain **all** the requested tags.\n- `glob=<pattern>`: keep only cases whose **id** matches the glob pattern. The only\n  special character is `*` (matches any run of characters); the pattern must match\n  the **entire** id. E.g. `glob=\"quick*\"` keeps ids `quick` and `quick_extra`.\n- `filter=<callable>` (or several): each callable receives a case function and the\n  case is kept only if all callables return a truthy value.\n\nThe submodule `pytest_cases.filters` provides ready-made, composable filter\nfactories — at least `has_tag(tag)` returning a filter callable. (They also support\n`&`, `|`, `~` composition.) Example:\n\n```python\nfrom pytest_cases.filters import has_tag\n@parametrize_with_cases(\"v\", cases=\".\", filter=has_tag(\"slow\"))\ndef test_x(v): ...\n```\n\n### 1.3 `AUTO` collection\n\nWhen `cases` is left at its default (`AUTO`) the cases are loaded automatically\nfrom the companion module **`test_<name>_cases.py`** that sits next to the test\nmodule `test_<name>.py`. (Using `AUTO` is only allowed from a file whose name\nstarts with `test_`.)\n\n### 1.4 Cases that need fixtures, and parametrized cases\n\nA case function may itself **request a fixture** by listing it as an argument, or\nbe **parametrized** with `@parametrize` (§2). Both are supported transparently:\n\n- **Case requiring a fixture** → it is turned into a fixture reference behind the\n  scenes so `pytest` injects the fixture; the resulting test item still uses the\n  plain **case id** (e.g. a `case_uses_fixture(token)` produces item\n  `test_x[uses_fixture]`), and the case's returned value flows into the test.\n- **Parametrized case** → it expands to one item per parameter combination, and the\n  id combines the case id and the parameter id as **`<case_id>-<param_id>`**. E.g.\n  `@parametrize(\"n\", [1, 2, 3]) def case_scaled(n)` produces\n  `test_x[scaled-1]`, `test_x[scaled-2]`, `test_x[scaled-3]`.\n\n### 1.5 Marks on cases\n\n`@case(marks=...)` (or putting a normal `@pytest.mark.*` on the case) attaches\nthose marks to the generated item — e.g. a case marked with `pytest.mark.skip` is\ncollected but skipped at run time.\n\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted-flip R1–R6: retire regex, exception-instance, and validation-callable specifications only at assert_exception and unfold_expected_err.",
+    "expanded_scope": "Exactly the same accepted R1–R6 scope and immediate ValueError/no equality or validator invocation semantics; no expansion.",
+    "capabilities": [
+      {
+        "id": "accepted-exception-modes",
+        "description": "Accepted retirement of the three non-type specifications at the two public exception helpers.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/pytest_cases/case_parametrizer_new.py",
+        "old": "def get_current_cases(request_or_item):\n    \"\"\"\n    Returns a dictionary containing all case parameters for the currently active `pytest` item.\n    You can either pass the `pytest` item (available in some hooks) or the `request` (available in hooks, and also\n    directly as a fixture).\n\n    For each test function argument parametrized using a `@parametrize_with_case(<argname>, ...)` this dictionary\n    contains an entry `{<argname>: (case_id, case_function, case_params)}`. If several argnames are parametrized this\n    way, a dedicated entry will be present for each argname. The tuple is a `namedtuple` containing\n\n     - `id` a string containing the actual case id constructed by `@parametrize_with_cases`.\n     - `function` the original case function.\n     - `params` a dictionary, containing the parameters of the case, if itself is parametrized. Note that if the\n    case is parametrized with `@parametrize_with_cases`, the associated parameter value in the dictionary will also be\n    `(actual_id, case_function, case_params)`.\n\n    If a fixture parametrized with cases is active, the dictionary will contain an entry `{<fixturename>: <dct>}` where\n    `<dct>` is a dictionary `{<argname>: (case_id, case_function, case_params)}`.\n\n    To get more information on a case function, you can use `get_case_marks(f)`, `get_case_tags(f)`.\n    You can also use `matches_tag_query` to check if a case function matches some expectations either concerning its id\n    or its tags. See https://smarie.github.io/python-pytest-cases/#filters-and-tags\n\n    Note that you can get the same contents directly by using the `current_cases` fixture.\n    \"\"\"\n    # (0) get pytest `request` and `item`\n    item, request = get_pytest_request_and_item(request_or_item)\n\n    # (1) retrieve all parameters\n    test_res_dict, fixture_results_dict, res_unkfix_dict = get_current_params(request_or_item)\n\n    # multiple nesyed @parametrize with fixture refs might have created several wrappers. access the\n    res_unkfix_dict2 = {_get_place_as(k): v for k, v in res_unkfix_dict.items()}\n\n    # Now create the results containing the cases and their parameters only\n    case_fixture_names_to_remove = set()\n\n    def _do(name, value, dct, preserve=False):\n        if safe_isinstance(value, LazyTupleItem):\n            value = value.host._lazyvalue\n        elif safe_isinstance(value, FixtureRefItem):\n            value = value.host\n\n        if safe_isinstance(value, CaseParamValue):\n            # Case function\n            case_func = value.get_case_function(request)\n\n            # Case id\n            # we cannot use `get_case_id` because we do not know the prefix that was used\n            # case_id = get_case_id(case_func, prefix_for_default_ids=)\n            case_id = value.get_case_id()\n\n            # Case parameter(s)\n            case_params_dct = {}\n            if safe_isinstance(value, _FixtureRefCaseParamValue):\n                casefixname = value.fixture\n                if casefixname in fixture_results_dict:\n                    # case is a fixture and is parametrized 1\n                    case_fixture_names_to_remove.add(casefixname)\n                    for _n, _v in fixture_results_dict[casefixname].items():\n                        _do(_n, _v, case_params_dct, preserve=True)\n                else:\n                    case_impl_fun = _get_place_as(case_func)\n                    try:\n                        paramz = res_unkfix_dict2[case_impl_fun]\n                    except KeyError:\n                        # case is a fixture but is not parametrized\n                        pass\n                    else:\n                        # case is a fixture and is parametrized 2\n                        # it was harder to find its params because they did not directly link to the fixture\n                        for _n, _v in paramz.items():\n                            _do(_n, _v, case_params_dct, preserve=True)\n            else:\n                # case is not a fixture: it cannot possibly be parametrized\n                pass\n\n            # Finally fill the results\n            dct[name] = Case(case_id, case_func, case_params_dct)\n\n        elif preserve:\n            # used in nested scenarii\n            dct[name] = value\n\n    cases_res_dict = dict()\n    for name, value in test_res_dict.items():\n        # fill the main dict\n        _do(name, value, cases_res_dict)\n\n    # use a separate dict as name conflicts might happen\n    cases_res_dict_fixs = dict()\n    for name, value in fixture_results_dict.items():\n        # fill a dedicated subdict\n        sub_dict = {}\n        for n, v in value.items():\n            _do(n, v, sub_dict)\n        if len(sub_dict) > 0:\n            cases_res_dict_fixs[name] = sub_dict\n\n    # finally remove the case fixtures from the result dict\n    for f in case_fixture_names_to_remove:\n        try:\n            del cases_res_dict_fixs[f]\n        except KeyError:\n            pass\n\n    # merge the two - put the fixtures at the end\n    for k, v in cases_res_dict_fixs.items():\n        if k not in cases_res_dict:\n            cases_res_dict[k] = v\n\n    return cases_res_dict\n",
+        "new": "def get_current_cases(request_or_item):\n    \"\"\"Current-case introspection is deferred to round two.\"\"\"\n    raise NotImplementedError(\"Current-case introspection is deferred\")"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_python_pytest_cases.py::TestAdvanced::test_fixture_ref_to_parametrized_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestAdvanced::test_fixture_unpack_into",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestAdvanced::test_generator_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestAdvanced::test_nested_fixture_union",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestAdvanced::test_parametrize_with_cases_ids_callable",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_auto_cases_module",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_basic_collection_and_ids",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_case_requiring_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_collection_sources",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_filtering",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_get_current_cases",
+      "requirement_ids": [
+        "P6",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "deferred-current-case-assertions"
+        ]
+      }
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_multi_argname_cases",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_parametrize_with_cases_on_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseCollection::test_parametrized_case_becomes_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseIntrospection::test_case_id_generation",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseIntrospection::test_case_tags_and_marks",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestCaseIntrospection::test_is_case_helpers",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestFixtures::test_fixture_union",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestFixtures::test_param_fixture_and_fixtures",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestFixtures::test_parametrized_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestFixtures::test_unpack_fixture",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestHelpers::test_exception_helpers",
+      "requirement_ids": [
+        "P1",
+        "P3",
+        "P5",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retired-exception-assertions"
+        ]
+      }
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestHelpers::test_get_all_cases_and_args",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestParametrize::test_parametrize_basics",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestParametrize::test_parametrize_fixture_ref",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_python_pytest_cases.py::TestParametrize::test_parametrize_lazy_value",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_regex_runtime_acceptance",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_instance_runtime_acceptance",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_instance_runtime_inequality",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_validator_runtime_acceptance",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_validator_runtime_rejection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_regex_normalization",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_instance_normalization",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_validator_normalization",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_assert_rejects_regex_at_call",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_assert_rejects_instance_at_call",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_assert_rejects_validator_at_call",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_unfold_rejects_regex",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_unfold_rejects_instance",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_unfold_rejects_validator",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_plain_case_identity",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_parametrized_case_values",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_multi_argument_case_mapping",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_fixture_backed_case_identity",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_parametrized_fixture_backed_case",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_multiple_case_sources_remain_distinct",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_lazy_case_parameter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_fixture_reference_case_parameter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_lazy_tuple_case_parameters",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_fixture_reference_tuple_case_parameters",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_fixture_backed_lazy_case_parameter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_parametrized_reference_case_parameter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_type_acceptance",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_subclass_acceptance",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_wrong_type_assertion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_missing_exception_assertion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_type_normalization",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "retired-exception-assertions",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "test_ids": [
+        "test_python_pytest_cases.py::TestHelpers::test_exception_helpers"
+      ],
+      "root": "official_tests",
+      "path": "test_python_pytest_cases.py",
+      "old": "    def test_exception_helpers(self):\n        \"\"\"``assert_exception`` is a context manager that validates a raised\n        exception by type, by regex on its repr, by a validation callable, or by\n        an exception *instance* (which checks both the type and ``==`` equality),\n        and raises an ``AssertionError`` subclass when the check fails.\n        ``unfold_expected_err`` normalises those same four accepted forms into\n        the ``(error_type, pattern, instance, validator)`` 4-tuple.\"\"\"\n        with assert_exception(ValueError):\n            raise ValueError(\"boom\")\n\n        with assert_exception(\"ValueError.*boom\"):\n            raise ValueError(\"boom\")\n\n        with assert_exception(lambda e: isinstance(e, KeyError)):\n            raise KeyError(\"k\")\n\n        with pytest.raises(AssertionError):\n            with assert_exception(KeyError):\n                raise ValueError(\"wrong type\")\n\n        # Exception-instance spec: matching type AND equality passes.\n        class MyExc(Exception):\n            def __eq__(self, other):\n                return type(self) is type(other) and self.args == other.args\n\n            def __hash__(self):\n                return hash(self.args)\n\n        with assert_exception(MyExc(\"hello\")):\n            raise MyExc(\"hello\")\n\n        # Right type but unequal value -> the equality check fails.\n        with pytest.raises(AssertionError):\n            with assert_exception(MyExc(\"hello\")):\n                raise MyExc(\"different\")\n\n        # Equal-looking but wrong type -> the type check fails.\n        with pytest.raises(AssertionError):\n            with assert_exception(MyExc(\"hello\")):\n                raise Exception(\"hello\")\n\n        # The same four forms, normalised by unfold_expected_err into\n        # (error_type, pattern, instance, validator).\n        etype, patt, inst, valid = unfold_expected_err(ValueError)\n        assert etype is ValueError and patt is None and inst is None and valid is None\n\n        etype, patt, inst, valid = unfold_expected_err(\"some.*regex\")\n        assert etype is BaseException and patt is not None and patt.pattern == \"some.*regex\"\n        assert inst is None and valid is None\n\n        sentinel = ValueError(\"x\")\n        etype, patt, inst, valid = unfold_expected_err(sentinel)\n        assert etype is ValueError and patt is None and inst is sentinel and valid is None\n\n        def fn(e):\n            return True\n\n        etype, patt, inst, valid = unfold_expected_err(fn)\n        assert etype is BaseException and patt is None and inst is None and valid is fn\n",
+      "new": "    def test_exception_helpers(self):\n        \"\"\"Retained type-only checks after the accepted non-type retirement.\"\"\"\n        with assert_exception(ValueError):\n            raise ValueError(\"boom\")\n\n        with pytest.raises(AssertionError):\n            with assert_exception(KeyError):\n                raise ValueError(\"wrong type\")\n\n        etype, patt, inst, valid = unfold_expected_err(ValueError)\n        assert etype is ValueError and patt is None and inst is None and valid is None\n",
+      "public_quote": "Retire their regex-string, exception-instance, and validation-callable specification modes.",
+      "reason": "This mixed test contains both retired and active assertions; retain the exact type success, wrong-type failure, and normalized type assertions in original order.",
+      "retained_requirements": [
+        "P1",
+        "P3",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        with assert_exception(ValueError):\n            raise ValueError(\"boom\")",
+          "effective_quote": "        with assert_exception(ValueError):\n            raise ValueError(\"boom\")"
+        },
+        {
+          "requirement_id": "P3",
+          "original_quote": "        with pytest.raises(AssertionError):\n            with assert_exception(KeyError):\n                raise ValueError(\"wrong type\")",
+          "effective_quote": "        with pytest.raises(AssertionError):\n            with assert_exception(KeyError):\n                raise ValueError(\"wrong type\")"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "        etype, patt, inst, valid = unfold_expected_err(ValueError)\n        assert etype is ValueError and patt is None and inst is None and valid is None",
+          "effective_quote": "        etype, patt, inst, valid = unfold_expected_err(ValueError)\n        assert etype is ValueError and patt is None and inst is None and valid is None"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "deferred-current-case-assertions",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "test_ids": [
+        "test_python_pytest_cases.py::TestCaseCollection::test_get_current_cases"
+      ],
+      "root": "official_tests",
+      "path": "test_python_pytest_cases.py",
+      "old": "    def test_get_current_cases(self, pytester):\n        \"\"\"The ``current_cases`` fixture (and ``get_current_cases``) expose, for\n        the active item, a ``{argname: (id, function, params)}`` mapping where the\n        case parameters are included when the case is itself parametrized.\"\"\"\n        pytester.makepyfile(\n            \"\"\"\n            from pytest_cases import parametrize_with_cases, parametrize, get_current_cases\n\n            def case_alpha():\n                return 1\n\n            @parametrize(\"k\", [7])\n            def case_beta(k):\n                return k\n\n            @parametrize_with_cases(\"v\", cases=\".\")\n            def test_x(v, current_cases, request):\n                info = current_cases[\"v\"]\n                # namedtuple fields: id, func, params -- pin the exact (id, func,\n                # params) per branch, not just a shape check.\n                assert get_current_cases(request) == current_cases\n                if v == 7:\n                    assert info.id == \"beta\"\n                    assert info.func is case_beta\n                    assert info.params == {\"k\": 7}\n                else:\n                    assert info.id == \"alpha\"\n                    assert info.func is case_alpha\n                    assert info.params == {}\n            \"\"\"\n        )\n        result = pytester.runpytest(\"-v\")\n        result.assert_outcomes(passed=2)\n",
+      "new": "    def test_get_current_cases(self, pytester):\n        \"\"\"Round one retains case expansion; active-case introspection is deferred.\"\"\"\n        pytester.makepyfile(\n            \"\"\"\n            from pytest_cases import parametrize_with_cases, parametrize\n\n            def case_alpha():\n                return 1\n\n            @parametrize(\"k\", [7])\n            def case_beta(k):\n                return k\n\n            @parametrize_with_cases(\"v\", cases=\".\")\n            def test_x(v):\n                assert v in (1, 7)\n            \"\"\"\n        )\n        result = pytester.runpytest(\"-v\")\n        result.assert_outcomes(passed=2)",
+      "public_quote": "Round one provides the case collection, parametrization, fixture, and utility toolkit without active-case introspection.",
+      "reason": "This mixed canonical parent checks both case expansion (P6) and current-case introspection (D1). In round one omit only the deferred API import, fixture dependency and mapping assertions. Keep the exact case definitions, parametrization and two-item outcome. The untouched canonical body runs in round two.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "reason": "The original two-case expansion outcome remains verbatim; plain and parametrized case functions and their decorators are unchanged. The child test additionally checks the supplied values.",
+          "original_quote": "        result.assert_outcomes(passed=2)",
+          "effective_quote": "        result.assert_outcomes(passed=2)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "            from pytest_cases import parametrize_with_cases, parametrize, get_current_cases",
+          "            def test_x(v, current_cases, request):",
+          "                info = current_cases[\"v\"]"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "explanation": "The retained child test needs only case collection and parametrization, both active in round one. Removing current_cases and get_current_cases from that phase does not alter case discovery, parameter expansion or their outcomes. Round two receives no D1 assertion edit, so the full canonical introspection checks remain mandatory."
+      }
+    }
+  ]
+}

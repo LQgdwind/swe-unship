@@ -1,0 +1,386 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_jwe.py": "﻿\"\"\"Original D1: multi-recipient JSON JWE. Reference crypto is independent of Authlib.\"\"\"\nimport base64\nimport json\nimport struct\n\n\ndef b64(data):\n    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')\n\n\ndef unb64(data):\n    if isinstance(data, str):\n        data = data.encode('ascii')\n    return base64.urlsafe_b64decode(data + b'=' * (-len(data) % 4))\n\n\ndef derive(shared, header):\n    from cryptography.hazmat.primitives import hashes\n    from cryptography.hazmat.primitives.kdf.concatkdf import ConcatKDFHash\n    def field(value):\n        return struct.pack('>I', len(value)) + value\n    info = (field(header['alg'].encode('ascii')) + field(unb64(header.get('apu', '')))\n            + field(unb64(header.get('apv', ''))) + struct.pack('>I', 256))\n    return ConcatKDFHash(algorithm=hashes.SHA256(), length=32, otherinfo=info).derive(shared)\n\n\ndef reference_envelope(alg):\n    \"\"\"Make a two-recipient JWE using only cryptography, not the product serializer.\"\"\"\n    from cryptography.hazmat.primitives.asymmetric import rsa, padding, x25519\n    from cryptography.hazmat.primitives import hashes, serialization\n    from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n    from cryptography.hazmat.primitives.keywrap import aes_key_wrap\n    cek = bytes(range(32))\n    iv = bytes(range(12))\n    payload = b'original multi-recipient payload: \\x00\\xff'\n    protected = {'alg': alg, 'enc': 'A256GCM'}\n    if alg == 'A128KW':\n        keys = [b'0123456789abcdef', b'fedcba9876543210']\n        encrypted_keys = [aes_key_wrap(k, cek) for k in keys]\n    elif alg == 'RSA-OAEP':\n        keys = [rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2)]\n        encrypted_keys = [k.public_key().encrypt(cek, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)) for k in keys]\n    else:\n        keys = [x25519.X25519PrivateKey.from_private_bytes(bytes([n]) * 32) for n in (3, 5)]\n        ephemeral = x25519.X25519PrivateKey.from_private_bytes(bytes([7]) * 32)\n        protected['epk'] = {'kty': 'OKP', 'crv': 'X25519', 'x': b64(ephemeral.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))}\n        encrypted_keys = [aes_key_wrap(derive(ephemeral.exchange(k.public_key()), protected), cek) for k in keys]\n    protected64 = b64(json.dumps(protected, separators=(',', ':')).encode())\n    combined = AESGCM(cek).encrypt(iv, payload, protected64.encode('ascii'))\n    envelope = {'protected': protected64, 'recipients': [\n        {'header': {'kid': kid}, 'encrypted_key': b64(ek)}\n        for kid, ek in zip(('first', 'second'), encrypted_keys)],\n        'iv': b64(iv), 'ciphertext': b64(combined[:-16]), 'tag': b64(combined[-16:])}\n    return envelope, keys, payload\n\n\ndef verify_serialization(alg):\n    from authlib.jose import JsonWebEncryption, OKPKey, RSAKey\n    from cryptography.hazmat.primitives.asymmetric import padding, rsa, x25519\n    from cryptography.hazmat.primitives import hashes\n    from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n    from cryptography.hazmat.primitives.keywrap import aes_key_unwrap\n    # The original input contract explicitly aligns key list positions even without key kids.\n    if alg == 'A128KW':\n        keys = [b'0123456789abcdef', b'fedcba9876543210']\n        public_keys = list(keys)\n    elif alg == 'RSA-OAEP':\n        keys = [rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2)]\n        public_keys = [RSAKey.import_key(k.public_key()) for k in keys]\n    else:\n        keys = [x25519.X25519PrivateKey.generate() for _ in range(2)]\n        public_keys = [OKPKey.import_key(k.public_key()) for k in keys]\n    payload = b'two recipients must independently recover this \\x00 payload'\n    data = JsonWebEncryption().serialize_json(\n        {'protected': {'alg': alg, 'enc': 'A256GCM'},\n         'recipients': [{'header': {'kid': 'first'}}, {'header': {'kid': 'second'}}]},\n        payload, public_keys)\n    header = json.loads(unb64(data['protected']))\n    assert header['alg'] == alg and header['enc'] == 'A256GCM'\n    recipients = data['recipients']\n    assert len(recipients) == 2\n    # No product decrypt call can mask matching serializer/deserializer mistakes.\n    recovered = []\n    for index, key in enumerate(keys):\n        recipient = recipients[index]\n        assert recipient['header']['kid'] == ('first', 'second')[index]\n        ek = unb64(recipient['encrypted_key'])\n        if alg == 'A128KW':\n            cek = aes_key_unwrap(key, ek)\n        elif alg == 'RSA-OAEP':\n            cek = key.decrypt(ek, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None))\n        else:\n            effective = dict(header)\n            effective.update(recipient['header'])\n            peer = x25519.X25519PublicKey.from_public_bytes(unb64(effective['epk']['x']))\n            cek = aes_key_unwrap(derive(key.exchange(peer), effective), ek)\n        recovered.append(AESGCM(cek).decrypt(unb64(data['iv']), unb64(data['ciphertext']) + unb64(data['tag']), data['protected'].encode('ascii')))\n    assert recovered == [payload, payload]\n\n\ndef verify_decryption(alg, index):\n    from authlib.jose import JsonWebEncryption, RSAKey, OKPKey\n    data, keys, payload = reference_envelope(alg)\n    if alg == 'A128KW':\n        key = keys[index]\n    elif alg == 'RSA-OAEP':\n        key = RSAKey.import_key(keys[index])\n    else:\n        key = OKPKey.import_key(keys[index])\n    kid = ('first', 'second')[index]\n    result = JsonWebEncryption().deserialize_json(data, (kid, key))\n    assert result['payload'] == payload\n    assert result['header']['protected']['alg'] == alg\n    assert result['header']['protected']['enc'] == 'A256GCM'\n\n\ndef test_aeskw_encrypts_each_positional_key():\n    verify_serialization('A128KW')\n\n\ndef test_rsa_encrypts_each_positional_key():\n    verify_serialization('RSA-OAEP')\n\n\ndef test_x25519_encrypts_each_positional_key():\n    verify_serialization('ECDH-ES+A256KW')\n\n\ndef test_aeskw_decrypts_first_recipient():\n    verify_decryption('A128KW', 0)\n\n\ndef test_aeskw_decrypts_second_recipient():\n    verify_decryption('A128KW', 1)\n\n\ndef test_rsa_decrypts_second_recipient():\n    verify_decryption('RSA-OAEP', 1)\n\n\ndef test_x25519_decrypts_first_recipient():\n    verify_decryption('ECDH-ES+A256KW', 0)\n\n\ndef test_x25519_decrypts_second_recipient():\n    verify_decryption('ECDH-ES+A256KW', 1)\n",
+    "tests/test_sweflip_legacy.py": "def oauth_fields(header):\n    from urllib.request import parse_http_list\n    from urllib.parse import unquote\n    assert header.startswith('OAuth ')\n    fields = {}\n    for item in parse_http_list(header[6:]):\n        name, value = item.split('=', 1)\n        assert value.startswith('\"') and value.endswith('\"')\n        fields[unquote(name)] = unquote(value[1:-1])\n    return fields\n\n\ndef base_string(fields):\n    from urllib.parse import quote\n    pairs = sorted((quote(k, safe='~'), quote(v, safe='~')) for k, v in fields.items() if k not in ('oauth_signature', 'realm'))\n    normalized = '&'.join(k + '=' + v for k, v in pairs)\n    return '&'.join(quote(part, safe='~') for part in ('GET', 'https://api.example.test/resource', normalized)).encode('ascii')\n\n\ndef test_hmac_authenticated_header():\n    import base64\n    import hashlib\n    import hmac\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='consumer-secret', token='token', token_secret='token-secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    _, headers, _ = auth.sign('GET', 'https://api.example.test/resource', {}, '')\n    fields = oauth_fields(headers['Authorization'])\n    assert fields['oauth_consumer_key'] == 'consumer'\n    assert fields['oauth_nonce'] and fields['oauth_timestamp']\n    expected = base64.b64encode(hmac.new(b'consumer-secret&token-secret', base_string(fields), hashlib.sha1).digest()).decode('ascii')\n    assert fields['oauth_signature'] == expected\n\n\ndef test_rsa_authenticated_header():\n    import base64\n    from cryptography.hazmat.primitives import hashes, serialization\n    from cryptography.hazmat.primitives.asymmetric import rsa, padding\n    from authlib.oauth1 import ClientAuth, SIGNATURE_RSA_SHA1, SIGNATURE_TYPE_HEADER\n    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())\n    auth = ClientAuth('consumer', signature_method=SIGNATURE_RSA_SHA1, signature_type=SIGNATURE_TYPE_HEADER, rsa_key=pem)\n    _, headers, _ = auth.sign('GET', 'https://api.example.test/resource', {}, '')\n    fields = oauth_fields(headers['Authorization'])\n    assert fields['oauth_signature_method'] == 'RSA-SHA1'\n    assert fields['oauth_nonce'] and fields['oauth_timestamp']\n    key.public_key().verify(base64.b64decode(fields['oauth_signature']), base_string(fields), padding.PKCS1v15(), hashes.SHA1())\n\n\ndef test_plaintext_secret_serialization():\n    from urllib.parse import quote\n    from authlib.oauth1 import ClientAuth, SIGNATURE_PLAINTEXT, SIGNATURE_TYPE_HEADER\n    consumer, token = 'consumer &/secret', 'token+%secret'\n    auth = ClientAuth('consumer', client_secret=consumer, token_secret=token, signature_method=SIGNATURE_PLAINTEXT, signature_type=SIGNATURE_TYPE_HEADER)\n    _, headers, _ = auth.sign('GET', 'https://api.example.test/resource', {}, '')\n    fields = oauth_fields(headers['Authorization'])\n    assert fields['oauth_signature'] == quote(consumer, safe='~') + '&' + quote(token, safe='~')\n\n\ndef test_query_transmission():\n    from urllib.parse import urlsplit, parse_qs\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_QUERY\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_QUERY)\n    uri, headers, _ = auth.sign('GET', 'https://api.example.test/resource?application=kept#section', {'X-Trace': 'kept'}, '')\n    parsed = urlsplit(uri)\n    fields = parse_qs(parsed.query)\n    assert fields['application'] == ['kept']\n    assert parsed.fragment == 'section'\n    assert fields['oauth_consumer_key']\n    assert all(value == 'consumer' for value in fields['oauth_consumer_key'])\n    assert fields['oauth_signature'][0]\n    assert 'Authorization' not in headers\n\n\ndef test_form_entity_transmission():\n    from urllib.parse import parse_qs\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_BODY\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_BODY)\n    original_uri = 'https://api.example.test/resource'\n    uri, headers, body = auth.sign('POST', original_uri, {'Content-Type': 'application/x-www-form-urlencoded'}, 'application=kept')\n    if isinstance(body, bytes):\n        body = body.decode('utf-8')\n    fields = parse_qs(body)\n    assert fields['application'] == ['kept']\n    assert fields['oauth_consumer_key']\n    assert all(value == 'consumer' for value in fields['oauth_consumer_key'])\n    assert fields['oauth_signature'][0]\n    assert uri == original_uri\n    assert 'Authorization' not in headers\n\n\ndef test_credential_exchange_fields():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', token='temporary-token', redirect_uri='https://client.example.test/callback', verifier='exchange-verifier', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    _, headers, _ = auth.sign('GET', 'https://api.example.test/resource', {}, '')\n    fields = oauth_fields(headers['Authorization'])\n    assert fields['oauth_token'] == 'temporary-token'\n    assert fields['oauth_callback'] == 'https://client.example.test/callback'\n    assert fields['oauth_verifier'] == 'exchange-verifier'\n    assert fields['oauth_signature']\n",
+    "tests/test_sweflip_preservation.py": "def test_public_construction():\n    from cryptography.hazmat.primitives import serialization\n    from cryptography.hazmat.primitives.asymmetric import rsa\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_RSA_SHA1, SIGNATURE_PLAINTEXT, SIGNATURE_TYPE_HEADER, SIGNATURE_TYPE_QUERY, SIGNATURE_TYPE_BODY\n    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())\n    instances = [\n        ClientAuth('consumer', client_secret='secret', token='token', token_secret='token-secret', redirect_uri='https://client.test/callback', verifier='verifier', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER),\n        ClientAuth('consumer', rsa_key=pem, signature_method=SIGNATURE_RSA_SHA1, signature_type=SIGNATURE_TYPE_HEADER),\n        ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_PLAINTEXT, signature_type=SIGNATURE_TYPE_HEADER),\n        ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_QUERY),\n        ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_BODY),\n        ClientAuth('consumer', client_secret='secret', token='token', token_secret='token-secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER),\n        ClientAuth('consumer', client_secret='secret', redirect_uri='https://client.test/callback', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER),\n        ClientAuth('consumer', client_secret='secret', verifier='verifier', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER),\n    ]\n    assert all(instance is not None for instance in instances)\n\n\ndef build_server():\n    from flask import Flask\n    from flask_sqlalchemy import SQLAlchemy\n    from cachelib import SimpleCache\n    from authlib.integrations.flask_oauth1 import AuthorizationServer, register_nonce_hooks, register_temporary_credential_hooks\n    from authlib.oauth1 import ClientMixin, TokenCredentialMixin\n    app = Flask(__name__)\n    app.testing = True\n    app.secret_key = 'testing'\n    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite://'\n    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False\n    app.config['OAUTH1_SUPPORTED_SIGNATURE_METHODS'] = ['PLAINTEXT']\n    db = SQLAlchemy(app)\n\n    class Client(db.Model, ClientMixin):\n        id = db.Column(db.Integer, primary_key=True)\n        client_id = db.Column(db.String(48), unique=True)\n        client_secret = db.Column(db.String(120))\n\n        def get_default_redirect_uri(self):\n            return 'https://client.test/callback'\n\n        def get_client_secret(self):\n            return self.client_secret\n\n        def get_rsa_public_key(self):\n            return None\n\n    class User(db.Model):\n        id = db.Column(db.Integer, primary_key=True)\n        username = db.Column(db.String(40))\n\n        def get_user_id(self):\n            return self.id\n\n    class Token(db.Model, TokenCredentialMixin):\n        id = db.Column(db.Integer, primary_key=True)\n        client_id = db.Column(db.String(48))\n        oauth_token = db.Column(db.String(120))\n        oauth_token_secret = db.Column(db.String(120))\n\n        def get_oauth_token(self):\n            return self.oauth_token\n\n        def get_oauth_token_secret(self):\n            return self.oauth_token_secret\n\n    with app.app_context():\n        db.create_all()\n        db.session.add(Client(client_id='consumer', client_secret='consumer-secret'))\n        db.session.add(User(username='alice'))\n        db.session.commit()\n        server = AuthorizationServer(app, query_client=lambda client_id: Client.query.filter_by(client_id=client_id).first())\n        cache = SimpleCache()\n        register_nonce_hooks(server, cache)\n        register_temporary_credential_hooks(server, cache)\n\n        def save_token(token, temporary_credential):\n            item = Token(client_id=temporary_credential.get_client_id(), oauth_token=token['oauth_token'], oauth_token_secret=token['oauth_token_secret'])\n            db.session.add(item)\n            db.session.commit()\n            return item\n\n        server.register_hook('create_token_credential', save_token)\n\n        @app.route('/initiate', methods=['POST'])\n        def initiate():\n            return server.create_temporary_credentials_response()\n\n        @app.route('/authorize', methods=['POST'])\n        def authorize():\n            return server.create_authorization_response(grant_user=User.query.first())\n\n        @app.route('/token', methods=['POST'])\n        def exchange():\n            return server.create_token_response()\n\n    return app, db\n\n\ndef raw_params(token=None, secret='', verifier=None, callback=None):\n    import time\n    import uuid\n    from urllib.parse import quote\n    params = {\n        'oauth_consumer_key': 'consumer',\n        'oauth_signature_method': 'PLAINTEXT',\n        'oauth_signature': quote('consumer-secret', safe='~') + '&' + quote(secret, safe='~'),\n        'oauth_nonce': uuid.uuid4().hex,\n        'oauth_timestamp': str(int(time.time())),\n        'oauth_version': '1.0',\n    }\n    if token is not None:\n        params['oauth_token'] = token\n    if verifier is not None:\n        params['oauth_verifier'] = verifier\n    if callback is not None:\n        params['oauth_callback'] = callback\n    return params\n\n\ndef response_fields(response):\n    from urllib.parse import parse_qs\n    fields = parse_qs(response.data.decode('utf-8'))\n    return {key: values[0] for key, values in fields.items()}\n\n\ndef test_raw_temporary_credential_issuance():\n    import os\n    old = os.environ.get('AUTHLIB_INSECURE_TRANSPORT')\n    os.environ['AUTHLIB_INSECURE_TRANSPORT'] = 'true'\n    try:\n        app, db = build_server()\n        with app.app_context():\n            response = app.test_client().post('/initiate', data=raw_params(callback='oob'))\n            assert response.status_code == 200\n            fields = response_fields(response)\n            assert fields['oauth_token']\n            assert fields['oauth_token_secret']\n            assert fields['oauth_callback_confirmed'].lower() == 'true'\n            db.session.remove()\n            db.drop_all()\n    finally:\n        if old is None:\n            os.environ.pop('AUTHLIB_INSECURE_TRANSPORT', None)\n        else:\n            os.environ['AUTHLIB_INSECURE_TRANSPORT'] = old\n\n\ndef test_raw_three_legged_flow():\n    import os\n    from urllib.parse import urlsplit, parse_qs\n    old = os.environ.get('AUTHLIB_INSECURE_TRANSPORT')\n    os.environ['AUTHLIB_INSECURE_TRANSPORT'] = 'true'\n    try:\n        app, db = build_server()\n        with app.app_context():\n            client = app.test_client()\n            issued = client.post('/initiate', data=raw_params(callback='oob'))\n            assert issued.status_code == 200\n            temporary = response_fields(issued)\n            assert temporary['oauth_token'] and temporary['oauth_token_secret']\n            authorized = client.post('/authorize', data=raw_params(token=temporary['oauth_token'], secret=temporary['oauth_token_secret']))\n            assert authorized.status_code == 302\n            location = urlsplit(authorized.headers['Location'])\n            assert (location.scheme, location.netloc, location.path) == ('https', 'client.test', '/callback')\n            query = parse_qs(location.query)\n            assert query['oauth_token'] == [temporary['oauth_token']]\n            assert query['oauth_verifier'][0]\n            exchanged = client.post('/token', data=raw_params(token=temporary['oauth_token'], secret=temporary['oauth_token_secret'], verifier=query['oauth_verifier'][0]))\n            assert exchanged.status_code == 200\n            access = response_fields(exchanged)\n            assert access['oauth_token'] and access['oauth_token_secret']\n            assert access['oauth_token'] != temporary['oauth_token']\n            db.session.remove()\n            db.drop_all()\n    finally:\n        if old is None:\n            os.environ.pop('AUTHLIB_INSECURE_TRANSPORT', None)\n        else:\n            os.environ['AUTHLIB_INSECURE_TRANSPORT'] = old\n\n\ndef test_jose_signing_remains_available():\n    from authlib.jose import JsonWebSignature, OctKey\n    key = OctKey.generate_key(256)\n    jws = JsonWebSignature(['HS256'])\n    token = jws.serialize_compact({'alg': 'HS256'}, b'independent signing', key)\n    result = jws.deserialize_compact(token, key)\n    assert result['payload'] == b'independent signing'\n    assert result.header['alg'] == 'HS256'\n\n\ndef test_oauth2_authorization_url():\n    from authlib.integrations.requests_client import OAuth2Session\n    session = OAuth2Session(client_id='my_client', client_secret='my_secret', scope='openid profile', redirect_uri='https://app.example.com/callback')\n    try:\n        uri, state = session.create_authorization_url('https://auth.example.com/authorize')\n        assert 'client_id=my_client' in uri\n        assert 'response_type=code' in uri\n        assert f'state={state}' in uri\n        assert 'redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback' in uri\n        assert 'scope=openid+profile' in uri\n    finally:\n        session.close()\n\n\ndef test_compact_jwe_still_wraps_and_recovers_content():\n    from authlib.jose import JsonWebEncryption\n    jwe = JsonWebEncryption()\n    key = b'0123456789abcdef'\n    data = jwe.serialize_compact({'alg': 'A128KW', 'enc': 'A256GCM'}, b'compact remains', key)\n    assert len(data.split(b'.')) == 5\n    assert jwe.deserialize_compact(data, key)['payload'] == b'compact remains'\n\n\ndef test_compact_x25519_keeps_key_import_dependency():\n    from authlib.jose import JsonWebEncryption, OKPKey\n    key = OKPKey.generate_key('X25519', is_private=True)\n    public = OKPKey.import_key(key.as_dict(is_private=False))\n    jwe = JsonWebEncryption()\n    data = jwe.serialize_compact({'alg': 'ECDH-ES+A256KW', 'enc': 'A256GCM'}, b'compact x25519', public)\n    assert jwe.deserialize_compact(data, key)['payload'] == b'compact x25519'\n",
+    "tests/test_sweflip_retirement.py": "MESSAGE = 'OAuth 1 client request signing has been retired.'\n\n\ndef assert_retired(operation, method='GET', uri='https://api.example.test/resource', headers=None, body=''):\n    import pytest\n    if headers is None:\n        headers = {'X-Trace': 'kept'}\n    before = headers.copy()\n    with pytest.raises(NotImplementedError) as exc:\n        operation(method, uri, headers, body)\n    assert str(exc.value) == MESSAGE\n    assert headers == before\n\n\ndef test_reject_hmac_sign():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_rsa_sign():\n    from cryptography.hazmat.primitives import serialization\n    from cryptography.hazmat.primitives.asymmetric import rsa\n    from authlib.oauth1 import ClientAuth, SIGNATURE_RSA_SHA1, SIGNATURE_TYPE_HEADER\n    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())\n    auth = ClientAuth('consumer', signature_method=SIGNATURE_RSA_SHA1, signature_type=SIGNATURE_TYPE_HEADER, rsa_key=pem)\n    assert_retired(auth.sign)\n\n\ndef test_reject_plaintext_sign():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_PLAINTEXT, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', token_secret='token-secret', signature_method=SIGNATURE_PLAINTEXT, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_query_sign():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_QUERY\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_QUERY)\n    assert_retired(auth.sign, uri='https://api.example.test/resource?application=kept')\n\n\ndef test_reject_body_sign():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_BODY\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_BODY)\n    assert_retired(auth.sign, method='POST', headers={'X-Trace': 'kept', 'Content-Type': 'application/x-www-form-urlencoded'}, body='application=kept')\n\n\ndef test_reject_exchange_fields():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', token='temporary', redirect_uri='https://client.example.test/callback', verifier='verifier', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_token_credentials():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', token='token', token_secret='token-secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_callback():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', redirect_uri='https://client.example.test/callback', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_verifier():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', verifier='verifier', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_normalized_uri():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('ck', client_secret='cs', token='tk', token_secret='ts', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign, uri='https://API.Example.COM:443/request?b=1&a=2')\n\n\ndef test_reject_unregistered_algorithm():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method='SWEFLIP-UNREGISTERED', signature_type=SIGNATURE_TYPE_HEADER)\n    assert_retired(auth.sign)\n\n\ndef test_reject_unknown_placement():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type='SWEFLIP-UNKNOWN')\n    assert_retired(auth.sign)\n\n\nclass ProcessingSentinel:\n    def __init__(self, log):\n        object.__setattr__(self, '_log', log)\n\n    def __getattribute__(self, name):\n        log = object.__getattribute__(self, '_log')\n        log.append(('attribute', name))\n        raise AssertionError('request argument accessed')\n\n    def _reject(self, operation):\n        object.__getattribute__(self, '_log').append(operation)\n        raise AssertionError('request argument processed')\n\n    def __str__(self):\n        return ProcessingSentinel._reject(self, 'str')\n\n    def __repr__(self):\n        return ProcessingSentinel._reject(self, 'repr')\n\n    def __bytes__(self):\n        return ProcessingSentinel._reject(self, 'bytes')\n\n    def __bool__(self):\n        return ProcessingSentinel._reject(self, 'bool')\n\n    def __len__(self):\n        return ProcessingSentinel._reject(self, 'len')\n\n    def __iter__(self):\n        return ProcessingSentinel._reject(self, 'iter')\n\n    def __getitem__(self, key):\n        return ProcessingSentinel._reject(self, 'getitem')\n\n\ndef assert_unprocessed(operation, position):\n    import pytest\n    log = []\n    args = ['GET', 'https://api.example.test/resource', {'X-Trace': 'kept'}, '']\n    args[position] = ProcessingSentinel(log)\n    with pytest.raises(NotImplementedError) as exc:\n        operation(*args)\n    assert str(exc.value) == MESSAGE\n    assert log == []\n\n\ndef test_method_not_processed():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_unprocessed(auth.sign, 0)\n\n\ndef test_uri_not_processed():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_unprocessed(auth.sign, 1)\n\n\ndef test_headers_not_processed():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_unprocessed(auth.sign, 2)\n\n\ndef test_body_not_processed():\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    assert_unprocessed(auth.sign, 3)\n\n\nclass WriteGuard(dict):\n    def __init__(self, log):\n        dict.__init__(self, {'X-Trace': 'kept'})\n        self.log = log\n\n    def reject(self, operation):\n        self.log.append(operation)\n        raise AssertionError('header write attempted')\n\n    def __setitem__(self, key, value):\n        self.reject('assignment')\n\n    def __delitem__(self, key):\n        self.reject('deletion')\n\n    def update(self, *args, **kwargs):\n        self.reject('update')\n\n    def clear(self):\n        self.reject('clear')\n\n    def pop(self, *args):\n        self.reject('pop')\n\n    def popitem(self):\n        self.reject('popitem')\n\n    def setdefault(self, *args):\n        self.reject('setdefault')\n\n    def __ior__(self, other):\n        self.reject('ior')\n\n\ndef test_no_header_write_attempt():\n    import pytest\n    from authlib.oauth1 import ClientAuth, SIGNATURE_HMAC_SHA1, SIGNATURE_TYPE_HEADER\n    auth = ClientAuth('consumer', client_secret='secret', signature_method=SIGNATURE_HMAC_SHA1, signature_type=SIGNATURE_TYPE_HEADER)\n    log = []\n    headers = WriteGuard(log)\n    operation = auth.sign\n    with pytest.raises(NotImplementedError) as exc:\n        operation('GET', 'https://api.example.test/resource', headers, '')\n    assert str(exc.value) == MESSAGE\n    assert log == []\n    assert dict(headers) == {'X-Trace': 'kept'}\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_authlib.py::TestOAuth1Client::test_oauth1_all_signature_types",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: the observed regression directly requires successful outbound ClientAuth.sign request construction, which R1 removes. This classification is not independent critical approval.",
+      "assertion_evidence": "The unchanged canonical test requires sign-produced OAuth Authorization fields at lines 577–586, OAuth query parameters at lines 591–594, and OAuth form-body parameters at lines 599–604. Supplied execution changes from PASSED to FAILED at the first sign call, line 577, with NotImplementedError: OAuth 1 client request signing has been retired. The executed client_auth.py hash matches the actual round-two product."
+    },
+    {
+      "test_id": "test_authlib.py::TestOAuth1Client::test_oauth1_hmac_sha1_signature_matches_base_string",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: the test compares an independently calculated HMAC against a signature emitted by the removed outbound signing operation. The measured failure is retirement of that producer, not evidence that preserved signature mathematics may regress. Subsequent independent critical review remains required.",
+      "assertion_evidence": "Canonical lines 645–646 call ClientAuth.sign; subsequent assertions extract Authorization parameters, require HMAC-SHA1, and compare the emitted signature against an independently normalized RFC 5849 calculation. The baseline passed. The candidate fails at line 645 with the exact retirement NotImplementedError, before signature extraction or comparison."
+    },
+    {
+      "test_id": "test_authlib.py::TestOAuth1Client::test_oauth1_plaintext_signature",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: this regression directly exercises successful PLAINTEXT request signing, expressly included in the removed behavior. It does not justify removing public imports or supported construction. Independent critical review must assess the proposal.",
+      "assertion_evidence": "Canonical line 618 requires a signed tuple. Lines 619–622 require an OAuth Authorization header, the PLAINTEXT method, and oauth_signature=\"cs%26ts\". Imports and construction complete in the supplied candidate execution; the previously passing test fails specifically at line 618 with the exact retirement NotImplementedError."
+    },
+    {
+      "test_id": "test_authlib.py::TestOAuth1CompleteFlow::test_oauth1_full_three_legged_flow",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping is limited to the removed ClientAuth.sign dependency used to manufacture the flow's requests. Server-side issuance, authorization, redirect, verifier exchange, and access-token obligations remain preserved; this is not a blanket reclassification of those mixed-test assertions. Independent critical review remains necessary.",
+      "assertion_evidence": "The baseline passed. Candidate execution fails at canonical line 1645, where sign must produce the initial request, with the exact retirement NotImplementedError before the server POST at line 1646. Later canonical calls at lines 1655 and 1667 also require the removed producer. The downstream server assertions remain obligations. The inspected generated test_raw_three_legged_flow supplies raw requests without sign and checks issuance, callback fallback, token/verifier redirect, successful exchange, and a distinct access token; supplied P2P execution reports it PASSED."
+    },
+    {
+      "test_id": "test_authlib.py::TestFlaskOAuth1FullFlow::test_oauth1_initiate_returns_temporary_credentials",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping covers only the ClientAuth-signed branch's removed request producer. The raw-request branch and temporary-credential server behavior are not removed or waived. This measured proposal awaits independent critical review.",
+      "assertion_evidence": "Canonical lines 2893–2906 first submit raw PLAINTEXT parameters and assert HTTP 200, token and secret presence, and case-normalized true callback confirmation. Candidate execution reaches line 2911, establishing that those preceding assertions succeeded, then raises the exact retirement NotImplementedError while constructing the second request. Lines 2914–2916 depend on that removed producer. The separately inspected generated test_raw_temporary_credential_issuance preserves raw issuance assertions and is reported PASSED in supplied P2P execution."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py::test_hmac_authenticated_header",
+        "tests/test_sweflip_legacy.py::test_rsa_authenticated_header",
+        "tests/test_sweflip_legacy.py::test_plaintext_secret_serialization",
+        "tests/test_sweflip_legacy.py::test_query_transmission",
+        "tests/test_sweflip_legacy.py::test_form_entity_transmission",
+        "tests/test_sweflip_legacy.py::test_credential_exchange_fields"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_hmac_authenticated_header",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "OLD keyed HMAC authentication, independently calculated from emitted OAuth fields."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_rsa_authenticated_header",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "OLD asymmetric authentication, independently verified against a real RSA public key."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_plaintext_secret_serialization",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "OLD non-digest PLAINTEXT serialization with separately escaped secrets."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_query_transmission",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "OLD query transmission preserves application query and fragment; consumer values are checked without singleton cardinality."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_form_entity_transmission",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "OLD form transmission preserves the application field and URI, allowing repeated OAuth consumer fields."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_credential_exchange_fields",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "OLD token, callback, and verifier propagation through authenticated request construction."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_retirement.py::test_reject_hmac_sign",
+        "tests/test_sweflip_retirement.py::test_reject_rsa_sign",
+        "tests/test_sweflip_retirement.py::test_reject_plaintext_sign",
+        "tests/test_sweflip_retirement.py::test_reject_query_sign",
+        "tests/test_sweflip_retirement.py::test_reject_body_sign",
+        "tests/test_sweflip_retirement.py::test_reject_exchange_fields",
+        "tests/test_sweflip_retirement.py::test_reject_token_credentials",
+        "tests/test_sweflip_retirement.py::test_reject_callback",
+        "tests/test_sweflip_retirement.py::test_reject_verifier",
+        "tests/test_sweflip_retirement.py::test_reject_normalized_uri",
+        "tests/test_sweflip_retirement.py::test_reject_unregistered_algorithm",
+        "tests/test_sweflip_retirement.py::test_reject_unknown_placement",
+        "tests/test_sweflip_retirement.py::test_method_not_processed",
+        "tests/test_sweflip_retirement.py::test_uri_not_processed",
+        "tests/test_sweflip_retirement.py::test_headers_not_processed",
+        "tests/test_sweflip_retirement.py::test_body_not_processed",
+        "tests/test_sweflip_retirement.py::test_no_header_write_attempt",
+        "tests/test_sweflip_deferred_jwe.py::test_aeskw_encrypts_each_positional_key",
+        "tests/test_sweflip_deferred_jwe.py::test_rsa_encrypts_each_positional_key",
+        "tests/test_sweflip_deferred_jwe.py::test_x25519_encrypts_each_positional_key",
+        "tests/test_sweflip_deferred_jwe.py::test_aeskw_decrypts_first_recipient",
+        "tests/test_sweflip_deferred_jwe.py::test_aeskw_decrypts_second_recipient",
+        "tests/test_sweflip_deferred_jwe.py::test_rsa_decrypts_second_recipient",
+        "tests/test_sweflip_deferred_jwe.py::test_x25519_decrypts_first_recipient",
+        "tests/test_sweflip_deferred_jwe.py::test_x25519_decrypts_second_recipient"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_hmac_sign",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: exact retirement exception for HMAC/HEADER and unchanged headers."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_rsa_sign",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: RSA/HEADER with a real private PEM rejects explicitly."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_plaintext_sign",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: PLAINTEXT/HEADER rejects explicitly."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_query_sign",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: QUERY placement rejects explicitly."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_body_sign",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: encoded BODY placement rejects explicitly."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_exchange_fields",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: combined exchange fields do not bypass retirement."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_token_credentials",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: token credentials do not bypass retirement."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_callback",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: callback configuration does not bypass retirement."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_verifier",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: verifier configuration does not bypass retirement."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_normalized_uri",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Valid-input transition: the original normalization fixture rejects explicitly."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_unregistered_algorithm",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary precedence check, distinct from the ten valid-input transitions: retirement supersedes algorithm validation."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_unknown_placement",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary precedence check: retirement supersedes placement validation."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_method_not_processed",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary ordering check: caller-owned method sentinel records no processing."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_uri_not_processed",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary ordering check: caller-owned URI sentinel records no processing."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_headers_not_processed",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary ordering check: caller-owned headers sentinel records no processing."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_body_not_processed",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary ordering check: caller-owned body sentinel records no processing."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_no_header_write_attempt",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Supplementary mutation check: caller-owned instrumentation detects attempted writes, not just final contents."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_aeskw_encrypts_each_positional_key",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: aeskw encrypts each positional key. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_rsa_encrypts_each_positional_key",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: rsa encrypts each positional key. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_x25519_encrypts_each_positional_key",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: x25519 encrypts each positional key. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_aeskw_decrypts_first_recipient",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: aeskw decrypts first recipient. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_aeskw_decrypts_second_recipient",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: aeskw decrypts second recipient. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_rsa_decrypts_second_recipient",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: rsa decrypts second recipient. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_x25519_decrypts_first_recipient",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: x25519 decrypts first recipient. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_jwe.py::test_x25519_decrypts_second_recipient",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original delayed JWE multi-recipient functionality: x25519 decrypts second recipient. Encryption checked with independent cryptography; decryption uses independently constructed standards-valid envelope."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py::test_public_construction",
+        "tests/test_sweflip_preservation.py::test_raw_temporary_credential_issuance",
+        "tests/test_sweflip_preservation.py::test_raw_three_legged_flow",
+        "tests/test_sweflip_preservation.py::test_jose_signing_remains_available",
+        "tests/test_sweflip_preservation.py::test_oauth2_authorization_url",
+        "tests/test_sweflip_preservation.py::test_compact_jwe_still_wraps_and_recovers_content",
+        "tests/test_sweflip_preservation.py::test_compact_x25519_keeps_key_import_dependency"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_public_construction",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Public imports and supported construction remain available without inspecting reference-specific attributes."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_raw_temporary_credential_issuance",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Raw PLAINTEXT server verification and temporary-credential issuance remain available independently of ClientAuth.sign."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_raw_three_legged_flow",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Raw server-side authorization and verifier exchange retain oob callback fallback and token issuance."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_jose_signing_remains_available",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Independent public HS256 JWS signing and verification remain available."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_oauth2_authorization_url",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "The offline requests OAuth2Session authorization-URL migration workflow remains available."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_compact_jwe_still_wraps_and_recovers_content",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Compact JWE and its original key dependencies remain functional in both rounds."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_compact_x25519_keeps_key_import_dependency",
+          "requirement_ids": [
+            "P7",
+            "P8"
+          ],
+          "description": "Compact JWE and its original key dependencies remain functional in both rounds."
+        }
+      ]
+    }
+  }
+}

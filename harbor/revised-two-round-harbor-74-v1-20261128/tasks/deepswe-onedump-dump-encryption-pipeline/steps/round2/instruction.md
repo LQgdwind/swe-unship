@@ -1,0 +1,37 @@
+## Task Description
+Update OneDump’s encryption pipeline in two coordinated ways: implement the encryption-aware filename behavior deferred from round one, and standardize encryption key delivery on environment-injected keys.
+
+Round one retained streaming encryption, configuration, validation, key-loading failure handling, and backup production, but reserved `shouldEncrypt` without giving it a filename effect. This round must implement that effect throughout the public filename utilities and backup output paths. Independently, retire acceptance and acquisition of file-based, inline, and passphrase-derived keys. This is not removal of encryption or decryption: valid environment-key jobs must continue producing encrypted backups compatible with the existing format.
+
+Keep the existing configuration shape and public APIs, except for the already-established filename signatures described below. Callers must still be able to express retired configurations and receive appropriate errors.
+
+## Requirement Changes
+Enabled encryption configurations with `KeySource` set to `file`, `literal`, or `derive` must fail `encryption.Config.Validate()`, even when their source-specific fields are complete and otherwise valid. Source matching remains case-insensitive. The supported enabled source is `env`.
+
+Preserve the existing validation ordering and diagnostics for missing source-specific fields and mutually exclusive fields. A malformed retired configuration must not lose its existing required-field or conflict diagnostic merely because a complete configuration now receives a retirement error. No particular new retirement-error wording is required.
+
+Direct calls to `encryption.LoadKey` with a retired source must return a non-nil error and zero key bytes. They must not successfully resolve an inline key, load usable key material from a key file, or return a passphrase-derived key. They must not substitute an environment key for the selected retired source. Apply this rule independently of `Config.Enabled`; disabling job encryption does not make a direct retired-source load supported. The contract concerns rejected acquisition, returned material, and observable effects, not a blanket prohibition on effect-free private computation.
+
+Enforce retirement through both `Job.Validate()` and `JobHandler.Do()`. Execution must reject enabled retired-source jobs even if the caller skipped validation or configured no storage. With storage configured, rejection must happen before launching the dump producer or performing storage operations: do not create backup artifacts, truncate existing destinations, or alter destination contents.
+
+Implement the deferred filename behavior in both public filename utilities. When encryption is requested, append `.enc`; when gzip and encryption are requested, use `.gz.enc`. Avoid duplicating applicable suffixes. An existing terminal `.enc` must allow gzip to be inserted before it when both transformations are requested. Preserve directories and compose this behavior with the existing unique-name prefixing. Apply the same naming rules to actual backup destinations, not only standalone utility calls.
+
+## Features to Preserve
+Environment-key loading remains case-insensitive and uses standard base64 to recover exactly 32 key bytes. Enabled environment configurations require `KeyEnvVar` and reject populated fields belonging to other sources under the existing exclusivity rules. Empty or unsupported enabled sources remain invalid. Unset environment variables, malformed base64, and decoded keys of the wrong length must fail.
+
+Disabled encryption configurations continue validating successfully regardless of populated key-source fields. `Job.Encrypted()` continues reflecting `Encryption.Enabled`, and `NewJob` continues defaulting encryption to disabled. Disabled jobs with populated retired-source fields must still produce ordinary plain or gzip backups; those inactive fields must not activate encryption or cause an encryption suffix to be added.
+
+Preserve selected-key failure handling before storage operations. In particular, missing or invalid selected environment keys must surface as job errors even when storage is configured, without creating output or changing existing destination contents. Missing selected environment-key errors must identify the encryption/key problem.
+
+Preserve successful public backup production through configured dump producers and storage. With gzip and environment-key encryption enabled, decrypting the stored output and then decompressing it must recover the dump. Keep gzip-before-encryption ordering and the existing non-encrypted production paths, storage, SSH, notification, and concurrency behavior.
+
+Retain the streaming encryption format and interoperability. Use AES-256-GCM with plaintext chunks no larger than 64 KiB. The stream begins with magic bytes `0x4F 0x44` and version `0x01`. Each frame has a four-byte big-endian length covering its 12-byte nonce, ciphertext, and 16-byte authentication tag. A four-byte zero sentinel terminates the frames, followed by the existing 32-byte keyed HMAC trailer covering all framed bytes between the header and sentinel using the encryption key. Retain compatibility with independently constructed valid streams; do not impose an additional private frame-packing convention.
+
+Nonces must be unique across chunks, and repeated encryption of identical plaintext must produce different output, including empty plaintext and empty writes. Writer close remains idempotent. Decryption remains lazy, reports stream failures while reading, rejects wrong keys and integrity failures, and rejects truncated headers, frames, terminators, and trailers. Preserve errors containing `invalid header`, `unsupported version`, and `integrity` for their corresponding failures.
+
+## API Contract
+- Keep `encryption.Config` and its fields `Enabled`, `KeySource`, `KeyEnvVar`, `KeyFile`, `Key`, `Passphrase`, and `Salt`, together with their existing YAML representation. `Validate() error` applies the enabled-source policy above while preserving disabled validation and existing missing-field/conflict diagnostics.
+- Keep `encryption.LoadKey(cfg Config) ([]byte, error)`. Valid selected environment values return their original 32 bytes. Retired sources return an error and no key material regardless of `Enabled`; unknown sources remain errors.
+- Keep `encryption.NewEncryptor(key []byte) (*Encryptor, error)`, `EncryptWriter(w io.Writer) io.WriteCloser`, and `DecryptReader(r io.Reader, key []byte) (io.Reader, error)`. Invalid encryption-key lengths must produce errors wrapping `ErrInvalidKey`. Preserve lazy decryption and the format and failure behavior above.
+- Keep `config.NewJob`, `WithEncryption`, `Job.Validate`, `Job.Encrypted`, `handler.NewJobHandler`, and `JobHandler.Do` usable through their existing public interfaces. Preserve startup validation. Execution failures must be available through a non-nil `JobResult` with a non-nil `Error`, without requiring prior validation.
+- Use `fileutil.EnsureFileSuffix(filename string, shouldGzip bool, shouldEncrypt bool) string` and `fileutil.EnsureFileName(path string, shouldGzip bool, shouldEncrypt bool, unique bool) string`. Both must implement the restored encryption suffix behavior while retaining ordinary gzip, path, and uniqueness semantics. Update their call sites consistently; backward compatibility with the older arities is not required.

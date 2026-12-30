@@ -1,0 +1,549 @@
+{
+  "reference_edits": [
+    {
+      "path": "tuf/ngclient/updater.py",
+      "old": "# Copyright 2020, New York University and the TUF contributors\n# SPDX-License-Identifier: MIT OR Apache-2.0\n\n\"\"\"Client update workflow implementation.\n\nThe ``Updater`` class provides an implementation of the\n`TUF client workflow\n<https://theupdateframework.github.io/specification/latest/#detailed-client-workflow>`_.\n``Updater`` provides an API to query available targets and to download them in a\nsecure manner: All downloaded files are verified by signed metadata.\n\nHigh-level description of ``Updater`` functionality:\n  * Initializing an ``Updater`` loads and validates the trusted local root\n    metadata: This root metadata is used as the source of trust for all other\n    metadata. Updater should always be initialized with the ``bootstrap``\n    argument: pass ``bootstrap=None`` only to explicitly opt into using the\n    cached root.json as the trust anchor.\n  * ``refresh()`` can optionally be called to update and load all top-level\n    metadata as described in the specification, using both locally cached\n    metadata and metadata downloaded from the remote repository. If refresh is\n    not done explicitly, it will happen automatically during the first target\n    info lookup.\n  * ``Updater`` can be used to download targets. For each target:\n\n      * ``Updater.get_targetinfo()`` is first used to find information about a\n        specific target. This will load new targets metadata as needed (from\n        local cache or remote repository).\n      * ``Updater.find_cached_target()`` can optionally be used to check if a\n        target file is already locally cached.\n      * ``Updater.download_target()`` downloads a target file and ensures it is\n        verified correct by the metadata.\n\nNote that applications using ``Updater`` should be 'single instance'\napplications: running multiple instances that use the same cache directories at\nthe same time is not supported.\n\nA simple example of using the Updater to implement a Python TUF client that\ndownloads target files is available in `examples/client\n<https://github.com/theupdateframework/python-tuf/tree/develop/examples/client>`_.\n\nNotes on how Updater uses HTTP by default:\n  * urllib3 is the HTTP library\n  * Typically all requests are retried by urllib3 three times (in cases where\n    this seems useful)\n  * Operating system certificate store is used for TLS, in other words\n    ``certifi`` is not used as the certificate source\n  * Proxy use can be configured with ``https_proxy`` and other similar\n    environment variables\n\nAll of the HTTP decisions can be changed with ``fetcher`` argument:\nCustom ``FetcherInterface`` implementations are possible. The alternative\n``RequestsFetcher`` implementation is also provided (although deprecated).\n\"\"\"\n\nfrom __future__ import annotations\n\nimport contextlib\nimport logging\nimport os\nimport shutil\nimport tempfile\nfrom pathlib import Path\nfrom typing import TYPE_CHECKING, cast\nfrom urllib import parse\n\nfrom tuf.api import exceptions\nfrom tuf.api.metadata import Root, Snapshot, TargetFile, Targets, Timestamp\nfrom tuf.ngclient._internal.trusted_metadata_set import TrustedMetadataSet\nfrom tuf.ngclient.config import EnvelopeType, UpdaterConfig\nfrom tuf.ngclient.urllib3_fetcher import Urllib3Fetcher\n\nif TYPE_CHECKING:\n    from tuf.ngclient.fetcher import FetcherInterface\n\nlogger = logging.getLogger(__name__)\n\n\nclass Updater:\n    \"\"\"Creates a new ``Updater`` instance and loads trusted root metadata.\n\n    Args:\n        metadata_dir: Local metadata directory. Directory must be\n            writable. If ``bootstrap`` is ``None``, this directory must contain\n            a trusted root.json file.\n        metadata_base_url: Base URL for all remote metadata downloads\n        target_dir: Local targets directory. Directory must be writable. It\n            will be used as the default target download directory by\n            ``find_cached_target()`` and ``download_target()``\n        target_base_url: ``Optional``; Default base URL for all remote target\n            downloads. Can be individually set in ``download_target()``\n        fetcher: ``Optional``; ``FetcherInterface`` implementation used to\n            download both metadata and targets. Default is ``Urllib3Fetcher``\n        config: ``Optional``; ``UpdaterConfig`` could be used to setup common\n            configuration options.\n        bootstrap: Initial root metadata bytes. This argument is required.\n            Pass the embedded root metadata bytes for secure initialization.\n            Pass ``None`` only if you explicitly want to use the cached\n            root.json as the trust anchor (not recommended for most\n            deployments).\n\n    Raises:\n        OSError: Local root.json cannot be read\n        RepositoryError: Local root.json is invalid\n    \"\"\"\n\n    def __init__(\n        self,\n        metadata_dir: str,\n        metadata_base_url: str,\n        target_dir: str | None = None,\n        target_base_url: str | None = None,\n        fetcher: FetcherInterface | None = None,\n        config: UpdaterConfig | None = None,\n        *,\n        bootstrap: bytes | None,\n    ):\n        self._dir = metadata_dir\n        self._metadata_base_url = _ensure_trailing_slash(metadata_base_url)\n        self.target_dir = target_dir\n        if target_base_url is None:\n            self._target_base_url = None\n        else:\n            self._target_base_url = _ensure_trailing_slash(target_base_url)\n\n        self.config = config or UpdaterConfig()\n        if fetcher is not None:\n            self._fetcher = fetcher\n        else:\n            self._fetcher = Urllib3Fetcher(\n                app_user_agent=self.config.app_user_agent\n            )\n        supported_envelopes = [EnvelopeType.METADATA, EnvelopeType.SIMPLE]\n        if self.config.envelope_type not in supported_envelopes:\n            raise ValueError(\n                f\"config: envelope_type must be one of {supported_envelopes}, \"\n                f\"got '{self.config.envelope_type}'\"\n            )\n\n        if bootstrap is None:\n            # if no root was provided, use the cached non-versioned root.json\n            bootstrap = self._load_local_metadata(Root.type)\n\n        # Load the initial root, make sure it's cached\n        self._trusted_set = TrustedMetadataSet(\n            bootstrap, self.config.envelope_type\n        )\n        self._persist_root(self._trusted_set.root.version, bootstrap)\n        self._update_root_symlink()\n\n    def refresh(self) -> None:\n        \"\"\"Refresh top-level metadata.\n\n        Downloads, verifies, and loads metadata for the top-level roles in the\n        specified order (root -> timestamp -> snapshot -> targets) implementing\n        all the checks required in the TUF client workflow.\n\n        A ``refresh()`` can be done only once during the lifetime of an Updater.\n        If ``refresh()`` has not been explicitly called before the first\n        ``get_targetinfo()`` call, it will be done implicitly at that time.\n\n        The metadata for delegated roles is not updated by ``refresh()``:\n        that happens on demand during ``get_targetinfo()``. However, if the\n        repository uses `consistent_snapshot\n        <https://theupdateframework.github.io/specification/latest/#consistent-snapshots>`_,\n        then all metadata downloaded by the Updater will use the same consistent\n        repository state.\n\n        Raises:\n            OSError: New metadata could not be written to disk\n            RepositoryError: Metadata failed to verify in some way\n            DownloadError: Download of a metadata file failed in some way\n        \"\"\"\n\n        self._load_root()\n        self._load_timestamp()\n        self._load_snapshot()\n        self._load_targets(Targets.type, Root.type)\n\n    def _generate_target_file_path(self, targetinfo: TargetFile) -> str:\n        if self.target_dir is None:\n            raise ValueError(\"target_dir must be set if filepath is not given\")\n\n        # Use URL encoded target path as filename\n        filename = parse.quote(targetinfo.path, \"\")\n        return os.path.join(self.target_dir, filename)\n\n    def get_targetinfo(self, target_path: str) -> TargetFile | None:\n        \"\"\"Return ``TargetFile`` instance with information for ``target_path``.\n\n        The return value can be used as an argument to\n        ``download_target()`` and ``find_cached_target()``.\n\n        If ``refresh()`` has not been called before calling\n        ``get_targetinfo()``, the refresh will be done implicitly.\n\n        As a side-effect this method downloads all the additional (delegated\n        targets) metadata it needs to return the target information.\n\n        Args:\n            target_path: `path-relative-URL string\n                <https://url.spec.whatwg.org/#path-relative-url-string>`_\n                that uniquely identifies the target within the repository.\n\n        Raises:\n            OSError: New metadata could not be written to disk\n            RepositoryError: Metadata failed to verify in some way\n            DownloadError: Download of a metadata file failed in some way\n\n        Returns:\n            ``TargetFile`` instance or ``None``.\n        \"\"\"\n\n        if Targets.type not in self._trusted_set:\n            self.refresh()\n        return self._preorder_depth_first_walk(target_path)\n\n    def download_target(\n        self,\n        targetinfo: TargetFile,\n        filepath: str | None = None,\n        target_base_url: str | None = None,\n    ) -> str:\n        \"\"\"Download the target file specified by ``targetinfo``.\n\n        Args:\n            targetinfo: ``TargetFile`` from ``get_targetinfo()``.\n            filepath: Local path to download into. If ``None``, the file is\n                downloaded into directory defined by ``target_dir`` constructor\n                argument using a generated filename. If file already exists,\n                it is overwritten.\n            target_base_url: Base URL used to form the final target\n                download URL. Default is the value provided in ``Updater()``\n\n        Raises:\n            ValueError: Invalid arguments\n            DownloadError: Download of the target file failed in some way\n            RepositoryError: Downloaded target failed to be verified in some way\n            OSError: Failed to write target to file\n\n        Returns:\n            Local path to downloaded file\n        \"\"\"\n\n        if filepath is None:\n            filepath = self._generate_target_file_path(targetinfo)\n        Path(filepath).parent.mkdir(exist_ok=True, parents=True)\n\n        if target_base_url is None:\n            if self._target_base_url is None:\n                raise ValueError(\n                    \"target_base_url must be set in either \"\n                    \"download_target() or constructor\"\n                )\n\n            target_base_url = self._target_base_url\n        else:\n            target_base_url = _ensure_trailing_slash(target_base_url)\n\n        target_filepath = targetinfo.path\n        consistent_snapshot = self._trusted_set.root.consistent_snapshot\n        if consistent_snapshot and self.config.prefix_targets_with_hash:\n            hashes = list(targetinfo.hashes.values())\n            dirname, sep, basename = target_filepath.rpartition(\"/\")\n            target_filepath = f\"{dirname}{sep}{hashes[0]}.{basename}\"\n        full_url = f\"{target_base_url}{target_filepath}\"\n\n        with self._fetcher.download_file(\n            full_url, targetinfo.length\n        ) as target_file:\n            targetinfo.verify_length_and_hashes(target_file)\n\n            target_file.seek(0)\n            with open(filepath, \"wb\") as destination_file:\n                shutil.copyfileobj(target_file, destination_file)\n\n        logger.debug(\"Downloaded target %s\", targetinfo.path)\n        return filepath\n\n    def _download_metadata(\n        self, rolename: str, length: int, version: int | None = None\n    ) -> bytes:\n        \"\"\"Download a metadata file and return it as bytes.\"\"\"\n        encoded_name = parse.quote(rolename, \"\")\n        if version is None:\n            url = f\"{self._metadata_base_url}{encoded_name}.json\"\n        else:\n            url = f\"{self._metadata_base_url}{version}.{encoded_name}.json\"\n        return self._fetcher.download_bytes(url, length)\n\n    def _load_local_metadata(self, rolename: str) -> bytes:\n        encoded_name = parse.quote(rolename, \"\")\n        with open(os.path.join(self._dir, f\"{encoded_name}.json\"), \"rb\") as f:\n            return f.read()\n\n    def _persist_metadata(self, rolename: str, data: bytes) -> None:\n        \"\"\"Write metadata to disk atomically to avoid data loss.\n\n        Use a filename _not_ prefixed with version (e.g. \"timestamp.json\")\n        . Encode the rolename to avoid issues with e.g. path separators\n        \"\"\"\n\n        encoded_name = parse.quote(rolename, \"\")\n        filename = os.path.join(self._dir, f\"{encoded_name}.json\")\n        self._persist_file(filename, data)\n\n    def _persist_root(self, version: int, data: bytes) -> None:\n        \"\"\"Write root metadata to disk atomically to avoid data loss.\n\n        The metadata is stored with version prefix (e.g.\n        \"root_history/1.root.json\").\n        \"\"\"\n        rootdir = Path(self._dir, \"root_history\")\n        rootdir.mkdir(exist_ok=True, parents=True)\n        self._persist_file(str(rootdir / f\"{version}.root.json\"), data)\n\n    def _persist_file(self, filename: str, data: bytes) -> None:\n        \"\"\"Write a file to disk atomically to avoid data loss.\"\"\"\n        temp_file_name = None\n\n        try:\n            with tempfile.NamedTemporaryFile(\n                dir=self._dir, delete=False\n            ) as temp_file:\n                temp_file_name = temp_file.name\n                temp_file.write(data)\n            os.replace(temp_file.name, filename)\n        except OSError as e:\n            # remove tempfile if we managed to create one,\n            # then let the exception happen\n            if temp_file_name is not None:\n                with contextlib.suppress(FileNotFoundError):\n                    os.remove(temp_file_name)\n            raise e\n\n    def _update_root_symlink(self) -> None:\n        \"\"\"Symlink root.json to current trusted root version in root_history/\"\"\"\n        linkname = os.path.join(self._dir, \"root.json\")\n        version = self._trusted_set.root.version\n        current = os.path.join(\"root_history\", f\"{version}.root.json\")\n        with contextlib.suppress(FileNotFoundError):\n            os.remove(linkname)\n        os.symlink(current, linkname)\n\n    def _load_root(self) -> None:\n        \"\"\"Load root metadata.\n\n        Sequentially load newer root metadata versions. First try to load from\n        local cache and if that does not work, from the remote repository.\n\n        If metadata is loaded from remote repository, store it in local cache.\n        \"\"\"\n\n        # Update the root role\n        lower_bound = self._trusted_set.root.version + 1\n        upper_bound = lower_bound + self.config.max_root_rotations\n\n        try:\n            for next_version in range(lower_bound, upper_bound):\n                # look for next_version in local cache\n                try:\n                    root_path = os.path.join(\n                        self._dir, \"root_history\", f\"{next_version}.root.json\"\n                    )\n                    with open(root_path, \"rb\") as f:\n                        self._trusted_set.update_root(f.read())\n                    continue\n                except (OSError, exceptions.RepositoryError) as e:\n                    # this root did not exist locally or is invalid\n                    logger.debug(\"Local root is not valid: %s\", e)\n\n                # next_version was not found locally, try remote\n                try:\n                    data = self._download_metadata(\n                        Root.type,\n                        self.config.root_max_length,\n                        next_version,\n                    )\n                    self._trusted_set.update_root(data)\n                    self._persist_root(next_version, data)\n\n                except exceptions.DownloadHTTPError as exception:\n                    if exception.status_code not in {403, 404}:\n                        raise\n                    # 404/403 means current root is newest available\n                    break\n        finally:\n            # Make sure the non-versioned root.json links to current version\n            self._update_root_symlink()\n\n    def _load_timestamp(self) -> None:\n        \"\"\"Load local and remote timestamp metadata.\"\"\"\n        try:\n            data = self._load_local_metadata(Timestamp.type)\n            self._trusted_set.update_timestamp(data)\n        except (OSError, exceptions.RepositoryError) as e:\n            # Local timestamp does not exist or is invalid\n            logger.debug(\"Local timestamp not valid as final: %s\", e)\n\n        # Load from remote (whether local load succeeded or not)\n        data = self._download_metadata(\n            Timestamp.type, self.config.timestamp_max_length\n        )\n        try:\n            self._trusted_set.update_timestamp(data)\n        except exceptions.EqualVersionNumberError:\n            # If the new timestamp version is the same as current, discard the\n            # new timestamp. This is normal and it shouldn't raise any error.\n            return\n\n        self._persist_metadata(Timestamp.type, data)\n\n    def _load_snapshot(self) -> None:\n        \"\"\"Load local (and if needed remote) snapshot metadata.\"\"\"\n        try:\n            data = self._load_local_metadata(Snapshot.type)\n            self._trusted_set.update_snapshot(data, trusted=True)\n            logger.debug(\"Local snapshot is valid: not downloading new one\")\n        except (OSError, exceptions.RepositoryError) as e:\n            # Local snapshot does not exist or is invalid: update from remote\n            logger.debug(\"Local snapshot not valid as final: %s\", e)\n\n            snapshot_meta = self._trusted_set.timestamp.snapshot_meta\n            length = snapshot_meta.length or self.config.snapshot_max_length\n            version = None\n            if self._trusted_set.root.consistent_snapshot:\n                version = snapshot_meta.version\n\n            data = self._download_metadata(Snapshot.type, length, version)\n            self._trusted_set.update_snapshot(data)\n            self._persist_metadata(Snapshot.type, data)\n\n    def _load_targets(self, role: str, parent_role: str) -> Targets:\n        \"\"\"Load local (and if needed remote) metadata for ``role``.\"\"\"\n\n        # Avoid loading 'role' more than once during \"get_targetinfo\"\n        if role in self._trusted_set:\n            return cast(\"Targets\", self._trusted_set[role])\n\n        try:\n            data = self._load_local_metadata(role)\n            delegated_targets = self._trusted_set.update_delegated_targets(\n                data, role, parent_role\n            )\n            logger.debug(\"Local %s is valid: not downloading new one\", role)\n            return delegated_targets\n        except (OSError, exceptions.RepositoryError) as e:\n            # Local 'role' does not exist or is invalid: update from remote\n            logger.debug(\"Failed to load local %s: %s\", role, e)\n\n            snapshot = self._trusted_set.snapshot\n            metainfo = snapshot.meta.get(f\"{role}.json\")\n            if metainfo is None:\n                raise exceptions.RepositoryError(\n                    f\"Role {role} was delegated but is not part of snapshot\"\n                ) from None\n\n            length = metainfo.length or self.config.targets_max_length\n            version = None\n            if self._trusted_set.root.consistent_snapshot:\n                version = metainfo.version\n\n            data = self._download_metadata(role, length, version)\n            delegated_targets = self._trusted_set.update_delegated_targets(\n                data, role, parent_role\n            )\n            self._persist_metadata(role, data)\n\n            return delegated_targets\n\n    def _preorder_depth_first_walk(\n        self, target_filepath: str\n    ) -> TargetFile | None:\n        \"\"\"\n        Interrogates the tree of target delegations in order of appearance\n        (which implicitly order trustworthiness), and returns the matching\n        target found in the most trusted role.\n        \"\"\"\n\n        # List of delegations to be interrogated. A (role, parent role) pair\n        # is needed to load and verify the delegated targets metadata.\n        delegations_to_visit = [(Targets.type, Root.type)]\n        visited_role_names: set[str] = set()\n\n        # Preorder depth-first traversal of the graph of target delegations.\n        while (\n            len(visited_role_names) <= self.config.max_delegations\n            and len(delegations_to_visit) > 0\n        ):\n            # Pop the role name from the top of the stack.\n            role_name, parent_role = delegations_to_visit.pop(-1)\n\n            # Skip any visited current role to prevent cycles.\n            if role_name in visited_role_names:\n                logger.debug(\"Skipping visited current role %s\", role_name)\n                continue\n\n            # The metadata for 'role_name' must be downloaded/updated before\n            # its targets, delegations, and child roles can be inspected.\n            targets = self._load_targets(role_name, parent_role)\n\n            target = targets.targets.get(target_filepath)\n\n            if target is not None:\n                logger.debug(\"Found target in current role %s\", role_name)\n                return target\n\n            # After preorder check, add current role to set of visited roles.\n            visited_role_names.add(role_name)\n\n            if targets.delegations is not None:\n                child_roles_to_visit = []\n                # NOTE: This may be a slow operation if there are many\n                # delegated roles.\n                for (\n                    child_name,\n                    terminating,\n                ) in targets.delegations.get_roles_for_target(target_filepath):\n                    logger.debug(\"Adding child role %s\", child_name)\n                    child_roles_to_visit.append((child_name, role_name))\n                    if terminating:\n                        logger.debug(\"Not backtracking to other roles\")\n                        delegations_to_visit = []\n                        break\n                # Push 'child_roles_to_visit' in reverse order of appearance\n                # onto 'delegations_to_visit'.  Roles are popped from the end of\n                # the list.\n                child_roles_to_visit.reverse()\n                delegations_to_visit.extend(child_roles_to_visit)\n\n        if len(delegations_to_visit) > 0:\n            logger.debug(\n                \"%d roles left to visit, but allowed at most %d delegations\",\n                len(delegations_to_visit),\n                self.config.max_delegations,\n            )\n\n        # If this point is reached then target is not found, return None\n        return None\n\n\ndef _ensure_trailing_slash(url: str) -> str:\n    \"\"\"Return url guaranteed to end in a slash.\"\"\"\n    return url if url.endswith(\"/\") else f\"{url}/\"\n",
+      "new": "# Copyright 2020, New York University and the TUF contributors\r\n# SPDX-License-Identifier: MIT OR Apache-2.0\r\n\r\n\"\"\"Client update workflow implementation.\r\n\r\nThe ``Updater`` class provides an implementation of the\r\n`TUF client workflow\r\n<https://theupdateframework.github.io/specification/latest/#detailed-client-workflow>`_.\r\n``Updater`` provides an API to query available targets and to download them in a\r\nsecure manner: All downloaded files are verified by signed metadata.\r\n\r\nHigh-level description of ``Updater`` functionality:\r\n  * Initializing an ``Updater`` loads and validates the trusted local root\r\n    metadata: This root metadata is used as the source of trust for all other\r\n    metadata. Updater should always be initialized with the ``bootstrap``\r\n    argument: pass ``bootstrap=None`` only to explicitly opt into using the\r\n    cached root.json as the trust anchor.\r\n  * ``refresh()`` can optionally be called to update and load all top-level\r\n    metadata as described in the specification, using both locally cached\r\n    metadata and metadata downloaded from the remote repository. If refresh is\r\n    not done explicitly, it will happen automatically during the first target\r\n    info lookup.\r\n  * ``Updater`` can be used to download targets. For each target:\r\n\r\n      * ``Updater.get_targetinfo()`` is first used to find information about a\r\n        specific target. This will load new targets metadata as needed (from\r\n        local cache or remote repository).\r\n      * ``Updater.find_cached_target()`` can optionally be used to check if a\r\n        target file is already locally cached.\r\n      * ``Updater.download_target()`` downloads a target file and ensures it is\r\n        verified correct by the metadata.\r\n\r\nNote that applications using ``Updater`` should be 'single instance'\r\napplications: running multiple instances that use the same cache directories at\r\nthe same time is not supported.\r\n\r\nA simple example of using the Updater to implement a Python TUF client that\r\ndownloads target files is available in `examples/client\r\n<https://github.com/theupdateframework/python-tuf/tree/develop/examples/client>`_.\r\n\r\nNotes on how Updater uses HTTP by default:\r\n  * urllib3 is the HTTP library\r\n  * Typically all requests are retried by urllib3 three times (in cases where\r\n    this seems useful)\r\n  * Operating system certificate store is used for TLS, in other words\r\n    ``certifi`` is not used as the certificate source\r\n  * Proxy use can be configured with ``https_proxy`` and other similar\r\n    environment variables\r\n\r\nAll of the HTTP decisions can be changed with ``fetcher`` argument:\r\nCustom ``FetcherInterface`` implementations are possible. The alternative\r\n``RequestsFetcher`` implementation is also provided (although deprecated).\r\n\"\"\"\r\n\r\nfrom __future__ import annotations\r\n\r\nimport contextlib\r\nimport logging\r\nimport os\r\nimport shutil\r\nimport tempfile\r\nfrom pathlib import Path\r\nfrom typing import TYPE_CHECKING, cast\r\nfrom urllib import parse\r\n\r\nfrom tuf.api import exceptions\r\nfrom tuf.api.metadata import Root, Snapshot, TargetFile, Targets, Timestamp\r\nfrom tuf.ngclient._internal.trusted_metadata_set import TrustedMetadataSet\r\nfrom tuf.ngclient.config import EnvelopeType, UpdaterConfig\r\nfrom tuf.ngclient.urllib3_fetcher import Urllib3Fetcher\r\n\r\nif TYPE_CHECKING:\r\n    from tuf.ngclient.fetcher import FetcherInterface\r\n\r\nlogger = logging.getLogger(__name__)\r\n\r\n\r\nclass Updater:\r\n    \"\"\"Creates a new ``Updater`` instance and loads trusted root metadata.\r\n\r\n    Args:\r\n        metadata_dir: Local metadata directory. Directory must be\r\n            writable. If ``bootstrap`` is ``None``, this directory must contain\r\n            a trusted root.json file.\r\n        metadata_base_url: Base URL for all remote metadata downloads\r\n        target_dir: Local targets directory. Directory must be writable. It\r\n            will be used as the default target download directory by\r\n            ``find_cached_target()`` and ``download_target()``\r\n        target_base_url: ``Optional``; Default base URL for all remote target\r\n            downloads. Can be individually set in ``download_target()``\r\n        fetcher: ``Optional``; ``FetcherInterface`` implementation used to\r\n            download both metadata and targets. Default is ``Urllib3Fetcher``\r\n        config: ``Optional``; ``UpdaterConfig`` could be used to setup common\r\n            configuration options.\r\n        bootstrap: Initial root metadata bytes. This argument is required.\r\n            Pass the embedded root metadata bytes for secure initialization.\r\n            Pass ``None`` only if you explicitly want to use the cached\r\n            root.json as the trust anchor (not recommended for most\r\n            deployments).\r\n\r\n    Raises:\r\n        OSError: Local root.json cannot be read\r\n        RepositoryError: Local root.json is invalid\r\n    \"\"\"\r\n\r\n    def __init__(\r\n        self,\r\n        metadata_dir: str,\r\n        metadata_base_url: str,\r\n        target_dir: str | None = None,\r\n        target_base_url: str | None = None,\r\n        fetcher: FetcherInterface | None = None,\r\n        config: UpdaterConfig | None = None,\r\n        *,\r\n        bootstrap: bytes | None,\r\n    ):\r\n        self._dir = metadata_dir\r\n        self._metadata_base_url = _ensure_trailing_slash(metadata_base_url)\r\n        self.target_dir = target_dir\r\n        if target_base_url is None:\r\n            self._target_base_url = None\r\n        else:\r\n            self._target_base_url = _ensure_trailing_slash(target_base_url)\r\n\r\n        self.config = config or UpdaterConfig()\r\n        if fetcher is not None:\r\n            self._fetcher = fetcher\r\n        else:\r\n            self._fetcher = Urllib3Fetcher(\r\n                app_user_agent=self.config.app_user_agent\r\n            )\r\n        supported_envelopes = [EnvelopeType.METADATA, EnvelopeType.SIMPLE]\r\n        if self.config.envelope_type not in supported_envelopes:\r\n            raise ValueError(\r\n                f\"config: envelope_type must be one of {supported_envelopes}, \"\r\n                f\"got '{self.config.envelope_type}'\"\r\n            )\r\n\r\n        if bootstrap is None:\r\n            # if no root was provided, use the cached non-versioned root.json\r\n            bootstrap = self._load_local_metadata(Root.type)\r\n\r\n        # Load the initial root, make sure it's cached\r\n        self._trusted_set = TrustedMetadataSet(\r\n            bootstrap, self.config.envelope_type\r\n        )\r\n        self._persist_root(self._trusted_set.root.version, bootstrap)\r\n        self._update_root_symlink()\r\n\r\n    def refresh(self) -> None:\r\n        \"\"\"Refresh top-level metadata.\r\n\r\n        Downloads, verifies, and loads metadata for the top-level roles in the\r\n        specified order (root -> timestamp -> snapshot -> targets) implementing\r\n        all the checks required in the TUF client workflow.\r\n\r\n        A ``refresh()`` can be done only once during the lifetime of an Updater.\r\n        If ``refresh()`` has not been explicitly called before the first\r\n        ``get_targetinfo()`` call, it will be done implicitly at that time.\r\n\r\n        The metadata for delegated roles is not updated by ``refresh()``:\r\n        that happens on demand during ``get_targetinfo()``. However, if the\r\n        repository uses `consistent_snapshot\r\n        <https://theupdateframework.github.io/specification/latest/#consistent-snapshots>`_,\r\n        then all metadata downloaded by the Updater will use the same consistent\r\n        repository state.\r\n\r\n        Raises:\r\n            OSError: New metadata could not be written to disk\r\n            RepositoryError: Metadata failed to verify in some way\r\n            DownloadError: Download of a metadata file failed in some way\r\n        \"\"\"\r\n\r\n        self._load_root()\r\n        self._load_timestamp()\r\n        self._load_snapshot()\r\n        self._load_targets(Targets.type, Root.type)\r\n\r\n    def _generate_target_file_path(self, targetinfo: TargetFile) -> str:\r\n        if self.target_dir is None:\r\n            raise ValueError(\"target_dir must be set if filepath is not given\")\r\n\r\n        # Use URL encoded target path as filename\r\n        filename = parse.quote(targetinfo.path, \"\")\r\n        return os.path.join(self.target_dir, filename)\r\n\r\n    def get_targetinfo(self, target_path: str) -> TargetFile | None:\r\n        \"\"\"Return ``TargetFile`` instance with information for ``target_path``.\r\n\r\n        The return value can be used as an argument to\r\n        ``download_target()`` and ``find_cached_target()``.\r\n\r\n        If ``refresh()`` has not been called before calling\r\n        ``get_targetinfo()``, the refresh will be done implicitly.\r\n\r\n        As a side-effect this method downloads all the additional (delegated\r\n        targets) metadata it needs to return the target information.\r\n\r\n        Args:\r\n            target_path: `path-relative-URL string\r\n                <https://url.spec.whatwg.org/#path-relative-url-string>`_\r\n                that uniquely identifies the target within the repository.\r\n\r\n        Raises:\r\n            OSError: New metadata could not be written to disk\r\n            RepositoryError: Metadata failed to verify in some way\r\n            DownloadError: Download of a metadata file failed in some way\r\n\r\n        Returns:\r\n            ``TargetFile`` instance or ``None``.\r\n        \"\"\"\r\n\r\n        if Targets.type not in self._trusted_set:\r\n            self.refresh()\r\n        return self._preorder_depth_first_walk(target_path)\r\n\r\n    def find_cached_target(\r\n        self,\r\n        targetinfo: TargetFile,\r\n        filepath: str | None = None,\r\n    ) -> str | None:\r\n        \"\"\"Check whether a local file is an up to date target.\r\n\r\n        Validate the current on-disk length and every recorded hash on each call.\r\n        An explicit filepath does not require a configured target directory.\r\n\r\n        Args:\r\n            targetinfo: ``TargetFile`` from ``get_targetinfo()``.\r\n            filepath: Local path to file. If ``None``, a file path is\r\n                generated based on ``target_dir`` constructor argument.\r\n\r\n        Raises:\r\n            ValueError: Incorrect arguments\r\n\r\n        Returns:\r\n            Local file path if the file is an up to date target file.\r\n            ``None`` if file is not found or it is not up to date.\r\n        \"\"\"\r\n\r\n        if filepath is None:\r\n            filepath = self._generate_target_file_path(targetinfo)\r\n\r\n        try:\r\n            with open(filepath, \"rb\") as target_file:\r\n                targetinfo.verify_length_and_hashes(target_file)\r\n            return filepath\r\n        except (OSError, exceptions.LengthOrHashMismatchError):\r\n            return None\r\n\r\n    def download_target(\r\n        self,\r\n        targetinfo: TargetFile,\r\n        filepath: str | None = None,\r\n        target_base_url: str | None = None,\r\n    ) -> str:\r\n        \"\"\"Download the target file specified by ``targetinfo``.\r\n\r\n        Args:\r\n            targetinfo: ``TargetFile`` from ``get_targetinfo()``.\r\n            filepath: Local path to download into. If ``None``, the file is\r\n                downloaded into directory defined by ``target_dir`` constructor\r\n                argument using a generated filename. If file already exists,\r\n                it is overwritten.\r\n            target_base_url: Base URL used to form the final target\r\n                download URL. Default is the value provided in ``Updater()``\r\n\r\n        Raises:\r\n            ValueError: Invalid arguments\r\n            DownloadError: Download of the target file failed in some way\r\n            RepositoryError: Downloaded target failed to be verified in some way\r\n            OSError: Failed to write target to file\r\n\r\n        Returns:\r\n            Local path to downloaded file\r\n        \"\"\"\r\n\r\n        if filepath is None:\r\n            filepath = self._generate_target_file_path(targetinfo)\r\n        Path(filepath).parent.mkdir(exist_ok=True, parents=True)\r\n\r\n        if target_base_url is None:\r\n            if self._target_base_url is None:\r\n                raise ValueError(\r\n                    \"target_base_url must be set in either \"\r\n                    \"download_target() or constructor\"\r\n                )\r\n\r\n            target_base_url = self._target_base_url\r\n        else:\r\n            target_base_url = _ensure_trailing_slash(target_base_url)\r\n\r\n        target_filepath = targetinfo.path\r\n        consistent_snapshot = self._trusted_set.root.consistent_snapshot\r\n        if consistent_snapshot and self.config.prefix_targets_with_hash:\r\n            hashes = list(targetinfo.hashes.values())\r\n            dirname, sep, basename = target_filepath.rpartition(\"/\")\r\n            target_filepath = f\"{dirname}{sep}{hashes[0]}.{basename}\"\r\n        full_url = f\"{target_base_url}{target_filepath}\"\r\n\r\n        with self._fetcher.download_file(\r\n            full_url, targetinfo.length\r\n        ) as target_file:\r\n            targetinfo.verify_length_and_hashes(target_file)\r\n\r\n            target_file.seek(0)\r\n            with open(filepath, \"wb\") as destination_file:\r\n                shutil.copyfileobj(target_file, destination_file)\r\n\r\n        logger.debug(\"Downloaded target %s\", targetinfo.path)\r\n        return filepath\r\n\r\n    def _download_metadata(\r\n        self, rolename: str, length: int, version: int | None = None\r\n    ) -> bytes:\r\n        \"\"\"Download a metadata file and return it as bytes.\"\"\"\r\n        encoded_name = parse.quote(rolename, \"\")\r\n        if version is None:\r\n            url = f\"{self._metadata_base_url}{encoded_name}.json\"\r\n        else:\r\n            url = f\"{self._metadata_base_url}{version}.{encoded_name}.json\"\r\n        return self._fetcher.download_bytes(url, length)\r\n\r\n    def _load_local_metadata(self, rolename: str) -> bytes:\r\n        encoded_name = parse.quote(rolename, \"\")\r\n        with open(os.path.join(self._dir, f\"{encoded_name}.json\"), \"rb\") as f:\r\n            return f.read()\r\n\r\n    def _persist_metadata(self, rolename: str, data: bytes) -> None:\r\n        \"\"\"Write metadata to disk atomically to avoid data loss.\r\n\r\n        Use a filename _not_ prefixed with version (e.g. \"timestamp.json\")\r\n        . Encode the rolename to avoid issues with e.g. path separators\r\n        \"\"\"\r\n\r\n        encoded_name = parse.quote(rolename, \"\")\r\n        filename = os.path.join(self._dir, f\"{encoded_name}.json\")\r\n        self._persist_file(filename, data)\r\n\r\n    def _persist_root(self, version: int, data: bytes) -> None:\r\n        \"\"\"Write root metadata to disk atomically to avoid data loss.\r\n\r\n        The metadata is stored with version prefix (e.g.\r\n        \"root_history/1.root.json\").\r\n        \"\"\"\r\n        rootdir = Path(self._dir, \"root_history\")\r\n        rootdir.mkdir(exist_ok=True, parents=True)\r\n        self._persist_file(str(rootdir / f\"{version}.root.json\"), data)\r\n\r\n    def _persist_file(self, filename: str, data: bytes) -> None:\r\n        \"\"\"Write a file to disk atomically to avoid data loss.\"\"\"\r\n        temp_file_name = None\r\n\r\n        try:\r\n            with tempfile.NamedTemporaryFile(\r\n                dir=self._dir, delete=False\r\n            ) as temp_file:\r\n                temp_file_name = temp_file.name\r\n                temp_file.write(data)\r\n            os.replace(temp_file.name, filename)\r\n        except OSError as e:\r\n            # remove tempfile if we managed to create one,\r\n            # then let the exception happen\r\n            if temp_file_name is not None:\r\n                with contextlib.suppress(FileNotFoundError):\r\n                    os.remove(temp_file_name)\r\n            raise e\r\n\r\n    def _update_root_symlink(self) -> None:\r\n        \"\"\"Symlink root.json to current trusted root version in root_history/\"\"\"\r\n        linkname = os.path.join(self._dir, \"root.json\")\r\n        version = self._trusted_set.root.version\r\n        current = os.path.join(\"root_history\", f\"{version}.root.json\")\r\n        with contextlib.suppress(FileNotFoundError):\r\n            os.remove(linkname)\r\n        os.symlink(current, linkname)\r\n\r\n    def _load_root(self) -> None:\r\n        \"\"\"Load root metadata.\r\n\r\n        Sequentially load newer root metadata versions. First try to load from\r\n        local cache and if that does not work, from the remote repository.\r\n\r\n        If metadata is loaded from remote repository, store it in local cache.\r\n        \"\"\"\r\n\r\n        # Update the root role\r\n        lower_bound = self._trusted_set.root.version + 1\r\n        upper_bound = lower_bound + self.config.max_root_rotations\r\n\r\n        try:\r\n            for next_version in range(lower_bound, upper_bound):\r\n                # look for next_version in local cache\r\n                try:\r\n                    root_path = os.path.join(\r\n                        self._dir, \"root_history\", f\"{next_version}.root.json\"\r\n                    )\r\n                    with open(root_path, \"rb\") as f:\r\n                        self._trusted_set.update_root(f.read())\r\n                    continue\r\n                except (OSError, exceptions.RepositoryError) as e:\r\n                    # this root did not exist locally or is invalid\r\n                    logger.debug(\"Local root is not valid: %s\", e)\r\n\r\n                # next_version was not found locally, try remote\r\n                try:\r\n                    data = self._download_metadata(\r\n                        Root.type,\r\n                        self.config.root_max_length,\r\n                        next_version,\r\n                    )\r\n                    self._trusted_set.update_root(data)\r\n                    self._persist_root(next_version, data)\r\n\r\n                except exceptions.DownloadHTTPError as exception:\r\n                    if exception.status_code not in {403, 404}:\r\n                        raise\r\n                    # 404/403 means current root is newest available\r\n                    break\r\n        finally:\r\n            # Make sure the non-versioned root.json links to current version\r\n            self._update_root_symlink()\r\n\r\n    def _load_timestamp(self) -> None:\r\n        \"\"\"Load local and remote timestamp metadata.\"\"\"\r\n        try:\r\n            data = self._load_local_metadata(Timestamp.type)\r\n            self._trusted_set.update_timestamp(data)\r\n        except (OSError, exceptions.RepositoryError) as e:\r\n            # Local timestamp does not exist or is invalid\r\n            logger.debug(\"Local timestamp not valid as final: %s\", e)\r\n\r\n        # Load from remote (whether local load succeeded or not)\r\n        data = self._download_metadata(\r\n            Timestamp.type, self.config.timestamp_max_length\r\n        )\r\n        try:\r\n            self._trusted_set.update_timestamp(data)\r\n        except exceptions.EqualVersionNumberError:\r\n            # If the new timestamp version is the same as current, discard the\r\n            # new timestamp. This is normal and it shouldn't raise any error.\r\n            return\r\n\r\n        self._persist_metadata(Timestamp.type, data)\r\n\r\n    def _load_snapshot(self) -> None:\r\n        \"\"\"Load local (and if needed remote) snapshot metadata.\"\"\"\r\n        try:\r\n            data = self._load_local_metadata(Snapshot.type)\r\n            self._trusted_set.update_snapshot(data, trusted=True)\r\n            logger.debug(\"Local snapshot is valid: not downloading new one\")\r\n        except (OSError, exceptions.RepositoryError) as e:\r\n            # Local snapshot does not exist or is invalid: update from remote\r\n            logger.debug(\"Local snapshot not valid as final: %s\", e)\r\n\r\n            snapshot_meta = self._trusted_set.timestamp.snapshot_meta\r\n            length = snapshot_meta.length or self.config.snapshot_max_length\r\n            version = None\r\n            if self._trusted_set.root.consistent_snapshot:\r\n                version = snapshot_meta.version\r\n\r\n            data = self._download_metadata(Snapshot.type, length, version)\r\n            self._trusted_set.update_snapshot(data)\r\n            self._persist_metadata(Snapshot.type, data)\r\n\r\n    def _load_targets(self, role: str, parent_role: str) -> Targets:\r\n        \"\"\"Load local (and if needed remote) metadata for ``role``.\"\"\"\r\n\r\n        # Avoid loading 'role' more than once during \"get_targetinfo\"\r\n        if role in self._trusted_set:\r\n            return cast(\"Targets\", self._trusted_set[role])\r\n\r\n        try:\r\n            data = self._load_local_metadata(role)\r\n            delegated_targets = self._trusted_set.update_delegated_targets(\r\n                data, role, parent_role\r\n            )\r\n            logger.debug(\"Local %s is valid: not downloading new one\", role)\r\n            return delegated_targets\r\n        except (OSError, exceptions.RepositoryError) as e:\r\n            # Local 'role' does not exist or is invalid: update from remote\r\n            logger.debug(\"Failed to load local %s: %s\", role, e)\r\n\r\n            snapshot = self._trusted_set.snapshot\r\n            metainfo = snapshot.meta.get(f\"{role}.json\")\r\n            if metainfo is None:\r\n                raise exceptions.RepositoryError(\r\n                    f\"Role {role} was delegated but is not part of snapshot\"\r\n                ) from None\r\n\r\n            length = metainfo.length or self.config.targets_max_length\r\n            version = None\r\n            if self._trusted_set.root.consistent_snapshot:\r\n                version = metainfo.version\r\n\r\n            data = self._download_metadata(role, length, version)\r\n            delegated_targets = self._trusted_set.update_delegated_targets(\r\n                data, role, parent_role\r\n            )\r\n            self._persist_metadata(role, data)\r\n\r\n            return delegated_targets\r\n\r\n    def _preorder_depth_first_walk(\r\n        self, target_filepath: str\r\n    ) -> TargetFile | None:\r\n        \"\"\"\r\n        Interrogates the tree of target delegations in order of appearance\r\n        (which implicitly order trustworthiness), and returns the matching\r\n        target found in the most trusted role.\r\n        \"\"\"\r\n\r\n        # List of delegations to be interrogated. A (role, parent role) pair\r\n        # is needed to load and verify the delegated targets metadata.\r\n        delegations_to_visit = [(Targets.type, Root.type)]\r\n        visited_role_names: set[str] = set()\r\n\r\n        # Preorder depth-first traversal of the graph of target delegations.\r\n        while (\r\n            len(visited_role_names) <= self.config.max_delegations\r\n            and len(delegations_to_visit) > 0\r\n        ):\r\n            # Pop the role name from the top of the stack.\r\n            role_name, parent_role = delegations_to_visit.pop(-1)\r\n\r\n            # Skip any visited current role to prevent cycles.\r\n            if role_name in visited_role_names:\r\n                logger.debug(\"Skipping visited current role %s\", role_name)\r\n                continue\r\n\r\n            # The metadata for 'role_name' must be downloaded/updated before\r\n            # its targets, delegations, and child roles can be inspected.\r\n            targets = self._load_targets(role_name, parent_role)\r\n\r\n            target = targets.targets.get(target_filepath)\r\n\r\n            if target is not None:\r\n                logger.debug(\"Found target in current role %s\", role_name)\r\n                return target\r\n\r\n            # After preorder check, add current role to set of visited roles.\r\n            visited_role_names.add(role_name)\r\n\r\n            if targets.delegations is not None:\r\n                child_roles_to_visit = []\r\n                # NOTE: This may be a slow operation if there are many\r\n                # delegated roles.\r\n                for (\r\n                    child_name,\r\n                    terminating,\r\n                ) in targets.delegations.get_roles_for_target(target_filepath):\r\n                    logger.debug(\"Adding child role %s\", child_name)\r\n                    child_roles_to_visit.append((child_name, role_name))\r\n                    if terminating:\r\n                        logger.debug(\"Not backtracking to other roles\")\r\n                        delegations_to_visit = []\r\n                        break\r\n                # Push 'child_roles_to_visit' in reverse order of appearance\r\n                # onto 'delegations_to_visit'.  Roles are popped from the end of\r\n                # the list.\r\n                child_roles_to_visit.reverse()\r\n                delegations_to_visit.extend(child_roles_to_visit)\r\n\r\n        if len(delegations_to_visit) > 0:\r\n            logger.debug(\r\n                \"%d roles left to visit, but allowed at most %d delegations\",\r\n                len(delegations_to_visit),\r\n                self.config.max_delegations,\r\n            )\r\n\r\n        # If this point is reached then target is not found, return None\r\n        return None\r\n\r\n\r\ndef _ensure_trailing_slash(url: str) -> str:\r\n    \"\"\"Return url guaranteed to end in a slash.\"\"\"\r\n    return url if url.endswith(\"/\") else f\"{url}/\"\r\n"
+    },
+    {
+      "path": "tuf/repository/_repository.py",
+      "old": "# Copyright 2021-2022 python-tuf contributors\n# SPDX-License-Identifier: MIT OR Apache-2.0\n\n\"\"\"Repository Abstraction for metadata management\"\"\"\n\nfrom __future__ import annotations\n\nimport logging\nfrom abc import ABC, abstractmethod\nfrom contextlib import contextmanager, suppress\nfrom copy import deepcopy\nfrom typing import TYPE_CHECKING\n\nfrom tuf.api.exceptions import UnsignedMetadataError\nfrom tuf.api.metadata import (\n    Metadata,\n    MetaFile,\n    Root,\n    Signed,\n    Snapshot,\n    Targets,\n    Timestamp,\n)\n\nif TYPE_CHECKING:\n    from collections.abc import Generator\n\nlogger = logging.getLogger(__name__)\n\n\nclass AbortEdit(Exception):  # noqa: N818\n    \"\"\"Raise to exit the edit() contextmanager without saving changes\"\"\"\n\n\nclass Repository(ABC):\n    \"\"\"Abstract class for metadata modifying implementations\n\n    NOTE: The repository module is not considered part of the python-tuf\n    stable API yet.\n\n    This class is intended to be a base class used in any metadata editing\n    application, whether it is a real repository server or a developer tool.\n\n    Implementations must implement open() and close(), and can then use the\n    edit() contextmanager to implement actual operations. Note that signing\n    an already existing version of metadata (as could be done for threshold\n    signing) does not fit into this model of open()+close() or edit().\n\n    A few operations (snapshot and timestamp) are already implemented\n    in this base class.\n    \"\"\"\n\n    @abstractmethod\n    def open(self, role: str) -> Metadata:\n        \"\"\"Load a roles metadata from storage or cache, return it\n\n        If role has no metadata, create first version from scratch.\n        \"\"\"\n        raise NotImplementedError\n\n    @abstractmethod\n    def close(self, role: str, md: Metadata) -> None:\n        \"\"\"Write roles metadata into storage\n\n        Update expiry and version and replace signatures with ones from all\n        available keys. Keep snapshot_info and targets_infos updated.\n        \"\"\"\n        raise NotImplementedError\n\n    @property\n    def targets_infos(self) -> dict[str, MetaFile]:\n        \"\"\"Returns the MetaFiles for current targets metadatas\n\n        This property is used by do_snapshot() to update Snapshot.meta:\n        Repository implementations should override this property to enable\n        do_snapshot().\n\n        Note that there is a difference between this return value and\n        Snapshot.meta: This dictionary reflects the targets metadata that\n        currently exists in the repository but Snapshot.meta also includes\n        metadata that used to exist, but no longer exists, in the repository.\n        \"\"\"\n        raise NotImplementedError\n\n    @property\n    def snapshot_info(self) -> MetaFile:\n        \"\"\"Returns the MetaFile for current snapshot metadata\n\n        This property is used by do_timestamp() to update Timestamp.meta:\n        Repository implementations should override this property to enable\n        do_timestamp().\n        \"\"\"\n        raise NotImplementedError\n\n    @contextmanager\n    def edit(self, role: str) -> Generator[Signed, None, None]:\n        \"\"\"Context manager for editing a role's metadata\n\n        Context manager takes care of loading the roles metadata (or creating\n        new metadata), updating expiry and version. The caller can do\n        other changes to the Signed object and when the context manager exits,\n        a new version of the roles metadata is stored.\n\n        Context manager user can raise AbortEdit from inside the with-block to\n        cancel the edit: in this case none of the changes are stored.\n        \"\"\"\n        md = self.open(role)\n        with suppress(AbortEdit):\n            yield md.signed\n            self.close(role, md)\n\n    @contextmanager\n    def edit_root(self) -> Generator[Root, None, None]:\n        \"\"\"Context manager for editing root metadata. See edit()\"\"\"\n        with self.edit(Root.type) as root:\n            if not isinstance(root, Root):\n                raise AssertionError(\"Unexpected root type\")\n            yield root\n\n    @contextmanager\n    def edit_timestamp(self) -> Generator[Timestamp, None, None]:\n        \"\"\"Context manager for editing timestamp metadata. See edit()\"\"\"\n        with self.edit(Timestamp.type) as timestamp:\n            if not isinstance(timestamp, Timestamp):\n                raise AssertionError(\"Unexpected timestamp type\")\n            yield timestamp\n\n    @contextmanager\n    def edit_snapshot(self) -> Generator[Snapshot, None, None]:\n        \"\"\"Context manager for editing snapshot metadata. See edit()\"\"\"\n        with self.edit(Snapshot.type) as snapshot:\n            if not isinstance(snapshot, Snapshot):\n                raise AssertionError(\"Unexpected snapshot type\")\n            yield snapshot\n\n    @contextmanager\n    def edit_targets(\n        self, rolename: str = Targets.type\n    ) -> Generator[Targets, None, None]:\n        \"\"\"Context manager for editing targets metadata. See edit()\"\"\"\n        with self.edit(rolename) as targets:\n            if not isinstance(targets, Targets):\n                raise AssertionError(f\"Unexpected targets ({rolename}) type\")\n            yield targets\n\n    def root(self) -> Root:\n        \"\"\"Read current root metadata\"\"\"\n        root = self.open(Root.type).signed\n        if not isinstance(root, Root):\n            raise AssertionError(\"Unexpected root type\")\n        return root\n\n    def timestamp(self) -> Timestamp:\n        \"\"\"Read current timestamp metadata\"\"\"\n        timestamp = self.open(Timestamp.type).signed\n        if not isinstance(timestamp, Timestamp):\n            raise AssertionError(\"Unexpected timestamp type\")\n        return timestamp\n\n    def snapshot(self) -> Snapshot:\n        \"\"\"Read current snapshot metadata\"\"\"\n        snapshot = self.open(Snapshot.type).signed\n        if not isinstance(snapshot, Snapshot):\n            raise AssertionError(\"Unexpected snapshot type\")\n        return snapshot\n\n    def targets(self, rolename: str = Targets.type) -> Targets:\n        \"\"\"Read current targets metadata\"\"\"\n        targets = self.open(rolename).signed\n        if not isinstance(targets, Targets):\n            raise AssertionError(\"Unexpected targets type\")\n        return targets\n\n    def do_snapshot(\n        self, force: bool = False\n    ) -> tuple[bool, dict[str, MetaFile]]:\n        \"\"\"Update snapshot meta information\n\n        Updates the snapshot meta information according to current targets\n        metadata state and the current snapshot meta information.\n\n        Arguments:\n            force: should new snapshot version be created even if meta\n                information would not change?\n\n        Returns: Tuple of\n            - True if snapshot was created, False if not\n            - MetaFiles for targets versions removed from snapshot meta\n        \"\"\"\n\n        # Snapshot update is needed if\n        # * any targets files are not yet in snapshot or\n        # * any targets version is incorrect\n        update_version = force\n        removed: dict[str, MetaFile] = {}\n\n        root = self.root()\n        snapshot_md = self.open(Snapshot.type)\n\n        try:\n            root.verify_delegate(\n                Snapshot.type,\n                snapshot_md.signed_bytes,\n                snapshot_md.signatures,\n            )\n        except UnsignedMetadataError:\n            update_version = True\n\n        with self.edit_snapshot() as snapshot:\n            for keyname, new_meta in self.targets_infos.items():\n                if keyname not in snapshot.meta:\n                    update_version = True\n                    snapshot.meta[keyname] = deepcopy(new_meta)\n                    continue\n\n                old_meta = snapshot.meta[keyname]\n                if new_meta.version < old_meta.version:\n                    raise ValueError(f\"{keyname} version rollback\")\n                if new_meta.version > old_meta.version:\n                    update_version = True\n                    snapshot.meta[keyname] = deepcopy(new_meta)\n                    removed[keyname] = old_meta\n\n            if not update_version:\n                # prevent edit_snapshot() from storing a new version\n                raise AbortEdit(\"Skip snapshot: No targets version changes\")\n\n        if not update_version:\n            # this is reachable as edit_snapshot() handles AbortEdit\n            logger.debug(\"Snapshot update not needed\")  # type: ignore[unreachable]\n        else:\n            logger.debug(\"Snapshot v%d\", snapshot.version)\n\n        return update_version, removed\n\n    def do_timestamp(self, force: bool = False) -> tuple[bool, MetaFile | None]:\n        \"\"\"Update timestamp meta information\n\n        Updates timestamp according to current snapshot state\n\n        Returns: Tuple of\n            - True if timestamp was created, False if not\n            - MetaFile for snapshot version removed from timestamp (if any)\n        \"\"\"\n        update_version = force\n        removed = None\n\n        root = self.root()\n        timestamp_md = self.open(Timestamp.type)\n\n        try:\n            root.verify_delegate(\n                Timestamp.type,\n                timestamp_md.signed_bytes,\n                timestamp_md.signatures,\n            )\n        except UnsignedMetadataError:\n            update_version = True\n\n        with self.edit_timestamp() as timestamp:\n            if self.snapshot_info.version < timestamp.snapshot_meta.version:\n                raise ValueError(\"snapshot version rollback\")\n\n            if self.snapshot_info.version > timestamp.snapshot_meta.version:\n                update_version = True\n                removed = timestamp.snapshot_meta\n                timestamp.snapshot_meta = deepcopy(self.snapshot_info)\n\n            if not update_version:\n                raise AbortEdit(\"Skip timestamp: No snapshot version changes\")\n\n        if not update_version:\n            # this is reachable as edit_timestamp() handles AbortEdit\n            logger.debug(\"Timestamp update not needed\")  # type: ignore[unreachable]\n        else:\n            logger.debug(\"Timestamp v%d\", timestamp.version)\n        return update_version, removed\n",
+      "new": "# Copyright 2021-2022 python-tuf contributors\n# SPDX-License-Identifier: MIT OR Apache-2.0\n\n\"\"\"Repository Abstraction for metadata management\"\"\"\n\nfrom __future__ import annotations\n\nimport logging\nfrom abc import ABC, abstractmethod\nfrom contextlib import contextmanager, suppress\nfrom typing import TYPE_CHECKING\n\nfrom tuf.api.metadata import (\n    Metadata,\n    MetaFile,\n    Root,\n    Signed,\n    Snapshot,\n    Targets,\n    Timestamp,\n)\n\nif TYPE_CHECKING:\n    from collections.abc import Generator\n\nlogger = logging.getLogger(__name__)\n\n\nclass AbortEdit(Exception):  # noqa: N818\n    \"\"\"Raise to exit the edit() contextmanager without saving changes\"\"\"\n\n\nclass Repository(ABC):\n    \"\"\"Abstract class for metadata modifying implementations\n\n    NOTE: The repository module is not considered part of the python-tuf\n    stable API yet.\n\n    This class is intended to be a base class used in any metadata editing\n    application, whether it is a real repository server or a developer tool.\n\n    Implementations must implement open() and close(), and can then use the\n    edit() contextmanager to implement actual operations. Note that signing\n    an already existing version of metadata (as could be done for threshold\n    signing) does not fit into this model of open()+close() or edit().\n\n    A few operations (snapshot and timestamp) are already implemented\n    in this base class.\n    \"\"\"\n\n    @abstractmethod\n    def open(self, role: str) -> Metadata:\n        \"\"\"Load a roles metadata from storage or cache, return it\n\n        If role has no metadata, create first version from scratch.\n        \"\"\"\n        raise NotImplementedError\n\n    @abstractmethod\n    def close(self, role: str, md: Metadata) -> None:\n        \"\"\"Write roles metadata into storage\n\n        Update expiry and version and replace signatures with ones from all\n        available keys. Keep snapshot_info and targets_infos updated.\n        \"\"\"\n        raise NotImplementedError\n\n    @property\n    def targets_infos(self) -> dict[str, MetaFile]:\n        \"\"\"Returns the MetaFiles for current targets metadatas\n\n        This property is used by do_snapshot() to update Snapshot.meta:\n        Repository implementations should override this property to enable\n        do_snapshot().\n\n        Note that there is a difference between this return value and\n        Snapshot.meta: This dictionary reflects the targets metadata that\n        currently exists in the repository but Snapshot.meta also includes\n        metadata that used to exist, but no longer exists, in the repository.\n        \"\"\"\n        raise NotImplementedError\n\n    @property\n    def snapshot_info(self) -> MetaFile:\n        \"\"\"Returns the MetaFile for current snapshot metadata\n\n        This property is used by do_timestamp() to update Timestamp.meta:\n        Repository implementations should override this property to enable\n        do_timestamp().\n        \"\"\"\n        raise NotImplementedError\n\n    @contextmanager\n    def edit(self, role: str) -> Generator[Signed, None, None]:\n        \"\"\"Context manager for editing a role's metadata\n\n        Context manager takes care of loading the roles metadata (or creating\n        new metadata), updating expiry and version. The caller can do\n        other changes to the Signed object and when the context manager exits,\n        a new version of the roles metadata is stored.\n\n        Context manager user can raise AbortEdit from inside the with-block to\n        cancel the edit: in this case none of the changes are stored.\n        \"\"\"\n        md = self.open(role)\n        with suppress(AbortEdit):\n            yield md.signed\n            self.close(role, md)\n\n    @contextmanager\n    def edit_root(self) -> Generator[Root, None, None]:\n        \"\"\"Context manager for editing root metadata. See edit()\"\"\"\n        with self.edit(Root.type) as root:\n            if not isinstance(root, Root):\n                raise AssertionError(\"Unexpected root type\")\n            yield root\n\n    @contextmanager\n    def edit_timestamp(self) -> Generator[Timestamp, None, None]:\n        \"\"\"Context manager for editing timestamp metadata. See edit()\"\"\"\n        with self.edit(Timestamp.type) as timestamp:\n            if not isinstance(timestamp, Timestamp):\n                raise AssertionError(\"Unexpected timestamp type\")\n            yield timestamp\n\n    @contextmanager\n    def edit_snapshot(self) -> Generator[Snapshot, None, None]:\n        \"\"\"Context manager for editing snapshot metadata. See edit()\"\"\"\n        with self.edit(Snapshot.type) as snapshot:\n            if not isinstance(snapshot, Snapshot):\n                raise AssertionError(\"Unexpected snapshot type\")\n            yield snapshot\n\n    @contextmanager\n    def edit_targets(\n        self, rolename: str = Targets.type\n    ) -> Generator[Targets, None, None]:\n        \"\"\"Context manager for editing targets metadata. See edit()\"\"\"\n        with self.edit(rolename) as targets:\n            if not isinstance(targets, Targets):\n                raise AssertionError(f\"Unexpected targets ({rolename}) type\")\n            yield targets\n\n    def root(self) -> Root:\n        \"\"\"Read current root metadata\"\"\"\n        root = self.open(Root.type).signed\n        if not isinstance(root, Root):\n            raise AssertionError(\"Unexpected root type\")\n        return root\n\n    def timestamp(self) -> Timestamp:\n        \"\"\"Read current timestamp metadata\"\"\"\n        timestamp = self.open(Timestamp.type).signed\n        if not isinstance(timestamp, Timestamp):\n            raise AssertionError(\"Unexpected timestamp type\")\n        return timestamp\n\n    def snapshot(self) -> Snapshot:\n        \"\"\"Read current snapshot metadata\"\"\"\n        snapshot = self.open(Snapshot.type).signed\n        if not isinstance(snapshot, Snapshot):\n            raise AssertionError(\"Unexpected snapshot type\")\n        return snapshot\n\n    def targets(self, rolename: str = Targets.type) -> Targets:\n        \"\"\"Read current targets metadata\"\"\"\n        targets = self.open(rolename).signed\n        if not isinstance(targets, Targets):\n            raise AssertionError(\"Unexpected targets type\")\n        return targets\n\n    def do_snapshot(\n        self, force: bool = False\n    ) -> tuple[bool, dict[str, MetaFile]]:\n        \"\"\"Retired automatic publication entry point.\n\n        Raises NotImplementedError. Author snapshot metadata explicitly with\n        edit_snapshot() instead.\n        \"\"\"\n\n        raise NotImplementedError(\n            \"Automatic snapshot publication has been retired; edit explicitly\"\n        )\n\n    def do_timestamp(self, force: bool = False) -> tuple[bool, MetaFile | None]:\n        \"\"\"Retired automatic publication entry point.\n\n        Raises NotImplementedError. Author timestamp metadata explicitly with\n        edit_timestamp() instead.\n        \"\"\"\n        raise NotImplementedError(\n            \"Automatic timestamp publication has been retired; edit explicitly\"\n        )\n"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_publication.py": "def make_repo():\n    import datetime\n    import json\n    from securesystemslib.signer import CryptoSigner\n    from tuf.api.metadata import Metadata, MetaFile, Root, Snapshot, Targets, Timestamp\n    from tuf.repository import Repository\n\n    class MemoryRepository(Repository):\n        def __init__(self):\n            self.records = {}\n            self.calls = []\n            self.signers = {}\n            self.expiry = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) + datetime.timedelta(days=30)\n            for role in ('root', 'timestamp', 'snapshot', 'targets'):\n                self.signers[role] = [CryptoSigner.generate_ed25519()]\n            with self.edit_root() as root:\n                for role, signers in self.signers.items():\n                    root.add_key(signers[0].public_key, role)\n            for role in ('targets', 'snapshot', 'timestamp'):\n                with self.edit(role):\n                    pass\n\n        def open(self, role):\n            if role in self.records:\n                return Metadata.from_dict(json.loads(json.dumps(self.records[role])))\n            constructors = {'root': Root, 'snapshot': Snapshot, 'timestamp': Timestamp}\n            md = Metadata(constructors.get(role, Targets)(expires=self.expiry))\n            md.signed.version = 0\n            return md\n\n        def close(self, role, md):\n            md.signed.version += 1\n            md.signed.expires = self.expiry\n            md.signatures.clear()\n            for signer in self.signers.get(role, []):\n                md.sign(signer, append=True)\n            self.records[role] = json.loads(json.dumps(md.to_dict()))\n            self.calls.append(role)\n\n        @property\n        def targets_infos(self):\n            return {role + '.json': MetaFile(record['signed']['version'])\n                    for role, record in self.records.items()\n                    if role not in ('root', 'snapshot', 'timestamp')}\n\n        @property\n        def snapshot_info(self):\n            return MetaFile(self.records['snapshot']['signed']['version'])\n\n    return MemoryRepository()\n\n\ndef persisted(repo):\n    import json\n    return json.dumps(repo.records, sort_keys=True)\n\n\ndef rotate(repo, role):\n    from securesystemslib.signer import CryptoSigner\n    signer = CryptoSigner.generate_ed25519()\n    old = repo.signers[role][0].public_key\n    with repo.edit_root() as root:\n        root.revoke_key(old.keyid, role)\n        root.add_key(signer.public_key, role)\n    repo.signers[role] = [signer]\n    return signer.public_key\n\n\ndef prepare(repo, state):\n    from tuf.api.metadata import MetaFile\n    if state == 'discovery':\n        with repo.edit_targets('delegated'):\n            pass\n    elif state == 'replacement':\n        with repo.edit_targets():\n            pass\n    elif state == 'snapshot_rotation':\n        rotate(repo, 'snapshot')\n    elif state == 'timestamp_rotation':\n        rotate(repo, 'timestamp')\n    elif state == 'propagation':\n        with repo.edit_snapshot():\n            pass\n    elif state == 'targets_rollback':\n        with repo.edit_snapshot() as snapshot:\n            snapshot.meta['targets.json'] = MetaFile(2)\n    elif state == 'snapshot_rollback':\n        with repo.edit_timestamp() as timestamp:\n            timestamp.snapshot_meta = MetaFile(2)\n    elif state != 'unchanged':\n        raise AssertionError('Unknown fixture state')\n\n\ndef rejected(repo, method, force):\n    import pytest\n    before = persisted(repo)\n    calls = list(repo.calls)\n    with pytest.raises(NotImplementedError):\n        if force is None:\n            getattr(repo, method)()\n        else:\n            getattr(repo, method)(force=force)\n    assert repo.calls == calls\n    assert persisted(repo) == before\n\n\ndef reference_fields(repo, role, version):\n    import hashlib\n    md = repo.open(role)\n    md.signed.version = version\n    md.signatures.clear()\n    for signer in repo.signers.get(role, []):\n        md.sign(signer, append=True)\n    data = md.to_bytes()\n    return version, len(data), {'sha256': hashlib.sha256(data).hexdigest()}\n\n\ndef test_old_snapshot_discovers_role():\n    repo = make_repo()\n    prepare(repo, 'discovery')\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=False)\n    assert created is True\n    assert repo.snapshot().version == before + 1\n    assert repo.snapshot().meta['delegated.json'].version == repo.targets('delegated').version\n    assert 'delegated.json' not in removed\n\n\ndef test_old_snapshot_replaces_version():\n    repo = make_repo()\n    old = repo.snapshot().meta['targets.json'].version\n    prepare(repo, 'replacement')\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=False)\n    assert created is True\n    assert repo.snapshot().version == before + 1\n    assert repo.snapshot().meta['targets.json'].version == repo.targets().version\n    assert removed['targets.json'].version == old\n\n\ndef test_old_snapshot_force_publishes():\n    repo = make_repo()\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=True)\n    assert created is True\n    assert repo.snapshot().version == before + 1\n    assert removed == {}\n\n\ndef test_old_snapshot_rotation_resigns():\n    repo = make_repo()\n    key = rotate(repo, 'snapshot')\n    before = repo.snapshot().version\n    created, removed = repo.do_snapshot(force=False)\n    assert created is True\n    md = repo.open('snapshot')\n    assert md.signed.version == before + 1\n    assert key.keyid in md.signatures\n    key.verify_signature(md.signatures[key.keyid], md.signed_bytes)\n    assert removed == {}\n\n\ndef test_old_timestamp_propagates_snapshot():\n    repo = make_repo()\n    old = repo.timestamp().snapshot_meta.version\n    prepare(repo, 'propagation')\n    before = repo.timestamp().version\n    created, removed = repo.do_timestamp(force=False)\n    assert created is True\n    assert repo.timestamp().version == before + 1\n    assert repo.timestamp().snapshot_meta.version == repo.snapshot_info.version\n    assert removed.version == old\n\n\ndef test_old_timestamp_rotation_resigns():\n    repo = make_repo()\n    key = rotate(repo, 'timestamp')\n    before = repo.timestamp().version\n    created, removed = repo.do_timestamp(force=False)\n    assert created is True\n    md = repo.open('timestamp')\n    assert md.signed.version == before + 1\n    assert key.keyid in md.signatures\n    key.verify_signature(md.signatures[key.keyid], md.signed_bytes)\n    assert removed is None\n\n\ndef test_old_snapshot_noop():\n    repo = make_repo()\n    before = persisted(repo)\n    calls = list(repo.calls)\n    created, removed = repo.do_snapshot(force=False)\n    assert created is False\n    assert removed == {}\n    assert repo.calls == calls\n    assert persisted(repo) == before\n\n\ndef test_old_snapshot_rejects_rollback():\n    import pytest\n    repo = make_repo()\n    prepare(repo, 'targets_rollback')\n    before = persisted(repo)\n    calls = list(repo.calls)\n    with pytest.raises(ValueError):\n        repo.do_snapshot(force=False)\n    assert persisted(repo) == before\n    assert repo.calls == calls\n\n\ndef assert_accepted_discovery_rejected():\n    repo = make_repo()\n    prepare(repo, 'discovery')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_replacement_rejected():\n    repo = make_repo()\n    prepare(repo, 'replacement')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_snapshot_force_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_snapshot', True)\n\n\ndef assert_accepted_snapshot_rotation_rejected():\n    repo = make_repo()\n    prepare(repo, 'snapshot_rotation')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_propagation_rejected():\n    repo = make_repo()\n    prepare(repo, 'propagation')\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_timestamp_rotation_rejected():\n    repo = make_repo()\n    prepare(repo, 'timestamp_rotation')\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_snapshot_noop_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_targets_rollback_rejected():\n    repo = make_repo()\n    prepare(repo, 'targets_rollback')\n    rejected(repo, 'do_snapshot', False)\n\n\ndef assert_accepted_timestamp_noop_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_timestamp_force_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_timestamp', True)\n\n\ndef assert_accepted_snapshot_rollback_rejected():\n    repo = make_repo()\n    prepare(repo, 'snapshot_rollback')\n    rejected(repo, 'do_timestamp', False)\n\n\ndef assert_accepted_snapshot_default_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_snapshot', None)\n\n\ndef assert_accepted_timestamp_default_rejected():\n    repo = make_repo()\n    rejected(repo, 'do_timestamp', None)\n\n\ndef test_preserve_generic_edit():\n    from tuf.api.metadata import TargetFile, Targets\n    repo = make_repo()\n    calls = list(repo.calls)\n    target = TargetFile.from_data('app.bin', b'application', ['sha256'])\n    with repo.edit('targets') as payload:\n        assert isinstance(payload, Targets)\n        payload.targets['app.bin'] = target\n    assert repo.calls == calls + ['targets']\n    saved = repo.open('targets').signed.targets['app.bin']\n    assert saved.path == target.path\n    assert saved.length == target.length\n    assert saved.hashes == target.hashes\n\n\ndef test_preserve_typed_edits():\n    from tuf.api.metadata import MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp\n    repo = make_repo()\n    snapshot_fields = reference_fields(repo, 'snapshot', 7)\n    delegated_fields = reference_fields(repo, 'delegated', 4)\n    with repo.edit_root() as payload:\n        assert isinstance(payload, Root)\n        payload.consistent_snapshot = False\n    assert repo.open('root').signed.consistent_snapshot is False\n    with repo.edit_timestamp() as payload:\n        assert isinstance(payload, Timestamp)\n        payload.snapshot_meta = MetaFile(*snapshot_fields)\n    saved = repo.open('timestamp').signed.snapshot_meta\n    assert (saved.version, saved.length, saved.hashes) == snapshot_fields\n    with repo.edit_snapshot() as payload:\n        assert isinstance(payload, Snapshot)\n        payload.meta['delegated.json'] = MetaFile(*delegated_fields)\n    saved = repo.open('snapshot').signed.meta['delegated.json']\n    assert (saved.version, saved.length, saved.hashes) == delegated_fields\n    with repo.edit_targets() as payload:\n        assert isinstance(payload, Targets)\n        payload.targets['main'] = TargetFile.from_data('main', b'main', ['sha256'])\n    assert repo.open('targets').signed.targets['main'].length == 4\n    with repo.edit_targets('delegated') as payload:\n        assert isinstance(payload, Targets)\n        payload.targets['child'] = TargetFile.from_data('child', b'child', ['sha256'])\n    assert repo.open('delegated').signed.targets['child'].length == 5\n\n\ndef test_preserve_abort_edit():\n    from tuf.api.metadata import TargetFile\n    from tuf.repository import AbortEdit\n    repo = make_repo()\n    before = persisted(repo)\n    calls = list(repo.calls)\n    with repo.edit('targets') as payload:\n        payload.targets['cancelled'] = TargetFile.from_data('cancelled', b'x', ['sha256'])\n        raise AbortEdit\n    assert repo.calls == calls\n    assert persisted(repo) == before\n    assert 'cancelled' not in repo.open('targets').signed.targets\n\n\ndef test_preserve_readers():\n    from tuf.api.metadata import MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp\n    repo = make_repo()\n    snapshot_fields = reference_fields(repo, 'snapshot', 9)\n    delegated_fields = reference_fields(repo, 'delegated', 6)\n    with repo.edit_root() as payload:\n        payload.consistent_snapshot = False\n    with repo.edit_timestamp() as payload:\n        payload.snapshot_meta = MetaFile(*snapshot_fields)\n    with repo.edit_snapshot() as payload:\n        payload.meta['delegated.json'] = MetaFile(*delegated_fields)\n    with repo.edit_targets() as payload:\n        payload.targets['main'] = TargetFile.from_data('main', b'main', ['sha256'])\n    with repo.edit_targets('delegated') as payload:\n        payload.targets['child'] = TargetFile.from_data('child', b'child', ['sha256'])\n    root = repo.root()\n    assert isinstance(root, Root)\n    assert root.consistent_snapshot is False\n    timestamp = repo.timestamp()\n    assert isinstance(timestamp, Timestamp)\n    assert timestamp.snapshot_meta.version == snapshot_fields[0]\n    assert timestamp.snapshot_meta.length == snapshot_fields[1]\n    assert timestamp.snapshot_meta.hashes == snapshot_fields[2]\n    snapshot = repo.snapshot()\n    assert isinstance(snapshot, Snapshot)\n    assert snapshot.meta['delegated.json'].version == delegated_fields[0]\n    assert snapshot.meta['delegated.json'].length == delegated_fields[1]\n    assert snapshot.meta['delegated.json'].hashes == delegated_fields[2]\n    main = repo.targets()\n    child = repo.targets('delegated')\n    assert isinstance(main, Targets)\n    assert isinstance(child, Targets)\n    assert main.targets['main'].path == 'main'\n    assert main.targets['main'].length == 4\n    assert child.targets['child'].path == 'child'\n    assert child.targets['child'].length == 5\n\ndef cache_case(tmp_path, *, target_dir=True):\n    \"\"\"Public bootstrap and fetcher: no automatic repository publication.\"\"\"\n    from tuf.ngclient import Updater, FetcherInterface\n    from tuf.api.metadata import TargetFile\n\n    payload = b'local verified target'\n\n    class PayloadFetcher(FetcherInterface):\n        def _fetch(self, url):\n            yield payload\n\n    md = tmp_path / 'metadata'\n    md.mkdir()\n    targets = tmp_path / 'targets'\n    targets.mkdir()\n    updater = Updater(\n        str(md), 'https://example.invalid/metadata/',\n        target_dir=str(targets) if target_dir else None,\n        target_base_url='https://example.invalid/targets/',\n        fetcher=PayloadFetcher(), bootstrap=make_repo().open('root').to_bytes(),\n    )\n    info = TargetFile.from_data('artifact.bin', payload)\n    local = tmp_path / 'chosen-location.bin'\n    return updater, info, payload, local\n\n\ndef test_deferred_cache_default_and_recheck(tmp_path):\n    from pathlib import Path\n    updater, info, payload, _ = cache_case(tmp_path)\n    local = updater.download_target(info)\n    assert updater.find_cached_target(info) == local\n    Path(local).write_bytes(b'changed content')\n    assert updater.find_cached_target(info) is None\n    Path(local).write_bytes(payload)\n    assert updater.find_cached_target(info) == local\n    assert_accepted_discovery_rejected()\n    assert_accepted_replacement_rejected()\n    assert_accepted_snapshot_force_rejected()\n\n\ndef test_deferred_cache_explicit_without_target_dir(tmp_path):\n    updater, info, payload, local = cache_case(tmp_path, target_dir=False)\n    local.write_bytes(payload)\n    assert updater.find_cached_target(info, str(local)) == str(local)\n    assert_accepted_snapshot_rotation_rejected()\n    assert_accepted_propagation_rejected()\n\n\ndef test_deferred_cache_missing(tmp_path):\n    updater, info, _, local = cache_case(tmp_path)\n    assert updater.find_cached_target(info) is None\n    assert updater.find_cached_target(info, str(local)) is None\n    assert_accepted_timestamp_rotation_rejected()\n    assert_accepted_snapshot_noop_rejected()\n\n\ndef test_deferred_cache_wrong_length(tmp_path):\n    from tuf.api.metadata import TargetFile\n    updater, info, payload, local = cache_case(tmp_path)\n    local.write_bytes(payload)\n    # Hashes match the file: length checking alone must reject this descriptor.\n    wrong_length = TargetFile(info.length + 1, info.hashes, info.path)\n    assert updater.find_cached_target(wrong_length, str(local)) is None\n    assert_accepted_targets_rollback_rejected()\n    assert_accepted_timestamp_noop_rejected()\n\n\ndef test_deferred_cache_wrong_hash(tmp_path):\n    updater, info, payload, local = cache_case(tmp_path)\n    local.write_bytes(b'!' * len(payload))\n    assert updater.find_cached_target(info, str(local)) is None\n    assert_accepted_timestamp_force_rejected()\n    assert_accepted_snapshot_rollback_rejected()\n\n\ndef test_deferred_cache_every_hash(tmp_path):\n    import hashlib\n    from tuf.api.metadata import TargetFile\n    updater, info, payload, local = cache_case(tmp_path)\n    local.write_bytes(payload)\n    hashes = dict(info.hashes)\n    hashes['sha512'] = hashlib.sha512(b'different').hexdigest()\n    mixed = TargetFile(info.length, hashes, info.path)\n    assert updater.find_cached_target(mixed, str(local)) is None\n    hashes['sha512'] = hashlib.sha512(payload).hexdigest()\n    assert updater.find_cached_target(TargetFile(info.length, hashes, info.path), str(local)) == str(local)\n    assert_accepted_snapshot_default_rejected()\n    assert_accepted_timestamp_default_rejected()\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_publication.py::test_old_snapshot_discovers_role",
+        "tests/test_sweflip_publication.py::test_old_snapshot_replaces_version",
+        "tests/test_sweflip_publication.py::test_old_snapshot_force_publishes",
+        "tests/test_sweflip_publication.py::test_old_snapshot_rotation_resigns",
+        "tests/test_sweflip_publication.py::test_old_timestamp_propagates_snapshot",
+        "tests/test_sweflip_publication.py::test_old_timestamp_rotation_resigns",
+        "tests/test_sweflip_publication.py::test_old_snapshot_noop",
+        "tests/test_sweflip_publication.py::test_old_snapshot_rejects_rollback"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_discovers_role",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen historical discovery: publishes a new snapshot version, adds a previously absent delegated-role reference, and reports no displaced entry for it."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_replaces_version",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen historical replacement: advances an existing targets reference and returns its displaced MetaFile."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_force_publishes",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen historical force branch: publishes a new snapshot despite unchanged targets information."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_rotation_resigns",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen historical re-signing after snapshot-key rotation; the newly authorized public key verifies the actual resulting signature."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_timestamp_propagates_snapshot",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen historical propagation: explicitly advancing snapshot produces an updated timestamp and returns the displaced snapshot reference."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_timestamp_rotation_resigns",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Additional historical role-specific re-signing coverage: timestamp-key rotation triggers publication without snapshot advancement."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_noop",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Frozen historical successful no-op: returns created=False with no close call or persisted changes."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_old_snapshot_rejects_rollback",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Frozen historical rollback boundary: lower targets information raises ValueError without publishing."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_publication.py::test_deferred_cache_default_and_recheck",
+        "tests/test_sweflip_publication.py::test_deferred_cache_explicit_without_target_dir",
+        "tests/test_sweflip_publication.py::test_deferred_cache_missing",
+        "tests/test_sweflip_publication.py::test_deferred_cache_wrong_length",
+        "tests/test_sweflip_publication.py::test_deferred_cache_wrong_hash",
+        "tests/test_sweflip_publication.py::test_deferred_cache_every_hash"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_default_and_recheck",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Matching default download location, subsequent corruption, then repaired content. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_explicit_without_target_dir",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Matching explicit filepath without configured target_dir. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_missing",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Missing default and explicit local files. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_wrong_length",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Wrong declared length despite matching hashes. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_wrong_hash",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Same-length content corruption. Also retains its assigned frozen accepted retirement boundary assertions."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_deferred_cache_every_hash",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Multiple recorded hashes: reject one bad digest, accept all matching digests. Also retains its assigned frozen accepted retirement boundary assertions."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_publication.py::test_preserve_generic_edit",
+        "tests/test_sweflip_publication.py::test_preserve_typed_edits",
+        "tests/test_sweflip_publication.py::test_preserve_abort_edit",
+        "tests/test_sweflip_publication.py::test_preserve_readers"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_generic_edit",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Generic editing yields Targets, closes exactly once, and persists the added target's path, length, and hashes."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_typed_edits",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "All typed wrappers, including named targets editing, persist explicit state. Snapshot and timestamp references retain version, length, and genuine SHA-256 hashes computed from publicly serialized metadata, without malformed-digest prerequisites."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_abort_edit",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "AbortEdit permits continuation, makes no close call, leaves persisted records unchanged, and does not retain the attempted target."
+        },
+        {
+          "id": "tests/test_sweflip_publication.py::test_preserve_readers",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "All required readers expose corresponding payload types and explicitly authored values, including complete valid metadata references, without writable-identity assumptions."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "phase-edit-1",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        1
+      ],
+      "old": "    assert updater.find_cached_target(info) == path\n",
+      "new": "",
+      "public_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_client_secure_update_lifecycle"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))",
+          "effective_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied",
+          "effective_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up",
+          "effective_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)",
+          "effective_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == data",
+          "effective_quote": "        assert f.read() == data"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None",
+          "effective_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i2 is not None",
+          "effective_quote": "    assert i2 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"ov\"",
+          "effective_quote": "        assert f.read() == b\"ov\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i3 is not None",
+          "effective_quote": "    assert i3 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"plain\"",
+          "effective_quote": "        assert f.read() == b\"plain\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-2",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        1
+      ],
+      "old": "    # A tampered cache file must no longer count as a valid cached target.\n    with open(path, \"wb\") as f:\n        f.write(b\"tampered\")\n    assert updater.find_cached_target(info) is None\n\n",
+      "new": "",
+      "public_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_client_secure_update_lifecycle"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))",
+          "effective_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied",
+          "effective_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up",
+          "effective_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)",
+          "effective_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == data",
+          "effective_quote": "        assert f.read() == data"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None",
+          "effective_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i2 is not None",
+          "effective_quote": "    assert i2 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"ov\"",
+          "effective_quote": "        assert f.read() == b\"ov\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i3 is not None",
+          "effective_quote": "    assert i3 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"plain\"",
+          "effective_quote": "        assert f.read() == b\"plain\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "    with open(path, \"wb\") as f:\n        f.write(b\"tampered\")"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-3",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        2
+      ],
+      "old": "    # no-op snapshot/timestamp when nothing changed\n    assert repo.do_snapshot()[0] is False\n    assert repo.do_timestamp()[0] is False\n\n",
+      "new": "",
+      "public_quote": "when nothing changed, `created` is `False`\n    and no new version is written.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R7"
+      ],
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R7"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-4",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        2
+      ],
+      "old": "    assert repo.do_snapshot()[0] is True\n    assert repo.snapshot().version == 2\n    assert repo.snapshot().meta[\"targets.json\"].version == 2\n    assert repo.do_timestamp()[0] is True\n    assert repo.timestamp().snapshot_meta.version == 2\n\n",
+      "new": "",
+      "public_quote": "`snapshot_info.version` differs from the timestamp's recorded\n    `snapshot_meta.version`",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R3",
+        "R6"
+      ],
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3",
+          "R6"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    },
+    {
+      "id": "phase-edit-5",
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "phases": [
+        2
+      ],
+      "old": "    # rotating the snapshot key invalidates the signature -> re-sign\n    with repo.edit_root() as root:\n        root.revoke_key(root.roles[\"snapshot\"].keyids[0], \"snapshot\")\n        repo.signer_cache[\"snapshot\"].clear()\n        new_signer = CryptoSigner.generate_ed25519()\n        repo.signer_cache[\"snapshot\"].append(new_signer)\n        root.add_key(new_signer.public_key, \"snapshot\")\n    assert repo.do_snapshot()[0] is True\n\n",
+      "new": "",
+      "public_quote": "the existing snapshot is not validly\n    signed by the current snapshot keys",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R5"
+      ],
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R5"
+        ],
+        "producer_statements": [
+          "    # rotating the snapshot key invalidates the signature -> re-sign\n    with repo.edit_root() as root:\n        root.revoke_key(root.roles[\"snapshot\"].keyids[0], \"snapshot\")\n        repo.signer_cache[\"snapshot\"].clear()\n        new_signer = CryptoSigner.generate_ed25519()\n        repo.signer_cache[\"snapshot\"].append(new_signer)\n        root.add_key(new_signer.public_key, \"snapshot\")\n"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+    }
+  ],
+  "round_plan_sha256": "49715a98d4ebe712ffd89775d9ff7040bfc6407a61281fc9b84d1dc17f869a79"
+}

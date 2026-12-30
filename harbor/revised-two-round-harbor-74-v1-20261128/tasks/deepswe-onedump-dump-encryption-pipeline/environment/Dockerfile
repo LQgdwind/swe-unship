@@ -1,0 +1,2 @@
+FROM public.ecr.aws/d3j8x8q7/swe-bench-202605@sha256:5f8249a0487db09c4f3527bb9b7bd1e995ce6ad43c0a677c0e2057fa58b0b2b6
+WORKDIR /app

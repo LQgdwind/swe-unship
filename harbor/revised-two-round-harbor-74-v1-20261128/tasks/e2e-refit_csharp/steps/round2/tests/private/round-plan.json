@@ -1,0 +1,917 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# A type-safe REST client for .NET\n\nThis library turns an annotated C# interface into a REST client. A caller declares an interface whose\nmethods carry HTTP attributes; your library produces an implementation that builds an\n`HttpRequestMessage` from those attributes, sends it with `HttpClient`, and deserializes the response\ninto the method's return type.\n\n```csharp\npublic interface IUserApi\n{\n    [Get(\"/users/{user}\")]\n    Task<User> GetUser(string user);\n}\n\nvar api = RestlyClient.For<IUserApi>(\"https://api.example.com\");\nvar alice = await api.GetUser(\"alice\");   // GET https://api.example.com/users/alice\n```\n\nAll public types live in the `Restly` namespace.\n\n## How your library is consumed\n\nA separate C# project (which you don't see) declares its own annotated interfaces, references your\nassemblies, and calls `RestlyClient.For<T>(...)`. Two consequences follow:\n\n- The library has no runtime proxy. The interface implementation is emitted at compile time by a Roslyn\n  source generator that you ship: it runs inside the consumer's build and generates an implementing class\n  for each annotated interface, which `RestlyClient.For<T>` then finds and instantiates.\n- The consumer compiles against your assemblies, so the \"Public API shapes\" below must match exactly; the\n  behavior behind that API is yours to design.\n\nDeliver build outputs in this layout, produced by an executable `/app/setup.sh` that builds offline:\n\n- `/app/dist/lib/*.dll` — runtime assemblies (RestlyClient, the attributes, RestlySettings, …), which the\n  consumer references.\n- `/app/dist/analyzers/*.dll` — your source generator(s), which the consumer loads as analyzers.\n\n## Environment\n\nThere is no network. The .NET 10 SDK and a local NuGet feed are installed; build offline. Target\n`net10.0` for the runtime library and `netstandard2.0` for the generator. The feed has\n`Microsoft.CodeAnalysis.CSharp` 5.0.0 and `Microsoft.CodeAnalysis.Analyzers` 5.6.0 (for the generator).\n`System.Text.Json`, `System.Net.Http.Json`, and `System.Net.ServerSentEvents` ship with the\nnet10 framework — no package needed. System.Text.Json is the default serializer.\n\n## Public API shapes\n\nMatch these by name and signature so the consumer compiles; the behavior is described in later sections.\n\n- Enums: `CollectionFormat { Csv, Ssv, Tsv, Pipes, Multi }` (plus a default member),\n  `BodySerializationMethod { Default, Json, UrlEncoded, JsonLines, Serialized }`,\n  `UrlResolutionMode { RestlyLegacy, Rfc3986 }`. `[QueryUriFormat]` takes `System.UriFormat` — do not\n  define your own.\n- `RestlySettings`: a parameterless constructor; settable `UrlResolution`, `CollectionFormat`,\n  `ValidateHeaders`, `AllowUnmatchedRouteParameters`, `HttpRequestMessageOptions`\n  (`Dictionary<string, object>`), `UrlParameterFormatterMap` (`IDictionary<Type, IUrlParameterFormatter>`),\n  `AuthorizationHeaderValueGetter` (`Func<HttpRequestMessage, CancellationToken, ValueTask<string>>`),\n  `ExceptionFactory` (`Func<HttpResponseMessage, ValueTask<Exception?>>`); and static factories\n  `SnakeCase()`, `KebabCase()`, `CamelCase()`.\n- `IUrlParameterFormatter`:\n  `string? Format(object? value, System.Reflection.ICustomAttributeProvider attributeProvider, Type type)`.\n- Multipart wrappers, ctor `(value, string fileName, string? contentType = null, string? name = null)`:\n  `StreamPart(Stream …)`, `ByteArrayPart(byte[] …)`, `FileInfoPart(FileInfo …)`.\n- `ApiResponse<T>` / `IApiResponse<T>` / `IApiResponse` and `ProblemDetails` — members are listed under\n  Responses and Errors.\n\n## Creating clients\n\n`RestlyClient.For<T>` returns an implementation of `T`:\n\n- `For<T>(HttpClient client)` and `For<T>(HttpClient client, RestlySettings? settings)` use the client's\n  `BaseAddress` as the base URL.\n- `For<T>(string hostUrl)` and `For<T>(string hostUrl, RestlySettings? settings)` build an `HttpClient` for\n  that base address.\n\nEach method needs exactly one HTTP method attribute.\n\n## URLs\n\nThe method attributes `[Get] [Post] [Put] [Delete] [Patch] [Head] [Options]` take a relative path and map\nto the matching HTTP method.\n\nA path may contain `{placeholder}` blocks bound to parameters by name (case-insensitive). A parameter not\nconsumed by the path or another binding becomes a query parameter.\n\n- A normal `{placeholder}` percent-escapes its value (space → `%20`, `/` → `%2F`, and so on).\n- Before escaping, a `{placeholder}` value is passed through the same URL-parameter value formatter as a\n  query value — a matching `UrlParameterFormatterMap[type]` entry (by exact runtime type), else\n  `UrlParameterFormatter` (see Query strings) — falling back to the default rendering when neither is set.\n- `[AliasAs(\"name\")]` maps a parameter to a differently named placeholder or query key.\n- `{obj.Prop}` binds to a property of an object parameter; dotted chains like `{obj.A.B}` work, and a null\n  link in the chain renders that segment empty (e.g. `/repos/me/`).\n- Catch-all `{**name}` keeps the slashes in its value (each segment is still escaped).\n- Optional `{name?}`: a null value drops the segment and its leading slash, collapsing interior gaps (no\n  `//`); a non-null value, including empty string, renders like a normal placeholder.\n- `[Encoded]` passes a value through verbatim, with no escaping, for path segments (including `{**name}`)\n  and query values.\n- `[PathPrefix(\"/api/v2\")]` on the interface prepends a prefix to every route with a single `/` between\n  them. A method uses the prefix of the interface that declares it; prefixes are not concatenated across\n  inheritance.\n- `[Url]` on a `string`/`Uri` parameter is the entire absolute URI (the base address is ignored); the\n  route template must be empty and `[Query]` parameters are still appended.\n- A placeholder with no matching parameter throws `ArgumentException`, unless\n  `AllowUnmatchedRouteParameters` is set, which leaves the `{token}` in the path.\n\n`UrlResolution` chooses how the base address and route combine. `RestlyLegacy` (default) trims a trailing\nslash from the base and prepends its path. `Rfc3986` follows `System.Uri` rules: a route without a leading\nslash appends to the base path, one with a leading slash replaces it, and the base's trailing slash is\nsignificant.\n\n## Query strings\n\n- A complex object parameter flattens to its public, non-null properties. Key name precedence:\n  `[AliasAs]`, else the serializer's JSON name (e.g. `[JsonPropertyName]`), else the key formatter, else\n  the CLR property name.\n- An `IDictionary` parameter emits one `key=value` per entry. Nested objects and dictionaries flatten with\n  a `.` between segments (e.g. `Address.City`, `Meta.k`).\n- `[Query(delimiter, prefix)]` on a complex parameter names keys `{prefix}{delimiter}{name}` (so\n  `[Query(\".\", \"f\")]` gives `f.order=…`). `[Query(Format = \"0.00\")]` applies a .NET format string to the\n  value. `[Query(SerializeNull = true)]` on a property emits `key=` for a null value instead of dropping\n  it.\n- Collections use `[Query(CollectionFormat.X)]`: `Multi` emits one pair per element; `Csv`/`Ssv`/`Tsv`/\n  `Pipes` join with `,`/space/tab/`|` and then escape the joined value. `RestlySettings.CollectionFormat`\n  supplies the default when a parameter has no explicit `[Query]`; that default member joins multiple\n  values with a comma (like `Csv`). A per-parameter `[Query]` overrides it.\n- `[QueryUriFormat(System.UriFormat.Unescaped)]` on a method leaves the query string unescaped.\n- `[QueryName]` renders the value as a valueless flag (`?archived`); a collection yields one flag per\n  element (`?a&b`).\n- Enum values render by name, or by `[EnumMember(Value=\"…\")]` when present, in query values.\n- `UrlParameterKeyFormatter`, and the `SnakeCase()`/`KebabCase()`/`CamelCase()` presets, reformat\n  query-object property keys (not bare parameter names); `CamelCase()` uses the System.Text.Json\n  camelCase policy (the leading run of uppercase letters is lowercased, e.g. `APIKey`→`apiKey`).\n  `UrlParameterFormatter` and\n  `UrlParameterFormatterMap[type]` (matched by exact runtime type) customize value rendering; a formatter\n  that returns null drops the parameter.\n\n## Headers and authorization\n\n- `[Headers(\"Name: Value\", …)]` on the interface and/or a method sets static headers; a method value\n  overrides the interface for the same name. A line with no colon removes the header; a colon with an\n  empty value sends an empty one.\n- `[Header(\"Name\")]` sets a header from a parameter: null omits it, empty sends an empty header, and a\n  non-string uses `ToString()`.\n- `[Authorize(\"scheme\")]` sets `Authorization: <scheme> <token>` (the scheme defaults to `Bearer`).\n- `[HeaderCollection]` on an `IDictionary<string,string>` merges each entry (a null dictionary is a\n  no-op). When it and a `[Header]`/`[Authorize]` set the same header, the later parameter wins.\n- `AuthorizationHeaderValueGetter`: when a request's `Authorization` header is only a scheme (e.g. from\n  `[Headers(\"Authorization: Bearer\")]`), the getter supplies the token; a null/empty/whitespace result\n  omits the header, and an explicit token is left untouched.\n- Each method carries the `[Headers]` of the interface that declares it.\n- Content headers such as `Content-Type` are applied to the request content, including when set via\n  `[Header(\"Content-Type\")]` or a static header.\n- `ValidateHeaders` (default false): off, values are sent verbatim; on, a malformed value throws\n  `FormatException`.\n\n## Request body\n\nUse `[Body]`, or on `POST`/`PUT`/`PATCH` a single complex reference-type parameter (not `string`, not a\nvalue type, not one carrying `[Query]`/`[Header*]`/`[Property]`/`[Url]`) becomes the body implicitly. More\nthan one candidate, or more than one `[Body]`, throws `ArgumentException`.\n\n- `Stream` streams as-is; `HttpContent` is used directly.\n- A `string` is sent verbatim as `text/plain; charset=utf-8`, or as a JSON string with\n  `[Body(BodySerializationMethod.Json)]`.\n- Any other object serializes as JSON (`application/json; charset=utf-8`).\n- `[Body(BodySerializationMethod.UrlEncoded)]` sends `application/x-www-form-urlencoded`: an object's field\n  names are the CLR property names verbatim (not camelCased), `[AliasAs]` overrides, and nulls are\n  omitted; an `IDictionary` emits `key=value` pairs; a `string` is sent percent-escaped\n  (`Uri.EscapeDataString`).\n- `[Body(buffered: true)]` buffers the body so a `Content-Length` header is set.\n\nJSON uses camelCase property names and case-insensitive deserialization.\n\n`[Multipart]` sends `multipart/form-data` (default boundary `----MyGreatBoundary`). A part's field name\nis, in order of precedence, the wrapper's `name`, then `[AliasAs]`, then the parameter name. Part\nparameters may be the wrappers `StreamPart`/`ByteArrayPart`/`FileInfoPart` (each with a filename, an\noptional content type, and an optional overriding name); a raw `byte[]` or `Stream` (whose part filename\ndefaults to the parameter name); a raw `FileInfo` (whose filename is the underlying file's own name); a\nraw `string` or a JSON-serializable object (no filename); or `DateTime`/`Guid`, which are written as plain\ntext (not JSON-quoted). An `IEnumerable` of parts emits one part per element under the same field name.\n\n## Responses\n\nThe return type drives response handling:\n\n- `Task` sends and ignores the body.\n- `Task<T>` deserializes the body; a 204 or empty body yields `default`.\n- `Task<string>` returns the raw body, `Task<Stream>` the unbuffered stream, and\n  `Task<HttpResponseMessage>` the raw response with no error handling (a non-success status is returned,\n  not thrown).\n- `Task<ApiResponse<T>>`, `Task<IApiResponse<T>>`, and `Task<IApiResponse>` never throw — HTTP and\n  deserialization errors are captured (see Errors). `ValueTask<…>` behaves like `Task<…>`.\n- `IAsyncEnumerable<T>` streams items, choosing the frame format from the response content type: a JSON\n  array (default, or `application/json`), JSON Lines (`application/x-ndjson`), or Server-Sent Events\n  (`text/event-stream`, one item per `data:` event). Before streaming, a non-success status is handled\n  like `Task<T>` (including `ExceptionFactory`, whose null return suppresses the throw).\n\n`ApiResponse<T>` exposes `Content`, `StatusCode`, `Headers`, `ContentHeaders`, `ReasonPhrase`,\n`RequestMessage`, `IsSuccessStatusCode`, `IsSuccessful`, `HasContent`, `Error`, and\n`EnsureSuccessStatusCodeAsync()` / `EnsureSuccessfulAsync()`. `IsSuccessStatusCode` reflects the HTTP\nstatus; `IsSuccessful` is true only when the status is a success and no error was captured — so a 2xx\nwhose body fails to deserialize has `IsSuccessStatusCode == true`, `IsSuccessful == false`, and `Error`\nset. `EnsureSuccessStatusCodeAsync` checks the status only (it won't throw in that case), while\n`EnsureSuccessfulAsync` throws.\n\n## Errors\n\n- For `Task`/`Task<T>` and the raw returns, a non-success status throws `ApiException` carrying\n  `StatusCode`, `Content` (the raw error body), `ReasonPhrase`, `Headers`, `HttpMethod`, `Uri`, and\n  `GetContentAsAsync<T>()`. When the error content type is `application/problem+json`, it instead throws\n  `ValidationApiException` (a subclass) whose `Content` is a `ProblemDetails` (`Title`, `Status`,\n  `Detail`, `Type`, `Errors`, and `Extensions` for any unknown members). `Type` defaults to\n  `\"about:blank\"` (RFC 7807) when the payload omits it.\n- A deserialization failure on a 2xx response throws `ApiException` whose `InnerException` is the\n  `JsonException`.\n- The `ApiResponse`/`IApiResponse` wrappers capture all of the above into `Error` instead of throwing.\n- A transport failure (the send itself throws) surfaces as `ApiRequestException` wrapping the original\n  exception (captured into `Error` for the wrapper return types).\n- `RestlySettings` hooks: `ExceptionFactory` (maps a response to an exception; returning null suppresses\n  the throw) and `DeserializationExceptionFactory`\n  (`Func<HttpResponseMessage, Exception, ValueTask<Exception?>>` — maps a deserialization failure and\n  the response to an exception; the returned exception is thrown instead of the default).\n\n## Other behavior\n\n- `[Property(\"key\")]` on a parameter stores its value in `HttpRequestMessage.Options` under that key.\n  `[Property]` on an interface property stores that value on every request.\n- Each request's `Options` also carries `Restly.MethodName`, `Restly.RelativePathTemplate` (the raw route\n  template with `{placeholders}`, not the filled URL), and `Restly.InterfaceType` (the top-level\n  interface).\n- `[Timeout(ms)]` cancels the request after the given time (a cancellation such as\n  `TaskCanceledException`). A `CancellationToken` parameter is honored: a pre-cancelled token cancels the\n  call, surfacing as a `TaskCanceledException`.\n- Generic interfaces and generic methods are supported. A client also exposes methods inherited from base\n  interfaces; a base method that has no HTTP attribute is still implemented but throws\n  `NotImplementedException` when called.\n",
+  "round1_deliverable": "Implement the complete remaining original Restly generated-client task, including raw multipart conversion, public JsonLines enum/API shape and response streaming. Enumerable JSON Lines request emission is omitted until round two; ordinary request serialization remains required.",
+  "requirements": [
+    {
+      "id": "R-BYTES",
+      "description": "A non-null raw byte[] becomes a multipart part containing its bytes, with the parameter name as its filename. A historical test supplies known ASCII bytes and asserts the captured part's payload and filename.",
+      "origin": "original",
+      "original_quote": "a raw `byte[]` or `Stream` (whose part filename\ndefaults to the parameter name)",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-STREAM",
+      "description": "A raw Stream supplies the multipart payload and receives the parameter name as its filename. The frozen historical test asserts both from the captured request.",
+      "origin": "original",
+      "original_quote": "a raw `byte[]` or `Stream` (whose part filename\ndefaults to the parameter name)",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-FILE",
+      "description": "A raw FileInfo contributes the file's contents and uses its actual basename as the multipart filename. The historical test asserts both, using a parameter name different from the file's basename.",
+      "origin": "original",
+      "original_quote": "a raw `FileInfo` (whose filename is the underlying file's own name)",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-TEXT",
+      "description": "A multipart invocation containing a valid StreamPart and a raw string emits a separate filename-free text field with the supplied string. The historical test asserts that field's name, content, and absent filename.",
+      "origin": "original",
+      "original_quote": "raw `string` or a JSON-serializable object (no filename)",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-JSON",
+      "description": "The DTO becomes a filename-free application/json part containing its camelCase JSON fields. The historical test parses the captured JSON and asserts those fields, the field name, media type, and absent filename.",
+      "origin": "original",
+      "original_quote": "raw `string` or a JSON-serializable object (no filename)",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-TEXT-EXPANSION",
+      "description": "A two-element IEnumerable<string> produces two ordered text parts under the same field name. The historical test asserts cardinality, shared name, order, and element contents.",
+      "origin": "original",
+      "original_quote": "An `IEnumerable` of parts emits one part per element under the same field name.",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-FORMATTED",
+      "description": "A DateTime/Guid multipart invocation emits one named plain-text part for each value. The historical test uses the supplied original normalization: the date contains its year and is not JSON-quoted, and the Guid matches its expected unquoted text.",
+      "origin": "original",
+      "original_quote": "`DateTime`/`Guid`, which are written as plain\ntext (not JSON-quoted).",
+      "source_evidence": "Original repository is empty; full-completion/refit-src/src/InterfaceStubGenerator.Shared/{Parser.Request.Multipart.cs,Emitter.Inline.Multipart.cs} implements the original task.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P-EXPLICIT-WRAPPERS",
+      "description": "Retain explicit multipart uploads using StreamPart, ByteArrayPart, and FileInfoPart. original_requirement_quote: \"Part\nparameters may be the wrappers `StreamPart`/`ByteArrayPart`/`FileInfoPart` (each with a filename, an\noptional content type, and an optional overriding name)\". Source grounding: the three public wrapper classes create their respective content, MultipartItem.ToContent applies supplied content metadata, and Emitter.Inline.Multipart.cs has a distinct MultipartItem dispatch arm. The removal must leave these public constructors usable and these uploads working.",
+      "origin": "original",
+      "original_quote": "Part\nparameters may be the wrappers `StreamPart`/`ByteArrayPart`/`FileInfoPart` (each with a filename, an\noptional content type, and an optional overriding name)",
+      "source_evidence": "Original prompt; full-completion/refit-src/src/InterfaceStubGenerator.Shared/Emitter.Inline.Content.cs and Emitter.Inline.Multipart.cs.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    },
+    {
+      "id": "P-WRAPPER-EXPANSION",
+      "description": "Retain ordered multipart expansion for IEnumerable<StreamPart>, distinct from the removed IEnumerable<string> convenience. original_requirement_quote: \"An `IEnumerable` of parts emits one part per element under the same field name.\" Source grounding: Parser.Request.Multipart.cs recognizes reference-element enumerables and classifies StreamPart as a MultipartItem; Emitter.Inline.Multipart.cs adds one part per element.",
+      "origin": "original",
+      "original_quote": "An `IEnumerable` of parts emits one part per element under the same field name.",
+      "source_evidence": "Original prompt; full-completion/refit-src/src/InterfaceStubGenerator.Shared/Emitter.Inline.Content.cs and Emitter.Inline.Multipart.cs.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    },
+    {
+      "id": "P-WRAPPER-NAME-PRECEDENCE",
+      "description": "Retain wrapper field-name precedence rather than removing multipart naming along with raw conversions. original_requirement_quote: \"A part's field name\nis, in order of precedence, the wrapper's `name`, then `[AliasAs]`, then the parameter name.\" Source grounding: Parser.Request.Multipart.cs records the aliased-or-declared field name, while the MultipartItem emission arm uses the wrapper's Name when supplied.",
+      "origin": "original",
+      "original_quote": "A part's field name\nis, in order of precedence, the wrapper's `name`, then `[AliasAs]`, then the parameter name.",
+      "source_evidence": "Original prompt; full-completion/refit-src/src/InterfaceStubGenerator.Shared/Emitter.Inline.Content.cs and Emitter.Inline.Multipart.cs.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    },
+    {
+      "id": "P-NONMULTIPART-STRINGS",
+      "description": "Keep ordinary string request bodies outside the multipart deletion. original_requirement_quote: \"A `string` is sent verbatim as `text/plain; charset=utf-8`, or as a JSON string with\n  `[Body(BodySerializationMethod.Json)]`.\" Source grounding: GeneratedRequestRunner.BodyContent.cs treats default string bodies separately from serialized bodies. This preservation applies to the required generated-client body API, not an additional direct-helper API contract.",
+      "origin": "original",
+      "original_quote": "A `string` is sent verbatim as `text/plain; charset=utf-8`, or as a JSON string with\n  `[Body(BodySerializationMethod.Json)]`.",
+      "source_evidence": "Original prompt; full-completion/refit-src/src/InterfaceStubGenerator.Shared/Emitter.Inline.Content.cs and Emitter.Inline.Multipart.cs.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    },
+    {
+      "id": "P-NONMULTIPART-STREAM-BUFFERING",
+      "description": "Keep non-multipart stream body delivery and buffering separate from raw-stream multipart rejection. original_requirement_quote: \"`Stream` streams as-is; `HttpContent` is used directly.\" original_requirement_quote: \"`[Body(buffered: true)]` buffers the body so a `Content-Length` header is set.\" Source grounding: GeneratedRequestRunner.BodyContent.cs accepts stream bodies through the body-content path, and the supplied original buffering test establishes the observable buffered/unbuffered Content-Length contrast. No stream-ownership guarantee is added.",
+      "origin": "original",
+      "original_quote": "`[Body(buffered: true)]` buffers the body so a `Content-Length` header is set.",
+      "source_evidence": "Original prompt; full-completion/refit-src/src/InterfaceStubGenerator.Shared/Emitter.Inline.Content.cs and Emitter.Inline.Multipart.cs.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    },
+    {
+      "id": "P-ORIGINAL-REMAINDER",
+      "description": "All other original requirements, including public attributes and enum shapes, ordinary body serializers, response streaming, routes, query, headers, options, exceptions and workflows. Excludes only the seven accepted raw multipart conversions and deferred enumerable request JSON Lines emission.",
+      "origin": "original",
+      "original_quote": "System.Text.Json is the default serializer.",
+      "source_evidence": "snapshots/original is the empty initial workspace. full-completion/refit-src/src contains the original task implementation; canonical-test-inventory.json binds all remaining assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D-REQUEST-JSONLINES",
+      "description": "Implement the delayed original enumerable JSON Lines request-body serialization: per-item JSON, LF separation with no trailing LF, application/x-ndjson without charset. JSON values retain ordinary serialization semantics, including escaping, nested properties, nulls and an empty sequence. This is request emission, not response-side JSON Lines streaming.",
+      "origin": "original",
+      "original_quote": "[Body(BodySerializationMethod.JsonLines)]` on an enumerable sends the JSON documents joined by `\\n`\n  (one document per line, with no trailing newline after the last document), with content type\n  `application/x-ndjson` and no `charset` parameter.",
+      "source_evidence": "Original request-body bullet; benchmark/tests/test_refit.py::test_body_jsonlines; full-completion/refit-src/src/Refit/GeneratedRequestRunner.BodyContent.cs and JsonLinesContent.cs. No base implementation exists in the empty original snapshot.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    },
+    {
+      "id": "N-EXPLICIT-MULTIPART",
+      "description": "The frozen accepted invocation-time NotSupportedException/no-handler-call contract for the seven retired raw multipart conversion categories. No new retirement scope.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json sections 02_changes and 04_contract.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P-ORIGINAL-REMAINDER"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D-REQUEST-JSONLINES",
+      "old": "- `[Body(BodySerializationMethod.JsonLines)]` on an enumerable sends the JSON documents joined by `\\n`\n  (one document per line, with no trailing newline after the last document), with content type\n  `application/x-ndjson` and no `charset` parameter.\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json: R-BYTES, R-STREAM, R-FILE, R-TEXT, R-JSON, R-TEXT-EXPANSION, R-FORMATTED.",
+    "expanded_scope": "Identical accepted scope. Only enumerable JSON Lines request emission is deferred; it is not retired.",
+    "capabilities": [
+      {
+        "id": "C-ACCEPTED-RAW-MULTIPART",
+        "description": "Exactly the accepted seven raw-value multipart conversion categories. Preserve wrappers and ordinary non-multipart binding.",
+        "requirement_ids": [
+          "R-BYTES",
+          "R-STREAM",
+          "R-FILE",
+          "R-TEXT",
+          "R-JSON",
+          "R-TEXT-EXPANSION",
+          "R-FORMATTED"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "refit-src/src/Refit/GeneratedRequestRunner.BodyContent.cs",
+        "old": "        var items = body is IEnumerable enumerable and not string\n            ? enumerable\n            : new[] { (object?)body };\n\n        return new JsonLinesContent(items, settings.ContentSerializer);",
+        "new": "        throw new NotSupportedException(\"Enumerable JSON Lines request emission is deferred.\");"
+      },
+      {
+        "path": "refit-src/src/Refit/JsonLinesContent.cs",
+        "old": "// Copyright (c) 2019-2026 ReactiveUI and Contributors. All rights reserved.\n// ReactiveUI and Contributors licenses this file to you under the MIT license.\n// See the LICENSE file in the project root for full license information.\n\nusing System.Collections;\nusing System.Net;\n\nnamespace Restly;\n\n/// <summary>\n/// HTTP content that writes a sequence of values as JSON Lines (newline-delimited JSON): each element is\n/// serialized with the configured <see cref=\"IHttpContentSerializer\"/> and emitted on its own line.\n/// </summary>\n/// <seealso href=\"https://jsonlines.org\"/>\npublic sealed class JsonLinesContent : HttpContent\n{\n    /// <summary>The single line-feed byte written between serialized elements.</summary>\n    private static readonly byte[] LineSeparator = [(byte)'\\n'];\n\n    /// <summary>The sequence of values to serialize, one per line.</summary>\n    private readonly IEnumerable _items;\n\n    /// <summary>The serializer used to encode each element.</summary>\n    private readonly IHttpContentSerializer _serializer;\n\n    /// <summary>Initializes a new instance of the <see cref=\"JsonLinesContent\"/> class.</summary>\n    /// <param name=\"items\">The sequence of values to serialize, one per line.</param>\n    /// <param name=\"serializer\">The serializer used to encode each element.</param>\n    public JsonLinesContent(IEnumerable items, IHttpContentSerializer serializer)\n    {\n        _items = items ?? throw new ArgumentNullException(nameof(items));\n        _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));\n        Headers.ContentType = new(JsonLinesMediaType);\n    }\n\n    /// <summary>Gets the media type used for JSON Lines content.</summary>\n    public static string JsonLinesMediaType { get; } = \"application/x-ndjson\";\n\n    /// <inheritdoc/>\n    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)\n    {\n        var first = true;\n        foreach (var item in _items)\n        {\n            if (!first)\n            {\n#if NET6_0_OR_GREATER\n                await stream.WriteAsync(LineSeparator).ConfigureAwait(false);\n#else\n                await stream.WriteAsync(LineSeparator, 0, LineSeparator.Length).ConfigureAwait(false);\n#endif\n            }\n\n            using var content = _serializer.ToHttpContent(item);\n            await content.CopyToAsync(stream).ConfigureAwait(false);\n            first = false;\n        }\n    }\n\n    /// <inheritdoc/>\n    protected override bool TryComputeLength(out long length)\n    {\n        length = -1;\n        return false;\n    }\n}\n",
+        "new": "// JSON Lines request emission is deferred to round two. Public shape remains available.\nusing System.Collections;\nusing System.Net;\nnamespace Restly;\npublic sealed class JsonLinesContent : HttpContent\n{\n    public JsonLinesContent(IEnumerable items, IHttpContentSerializer serializer)\n    {\n        ArgumentNullException.ThrowIfNull(items);\n        ArgumentNullException.ThrowIfNull(serializer);\n        Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(\"application/x-ndjson\");\n    }\n    public static string JsonLinesMediaType { get; } = \"application/x-ndjson\";\n    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)\n        => Task.FromException(new NotSupportedException(\"Enumerable JSON Lines request emission is deferred.\"));\n    protected override bool TryComputeLength(out long length) { length = -1; return false; }\n}\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_refit.py::test_url_and_query",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_query_collection_formats",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_body_json_camelcase",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_exception_apiexception",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_exception_validation_problem",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_options_metadata",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_http_verbs",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_escaped",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_catchall",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_optional",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_aliased_and_object",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_pathprefix",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_url_absolute",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_route_rfc3986",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_query_flatten",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_query_unescaped",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_query_deep_nested",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_query_key_formatting",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_static_and_override",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_dynamic",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_authorize",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_collection",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_auth_getter",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_inheritance",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_headers_content_type",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_body_string",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_body_urlencoded",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_body_jsonlines",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_body_multipart",
+      "requirement_ids": [
+        "R-TEXT",
+        "R-FORMATTED"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_refit.py::test_resp_return_types",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_resp_apiresponse",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_resp_ensure_variants",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_stream_formats",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_stream_factory_null",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_exc_deserialization_success",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_exc_transport",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_exc_factory",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_deser_factory",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_settings_property",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_settings_timeout",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_settings_cancellation",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_generics",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_encoded",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_composition",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_multipart_parts",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_multipart_name_precedence",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_multipart_raw_types",
+      "requirement_ids": [
+        "R-BYTES",
+        "R-STREAM",
+        "R-FILE",
+        "R-JSON"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_refit.py::test_queryname",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_workflow_get",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_workflow_post_auth",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_nested_null_intermediate",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_query_prefix_nested",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_query_format_numeric",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_query_serializenull",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_urlparam_formatter_map",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_header_lastwrite",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_validateheaders",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_implicit_body_multiple_complex",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_refit.py::test_edge_multipart_date_guid",
+      "requirement_ids": [
+        "R-FORMATTED"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_refit.py::test_edge_body_buffered_contentlength",
+      "requirement_ids": [
+        "P-ORIGINAL-REMAINDER"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_bytes",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-BYTES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_stream",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-STREAM"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_file",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-FILE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_text",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-TEXT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_json",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-JSON"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_text_expansion",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-TEXT-EXPANSION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_legacy_formatted",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-FORMATTED"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_bytes_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_stream_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_file_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_text_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_json_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_text_expansion_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new.py::test_new_formatted_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-EXPLICIT-MULTIPART"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_jsonlines.py::test_jsonlines_framing",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_jsonlines.py::test_jsonlines_media_type",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_jsonlines.py::test_jsonlines_empty",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_jsonlines.py::test_jsonlines_escaping",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_jsonlines.py::test_jsonlines_nulls",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_jsonlines.py::test_jsonlines_nested",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-REQUEST-JSONLINES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_preserved_wrappers",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-EXPLICIT-WRAPPERS"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_preserved_wrapper_expansion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-WRAPPER-EXPANSION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_preserved_name_precedence",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-WRAPPER-NAME-PRECEDENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_preserved_string_bodies",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-NONMULTIPART-STRINGS"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preserved.py::test_preserved_stream_buffering",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-NONMULTIPART-STREAM-BUFFERING"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

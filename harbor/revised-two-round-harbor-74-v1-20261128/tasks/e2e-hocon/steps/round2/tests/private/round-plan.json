@@ -1,0 +1,1392 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Lattice Configuration Library (`com.lattice.config`)\n\nImplement a configuration library for the JVM, written in **plain Java with no external\ndependencies**. It parses a human-friendly configuration format (a superset of JSON, described\nbelow), exposes an immutable typed-access API over the parsed data, resolves variable\nsubstitutions, merges configurations, converts values into durations/periods/byte-sizes, and can\nbind a configuration subtree onto a Java bean.\n\nEverything lives under the package `com.lattice.config`. Organize internal helper classes however\nyou like, but the public types named below must be importable at exactly the paths given (tests\n`import com.lattice.config.*;`).\n\nThe library must compile as plain Java (target Java 8) with `javac` and have no third-party\ndependencies.\n\n---\n\n## 1. The configuration format\n\nThe format is a superset of JSON: **every valid JSON document is a valid configuration document and\nparses to the same data.** On top of JSON it adds the leniencies below. A parsed document is always\na JSON-equivalent tree (objects, lists, strings, numbers, booleans, null).\n\n**Leniencies over JSON:**\n\n- **Comments**: `#` and `//` begin a comment that runs to end of line. Comments never affect values.\n- **Root braces optional**: a document may omit the outermost `{ }`.\n- **`=` as a synonym for `:`** between a key and its value.\n- **Omit the separator before `{`**: `foo { a : 1 }` means `foo : { a : 1 }`.\n- **Commas optional**: a newline can separate object fields or array elements in place of a comma.\n- **Trailing commas** are allowed after the last element of an object or array.\n- **Unquoted strings**: an unquoted run of characters is a string. Adjacent value tokens on one line\n  concatenate (see §5).\n- **Unquoted keys with dots**: `foo.bar = 1` is equivalent to `foo { bar = 1 }` (the key path is\n  split on `.` into nested objects). This applies to numeric-looking keys too: `0.1.2 = x` nests\n  three levels (`0` → `1` → `2`).\n- **Duplicate keys**: a later value for the same key overrides an earlier one, **except** when both\n  values are objects, in which case the two objects are **deep-merged** (recursively, later fields\n  winning). A non-object value (including `null`) assigned to a key **resets** it, discarding any\n  earlier object before a later object merges on top.\n- **Quoted keys/values** use JSON string syntax. A quoted key containing `.` (e.g. `\"a.b\"`) is a\n  **single** key element, not a path. Standard JSON escapes (`\\n \\t \\\" \\\\ \\b \\f \\r` and `\\uXXXX`)\n  are decoded on parse.\n- **Triple-quoted strings** (`\"\"\"...\"\"\"`) are multi-line raw strings: inner newlines and characters\n  are preserved verbatim, no escape processing.\n- Keys may contain characters like `/` and `-` unquoted (e.g. `/a/b/c = 42`).\n\n**Parse errors** (see §8 for the exception hierarchy) are reported as `ConfigException.Parse` — for\nexample two key/value pairs on one line with no separator between them, an unclosed brace, or a\nmissing value. In JSON-syntax mode (see §7), the extended leniencies above are rejected as parse\nerrors.\n\n---\n\n## 2. Entry points (`ConfigFactory`)\n\n`public final class ConfigFactory` — static factory methods. The ones you must provide:\n\n- `Config parseString(String s)` — parse a document in the default (superset) syntax.\n- `Config parseString(String s, ConfigParseOptions options)` — parse using the given options\n  (see §7 for `ConfigParseOptions` / `ConfigSyntax`).\n- `Config parseProperties(java.util.Properties props)` — build a `Config` from a Java `Properties`\n  object (see §9).\n- `Config empty()` — an empty `Config` (`isEmpty()` is true).\n\nA freshly parsed `Config` is **not** resolved: substitutions (§4) are handled only when you call\n`resolve()`.\n\n---\n\n## 3. Reading values (`Config`)\n\n`public interface Config` is an **immutable** map from dot-separated **path expressions** to values.\nA path like `a.b.c` looks up key `c` in object `b` in object `a`. All transforming methods return a\n**new** `Config`; nothing mutates in place. Values read through `Config` are never null (a JSON\n`null` is treated as absent — see `hasPath` / `getIsNull`).\n\n**Structure / navigation:**\n\n- `ConfigObject root()` — the underlying object tree (see §6).\n- `boolean isEmpty()`\n- `boolean hasPath(String path)` — true if a **non-null** value is present at `path`.\n- `boolean hasPathOrNull(String path)` — true if a value is present, **even if it is null**.\n- `boolean getIsNull(String path)` — true if the value at `path` exists and is null; throws\n  `ConfigException.Missing` if the path is entirely unset.\n- `java.util.Set<java.util.Map.Entry<String, ConfigValue>> entrySet()` — the set of **leaf**\n  path→value pairs (recurses the tree; excludes null values; keys are path expressions).\n- `Config getConfig(String path)` — the subtree at `path` as a `Config`.\n- `ConfigObject getObject(String path)` — the subtree as a `ConfigObject`.\n- `ConfigValue getValue(String path)` — the raw value (see §6).\n\n**Typed getters.** Each throws `ConfigException.Missing` if unset, `ConfigException.Null` if the\nvalue is null, and `ConfigException.WrongType` if present but not convertible. Path syntax errors\nthrow `ConfigException.BadPath`.\n\n- `boolean getBoolean(String path)`, `Number getNumber(String path)`,\n  `int getInt(String path)`, `long getLong(String path)`, `double getDouble(String path)`,\n  `String getString(String path)`, `Object getAnyRef(String path)`.\n- List forms returning `java.util.List<T>`: `getBooleanList`, `getNumberList`, `getIntList`,\n  `getLongList`, `getDoubleList`, `getStringList`, `getObjectList`, `getConfigList`,\n  `getAnyRefList`, and `ConfigList getList(String path)` (see §6).\n- Enum forms: `<T extends Enum<T>> T getEnum(Class<T> enumClass, String path)` reads an enum constant\n  by its name; `<T extends Enum<T>> List<T> getEnumList(Class<T> enumClass, String path)` reads a\n  list of them. An unrecognized constant name throws `ConfigException.BadValue`.\n\n**Type conversions** performed by the getters:\n\n- **Number ↔ string**: a number read via `getString` yields its literal string form; a numeric\n  string read via `getInt`/`getDouble`/etc. is parsed as that number.\n- **String → boolean**: `true`/`yes`/`on` → `true`; `false`/`no`/`off` → `false`. Any other string\n  is `WrongType` for `getBoolean`.\n- **`getInt` truncation**: a floating value is narrowed toward zero (`3.99` → `3`, `-3.99` → `-3`),\n  as with a Java narrowing primitive conversion.\n- **`getInt` range**: a value outside 32-bit `int` range throws `ConfigException.WrongType` (it does\n  not silently wrap); `getLong` still returns it.\n- An **empty array** `[]` is a valid value for **any** typed-list getter (yielding an empty list).\n\n**Transforming a `Config` (each returns a new instance):**\n\n- `Config withValue(String path, ConfigValue value)` — copy with `path` set to `value`\n  (see `ConfigValueFactory`, §6).\n- `Config withOnlyPath(String path)` — copy retaining only that path (and its subtree).\n- `Config withoutPath(String path)` — copy with that path removed.\n- `Config atPath(String path)` — wrap this config beneath `path` (a path expression).\n- `Config atKey(String key)` — wrap this config beneath a single `key` (not a path).\n- `Config withFallback(ConfigMergeable other)` — merge (see §4/§5-merge).\n\n**Validation:**\n\n- `void checkValid(Config reference, String... restrictToPaths)` — validate this (resolved) config\n  against a `reference` config, throwing `ConfigException.ValidationFailed` if it is invalid. Rules:\n  every path present in `reference` must be present here, or validation fails; a type that is\n  incompatible with the reference's type at the same path fails (with the important exception that a\n  **string is treated as compatible with any scalar type** — strings often stand in for numbers,\n  durations, etc. — and any type may be null or override null). An **object vs. non-object** (or\n  list vs. non-list) mismatch does fail. If `restrictToPaths` is non-empty, only those paths (and\n  their subtrees) are validated; paths in `reference` but not under any restrict path are ignored.\n  Both configs must be resolved first: calling `checkValid` on an unresolved config throws\n  `ConfigException.NotResolved`. The thrown `ValidationFailed` exposes an\n  `Iterable` of problem descriptions via `problems()` (one per offending path).\n\n---\n\n## 4. Substitutions and resolution\n\nA value may reference another path with the substitution syntax:\n\n- `${path}` — a **required** reference.\n- `${?path}` — an **optional** reference.\n\nA freshly parsed `Config` that contains **no** substitutions is already fully resolved\n(`isResolved()` is true), and all typed getters — including the unit getters of §11 (`getBytes`,\n`getDuration`, `getPeriod`, …) — work on it directly **without** an explicit `resolve()` call. You\nonly need `resolve()` when the document actually contains `${...}` references. Calling a getter for\na value that still contains an unresolved substitution throws `ConfigException.NotResolved`.\n\nResolution is triggered by:\n\n- `Config resolve()` — return a copy with all substitutions replaced. Uses this config as the\n  lookup root: `${a.b}` resolves to `getValue(\"a.b\")`.\n- `Config resolve(ConfigResolveOptions options)` — as above with options; with\n  `setAllowUnresolved(true)`, unresolved references are left in place instead of throwing.\n- `boolean isResolved()` — true if no unresolved substitutions remain (true immediately for a\n  document that had none).\n- `Config resolveWith(Config source)` — reserve this signature for the next phase; external-source\n  substitution resolution is not required or implemented in this phase. Ordinary `resolve()` remains required.\n\n**Resolution semantics:**\n\n- A `${path}` resolves to the value the referenced path has **after** all overrides/merges are\n  applied (references see the final value, not an intermediate one).\n- References may chain (`a → b → c`) and are followed transitively.\n- **Required missing** (`${x}` with no `x`) → `ConfigException.UnresolvedSubstitution`.\n- **Optional missing** (`${?x}` with no `x`): the enclosing field/element simply **disappears** (an\n  object field vanishes; an array element is dropped; a whole document can become empty).\n- **Cycles** (`a: ${a}`, or `a: ${b}, b: ${a}`) → `ConfigException.UnresolvedSubstitution` whose\n  message contains the word `cycle`. A required-missing error message does **not** contain `cycle`.\n- **Self-reference / look-back**: when a key is assigned `${sameKey}` after already having a value,\n  the substitution uses the **prior** value of that key in the merge stack (`a = 1` then\n  `a = ${a}` → `1`). This includes accumulation in string concatenation: `a = 1`, then\n  `a = ${a}foo` → `\"1foo\"`; repeated appends accumulate (`${a}x`,`${a}y`,`${a}z` → `\"1xyz\"`).\n- An **override hides** an otherwise-undefined or circular reference: `a = ${nonexistent}` followed\n  by `a = 42` resolves to `42`.\n- **Optional self-reference with no prior value** vanishes: `a = ${?a}` → the field disappears;\n  `a = ${?a}foo` → `\"foo\"`.\n- A reference to a **child field** of an object from a sibling field within the same object is a\n  normal reference, not a self-reference: `bar { foo = 42, baz = ${bar.foo} }` → `baz` = 42.\n- A substitution inside a quoted/unquoted string concatenation substitutes into the string\n  (`start<${x}>end`). An optional-missing reference inside a string yields an empty span\n  (`start<${?missing}>end` → `\"start<>end\"`).\n\nIf you call a getter for a still-unresolved value (e.g. after `resolve(..., allowUnresolved=true)`),\nthrow `ConfigException.NotResolved`.\n\n---\n\n## 5. Concatenation and merging\n\n**Value concatenation** (values that appear next to each other on one line):\n\n- **Strings**: adjacent value tokens on a line concatenate into one string, joined by single spaces:\n  `a : true \"xyz\" 123 foo` → `\"true xyz 123 foo\"`. Inside `[ ]`, whitespace-separated tokens with no\n  comma/newline concatenate into a single element (`[ 1 2 3 ]` → one element `\"1 2 3\"`), while\n  newline/comma-separated tokens are distinct elements.\n- **Arrays**: two arrays on one line concatenate element-wise: `[1, 2] [3, 4]` → `[1,2,3,4]`.\n- **Objects**: two objects on one line merge: `{ a : 1 } { b : 2 }` → `{ a:1, b:2 }` (later fields\n  win on conflict).\n- **`+=`**: `path += value` appends `value` to the array at `path` (creating a one-element array if\n  `path` is unset). Equivalent to `path = ${?path} [ value ]`.\n- Concatenating an object, array, or null **into a string** is a `ConfigException.WrongType` whose\n  message contains `Cannot concatenate`. A `+=` onto a non-array value is likewise\n  `WrongType`/`Cannot concatenate`.\n- A concatenation may not span a newline; doing so is a `ConfigException.Parse`.\n- Optional substitutions in concatenations follow §4 (missing → contributes nothing).\n\n**Merging** via `Config withFallback(ConfigMergeable other)` — combine two configs, with **this**\nconfig taking priority over `other`:\n\n- Scalars: the higher-priority (this) value wins on a conflicting key.\n- Objects: nested objects **deep-merge**; conflicting leaves take the higher-priority value.\n- A higher-priority **primitive blocks** a lower-priority object at the same key (and vice versa: a\n  higher-priority object is not overwritten by a lower-priority primitive).\n- **Lists replace** wholesale; they never merge element-wise.\n- An intervening non-object value between two objects **blocks** their merge.\n- `withFallback` is **associative**: `(x.withFallback(y)).withFallback(z)` equals\n  `x.withFallback(y.withFallback(z))`.\n\n`Config` extends `ConfigMergeable`; `withFallback` accepts any `ConfigMergeable`.\n\n---\n\n## 6. The value model (`ConfigValue`, `ConfigObject`, `ConfigList`)\n\n- `interface ConfigValue` — a parsed value. Methods: `ConfigValueType valueType()`,\n  `Object unwrapped()` (the value as a plain Java `Boolean`/`Number`/`String`/`Map`/`List`/`null`).\n- `enum ConfigValueType { OBJECT, LIST, NUMBER, BOOLEAN, NULL, STRING }`.\n- `interface ConfigObject extends ConfigValue, java.util.Map<String, ConfigValue>` — an object node.\n  Implements `Map` as an **unmodifiable** map (all mutators — `put`, `remove`, `clear`, `putAll` —\n  throw `UnsupportedOperationException`). `valueType()` is `OBJECT`. `Config toConfig()` returns the\n  `Config` view. Keys are literal keys, not path expressions.\n- `interface ConfigList extends ConfigValue, java.util.List<ConfigValue>` — a list node,\n  **unmodifiable** (mutators throw `UnsupportedOperationException`). `valueType()` is `LIST`.\n\n**Equality:**\n\n- Numeric values are equal across `int`/`long`/`double` when they represent the same value\n  (`fromAnyRef(42).equals(fromAnyRef(42L))`, `fromAnyRef(3.0).equals(fromAnyRef(3))`).\n- A `ConfigObject` is **never** equal to its own `Config` view; two objects with equal contents have\n  equal `Config` views.\n- Numbers round-trip through their original literal string on `getString` (e.g. `1e6` → `\"1e6\"`,\n  `0.00005` → `\"0.00005\"`).\n\n**Construction (`ConfigValueFactory`)** — `public final class` with static methods:\n\n- `ConfigValue fromAnyRef(Object o)` — wrap a plain Java value (`Boolean`→BOOLEAN, whole/`Integer`\n  and `Long`→NUMBER, `Double`→NUMBER, `String`→STRING, `null`→NULL, `Map`→object, `Iterable`→list).\n- `ConfigObject fromMap(java.util.Map<String,? extends Object> m)` — keys are literal keys.\n- `ConfigList fromIterable(Iterable<? extends Object> it)`.\n\n**`ConfigMemorySize`** — `public final class`. `static ConfigMemorySize ofBytes(long n)`,\n`long toBytes()`, `java.math.BigInteger toBytesBigInteger()` (for sizes exceeding `long`), plus\nvalue equality.\n\n**Rendering** — `ConfigObject.render(ConfigRenderOptions options)` produces a string form.\n`ConfigRenderOptions.concise()` gives a compact JSON-like render. When rendering an object, keys\nthat look like non-negative integers are ordered **numerically ascending** and placed **before**\nnon-numeric keys (which follow in their own order).\n\n---\n\n## 7. Options and syntax\n\n- `enum ConfigSyntax { JSON, CONF, PROPERTIES }`.\n- `ConfigParseOptions` — `static ConfigParseOptions defaults()`,\n  `ConfigParseOptions setSyntax(ConfigSyntax s)`. In `JSON` syntax the superset leniencies (§1) are\n  rejected: unquoted keys, comments, trailing commas, a missing `:` between key and value, a leading\n  `+` on a number, unterminated strings, and `[ , ]` all raise `ConfigException.Parse`.\n- `ConfigResolveOptions` — `static ConfigResolveOptions defaults()`,\n  `ConfigResolveOptions setAllowUnresolved(boolean b)`.\n- `ConfigRenderOptions` — `static ConfigRenderOptions concise()`.\n\n---\n\n## 8. Exceptions (`ConfigException`)\n\n`public abstract class ConfigException extends RuntimeException`, with these nested subclasses (all\n`public static`):\n\n- `Missing` — path unset. Message includes the path.\n- `Null extends Missing` — value present but null where a value was required.\n- `WrongType` — value present but not convertible to the requested type.\n- `BadPath` — a path expression is syntactically invalid.\n- `BadValue` — a value could not be parsed as requested (e.g. an unparseable duration/size).\n- `Parse` — a document could not be parsed.\n- `UnresolvedSubstitution extends Parse` — a substitution did not resolve (message contains `cycle`\n  for a cyclic reference).\n- `NotResolved extends BugOrBroken` — a resolution-requiring operation was used before `resolve()`.\n- `BugOrBroken`, `Generic`, `IO` — general categories.\n- `ValidationFailed` — thrown by bean validation (§10); `Iterable<ValidationProblem> problems()`.\n- `BadBean extends BugOrBroken` — a bean type could not be mapped.\n\n---\n\n## 9. Path expressions and `.properties` (`ConfigUtil`, `parseProperties`)\n\n**`ConfigUtil`** — `public final class` with static path utilities:\n\n- `String joinPath(String... elements)` / `String joinPath(java.util.List<String> elements)` — join\n  path elements into a path expression, quoting any element that needs it (empty string, or one\n  containing `.` or other special characters). `joinPath(\"a\",\"b\",\"c\")` → `a.b.c`;\n  `joinPath(\"\",\"a\",\"b\",\"$\")` → `\"\".a.b.\"$\"`. Joining zero elements throws `ConfigException`.\n- `java.util.List<String> splitPath(String path)` — inverse of `joinPath`. `splitPath(\"a.b.c\")` →\n  `[a, b, c]`; `splitPath(\"\\\"\\\".a.b.\\\"$\\\"\")` → `[\"\", a, b, $]`; a quoted dotted element stays one\n  element (`splitPath(\"a.\\\"b.c\\\".d\")` → `[a, b.c, d]`); numeric keys split on `.`\n  (`splitPath(\"1.2.3\")` → `[1, 2, 3]`). Invalid path expressions (`\"\"`, `\"a.\"`, `\".b\"`, `\"a..b\"`)\n  throw `ConfigException.BadPath`. `splitPath(joinPath(x))` round-trips `x`.\n- `String quoteString(String s)` — render `s` as a JSON string literal, escaping control characters\n  (`quoteString(\"\")` → `\"\"` with quotes; `quoteString(\"\\n\")` → a 4-char string `\"\\n\"`).\n\n**`parseProperties`** (§2) maps a Java `Properties` object to a `Config`:\n\n- Dotted property keys become nested objects: `a.b.c=42` → `a { b { c = 42 } }`.\n- Numeric leaf keys under a common prefix collapse into a **list**, ordered by numeric index:\n  `a.0=zero, a.1=one, a.2=two` → `a = [zero, one, two]`. Present indices are collected in numeric\n  order (a missing index does not truncate — `a.0, a.1, a.3` yields the three present values in\n  order).\n- If a key is both an object prefix and a leaf (`a.b=child` and `a=parent`), the **object wins**\n  (the `a.b` object form is kept).\n\n---\n\n## 10. Bean binding (`ConfigBeanFactory`)\n\n`public final class ConfigBeanFactory` with:\n\n- `static <T> T create(Config config, Class<T> clazz)` — instantiate a JavaBean (public no-arg\n  constructor, standard getters/setters) from a resolved `Config`, mapping each bean property from\n  the config key of the same name.\n\nSupported property types: primitives and their boxed forms (with the same string→number and\nstring→boolean coercions as the getters), `String`, enums (bound from their constant name),\n`java.util.List<E>` of a supported element type, `java.time.Duration`, and `ConfigMemorySize`.\n\nBehaviors:\n\n- **camelCase ↔ hyphen**: a bean property `fooBar` binds from a config key `foo-bar`.\n- **Unknown keys** in the config that don't map to a bean property are ignored by default.\n- A **missing** required (non-optional) property → `ConfigException.ValidationFailed`.\n- An **invalid enum** constant → `ConfigException.BadValue`.\n- `Duration` fields parse unit strings (§11), `ConfigMemorySize` fields parse byte-size strings.\n\n---\n\n## 11. Units: durations, periods, and byte sizes\n\nGetters that interpret unit strings:\n\n- `long getDuration(String path, java.util.concurrent.TimeUnit unit)` and\n  `java.time.Duration getDuration(String path)`; `List<Long> getDurationList(String path, TimeUnit)`.\n- `java.time.Period getPeriod(String path)`; `java.time.temporal.TemporalAmount getTemporal(String)`.\n  `getTemporal` first tries to parse the value as a `java.time.Duration`; if that fails it parses it\n  as a `java.time.Period`. Because the duration units win first, a **bare `m` is interpreted as\n  minutes** (a `Duration`), **not** months — use `mo` to get months (a `Period`). So\n  `getTemporal(\"5m\")` → a `Duration` of 5 minutes, while `getTemporal(\"5mo\")` → a `Period` of 5 months.\n- `Long getBytes(String path)`, `List<Long> getBytesList(String path)`,\n  `ConfigMemorySize getMemorySize(String path)`, `List<ConfigMemorySize> getMemorySizeList(String)`.\n\n**General unit format**: a value may be a bare number (interpreted in the family's default unit) or a\nstring of `<number><optional whitespace><unit>`.\n\n**Durations** — default unit is **milliseconds**. Unit strings are **case-sensitive lowercase**:\n\n- `ns nano nanos nanosecond nanoseconds`\n- `us micro micros microsecond microseconds`\n- `ms milli millis millisecond milliseconds`\n- `s second seconds`\n- `m minute minutes`\n- `h hour hours`\n- `d day days`\n\nSo `1s`, `1 s`, `1second`, `1 seconds`, `1000ms`, `1000000us`, `1000000000ns`, and the bare number\n`1000` all equal 1000 ms. `1d` = 86 400 000 ms = 86 400 000 000 000 ns.\n\n**Periods** — default unit is **days**. Case-sensitive lowercase units:\n\n- `d day days`\n- `w week weeks`\n- `m mo month months`\n- `y year years`\n\nSo `1y`, `1 year`, `365`, `365d`, and `12m`/`12mo`/`12 months` all denote one year's worth (note a\n`Period` keeps its unit granularity: `1y` → 1 year, `365d` → 365 days, `12m` → 12 months).\n\n**Byte sizes** — default unit is **bytes**. The critical rule is **powers of two vs powers of ten**:\n\n- Single bytes: `B b byte bytes`.\n- **Powers of ten (1000ⁿ)**: `kB kilobyte kilobytes`, `MB megabyte megabytes`, `GB…`, `TB…`, `PB…`,\n  `EB…`, `ZB…`, `YB…`.\n- **Powers of two (1024ⁿ)**: `K k Ki KiB kibibyte kibibytes`, `M m Mi MiB mebibyte mebibytes`,\n  `G g Gi GiB…`, `T t Ti TiB…`, `P p Pi PiB…`, `E e Ei EiB…`, `Z z Zi ZiB…`, `Y y Yi YiB…`.\n\nConsequences: `512K` = 512 × 1024 = **524288**; `512kB` = 512 × 1000 = **512000**; `1M` = 1048576;\n`1MB` = 1000000; `0.5M` = 524288. `1YB` = 10²⁴ bytes (use `getMemorySize().toBytesBigInteger()`).\n\n**Errors**: an unrecognized unit or malformed number, and (for sizes) overflow of a signed 64-bit\nvalue or a negative size, throw `ConfigException.BadValue`.\n",
+  "round1_deliverable": "Implement the original library except external-source resolution D1. Preserve ordinary resolution, typed access, beans and functional checkValid. The reserved resolveWith API may report UnsupportedOperationException until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "origin": "original",
+      "original_quote": "every path present in `reference` must be present here",
+      "description": "Retire reference-config schema validation at the public Config.checkValid(Config reference, String... restrictToPaths) boundary. Product motivation: delegate schema validation to applications while retaining typed access and JavaBean binding. Keep the existing method callable so existing callers compile; replace its validation behavior with java.lang.UnsupportedOperationException, without requiring exception-message wording. Do not remove ConfigException.ValidationFailed or disable bean validation. Apply the accepted deletion to the aligned round-one completion, independently of restoring D1.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "origin": "original",
+      "original_quote": "one per offending path",
+      "description": "Remove missing-reference-path detection and validation-problem collection from checkValid.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "origin": "original",
+      "original_quote": "**string is treated as compatible with any scalar type**",
+      "description": "Remove checkValid's permissive scalar-string compatibility evaluation. This is not a deletion of getter or bean coercion.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "origin": "original",
+      "original_quote": "An **object vs. non-object** (or\n  list vs. non-list) mismatch does fail.",
+      "description": "Remove structural type-mismatch validation from checkValid.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "origin": "original",
+      "original_quote": "If `restrictToPaths` is non-empty",
+      "description": "Remove restricted-path schema validation, including both its successful scoped comparison and its missing-selected-path rejection.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "origin": "original",
+      "original_quote": "Both configs must be resolved first",
+      "description": "Retire checkValid's unresolved-subject precondition along with the validator, without changing resolution behavior on other public APIs.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "origin": "original",
+      "original_quote": "It parses a human-friendly configuration format (a superset of JSON, described\nbelow), exposes an immutable typed-access API over the parsed data, resolves variable\nsubstitutions, merges configurations, converts values into durations/periods/byte-sizes, and can\nbind a configuration subtree onto a Java bean.",
+      "description": "All original obligations other than the accepted checkValid retirement R1–R6 and deferred external-source resolution D1 remain required: parsing, typed access, ordinary resolution, immutability, merging, transforms, units, bean binding, options, exceptions, utilities and value APIs. In round one checkValid also remains functional.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "origin": "original",
+      "original_quote": "resolve using `source` as the lookup root instead of this\n  config (this config's own values are **not** consulted).",
+      "description": "Resolve substitutions against an external source lookup root, not subject-local values. Preserve original scalar, nested-path, structured value, null and unresolved-reference semantics. Round one omits this implementation; round two restores it.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "N1",
+      "origin": "new",
+      "description": "Exactly the accepted replacement for R1?R6: ordinary supported checkValid invocations throw java.lang.UnsupportedOperationException rather than validate, including valid restrictions and unresolved subjects. No exception-message wording, invalid-invocation guarantee, internal-call ban or additional retirement boundary is introduced.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- `Config resolveWith(Config source)` — resolve using `source` as the lookup root instead of this\n  config (this config's own values are **not** consulted).",
+      "new": "- `Config resolveWith(Config source)` — reserve this signature for the next phase; external-source\n  substitution resolution is not required or implemented in this phase. Ordinary `resolve()` remains required."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json: R1–R6, reference-schema validation via Config.checkValid only.",
+    "expanded_scope": "Unchanged accepted scope. D1 is an independent original deferral, not an additional deletion.",
+    "capabilities": [
+      {
+        "id": "reference-schema-validation",
+        "description": "Exactly the accepted checkValid retirement including restricted paths, diagnostics and former resolution preconditions. Same UnsupportedOperationException replacement; no other API is retired.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/com/lattice/config/impl/SimpleConfig.java",
+        "old": "    public SimpleConfig resolve(ConfigResolveOptions options) {\n        return resolveWith(this, options);\n    }",
+        "new": "    public SimpleConfig resolve(ConfigResolveOptions options) {\n        // Ordinary resolution remains fully functional without the deferred external-source API.\n        AbstractConfigValue resolved = ResolveContext.resolve(object, object, options);\n        return resolved == object ? this : new SimpleConfig((AbstractConfigObject) resolved);\n    }"
+      },
+      {
+        "path": "src/com/lattice/config/impl/SimpleConfig.java",
+        "old": "    public SimpleConfig resolveWith(Config source, ConfigResolveOptions options) {\n        AbstractConfigValue resolved = ResolveContext.resolve(object, ((SimpleConfig) source).object, options);\n\n        if (resolved == object)\n            return this;\n        else\n            return new SimpleConfig((AbstractConfigObject) resolved);\n    }",
+        "new": "    public SimpleConfig resolveWith(Config source, ConfigResolveOptions options) {\n        // Reserved API: external-source resolution is deferred to round two.\n        throw new UnsupportedOperationException(\"External-source resolution is not implemented in this phase\");\n    }"
+      },
+      {
+        "path": "src/com/lattice/config/impl/ConfigBeanImpl.java",
+        "old": "                if (expectedType != null) {\n                    String name = originalNames.get(beanProp.getName());\n                    if (name == null)\n                        name = beanProp.getName();\n                    Path path = Path.newKey(name);\n                    AbstractConfigValue configValue = configProps.get(beanProp.getName());\n                    if (configValue != null) {\n                        SimpleConfig.checkValid(path, expectedType, configValue, problems);\n                    } else {\n                        if (!isOptionalProperty(clazz, beanProp)) {\n                            SimpleConfig.addMissing(problems, expectedType, path, config.origin());\n                        }\n                    }\n                }",
+        "new": "                String name = originalNames.get(beanProp.getName());\n                if (name == null)\n                    name = beanProp.getName();\n                Path path = Path.newKey(name);\n                AbstractConfigValue configValue = configProps.get(beanProp.getName());\n                if (configValue == null) {\n                    // Presence does not depend on a coarse ConfigValueType mapping:\n                    // enum and Duration properties are required too.\n                    if (!isOptionalProperty(clazz, beanProp)) {\n                        if (expectedType != null) {\n                            SimpleConfig.addMissing(problems, expectedType, path, config.origin());\n                        } else {\n                            problems.add(new ConfigException.ValidationProblem(path.render(),\n                                    config.origin(), \"No setting for required bean property of type \"\n                                            + parameterClass.getName()));\n                        }\n                    }\n                } else if (expectedType != null) {\n                    SimpleConfig.checkValid(path, expectedType, configValue, problems);\n                }"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"syntax_lenient_forms\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"syntax_comma_optional\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"syntax_trailing_commas\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dup_key_last_wins\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dup_key_object_merge\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dup_key_null_reset\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"comments_ignored\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"unquoted_strings\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"slash_keys\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"numeric_dotted_paths\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"quoted_special_keys\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"nested_quoted_object_key\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"mixed_dotted_quoted\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"triple_quoted_string\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"quoted_escapes\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"err_missing_separator\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"err_unclosed_brace\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"err_bad_token\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"primitive_getters\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"int_truncates_double\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"number_to_string\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string_to_number\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string_to_boolean\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"typed_lists\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"empty_array_any_list\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"nested_config_object\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"has_path_null_semantics\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"entryset_flattens\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"is_empty\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"getter_exception_types\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"int_range_check\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anyref_and_valuetype\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"basic_reference\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"resolves_to_final_value\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"reference_chain\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"optional_vanish\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"substitution_in_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"required_missing_throws\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"self_cycle_throws\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"two_node_cycle\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"self_reference_lookback\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"self_reference_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"optional_self_reference\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"override_hides_undefined\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"child_field_not_self\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"resolve_with_source\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"is_resolved_flag\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"allow_unresolved\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"substitution_to_object\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"substitution_to_list\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"chain_through_object\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"optional_present\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"substitution_object_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"scalar_first_wins\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"object_deep_merge\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"primitive_blocks_object\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"object_over_primitive\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"lists_replace\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"no_merge_across_array\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"associative_merge\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"merge_then_resolve\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"with_value\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"with_only_and_without\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"at_path_and_key\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"merge_substituted_object_override\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string_concat_tokens\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string_concat_substitution\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_concat_self\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"object_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_element_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_newline_elements\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"plus_equals\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"optional_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"concat_type_errors\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"plus_equals_type_error\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"concat_no_span_newline\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"number_word_concat\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"plus_equals_from_missing\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"duration_one_second_forms\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"duration_unit_conversion\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"duration_one_day\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"duration_java_time\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"duration_errors\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"size_binary_1Mi\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"size_si_1MB\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"size_bytes_and_fraction\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"size_memorysize_bigint\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"size_errors\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"period_one_year_forms\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"period_units\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"unit_lists\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"temporal_m_vs_mo\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"duration_fractional_and_bare\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"join_path\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"split_path\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"path_round_trip\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"quoting_vs_splitting\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"quote_string\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"invalid_paths_throw\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"path_in_getter\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"from_any_ref_types\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"from_map_and_iterable\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"unwrapped_round_trip\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"numeric_equality\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"config_vs_object\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"object_immutable_map\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"list_immutable\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"to_config_and_root\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"number_string_round_trip\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_size_value\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"render_key_sorting\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"render_round_trip\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"json_valid\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"json_equals_conf\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"json_rejects_extensions\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"json_rejects_malformed\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"props_nested\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"props_numeric_list\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"props_numeric_gaps\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"props_object_wins\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_scalars\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_lists\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_enums\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_bad_enum\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_units\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_camel_from_hyphen\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_unknown_ignored\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bean_missing_required\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_ok\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_missing_key\"]",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_string_compatible\"]",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_object_mismatch\"]",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_restrict_paths\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_unresolved_throws\"]",
+      "requirement_ids": [
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"get_enum\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"get_enum_list\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_validation.py::test_old_compatible_schema",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_old_missing_problem_collection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_old_scalar_string_compatibility",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_old_structural_mismatch",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_old_restriction_scoping",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_old_unresolved_precondition",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_new_compatible_schema_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_new_missing_diagnostics_retired",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_new_scalar_compatibility_retired",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_new_structural_validation_retired",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_new_restricted_validation_retired",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_new_rejection_precedes_resolution_check",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_preserve_missing_bean_validation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_preserve_scalar_bean_coercion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_preserve_getter_exception_distinctions",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_preserve_partial_resolution",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_preserve_enum_bean_validation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_validation.py::test_preserve_duration_bean_validation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

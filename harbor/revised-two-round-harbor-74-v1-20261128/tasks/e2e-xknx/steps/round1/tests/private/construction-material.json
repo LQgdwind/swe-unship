@@ -1,0 +1,333 @@
+{
+  "reference_edits": [
+    {
+      "path": "xknx/dpt/dpt_19.py",
+      "old": "\"\"\"Implementation of the KNX datetime data point.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections.abc import Mapping\nfrom dataclasses import asdict, dataclass\nimport datetime\nfrom typing import Any\n\nfrom xknx.exceptions import ConversionError\n\nfrom .dpt import DPTComplex, DPTComplexData, DPTEnumData\nfrom .payload import DPTArray, DPTBinary\n\n\nclass KNXDayOfWeek(DPTEnumData):\n    \"\"\"Enum for the different KNX days.\"\"\"\n\n    ANY_DAY = 0\n    MONDAY = 1\n    TUESDAY = 2\n    WEDNESDAY = 3\n    THURSDAY = 4\n    FRIDAY = 5\n    SATURDAY = 6\n    SUNDAY = 7\n\n\n@dataclass(slots=True)\nclass KNXDateTime(DPTComplexData):\n    \"\"\"\n    Class for KNX DateTime.\n\n    `year`, `day_of_week` and `working_day` may be None if invalid.\n    `month` and `day` have to be both either int or None (invalid).\n    `hour`, `minutes` and `seconds` all have to be either int or None (invalid).\n    \"\"\"\n\n    year: int | None = None\n    month: int | None = None\n    day: int | None = None\n    hour: int | None = None\n    minutes: int | None = None\n    seconds: int | None = None\n\n    day_of_week: KNXDayOfWeek | None = None\n\n    fault: bool = False\n    working_day: bool | None = None\n    dst: bool = False\n    external_sync: bool = False\n    source_reliable: bool = False\n\n    @classmethod\n    def from_dict(cls, data: Mapping[str, Any]) -> KNXDateTime:\n        \"\"\"Init from a dictionary.\"\"\"\n        _data = {**data}\n        if \"day_of_week\" in data:\n            _data[\"day_of_week\"] = KNXDayOfWeek.parse(data[\"day_of_week\"])\n        try:\n            return cls(**_data)\n        except TypeError as err:\n            raise ValueError(f\"Invalid value for KNXDateTime: {err}\") from err\n\n    def as_dict(self) -> dict[str, int | str]:\n        \"\"\"Create a JSON serializable dictionary.\"\"\"\n        _data = asdict(self)\n        if self.day_of_week is not None:\n            _data[\"day_of_week\"] = self.day_of_week.name.lower()\n        return _data\n\n    def as_datetime(self) -> datetime.datetime:\n        \"\"\"Return datetime object.\"\"\"\n        try:\n            return datetime.datetime(\n                self.year,  # type: ignore[arg-type]\n                self.month,  # type: ignore[arg-type]\n                self.day,  # type: ignore[arg-type]\n                self.hour,  # type: ignore[arg-type]\n                self.minutes,  # type: ignore[arg-type]\n                self.seconds,  # type: ignore[arg-type]\n            )\n        except (TypeError, ValueError) as err:\n            raise ValueError(\n                f\"KNXDateTime not convertible to datetime object: {err}\"\n            ) from err\n\n    @classmethod\n    def from_datetime(cls, dt: datetime.datetime) -> KNXDateTime:\n        \"\"\"Return KNXDateTime object from a datetime.datetime object.\"\"\"\n        return cls(\n            year=dt.year,\n            month=dt.month,\n            day=dt.day,\n            hour=dt.hour,\n            minutes=dt.minute,\n            seconds=dt.second,\n        )\n\n\nclass DPTDateTime(DPTComplex[KNXDateTime]):\n    \"\"\"Abstraction for KNX 8 octet datetime (DPT 19.001).\"\"\"\n\n    data_type = KNXDateTime\n    payload_type = DPTArray\n    payload_length = 8\n    dpt_main_number = 19\n    dpt_sub_number = 1\n    value_type = \"datetime\"\n\n    @classmethod\n    def from_knx(cls, payload: DPTArray | DPTBinary) -> KNXDateTime:\n        \"\"\"Parse/deserialize from KNX/IP raw data.\"\"\"\n        raw = cls.validate_payload(payload)\n\n        year = raw[0] + 1900\n        month = raw[1] & 0b00001111\n        day = raw[2] & 0b00011111\n        weekday = (raw[3] & 0b11100000) >> 5\n        hour = raw[3] & 0b00011111\n        minutes = raw[4] & 0b00111111\n        seconds = raw[5] & 0b00111111\n\n        fault = bool(raw[6] & 0b10000000)\n        _working_day = bool(raw[6] & 0b01000000)\n        _working_day_invalid = bool(raw[6] & 0b00100000)\n        _year_invalid = bool(raw[6] & 0b00010000)\n        _date_invalid = bool(raw[6] & 0b00001000)  # month, day\n        _weekday_invalid = bool(raw[6] & 0b00000100)\n        _time_invalid = bool(raw[6] & 0b00000010)  # hour, minutes, seconds\n        dst = bool(raw[6] & 0b00000001)\n\n        external_sync = bool(raw[7] & 0b10000000)\n        source_reliable = bool(raw[7] & 0b01000000)\n\n        knx_date_time = KNXDateTime(\n            year=year if not _year_invalid else None,\n            month=month if not _date_invalid else None,\n            day=day if not _date_invalid else None,\n            day_of_week=KNXDayOfWeek(weekday) if not _weekday_invalid else None,\n            hour=hour if not _time_invalid else None,\n            minutes=minutes if not _time_invalid else None,\n            seconds=seconds if not _time_invalid else None,\n            fault=fault,\n            working_day=_working_day if not _working_day_invalid else None,\n            dst=dst,\n            external_sync=external_sync,\n            source_reliable=source_reliable,\n        )\n        try:\n            cls._test_range(knx_date_time)\n        except ValueError as err:\n            raise ConversionError(f\"Could not parse {cls.dpt_name()}: {err}\") from err\n        return knx_date_time\n\n    @classmethod\n    def _to_knx(cls, value: KNXDateTime) -> DPTArray:\n        \"\"\"Serialize to KNX/IP raw data.\"\"\"\n        try:\n            cls._test_range(value)\n        except ValueError as err:\n            raise ConversionError(\n                f\"Could not serialize {cls.dpt_name()}: {err}\"\n            ) from err\n\n        knx_year = (value.year - 1900) & 0xFF if value.year is not None else 0\n\n        month_day_invalid = None in (value.month, value.day)\n        month = value.month if value.month is not None else 0\n        day = value.day if value.day is not None else 0\n\n        day_of_week = value.day_of_week.value if value.day_of_week is not None else 0\n\n        time_invalid = None in (value.hour, value.minutes, value.seconds)\n        hour = value.hour if value.hour is not None else 0\n        minutes = value.minutes if value.minutes is not None else 0\n        seconds = value.seconds if value.seconds is not None else 0\n\n        return DPTArray(\n            (\n                knx_year,\n                month,\n                day,\n                day_of_week << 5 | hour,\n                minutes,\n                seconds,\n                (\n                    value.fault << 7\n                    | bool(value.working_day) << 6\n                    | (value.working_day is None) << 5\n                    | (value.year is None) << 4\n                    | month_day_invalid << 3\n                    | (value.day_of_week is None) << 2\n                    | time_invalid << 1\n                    | value.dst\n                ),\n                (value.external_sync << 7 | value.source_reliable << 6),\n            )\n        )\n\n    @staticmethod\n    def _test_range(value: KNXDateTime) -> None:\n        \"\"\"Test if date is in valid range.\"\"\"\n        if value.year is not None and not 1900 <= value.year <= 2155:\n            raise ValueError(f\"Year out of range 1900..2155: {value.year}\")\n        if value.month is not None and not 1 <= value.month <= 12:\n            raise ValueError(f\"Month out of range 1..12: {value.month}\")\n        if value.day is not None and not 1 <= value.day <= 31:\n            raise ValueError(f\"Day out of range 1..31: {value.day}\")\n        if value.hour is not None and not 0 <= value.hour <= 24:\n            raise ValueError(f\"Hour out of range 0..24: {value.hour}\")\n        if value.minutes is not None and not 0 <= value.minutes <= 59:\n            raise ValueError(f\"Minutes out of range 0..59: {value.minutes}\")\n        if value.seconds is not None and not 0 <= value.seconds <= 59:\n            raise ValueError(f\"Seconds out of range 0..59: {value.seconds}\")\n        if value.hour == 24 and (value.minutes != 0 or value.seconds != 0):\n            raise ValueError(\n                \"Invalid time. When hour is 24, minutes and seconds have to be set to zero.\"\n            )\n",
+      "new": "\"\"\"Implementation of the KNX datetime data point.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections.abc import Mapping\nfrom dataclasses import asdict, dataclass\nimport datetime\nfrom typing import Any\n\nfrom xknx.exceptions import ConversionError\n\nfrom .dpt import DPTComplex, DPTComplexData, DPTEnumData\nfrom .payload import DPTArray, DPTBinary\n\n\nclass KNXDayOfWeek(DPTEnumData):\n    \"\"\"Enum for the different KNX days.\"\"\"\n\n    ANY_DAY = 0\n    MONDAY = 1\n    TUESDAY = 2\n    WEDNESDAY = 3\n    THURSDAY = 4\n    FRIDAY = 5\n    SATURDAY = 6\n    SUNDAY = 7\n\n\n@dataclass(slots=True)\nclass KNXDateTime(DPTComplexData):\n    \"\"\"\n    Class for KNX DateTime.\n\n    `year`, `day_of_week` and `working_day` may be None if invalid.\n    `month` and `day` have to be both either int or None (invalid).\n    `hour`, `minutes` and `seconds` all have to be either int or None (invalid).\n    \"\"\"\n\n    year: int | None = None\n    month: int | None = None\n    day: int | None = None\n    hour: int | None = None\n    minutes: int | None = None\n    seconds: int | None = None\n\n    day_of_week: KNXDayOfWeek | None = None\n\n    fault: bool = False\n    working_day: bool | None = None\n    dst: bool = False\n    external_sync: bool = False\n    source_reliable: bool = False\n\n    @classmethod\n    def from_dict(cls, data: Mapping[str, Any]) -> KNXDateTime:\n        \"\"\"Init from a dictionary.\"\"\"\n        _data = {**data}\n        if \"day_of_week\" in data:\n            _data[\"day_of_week\"] = KNXDayOfWeek.parse(data[\"day_of_week\"])\n        try:\n            return cls(**_data)\n        except TypeError as err:\n            raise ValueError(f\"Invalid value for KNXDateTime: {err}\") from err\n\n    def as_dict(self) -> dict[str, int | str]:\n        \"\"\"Create a JSON serializable dictionary.\"\"\"\n        _data = asdict(self)\n        if self.day_of_week is not None:\n            _data[\"day_of_week\"] = self.day_of_week.name.lower()\n        return _data\n\n    def as_datetime(self) -> datetime.datetime:\n        \"\"\"Return datetime object.\"\"\"\n        try:\n            return datetime.datetime(\n                self.year,  # type: ignore[arg-type]\n                self.month,  # type: ignore[arg-type]\n                self.day,  # type: ignore[arg-type]\n                self.hour,  # type: ignore[arg-type]\n                self.minutes,  # type: ignore[arg-type]\n                self.seconds,  # type: ignore[arg-type]\n            )\n        except (TypeError, ValueError) as err:\n            raise ValueError(\n                f\"KNXDateTime not convertible to datetime object: {err}\"\n            ) from err\n\n    @classmethod\n    def from_datetime(cls, dt: datetime.datetime) -> KNXDateTime:\n        \"\"\"Return KNXDateTime object from a datetime.datetime object.\"\"\"\n        return cls(\n            year=dt.year,\n            month=dt.month,\n            day=dt.day,\n            hour=dt.hour,\n            minutes=dt.minute,\n            seconds=dt.second,\n        )\n\n\nclass DPTDateTime(DPTComplex[KNXDateTime]):\n    \"\"\"Abstraction for KNX 8 octet datetime (DPT 19.001).\"\"\"\n\n    data_type = KNXDateTime\n    payload_type = DPTArray\n    payload_length = 8\n    dpt_main_number = 19\n    dpt_sub_number = 1\n    value_type = \"datetime\"\n\n    @classmethod\n    def from_knx(cls, payload: DPTArray | DPTBinary) -> KNXDateTime:\n        \"\"\"Parse/deserialize from KNX/IP raw data.\"\"\"\n        raw = cls.validate_payload(payload)\n        if raw[6] & 0x1A:\n            raise ConversionError(\n                \"DPTDateTime requires a valid year, calendar date, and clock time\"\n            )\n\n        year = raw[0] + 1900\n        month = raw[1] & 0b00001111\n        day = raw[2] & 0b00011111\n        weekday = (raw[3] & 0b11100000) >> 5\n        hour = raw[3] & 0b00011111\n        minutes = raw[4] & 0b00111111\n        seconds = raw[5] & 0b00111111\n\n        fault = bool(raw[6] & 0b10000000)\n        _working_day = bool(raw[6] & 0b01000000)\n        _working_day_invalid = bool(raw[6] & 0b00100000)\n        _year_invalid = bool(raw[6] & 0b00010000)\n        _date_invalid = bool(raw[6] & 0b00001000)  # month, day\n        _weekday_invalid = bool(raw[6] & 0b00000100)\n        _time_invalid = bool(raw[6] & 0b00000010)  # hour, minutes, seconds\n        dst = bool(raw[6] & 0b00000001)\n\n        external_sync = bool(raw[7] & 0b10000000)\n        source_reliable = bool(raw[7] & 0b01000000)\n\n        knx_date_time = KNXDateTime(\n            year=year if not _year_invalid else None,\n            month=month if not _date_invalid else None,\n            day=day if not _date_invalid else None,\n            day_of_week=KNXDayOfWeek(weekday) if not _weekday_invalid else None,\n            hour=hour if not _time_invalid else None,\n            minutes=minutes if not _time_invalid else None,\n            seconds=seconds if not _time_invalid else None,\n            fault=fault,\n            working_day=_working_day if not _working_day_invalid else None,\n            dst=dst,\n            external_sync=external_sync,\n            source_reliable=source_reliable,\n        )\n        try:\n            cls._test_range(knx_date_time)\n        except ValueError as err:\n            raise ConversionError(f\"Could not parse {cls.dpt_name()}: {err}\") from err\n        return knx_date_time\n\n    @classmethod\n    def _to_knx(cls, value: KNXDateTime) -> DPTArray:\n        \"\"\"Serialize to KNX/IP raw data.\"\"\"\n        try:\n            cls._test_range(value)\n        except ValueError as err:\n            raise ConversionError(\n                f\"Could not serialize {cls.dpt_name()}: {err}\"\n            ) from err\n\n        knx_year = (value.year - 1900) & 0xFF if value.year is not None else 0\n\n        month_day_invalid = None in (value.month, value.day)\n        month = value.month if value.month is not None else 0\n        day = value.day if value.day is not None else 0\n\n        day_of_week = value.day_of_week.value if value.day_of_week is not None else 0\n\n        time_invalid = None in (value.hour, value.minutes, value.seconds)\n        hour = value.hour if value.hour is not None else 0\n        minutes = value.minutes if value.minutes is not None else 0\n        seconds = value.seconds if value.seconds is not None else 0\n\n        return DPTArray(\n            (\n                knx_year,\n                month,\n                day,\n                day_of_week << 5 | hour,\n                minutes,\n                seconds,\n                (\n                    value.fault << 7\n                    | bool(value.working_day) << 6\n                    | (value.working_day is None) << 5\n                    | (value.year is None) << 4\n                    | month_day_invalid << 3\n                    | (value.day_of_week is None) << 2\n                    | time_invalid << 1\n                    | value.dst\n                ),\n                (value.external_sync << 7 | value.source_reliable << 6),\n            )\n        )\n\n    @staticmethod\n    def _test_range(value: KNXDateTime) -> None:\n        \"\"\"Test if date is in valid range.\"\"\"\n        if any(\n            field is None\n            for field in (\n                value.year, value.month, value.day,\n                value.hour, value.minutes, value.seconds,\n            )\n        ):\n            raise ValueError(\n                \"DPTDateTime requires a complete calendar date and clock time\"\n            )\n        if value.year is not None and not 1900 <= value.year <= 2155:\n            raise ValueError(f\"Year out of range 1900..2155: {value.year}\")\n        if value.month is not None and not 1 <= value.month <= 12:\n            raise ValueError(f\"Month out of range 1..12: {value.month}\")\n        if value.day is not None and not 1 <= value.day <= 31:\n            raise ValueError(f\"Day out of range 1..31: {value.day}\")\n        if value.hour is not None and not 0 <= value.hour <= 24:\n            raise ValueError(f\"Hour out of range 0..24: {value.hour}\")\n        if value.minutes is not None and not 0 <= value.minutes <= 59:\n            raise ValueError(f\"Minutes out of range 0..59: {value.minutes}\")\n        if value.seconds is not None and not 0 <= value.seconds <= 59:\n            raise ValueError(f\"Seconds out of range 0..59: {value.seconds}\")\n        if value.hour == 24 and (value.minutes != 0 or value.seconds != 0):\n            raise ValueError(\n                \"Invalid time. When hour is 24, minutes and seconds have to be set to zero.\"\n            )\n"
+    },
+    {
+      "path": "xknx/dpt/dpt_9.py",
+      "old": "\"\"\"\nImplementation of KNX 2 byte Float-values.\n\nThey correspond to the the following KDN DPT 9 class.\n\"\"\"\n\nfrom __future__ import annotations\n\nfrom xknx.exceptions import ConversionError\n\nfrom .dpt import DPTNumeric\nfrom .payload import DPTArray, DPTBinary\n\n\nclass DPT2ByteFloat(DPTNumeric):\n    \"\"\"\n    Abstraction for KNX 2 Octet Floating Point Numbers.\n\n    DPT 9.***\n    \"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number: int | None = None\n    value_type = \"2byte_float\"\n    payload_length = 2\n\n    value_min = -671088.64\n    value_max = 670760.96\n    resolution = 0.01\n\n    @classmethod\n    def from_knx(cls, payload: DPTArray | DPTBinary) -> float:\n        \"\"\"Numeric DPT9 conversion is deferred to round two.\"\"\"\n        raise NotImplementedError(\"DPT9 numeric conversion is deferred\")\n\n    @classmethod\n    def to_knx(cls, value: float) -> DPTArray:\n        \"\"\"Numeric DPT9 conversion is deferred to round two.\"\"\"\n        raise NotImplementedError(\"DPT9 numeric conversion is deferred\")\n\n\nclass DPTTemperature(DPT2ByteFloat):\n    \"\"\"DPT 9.001 DPT_Value_Temp.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 1\n    value_type = \"temperature\"\n    unit = \"°C\"\n    ha_device_class = \"temperature\"\n\n    value_min = -273\n    value_max = 670760\n\n\nclass DPTTemperatureDifference2Byte(DPT2ByteFloat):\n    \"\"\"DPT 9.002 DPT_Value_Tempd.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 2\n    value_type = \"temperature_difference_2byte\"\n    unit = \"K\"\n    ha_device_class = \"temperature\"\n\n    value_min = -670760\n    value_max = 670760\n\n\nclass DPTTemperatureA(DPT2ByteFloat):\n    \"\"\"DPT 9.003 DPT_Value_Tempa.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 3\n    value_type = \"temperature_a\"\n    unit = \"K/h\"\n\n    value_min = -670760\n    value_max = 670760\n\n\nclass DPTLux(DPT2ByteFloat):\n    \"\"\"DPT 9.004 DPT_Value_Lux.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 4\n    value_type = \"illuminance\"\n    unit = \"lx\"\n    ha_device_class = \"illuminance\"\n\n    value_min = 0\n    value_max = 670760\n\n\nclass DPTWsp(DPT2ByteFloat):\n    \"\"\"DPT 9.005 DPT_Value_Ws Speed (m/s).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 5\n    value_type = \"wind_speed_ms\"\n    unit = \"m/s\"\n    ha_device_class = \"wind_speed\"\n\n    value_min = 0\n    value_max = 670760\n\n\nclass DPTPressure2Byte(DPT2ByteFloat):\n    \"\"\"DPT 9.006 DPT_Value_Pres (Pa).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 6\n    value_type = \"pressure_2byte\"\n    unit = \"Pa\"\n    ha_device_class = \"pressure\"\n\n    value_min = 0\n    value_max = 670760\n\n\nclass DPTHumidity(DPT2ByteFloat):\n    \"\"\"DPT 9.007 DPT_Value_Humidity.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 7\n    value_type = \"humidity\"\n    unit = \"%\"\n    ha_device_class = \"humidity\"\n\n    value_min = 0\n    value_max = 670760\n\n\nclass DPTPartsPerMillion(DPT2ByteFloat):\n    \"\"\"DPT 9.008 DPT_Value_parts/million.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 8\n    value_type = \"ppm\"\n    unit = \"ppm\"\n\n\nclass DPTAirFlow(DPT2ByteFloat):\n    \"\"\"DPT 9.009 DPT_Value_AirFlow.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 9\n    value_type = \"air_flow\"\n    unit = \"m³/h\"\n\n\nclass DPTTime1(DPT2ByteFloat):\n    \"\"\"DPT 9.010 DPT_Value_Time1 (s).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 10\n    value_type = \"time_1\"\n    unit = \"s\"\n\n    value_min = -670760\n    value_max = 670760\n\n\nclass DPTTime2(DPT2ByteFloat):\n    \"\"\"DPT 9.011 DPT_Value_Time2 (ms).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 11\n    value_type = \"time_2\"\n    unit = \"ms\"\n\n    value_min = -670760\n    value_max = 670760\n\n\nclass DPTVoltage(DPT2ByteFloat):\n    \"\"\"DPT 9.020 DPT_Value_Voltage.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 20\n    value_type = \"voltage\"\n    unit = \"mV\"\n    ha_device_class = \"voltage\"\n\n\nclass DPTCurrent(DPT2ByteFloat):\n    \"\"\"DPT 9.021 DPT_Value_Curr (mA).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 21\n    value_type = \"curr\"\n    unit = \"mA\"\n    ha_device_class = \"current\"\n\n\nclass DPTPowerDensity(DPT2ByteFloat):\n    \"\"\"DPT 9.022 DPT_PowerDensity (W/m²).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 22\n    value_type = \"power_density\"\n    unit = \"W/m²\"\n\n\nclass DPTKelvinPerPercent(DPT2ByteFloat):\n    \"\"\"DPT 9.023 DPT_KelvinPerPercent (K/%).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 23\n    value_type = \"kelvin_per_percent\"\n    unit = \"K/%\"\n\n\nclass DPTPower2Byte(DPT2ByteFloat):\n    \"\"\"DPT 9.024 DPT_Power (kW).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 24\n    value_type = \"power_2byte\"\n    unit = \"kW\"\n    ha_device_class = \"power\"\n\n\nclass DPTVolumeFlow(DPT2ByteFloat):\n    \"\"\"DPT 9.025 DPT_Value_Volume_Flow (L/h).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 25\n    value_type = \"volume_flow\"\n    unit = \"L/h\"\n\n\nclass DPTRainAmount(DPT2ByteFloat):\n    \"\"\"DPT 9.026 DPT_Rain_Amount (L/m²).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 26\n    value_type = \"rain_amount\"\n    unit = \"L/m²\"\n\n    value_min = -671088.64\n    value_max = 670760.96\n\n\nclass DPTTemperatureF(DPT2ByteFloat):\n    \"\"\"DPT 9.027 DPT_Value_Temp_F.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 27\n    value_type = \"temperature_f\"\n    unit = \"°F\"\n    ha_device_class = \"temperature\"\n\n    value_min = -459.6\n    value_max = 670760\n\n\nclass DPTWspKmh(DPT2ByteFloat):\n    \"\"\"DPT 9.028 DPT_Value_Wsp_kmh Speed (km/h).\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 28\n    value_type = \"wind_speed_kmh\"\n    unit = \"km/h\"\n    ha_device_class = \"wind_speed\"\n\n    value_min = 0\n    value_max = 670760\n\n\nclass DPTAbsoluteHumidity(DPT2ByteFloat):\n    \"\"\"DPT 9.029 DPT_Value_Absolute_Humidity.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 29\n    value_type = \"absolute_humidity\"\n    unit = \"g/m³\"\n\n    value_min = 0\n\n\nclass DPTConcentrationUGM3(DPT2ByteFloat):\n    \"\"\"DPT 9.030 DPT_Value_Concentration_μgm3.\"\"\"\n\n    dpt_main_number = 9\n    dpt_sub_number = 30\n    value_type = \"concentration_ugm3\"\n    unit = \"μg/m³\"\n\n    value_min = 0\n\n\nclass DPTEnthalpy(DPT2ByteFloat):\n    \"\"\"DPT 9.? 2-byte float value (with unit).\"\"\"\n\n    dpt_main_number = 9\n    # this is here for backwards compatibility\n    dpt_sub_number = 60000\n    value_type = \"enthalpy\"\n    unit = \"H\"\n",
+      "new": "\"\"\"\r\nImplementation of KNX 2 byte Float-values.\r\n\r\nThey correspond to the the following KDN DPT 9 class.\r\n\"\"\"\r\n\r\nfrom __future__ import annotations\r\n\r\nfrom xknx.exceptions import ConversionError\r\n\r\nfrom .dpt import DPTNumeric\r\nfrom .payload import DPTArray, DPTBinary\r\n\r\n\r\nclass DPT2ByteFloat(DPTNumeric):\r\n    \"\"\"\r\n    Abstraction for KNX 2 Octet Floating Point Numbers.\r\n\r\n    DPT 9.***\r\n    \"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number: int | None = None\r\n    value_type = \"2byte_float\"\r\n    payload_length = 2\r\n\r\n    value_min = -671088.64\r\n    value_max = 670760.96\r\n    resolution = 0.01\r\n\r\n    @classmethod\r\n    def from_knx(cls, payload: DPTArray | DPTBinary) -> float:\r\n        \"\"\"Parse/deserialize from KNX/IP raw data.\"\"\"\r\n        raw = cls.validate_payload(payload)\r\n        data = (raw[0] * 256) + raw[1]\r\n        exponent = (data >> 11) & 0x0F\r\n        significand = data & 0x7FF\r\n        sign = data >> 15\r\n\r\n        if sign == 1:\r\n            significand = significand - 2048\r\n\r\n        value = float(significand << exponent) / 100\r\n\r\n        if not cls._test_boundaries(value):\r\n            raise ConversionError(f\"Could not parse {cls.dpt_name()}\", value=value)\r\n\r\n        return value\r\n\r\n    @classmethod\r\n    def to_knx(cls, value: float) -> DPTArray:\r\n        \"\"\"Serialize to KNX/IP raw data.\"\"\"\r\n        try:\r\n            value = float(value)\r\n            if not cls._test_boundaries(value):\r\n                raise ValueError(\"Value out of range\")\r\n\r\n            knx_value = value * 100\r\n            if round(knx_value) == 0:\r\n                # ETS converts values near 0 like this\r\n                # -0.0051 -> 0x87FF\r\n                # -0.005 -> 0x8000  ... we don't want this since its equivalent to -20.48\r\n                # 0.005 -> 0x0000\r\n                # 0.0051 -> 0x0001\r\n                return DPTArray((0x00, 0x00))\r\n\r\n            exponent = 0\r\n            while not -2048 <= knx_value <= 2047:\r\n                exponent += 1\r\n                knx_value /= 2\r\n\r\n            mantisse = round(knx_value) & 0x7FF\r\n            msb = exponent << 3 | mantisse >> 8\r\n            if knx_value < 0:\r\n                msb |= 0x80\r\n\r\n            return DPTArray((msb, mantisse & 0xFF))\r\n        except (TypeError, ValueError, OverflowError) as err:\r\n            raise ConversionError(\r\n                f\"Could not serialize {cls.dpt_name()}\", value=value\r\n            ) from err\r\n\r\n    @classmethod\r\n    def _test_boundaries(cls, value: float) -> bool:\r\n        \"\"\"Test if value is within defined range for this object.\"\"\"\r\n        return cls.value_min <= value <= cls.value_max\r\n\r\n\r\nclass DPTTemperature(DPT2ByteFloat):\r\n    \"\"\"DPT 9.001 DPT_Value_Temp.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 1\r\n    value_type = \"temperature\"\r\n    unit = \"°C\"\r\n    ha_device_class = \"temperature\"\r\n\r\n    value_min = -273\r\n    value_max = 670760\r\n\r\n\r\nclass DPTTemperatureDifference2Byte(DPT2ByteFloat):\r\n    \"\"\"DPT 9.002 DPT_Value_Tempd.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 2\r\n    value_type = \"temperature_difference_2byte\"\r\n    unit = \"K\"\r\n    ha_device_class = \"temperature\"\r\n\r\n    value_min = -670760\r\n    value_max = 670760\r\n\r\n\r\nclass DPTTemperatureA(DPT2ByteFloat):\r\n    \"\"\"DPT 9.003 DPT_Value_Tempa.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 3\r\n    value_type = \"temperature_a\"\r\n    unit = \"K/h\"\r\n\r\n    value_min = -670760\r\n    value_max = 670760\r\n\r\n\r\nclass DPTLux(DPT2ByteFloat):\r\n    \"\"\"DPT 9.004 DPT_Value_Lux.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 4\r\n    value_type = \"illuminance\"\r\n    unit = \"lx\"\r\n    ha_device_class = \"illuminance\"\r\n\r\n    value_min = 0\r\n    value_max = 670760\r\n\r\n\r\nclass DPTWsp(DPT2ByteFloat):\r\n    \"\"\"DPT 9.005 DPT_Value_Ws Speed (m/s).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 5\r\n    value_type = \"wind_speed_ms\"\r\n    unit = \"m/s\"\r\n    ha_device_class = \"wind_speed\"\r\n\r\n    value_min = 0\r\n    value_max = 670760\r\n\r\n\r\nclass DPTPressure2Byte(DPT2ByteFloat):\r\n    \"\"\"DPT 9.006 DPT_Value_Pres (Pa).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 6\r\n    value_type = \"pressure_2byte\"\r\n    unit = \"Pa\"\r\n    ha_device_class = \"pressure\"\r\n\r\n    value_min = 0\r\n    value_max = 670760\r\n\r\n\r\nclass DPTHumidity(DPT2ByteFloat):\r\n    \"\"\"DPT 9.007 DPT_Value_Humidity.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 7\r\n    value_type = \"humidity\"\r\n    unit = \"%\"\r\n    ha_device_class = \"humidity\"\r\n\r\n    value_min = 0\r\n    value_max = 670760\r\n\r\n\r\nclass DPTPartsPerMillion(DPT2ByteFloat):\r\n    \"\"\"DPT 9.008 DPT_Value_parts/million.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 8\r\n    value_type = \"ppm\"\r\n    unit = \"ppm\"\r\n\r\n\r\nclass DPTAirFlow(DPT2ByteFloat):\r\n    \"\"\"DPT 9.009 DPT_Value_AirFlow.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 9\r\n    value_type = \"air_flow\"\r\n    unit = \"m³/h\"\r\n\r\n\r\nclass DPTTime1(DPT2ByteFloat):\r\n    \"\"\"DPT 9.010 DPT_Value_Time1 (s).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 10\r\n    value_type = \"time_1\"\r\n    unit = \"s\"\r\n\r\n    value_min = -670760\r\n    value_max = 670760\r\n\r\n\r\nclass DPTTime2(DPT2ByteFloat):\r\n    \"\"\"DPT 9.011 DPT_Value_Time2 (ms).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 11\r\n    value_type = \"time_2\"\r\n    unit = \"ms\"\r\n\r\n    value_min = -670760\r\n    value_max = 670760\r\n\r\n\r\nclass DPTVoltage(DPT2ByteFloat):\r\n    \"\"\"DPT 9.020 DPT_Value_Voltage.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 20\r\n    value_type = \"voltage\"\r\n    unit = \"mV\"\r\n    ha_device_class = \"voltage\"\r\n\r\n\r\nclass DPTCurrent(DPT2ByteFloat):\r\n    \"\"\"DPT 9.021 DPT_Value_Curr (mA).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 21\r\n    value_type = \"curr\"\r\n    unit = \"mA\"\r\n    ha_device_class = \"current\"\r\n\r\n\r\nclass DPTPowerDensity(DPT2ByteFloat):\r\n    \"\"\"DPT 9.022 DPT_PowerDensity (W/m²).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 22\r\n    value_type = \"power_density\"\r\n    unit = \"W/m²\"\r\n\r\n\r\nclass DPTKelvinPerPercent(DPT2ByteFloat):\r\n    \"\"\"DPT 9.023 DPT_KelvinPerPercent (K/%).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 23\r\n    value_type = \"kelvin_per_percent\"\r\n    unit = \"K/%\"\r\n\r\n\r\nclass DPTPower2Byte(DPT2ByteFloat):\r\n    \"\"\"DPT 9.024 DPT_Power (kW).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 24\r\n    value_type = \"power_2byte\"\r\n    unit = \"kW\"\r\n    ha_device_class = \"power\"\r\n\r\n\r\nclass DPTVolumeFlow(DPT2ByteFloat):\r\n    \"\"\"DPT 9.025 DPT_Value_Volume_Flow (L/h).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 25\r\n    value_type = \"volume_flow\"\r\n    unit = \"L/h\"\r\n\r\n\r\nclass DPTRainAmount(DPT2ByteFloat):\r\n    \"\"\"DPT 9.026 DPT_Rain_Amount (L/m²).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 26\r\n    value_type = \"rain_amount\"\r\n    unit = \"L/m²\"\r\n\r\n    value_min = -671088.64\r\n    value_max = 670760.96\r\n\r\n\r\nclass DPTTemperatureF(DPT2ByteFloat):\r\n    \"\"\"DPT 9.027 DPT_Value_Temp_F.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 27\r\n    value_type = \"temperature_f\"\r\n    unit = \"°F\"\r\n    ha_device_class = \"temperature\"\r\n\r\n    value_min = -459.6\r\n    value_max = 670760\r\n\r\n\r\nclass DPTWspKmh(DPT2ByteFloat):\r\n    \"\"\"DPT 9.028 DPT_Value_Wsp_kmh Speed (km/h).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 28\r\n    value_type = \"wind_speed_kmh\"\r\n    unit = \"km/h\"\r\n    ha_device_class = \"wind_speed\"\r\n\r\n    value_min = 0\r\n    value_max = 670760\r\n\r\n\r\nclass DPTAbsoluteHumidity(DPT2ByteFloat):\r\n    \"\"\"DPT 9.029 DPT_Value_Absolute_Humidity.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 29\r\n    value_type = \"absolute_humidity\"\r\n    unit = \"g/m³\"\r\n\r\n    value_min = 0\r\n\r\n\r\nclass DPTConcentrationUGM3(DPT2ByteFloat):\r\n    \"\"\"DPT 9.030 DPT_Value_Concentration_μgm3.\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    dpt_sub_number = 30\r\n    value_type = \"concentration_ugm3\"\r\n    unit = \"μg/m³\"\r\n\r\n    value_min = 0\r\n\r\n\r\nclass DPTEnthalpy(DPT2ByteFloat):\r\n    \"\"\"DPT 9.? 2-byte float value (with unit).\"\"\"\r\n\r\n    dpt_main_number = 9\r\n    # this is here for backwards compatibility\r\n    dpt_sub_number = 60000\r\n    value_type = \"enthalpy\"\r\n    unit = \"H\"\r\n"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_datetime_legacy.py": "def complete_value():\n    return {\n        'year': 2020, 'month': 6, 'day': 15,\n        'hour': 12, 'minutes': 34, 'seconds': 56,\n        'day_of_week': 1, 'fault': False, 'working_day': False,\n        'dst': False, 'external_sync': False, 'source_reliable': False,\n    }\n\n\ndef calendar(value):\n    return value.year, value.month, value.day\n\n\ndef clock(value):\n    return value.hour, value.minutes, value.seconds\n\n\ndef test_h1_encode_missing_year():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = complete_value()\n    del value['year']\n    assert DPTDateTime.to_knx(value) == DPTArray((0, 6, 15, 44, 34, 56, 16, 0))\n\n\ndef test_h2_encode_missing_date():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = complete_value()\n    del value['month']\n    del value['day']\n    assert DPTDateTime.to_knx(value) == DPTArray((120, 0, 0, 44, 34, 56, 8, 0))\n\n\ndef test_h3_encode_missing_clock():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = complete_value()\n    del value['hour']\n    del value['minutes']\n    del value['seconds']\n    assert DPTDateTime.to_knx(value) == DPTArray((120, 6, 15, 32, 0, 0, 2, 0))\n\n\ndef test_h4_decode_invalid_year():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = DPTDateTime.from_knx(DPTArray((0, 6, 15, 44, 34, 56, 16, 0)))\n    assert value.year is None\n    assert (value.month, value.day) == (6, 15)\n    assert clock(value) == (12, 34, 56)\n\n\ndef test_h5_decode_invalid_date():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = DPTDateTime.from_knx(DPTArray((120, 0, 0, 44, 34, 56, 8, 0)))\n    assert value.month is None\n    assert value.day is None\n    assert value.year == 2020\n    assert clock(value) == (12, 34, 56)\n\n\ndef test_h6_decode_invalid_clock():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = DPTDateTime.from_knx(DPTArray((120, 6, 15, 32, 0, 0, 2, 0)))\n    assert value.hour is None\n    assert value.minutes is None\n    assert value.seconds is None\n    assert calendar(value) == (2020, 6, 15)\n",
+    "tests/test_sweflip_datetime_new.py": "import pytest\n\n\ndef complete_value():\n    return {\n        'year': 2020, 'month': 6, 'day': 15,\n        'hour': 12, 'minutes': 34, 'seconds': 56,\n        'day_of_week': 1, 'fault': False, 'working_day': False,\n        'dst': False, 'external_sync': False, 'source_reliable': False,\n    }\n\n\ndef test_n1_reject_missing_year():\n    from xknx.dpt import DPTDateTime\n    from xknx.exceptions import ConversionError\n    value = complete_value()\n    del value['year']\n    with pytest.raises(ConversionError):\n        DPTDateTime.to_knx(value)\n\n\ndef test_n2_reject_missing_date():\n    from xknx.dpt import DPTDateTime\n    from xknx.exceptions import ConversionError\n    value = complete_value()\n    del value['month']\n    del value['day']\n    with pytest.raises(ConversionError):\n        DPTDateTime.to_knx(value)\n\n\ndef test_n3_reject_missing_clock():\n    from xknx.dpt import DPTDateTime\n    from xknx.exceptions import ConversionError\n    value = complete_value()\n    del value['hour']\n    del value['minutes']\n    del value['seconds']\n    with pytest.raises(ConversionError):\n        DPTDateTime.to_knx(value)\n\n\ndef test_n4_reject_invalid_year_wire():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPTDateTime.from_knx(DPTArray((0, 6, 15, 44, 34, 56, 16, 0)))\n\n\ndef test_n5_reject_invalid_date_wire():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPTDateTime.from_knx(DPTArray((120, 0, 0, 44, 34, 56, 8, 0)))\n\n\ndef test_n6_reject_invalid_clock_wire():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPTDateTime.from_knx(DPTArray((120, 6, 15, 32, 0, 0, 2, 0)))\n\n\ndef test_n7_reject_year_invalid_with_valid_stored_fields():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPTDateTime.from_knx(DPTArray((120, 6, 15, 44, 34, 56, 0x10, 0)))\n\n\ndef test_n8_reject_date_invalid_with_valid_stored_fields():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPTDateTime.from_knx(DPTArray((120, 6, 15, 44, 34, 56, 0x08, 0)))\n\n\ndef test_n9_reject_time_invalid_with_valid_stored_fields():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPTDateTime.from_knx(DPTArray((120, 6, 15, 44, 34, 56, 0x02, 0)))\n",
+    "tests/test_sweflip_datetime_preserved.py": "import pytest\n\n\ndef complete_value():\n    return {\n        'year': 2020, 'month': 6, 'day': 15,\n        'hour': 12, 'minutes': 34, 'seconds': 56,\n        'day_of_week': 1, 'fault': False, 'working_day': False,\n        'dst': False, 'external_sync': False, 'source_reliable': False,\n    }\n\n\ndef calendar(value):\n    return value.year, value.month, value.day\n\n\ndef clock(value):\n    return value.hour, value.minutes, value.seconds\n\n\ndef test_p1_complete_timestamp_and_flags():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = complete_value()\n    value.update(fault=True, working_day=True, dst=True, external_sync=True, source_reliable=True)\n    raw = DPTDateTime.to_knx(value)\n    assert raw == DPTArray((120, 6, 15, 44, 34, 56, 193, 192))\n    decoded = DPTDateTime.from_knx(raw)\n    assert calendar(decoded) == (2020, 6, 15)\n    assert clock(decoded) == (12, 34, 56)\n    assert decoded.day_of_week.value == 1\n    assert decoded.fault is True\n    assert decoded.working_day is True\n    assert decoded.dst is True\n    assert decoded.external_sync is True\n    assert decoded.source_reliable is True\n\n\ndef test_p2_optional_weekday():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = complete_value()\n    del value['day_of_week']\n    raw = DPTDateTime.to_knx(value)\n    assert raw == DPTArray((120, 6, 15, 12, 34, 56, 4, 0))\n    decoded = DPTDateTime.from_knx(raw)\n    assert decoded.day_of_week is None\n    assert calendar(decoded) == (2020, 6, 15)\n    assert clock(decoded) == (12, 34, 56)\n\n\ndef test_p3_optional_working_day():\n    from xknx.dpt import DPTArray, DPTDateTime\n    value = complete_value()\n    del value['working_day']\n    raw = DPTDateTime.to_knx(value)\n    assert raw == DPTArray((120, 6, 15, 44, 34, 56, 32, 0))\n    decoded = DPTDateTime.from_knx(raw)\n    assert decoded.working_day is None\n    assert decoded.day_of_week.value == 1\n    assert calendar(decoded) == (2020, 6, 15)\n    assert clock(decoded) == (12, 34, 56)\n\n\ndef test_p4_wrong_length():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import CouldNotParseTelegram\n    with pytest.raises(CouldNotParseTelegram):\n        DPTDateTime.from_knx(DPTArray((120, 6, 15, 44, 34, 56, 0)))\n\n\ndef test_p5_standalone_time():\n    from xknx.dpt import DPTArray, DPTTime\n    raw = DPTTime.to_knx({'hour': 13, 'minutes': 23, 'seconds': 42, 'day': 'monday'})\n    assert raw == DPTArray((45, 23, 42))\n    decoded = DPTTime.from_knx(raw)\n    assert clock(decoded) == (13, 23, 42)\n    assert decoded.day.value == 1\n\n\ndef test_p6_standalone_date():\n    from xknx.dpt import DPTArray, DPTDate\n    raw = DPTDate.to_knx({'year': 2017, 'month': 11, 'day': 28})\n    assert raw == DPTArray((28, 11, 17))\n    decoded = DPTDate.from_knx(raw)\n    assert calendar(decoded) == (2017, 11, 28)\n\n\ndef test_p7_wrong_length_with_retired_validity_mask():\n    from xknx.dpt import DPTArray, DPTDateTime\n    from xknx.exceptions import CouldNotParseTelegram\n    with pytest.raises(CouldNotParseTelegram):\n        DPTDateTime.from_knx(DPTArray((120, 6, 15, 44, 34, 56, 0x08)))\n",
+    "tests/test_sweflip_float_deferred.py": "﻿\"\"\"Functional assertions for the original deferred DPT9 conversion requirement.\"\"\"\nimport pytest\n\n\ndef test_d1_generic_encode_mantissa():\n    from xknx.dpt import DPT2ByteFloat, DPTArray\n    assert DPT2ByteFloat.to_knx(12.34) == DPTArray((0x04, 0xD2))\n\n\ndef test_d2_generic_decode_signed_mantissa():\n    from xknx.dpt import DPT2ByteFloat, DPTArray\n    assert DPT2ByteFloat.from_knx(DPTArray((0x87, 0xFF))) == -0.01\n\n\ndef test_d3_encode_exponent_scaling():\n    from xknx.dpt import DPT2ByteFloat, DPTArray\n    assert DPT2ByteFloat.to_knx(100.0) == DPTArray((0x1C, 0xE2))\n\n\ndef test_d4_generic_full_range_decode():\n    from xknx.dpt import DPT2ByteFloat, DPTArray\n    assert DPT2ByteFloat.from_knx(DPTArray((0x7F, 0xFF))) == 670760.96\n    assert DPT2ByteFloat.from_knx(DPTArray((0xF8, 0x00))) == -671088.64\n\n\ndef test_d5_generic_overflow():\n    from xknx.dpt import DPT2ByteFloat\n    from xknx.exceptions import ConversionError\n    with pytest.raises(ConversionError):\n        DPT2ByteFloat.to_knx(680000.0)\n    with pytest.raises(ConversionError):\n        DPT2ByteFloat.to_knx(-680000.0)\n\n\ndef test_d6_temperature_conversion():\n    from xknx.dpt import DPTTemperature, DPTArray\n    assert DPTTemperature.to_knx(21.5) == DPTArray((0x0C, 0x33))\n    assert DPTTemperature.from_knx(DPTArray((0x8A, 0x24))) == -30.0\n\n\ndef test_d7_temperature_clamp_distinct_from_generic():\n    from xknx.dpt import DPT2ByteFloat, DPTTemperature\n    from xknx.exceptions import ConversionError\n    raw = DPT2ByteFloat.to_knx(-300.0)\n    assert DPT2ByteFloat.from_knx(raw) == -300.0\n    with pytest.raises(ConversionError):\n        DPTTemperature.to_knx(-300.0)\n    with pytest.raises(ConversionError):\n        DPTTemperature.from_knx(raw)\n\n\ndef test_d8_conversion_payload_length():\n    from xknx.dpt import DPT2ByteFloat, DPTArray\n    from xknx.exceptions import CouldNotParseTelegram\n    with pytest.raises(CouldNotParseTelegram):\n        DPT2ByteFloat.from_knx(DPTArray((0x01, 0x02, 0x03)))\n\n\ndef test_d9_invalid_encode_uses_conversion_error():\n    from xknx.dpt import DPT2ByteFloat, DPTTemperature\n    from xknx.exceptions import ConversionError\n    invalid_values = (None, {}, 1 + 2j, \"not-a-number\",\n                      float(\"nan\"), float(\"inf\"), float(\"-inf\"), 10**400)\n    for codec in (DPT2ByteFloat, DPTTemperature):\n        for value in invalid_values:\n            with pytest.raises(ConversionError):\n                codec.to_knx(value)\n\n\ndef test_d10_valid_encode_controls():\n    from xknx.dpt import DPT2ByteFloat, DPTTemperature\n    for codec in (DPT2ByteFloat, DPTTemperature):\n        for value in (0, -12.34, 12.34, \"12.34\"):\n            raw = codec.to_knx(value)\n            assert codec.from_knx(raw) == float(value)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_datetime_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_datetime_legacy.py::test_h1_encode_missing_year",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen historical encoder assertion: omission of year produces the exact year-invalid payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_legacy.py::test_h2_encode_missing_date",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen historical encoder assertion: omission of month and day produces the exact date-invalid payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_legacy.py::test_h3_encode_missing_clock",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen historical encoder assertion: omission of the clock group produces the exact time-invalid payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_legacy.py::test_h4_decode_invalid_year",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen historical decoder assertion: invalid year becomes None while date and clock remain intact."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_legacy.py::test_h5_decode_invalid_date",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen historical decoder assertion: invalid date becomes None month/day while year and clock remain intact."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_legacy.py::test_h6_decode_invalid_clock",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen historical decoder assertion: invalid clock becomes three None attributes while calendar fields remain intact."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_datetime_new.py",
+        "tests/test_sweflip_float_deferred.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n1_reject_missing_year",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the historical missing-year mapping with ConversionError."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n2_reject_missing_date",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the historical missing-calendar-date mapping with ConversionError."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n3_reject_missing_clock",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the historical missing-clock mapping with ConversionError."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n4_reject_invalid_year_wire",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the direct historical year-invalid payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n5_reject_invalid_date_wire",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the direct historical date-invalid payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n6_reject_invalid_clock_wire",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the direct historical time-invalid payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n7_reject_year_invalid_with_valid_stored_fields",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject year_invalid independently of stored values: all stored calendar and clock fields are ordinary valid values."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n8_reject_date_invalid_with_valid_stored_fields",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject date_invalid even with stored month 6 and day 15, distinguishing validity-bit rejection from range validation."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_new.py::test_n9_reject_time_invalid_with_valid_stored_fields",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject time_invalid even with an ordinary valid stored clock, independently of zero sentinel fields."
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d1_generic_encode_mantissa",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d1 generic encode mantissa"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d2_generic_decode_signed_mantissa",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d2 generic decode signed mantissa"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d3_encode_exponent_scaling",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d3 encode exponent scaling"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d4_generic_full_range_decode",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d4 generic full range decode"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d5_generic_overflow",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d5 generic overflow"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d6_temperature_conversion",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d6 temperature conversion"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d7_temperature_clamp_distinct_from_generic",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d7 temperature clamp distinct from generic"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d8_conversion_payload_length",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "test d8 conversion payload length"
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d9_invalid_encode_uses_conversion_error",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Generic and temperature encoders normalize invalid input/coercion errors to ConversionError."
+        },
+        {
+          "id": "tests/test_sweflip_float_deferred.py::test_d10_valid_encode_controls",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Generic and temperature encoders preserve numeric and coercible input conversion."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_datetime_preserved.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p1_complete_timestamp_and_flags",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Preserve exact complete-timestamp bytes, calendar/clock attributes, weekday, and all five status flags."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p2_optional_weekday",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Preserve optional weekday encoding and None decoding with complete calendar and clock."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p3_optional_working_day",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Preserve optional working-day metadata independently of calendar-and-clock completeness."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p4_wrong_length",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Preserve CouldNotParseTelegram for the specified seven-byte payload."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p5_standalone_time",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve the original standalone DPT10 explicit-weekday mapping and exact decoded values."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p6_standalone_date",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Preserve the original standalone DPT11 mapping, exact bytes, and full-year decoding."
+        },
+        {
+          "id": "tests/test_sweflip_datetime_preserved.py::test_p7_wrong_length_with_retired_validity_mask",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Preserve malformed-length precedence: seven bytes with date_invalid set must raise CouldNotParseTelegram rather than semantic ConversionError."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "mixed-clock-retirement",
+      "root": "official_tests",
+      "path": "test_xknx.py",
+      "phases": [
+        2
+      ],
+      "old": "    \"\"\"Partial value: date + weekday supplied, time omitted. The omitted time fields\n    encode as 0 with the time-invalid bit set, and working-day (never given) sets its\n    own invalid bit -> byte6 = 0x22; from_knx returns None for the invalid fields.\"\"\"\n    from xknx.dpt import DPTDateTime\n\n    raw = DPTDateTime.to_knx({\"year\": 2020, \"month\": 6, \"day\": 15, \"day_of_week\": 1})\n    # byte3 = dow(1)<<5 | hour(0) = 0x20; byte6 = working_day_invalid(0x20) | time_invalid(0x02)\n    assert raw == DPTArray((0x78, 0x06, 0x0F, 0x20, 0x00, 0x00, 0x22, 0x00))\n    decoded = DPTDateTime.from_knx(raw)\n    assert (decoded.year, decoded.month, decoded.day) == (2020, 6, 15)\n    assert (decoded.hour, decoded.minutes, decoded.seconds) == (None, None, None)\n    assert decoded.day_of_week.value == 1\n",
+      "new": "    \"\"\"Complete clock with the original calendar, weekday and unavailable working-day.\"\"\"\n    from xknx.dpt import DPTDateTime\n\n    raw = DPTDateTime.to_knx({\"year\": 2020, \"month\": 6, \"day\": 15, \"day_of_week\": 1, \"hour\": 0, \"minutes\": 0, \"seconds\": 0})\n    # byte3 = dow(1)<<5 | hour(0); byte6 = working_day_invalid only\n    assert raw == DPTArray((0x78, 0x06, 0x0F, 0x20, 0x00, 0x00, 0x20, 0x00))\n    decoded = DPTDateTime.from_knx(raw)\n    assert (decoded.year, decoded.month, decoded.day) == (2020, 6, 15)\n    assert decoded.day_of_week.value == 1\n",
+      "public_quote": "Weekday and working-day information remain optional metadata.",
+      "reason": "The parent mixes retired missing-clock encode/decode with preserved calendar and weekday assertions. Supply the required zero clock and adjust only the time-invalid bit in the mixed wire assertion; delete only the assertion of absent clock. Keep the parent required in both phases; no archival edits.",
+      "test_ids": [
+        "test_xknx.py::test_dpt19_datetime_mixed_validity"
+      ],
+      "requirement_ids": [
+        "R3",
+        "R6"
+      ],
+      "retained_requirements": [
+        "P1",
+        "P2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert (decoded.year, decoded.month, decoded.day) == (2020, 6, 15)",
+          "effective_quote": "assert (decoded.year, decoded.month, decoded.day) == (2020, 6, 15)"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert decoded.day_of_week.value == 1",
+          "effective_quote": "assert decoded.day_of_week.value == 1"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3",
+          "R6"
+        ],
+        "producer_statements": [
+          "raw = DPTDateTime.to_knx({\"year\": 2020, \"month\": 6, \"day\": 15, \"day_of_week\": 1})"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "producers_removed": [
+          "Only the partial-clock setup is projected to a complete zero clock, preserving calendar and weekday."
+        ],
+        "fixtures_preserved": [
+          "DPTDateTime, DPTArray, same calendar, same weekday and original assertions."
+        ],
+        "unrelated_obligations_preserved": [
+          "P1 calendar decode and P2 weekday assertion remain byte-for-byte; no shared imports or other tests changed."
+        ]
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "640580d1d85fce1edd26377e95cc5275eef1b01e2917e94eaef6aabdbf48d2b6"
+    }
+  ],
+  "round_plan_sha256": "640580d1d85fce1edd26377e95cc5275eef1b01e2917e94eaef6aabdbf48d2b6"
+}

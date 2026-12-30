@@ -1,0 +1,594 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# A reactive dataflow library (C++)\n\n## Overview\n\nThis task asks you to build the core of a small **reactive dataflow** library in C++ —\nthe kind of machinery that sits underneath a spreadsheet, a build system, or a UI\ndata-binding layer. The central idea is easy to state: you describe values and how they\ndepend on one another, and the library keeps everything consistent for you. Change an\ninput, and every value derived from it is recomputed automatically, in the right order,\nand anything watching is notified.\n\nThe interesting part — and what this task is really about — is getting the *propagation*\nexactly right: which values recompute, when, how many times, and in what order. Your\nlibrary is exercised through its public interface: a grader assembles a dependency\ngraph, changes some inputs, and then checks both the resulting values and the exact\nnumber of recomputations and notifications that happened along the way. Producing the\nright final numbers is not enough on its own — the propagation behaviour itself has to\nmatch.\n\n## How the library is packaged\n\nThe library is **header-only** and targets **C++17**. Everything lives in the namespace\n`ureact`, and a single umbrella header, `<ureact/ureact.hpp>`, should pull in the entire\npublic interface described below. Your `setup.sh` must run with no network access and\ninstall the headers under `/usr/local/include`, so that a program can be built against\nthe library with `c++ -std=c++17 -I/usr/local/include`. Depend only on the C++ standard\nlibrary — no third-party packages, no threads, no GUI, no networking.\n\n## Signals: values that change over time\n\nThe first building block is the **signal**, which represents a value that varies over\ntime. There are two flavours. A `ureact::var_signal<T>` is a mutable *input* — a value\nyou set directly. A `ureact::signal<T>` is a read-only handle to a value that is either\nan input or, more often, computed from other signals; a `var_signal<T>` is usable\nanywhere a `signal<T>` is expected.\n\nEvery reactive graph is rooted in a `ureact::context`, which owns the signals, events,\nand observers created against it. You construct one directly — `ureact::context ctx;` —\nand pass it to the factory calls (`make_var`, `make_source`) and to transactions.\n\nYou create an input by calling `make_var(context, initial_value)`, which hands back a\n`var_signal<T>`. You read the current value of any signal with its `.get()` method, and\nyou push a new value into an input with the `<<=` operator, as in `temperature <<= 21`.\n\nDerived signals are where things get interesting. The most convenient way to build one\nis with ordinary operators: writing `ureact::signal<int> total = subtotal + tax;` gives\nyou a signal whose value always equals `subtotal.get() + tax.get()` and which keeps\nitself up to date as those inputs change. Arithmetic and comparison operators work this\nway. For anything more involved, use `lift`: `lift(source_signal, fn)` produces a new\nsignal whose value is `fn` applied to the source's value, recomputed whenever the source\nchanges. When a computation draws on several signals at once, bundle them together with\n`with(...)` and hand the bundle to `lift` — for example `lift(with(a, b, c), fn)`, where\n`fn` receives the three current values and returns the result.\n\n## Observers: reacting to changes\n\nComputing values is only half the story; often you want to *do something* when a value\nchanges. `observe(subject, callback)` registers `callback` to be invoked, with the new\nvalue, every time `subject` changes. It returns a `ureact::observer` handle whose\nlifetime controls the subscription — as long as you hold the handle, the callback stays\nactive — so the caller keeps it alive for as long as the observation should last.\n\n## Events: things that happen\n\nNot everything is a continuous value. The library also models **events** — discrete\noccurrences such as a button press or a message arriving. An `event_source<E>` is where\nevents originate; you make one with `make_source<E>(context)` and fire an event by\ncalling `source.emit(value)` (the forms `source(value)` and `source << value` do the\nsame thing). A read-only view of a stream is an `events<E>`.\n\nA family of adaptors lets you build stream pipelines and bridge back to signals:\n\n`fold(stream, initial, fn)` returns a signal that maintains a running accumulator:\nstarting from `initial`, each event updates it as `accumulator = fn(event,\naccumulator)`, and the signal always reflects the latest accumulator. `merge(a, b, ...)`\ncombines several streams into one that fires for every event from any of its sources.\n`hold(stream, initial)` produces a signal that simply remembers the value carried by the\nmost recent event (taking `initial` until the first one arrives). `filter(stream,\npredicate)` yields a stream that passes along only the events for which `predicate(event)`\nis true, and `transform(stream, fn)` yields a stream of `fn(event)` for each incoming\nevent.\n\n## Dynamic graphs: flatten\n\nThe dependency graph need not be fixed. A signal can even hold *another signal* as its\nvalue, and `flatten(outer)` — where `outer` is a `signal<signal<T>>` — gives you a\n`signal<T>` that always reflects the value of whichever inner signal `outer` currently\nholds. Switching `outer` to a different inner signal re-points the dependency on the fly.\n\n## Transactions: grouping changes\n\nBy default a change takes effect the moment you make it. Sometimes you want several\nchanges to land together as one coherent update. A `ureact::transaction` is an RAII\nscope for exactly that: write `{ ureact::transaction t(ctx); /* several changes */ }`,\nand the changes made inside are collected and applied together when the scope ends.\n\n## How it must behave\n\nThe grader pins the following down through values **and** exact recompute / notification\ncounts. *What* must hold is listed here; the propagation strategy that achieves it is\nyours to design.\n\n- **It stays consistent.** After a change, every signal transitively derived from it\n  reflects the new state, and the observers of anything that changed have been notified.\n- **It is glitch-free.** No computation runs on a half-updated graph. A given signal is\n  recomputed at most once in response to a single change, and only once its inputs have\n  settled — so a value reachable by two different paths from the same input is never\n  recomputed from a mix of old and new inputs.\n- **It prunes by value.** Propagation only continues where a value actually changed,\n  compared with `==`. Assigning an input a value equal to what it already holds does\n  nothing at all; likewise, if a computed signal re-evaluates to the value it already\n  had, the things depending on it are not recomputed.\n- **It batches transactions.** Everything done inside a transaction takes effect as a\n  single update when the outermost transaction scope closes; nested transactions do not\n  trigger their own updates.\n- **Events arrive within an update.** Every event is delivered to whatever depends on it\n  within the update it belongs to, in the order it occurred.\n- **It handles a changing graph.** `flatten` follows the inner signal currently\n  selected; once a different inner signal is selected, the previous one no longer affects\n  the result; and the result stays consistent even though the dependency graph was\n  rewired underneath it.\n\n## Notes\n\n- Behaviour is deterministic and single-threaded, and the grader's comparisons are\n  exact.\n- Anything not spelled out here should follow naturally from the guarantees above.\n",
+  "round1_deliverable": "Deliver the header-only reactive library and setup.sh from the original task, except snapshot sampling. All signal/event producers, propagation, observers, transactions, routing, hold, flatten and direct fold accumulation remain required. A snapshot declaration may remain as scaffolding but its behavior is not a round-one obligation.",
+  "requirements": [
+    {
+      "id": "P7",
+      "description": "Retain original header-only C++17 packaging and offline setup.sh installation.",
+      "origin": "original",
+      "original_quote": "The library is **header-only** and targets **C++17**.",
+      "source_evidence": "Empty original workspace (workspace-config.json original_start=empty_workspace). Original task additions; snapshots/full-completion/setup.sh and repo/include/ureact/ureact.hpp implement the packaging boundary.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Retain the original context, mutable/read-only signals, arithmetic/comparison/lift/with, observer lifetimes, glitch-free propagation and value pruning obligations.",
+      "origin": "original",
+      "original_quote": "a `var_signal<T>` is usable",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/{signal.hpp,context.hpp,observer.hpp,adaptor/lift.hpp}; setup.sh; original-task.txt Signals/Observers/How it must behave.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P7"
+      ],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Retain event_source/events and all original emission forms, ordered delivery, outermost transaction batching and harmless empty transactions.",
+      "origin": "original",
+      "original_quote": "Every event is delivered to whatever depends on it",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/{events.hpp,transaction.hpp}; original-task.txt Event streams/Transactions/How it must behave.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "R1",
+      "description": "Historical direct three-argument per-event value-returning fold accumulation. Only this accepted capability is retired in round two.",
+      "origin": "original",
+      "original_quote": "`fold(stream, initial, fn)` returns a signal that maintains a running accumulator:",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/adaptor/fold.hpp FoldAdaptor direct three-argument operator; original-task.txt Event streams.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Historical accumulator callback delivery and notifications for that same direct fold operation; the accepted removal inventory, not general event delivery. Its round-two replacement is N2.",
+      "origin": "original",
+      "original_quote": "starting from `initial`, each event updates it as `accumulator = fn(event,\naccumulator)`",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/adaptor/fold.hpp fold_node and add_fold_range_wrapper; callbacks are active in the full completion and reduced phase-one completion.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain the complete original dynamic flatten selection, detachment and consistency requirement.",
+      "origin": "original",
+      "original_quote": "`flatten(outer)`",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/adaptor/flatten.hpp; original-task.txt Dynamic dependencies and changing-graph guarantee.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Retain latest-event hold, batch downstream recomputation and value pruning.",
+      "origin": "original",
+      "original_quote": "`hold(stream, initial)` produces a signal that simply remembers the value carried by the\nmost recent event (taking `initial` until the first one arrives).",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/adaptor/hold.hpp; retained range callback uses internal fold and is not the retired callback signature.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1",
+        "P4"
+      ],
+      "round2_dependencies": [
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "P6",
+      "description": "Retain original filter/transform routing and merge event delivery.",
+      "origin": "original",
+      "original_quote": "`merge(a, b, ...)`\ncombines several streams into one that fires for every event from any of its sources.",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/adaptor/{filter.hpp,transform.hpp,merge.hpp}; original-task.txt Event streams.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P4"
+      ],
+      "round2_dependencies": [
+        "P4"
+      ]
+    },
+    {
+      "id": "D1",
+      "description": "Restore the original snapshot(trigger, target) sampled signal: sample settled target only on trigger updates, remember between triggers, and obey the original pruning and transaction semantics.",
+      "origin": "original",
+      "original_quote": "`snapshot(trigger, target)` returns a signal that, each time the\n`trigger` stream fires, samples and remembers the current value of the `target` signal,\nignoring changes to `target` that happen between triggers.",
+      "source_evidence": "Original input is empty: workspace-config.json row.source_row.original_start=empty_workspace and snapshots/original has no files. These are original task additions, not base repository behavior. repo/include/ureact/adaptor/snapshot.hpp SnapshotAdaptor; original-task.txt Event streams final sentence. Full completion implements snapshot via fold(trigger, initial, with(target), range_callback), a four-argument dependency-pack overload, not retired direct fold. The reduced completion preserves only runtime-throwing declaration scaffolding. Restoring the implementation adds a dependency on supported internal machinery, not R1 public accumulation.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Accepted replacement only: originally supported direct three-argument value-returning fold expressions remain C++17 well-formed and synchronously throw std::logic_error at construction. No wider retirement or exact message.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json R1; implemented in adaptor/fold.hpp direct overload.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "N2",
+      "description": "Accepted replacement only: rejected direct folds never invoke their accumulator callback, including later emissions; the explicit independent supported consumer scenarios remain usable. No private-computation ban.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json R2; retained accepted rejection probes.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "N1"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": " Finally, `snapshot(trigger, target)` returns a signal that, each time the\n`trigger` stream fires, samples and remembers the current value of the `target` signal,\nignoring changes to `target` that happen between triggers.",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json: R1 and R2, direct three-argument fold with originally supported per-event value-returning fn(event, accumulator).",
+    "expanded_scope": "Unchanged. Curried expressions, dependency-pack/range/mutating callback variants are not new removal obligations. D1 snapshot is deferred original functionality, not deletion.",
+    "capabilities": [
+      {
+        "id": "direct_fold",
+        "description": "The frozen accepted direct running-accumulator retirement and its accepted rejection side-effect boundary only.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "repo/include/ureact/adaptor/snapshot.hpp",
+        "old": "//\n//         Copyright (C) 2014-2017 Sebastian Jeckel.\n//         Copyright (C) 2020-2023 Krylov Yaroslav.\n//\n// Distributed under the Boost Software License, Version 1.0.\n//    (See accompanying file LICENSE_1_0.txt or copy at\n//          http://www.boost.org/LICENSE_1_0.txt)\n//\n\n#ifndef UREACT_ADAPTOR_SNAPSHOT_HPP\n#define UREACT_ADAPTOR_SNAPSHOT_HPP\n\n#include <ureact/adaptor/fold.hpp>\n#include <ureact/detail/adaptor.hpp>\n\nUREACT_BEGIN_NAMESPACE\n\nnamespace detail\n{\n\nstruct SnapshotAdaptor : Adaptor\n{\n    /*!\n\t * @brief Sets the signal value to the value of a target signal when an event is received\n\t *\n\t *  Creates a signal with value v = target.get().\n\t *  The value is set on construction and updated only when receiving an event from trigger\n\t */\n    template <typename S, typename E>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& trigger, const signal<S>& target ) const\n    {\n        return fold( trigger,\n            target.get(),\n            with( target ),\n            []( event_range<E>, const S&, const S& value ) { //\n                return value;\n            } );\n    }\n\n    /*!\n\t * @brief Curried version of snapshot()\n\t */\n    template <typename S>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()( const signal<S>& target ) const\n    {\n        return make_partial<SnapshotAdaptor>( target );\n    }\n};\n\n} // namespace detail\n\ninline constexpr detail::SnapshotAdaptor snapshot;\n\nUREACT_END_NAMESPACE\n\n#endif // UREACT_ADAPTOR_SNAPSHOT_HPP\n",
+        "new": "//\n//         Copyright (C) 2014-2017 Sebastian Jeckel.\n//         Copyright (C) 2020-2023 Krylov Yaroslav.\n//\n// Distributed under the Boost Software License, Version 1.0.\n//    (See accompanying file LICENSE_1_0.txt or copy at\n//          http://www.boost.org/LICENSE_1_0.txt)\n//\n\n#ifndef UREACT_ADAPTOR_SNAPSHOT_HPP\n#define UREACT_ADAPTOR_SNAPSHOT_HPP\n\n#include <stdexcept>\n\n#include <ureact/adaptor/fold.hpp>\n#include <ureact/detail/adaptor.hpp>\n\nUREACT_BEGIN_NAMESPACE\n\nnamespace detail\n{\n\nstruct SnapshotAdaptor : Adaptor\n{\n    /*!\n\t * @brief Sets the signal value to the value of a target signal when an event is received\n\t *\n\t *  Creates a signal with value v = target.get().\n\t *  The value is set on construction and updated only when receiving an event from trigger\n\t */\n    template <typename S, typename E>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& trigger, const signal<S>& target ) const -> signal<S>\n    {\n        // Declaration scaffolding only; sampling is deferred to round two.\n        throw std::logic_error( \"snapshot sampling is deferred\" );\n    }\n\n    /*!\n\t * @brief Curried version of snapshot()\n\t */\n    template <typename S>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()( const signal<S>& target ) const\n    {\n        return make_partial<SnapshotAdaptor>( target );\n    }\n};\n\n} // namespace detail\n\ninline constexpr detail::SnapshotAdaptor snapshot;\n\nUREACT_END_NAMESPACE\n\n#endif // UREACT_ADAPTOR_SNAPSHOT_HPP\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"test_flatten_dynamic_switch\"]",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_flatten_level_shift\"]",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_fold_in_transaction\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_fold_mixed_inside_outside_txn\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_merge_in_transaction\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_filter_in_transaction\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_transform_in_transaction\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_filter_transform_in_transaction\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_hold_last_of_batch\"]",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_hold_lift_in_transaction\"]",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_two_folds_in_transaction\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_observe_order_in_transaction\"]",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_snapshot_in_transaction\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_nested_transaction_events\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_empty_transaction\"]",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_value_pruning_through_events\"]",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_mixed_signal_and_event_in_txn\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_chain_fold_lift_observe_in_txn\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_merge_three_sources_in_txn\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_two_sequential_transactions\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_propagation_and_suppression\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_glitch_free_diamond\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"test_value_based_pruning\"]",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_batch_callbacks",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_update_continuity",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_independent_accumulators",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_predicate_accumulation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_mapped_accumulation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_merged_accumulation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_fresh_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_transaction_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "N2",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_history_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_pipeline_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "N2",
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_repeated_rejection_with_hold",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "N2",
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_merge_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "N2",
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_sampling",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_samples_target_not_payload",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_remembers_between_triggers",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_trigger_before_target_write",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_nested_batch",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_equal_sample_prunes",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_snapshot_repeated_updates_with_hold_and_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P1",
+        "P4",
+        "P3",
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_nested_delivery",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_merge_delivery",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_filter_selection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_transform_mapping",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_pipeline_routing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_hold_batching_and_pruning",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_signal_diamond_and_suppression",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

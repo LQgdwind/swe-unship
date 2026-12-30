@@ -1,0 +1,221 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "scanner/sweflip_fixture_test.go": "package scanner\n\nimport (\n \"context\"\n \"errors\"\n \"fmt\"\n \"sync\"\n \"testing\"\n \"time\"\n\n \"github.com/navidrome/navidrome/model\"\n)\n\n// These fixtures implement repository boundaries, not scanner matching or moves.\n// Independent successful transaction callbacks may overlap. Individual row\n// operations and annotation-call recording are protected separately.\n// The optional deletion rendezvous establishes overlapping callbacks in H5.\ntype flipStore struct {\n model.DataStore\n media *flipMedia\n album *flipAlbum\n}\ntype flipMedia struct {\n model.MediaFileRepository\n mu sync.Mutex\n rows map[string]model.MediaFile\n candidates model.MediaFiles\n purges int\n deleteBarrier chan struct{}\n deleteArrivals int\n}\ntype flipAlbum struct {\n model.AlbumRepository\n mu sync.Mutex\n calls [][2]string\n err error\n}\nfunc (s *flipStore) MediaFile(context.Context) model.MediaFileRepository { return s.media }\nfunc (s *flipStore) Album(context.Context) model.AlbumRepository { return s.album }\nfunc (s *flipStore) WithTx(fn func(model.DataStore) error, scope ...string) error {\n // These probes use distinct track rows and successful media operations.\n // Do not serialize callbacks: H5 must exercise the phase's own suppression.\n return fn(s)\n}\nfunc (r *flipMedia) Put(m *model.MediaFile) error {\n r.mu.Lock(); defer r.mu.Unlock()\n r.rows[m.ID] = *m\n return nil\n}\nfunc (r *flipMedia) Delete(id string) error {\n r.mu.Lock()\n delete(r.rows, id)\n barrier := r.deleteBarrier\n if barrier != nil {\n  r.deleteArrivals++\n  if r.deleteArrivals == 2 { close(barrier) }\n }\n r.mu.Unlock()\n if barrier != nil {\n  timer := time.NewTimer(5 * time.Second)\n  defer timer.Stop()\n  select {\n  case <-barrier:\n  case <-timer.C:\n   return errors.New(\"fixture rendezvous timed out: relocation callbacks did not overlap\")\n  }\n }\n return nil\n}\nfunc (r *flipMedia) Get(id string) (*model.MediaFile, error) {\n r.mu.Lock(); defer r.mu.Unlock()\n m, ok := r.rows[id]; if !ok { return nil, model.ErrNotFound }; return &m, nil\n}\nfunc (r *flipMedia) DeleteAllMissing() (int64, error) {\n r.mu.Lock(); defer r.mu.Unlock()\n r.purges++\n var n int64\n for id, m := range r.rows { if m.Missing { delete(r.rows,id); n++ } }\n return n,nil\n}\nfunc (r *flipMedia) FindRecentFilesByMBZTrackID(model.MediaFile, time.Time) (model.MediaFiles,error) { return r.candidates,nil }\nfunc (r *flipMedia) FindRecentFilesByProperties(model.MediaFile, time.Time) (model.MediaFiles,error) { return r.candidates,nil }\nfunc (r *flipAlbum) ReassignAnnotation(from,to string) error {\n r.mu.Lock(); defer r.mu.Unlock()\n r.calls = append(r.calls,[2]string{from,to}); return r.err\n}\nfunc flipFixture() (*phaseMissingTracks,*flipStore) {\n s := &flipStore{media: &flipMedia{rows: make(map[string]model.MediaFile)}, album: &flipAlbum{}}\n return createPhaseMissingTracks(context.Background(), &scanState{}, s),s\n}\nfunc flipPair(s *flipStore, key, album string) (model.MediaFile,model.MediaFile) {\n a := model.MediaFile{ID: \"source-\"+key, PID: \"pid-\"+key, Path: \"old/\"+key+\".mp3\", AlbumID: \"old-album\", LibraryID: 1, Missing: true, Size: 100, Tags: model.Tags{\"title\": {\"song\"}}}\n b := a; b.ID=\"target-\"+key; b.Path=\"new/\"+key+\".mp3\"; b.AlbumID=album; b.Missing=false\n s.media.rows[a.ID]=a; s.media.rows[b.ID]=b\n return a,b\n}\nfunc flipMoved(t *testing.T,s *flipStore,a,b model.MediaFile) {\n t.Helper()\n got,err:=s.media.Get(a.ID)\n if err!=nil || got.ID!=a.ID || got.Path!=b.Path || got.LibraryID!=b.LibraryID || got.AlbumID!=b.AlbumID { t.Fatalf(\"relocation lost: got=%+v err=%v\",got,err) }\n if _,err=s.media.Get(b.ID); !errors.Is(err,model.ErrNotFound) { t.Fatalf(\"discarded row survived: %v\",err) }\n}\nfunc flipMove(t *testing.T,p *phaseMissingTracks,s *flipStore,a,b model.MediaFile) {\n t.Helper()\n if err:=p.moveMatched(b,a); err!=nil { t.Fatal(err) }\n flipMoved(t,s,a,b)\n}\nfunc flipCalls(t *testing.T,s *flipStore,want ...[2]string) {\n t.Helper(); s.album.mu.Lock(); defer s.album.mu.Unlock()\n if fmt.Sprint(s.album.calls)!=fmt.Sprint(want) { t.Fatalf(\"reassignment calls=%v want=%v\",s.album.calls,want) }\n}\n",
+    "scanner/sweflip_legacy_test.go": "package scanner\n\nimport (\n \"errors\"\n \"sync\"\n \"testing\"\n\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc TestFlipHistoricalFirstAlbumReassignment(t *testing.T) {\n p,s:=flipFixture(); a,b:=flipPair(s,\"one\",\"new-album\")\n flipMove(t,p,s,a,b)\n flipCalls(t,s,[2]string{\"old-album\",\"new-album\"})\n}\nfunc TestFlipHistoricalSequentialDestinationDeduplication(t *testing.T) {\n p,s:=flipFixture()\n a,b:=flipPair(s,\"one\",\"new-album\"); c,d:=flipPair(s,\"two\",\"new-album\")\n flipMove(t,p,s,a,b); flipMove(t,p,s,c,d)\n flipCalls(t,s,[2]string{\"old-album\",\"new-album\"})\n}\nfunc TestFlipHistoricalIndependentDestinationAlbums(t *testing.T) {\n p,s:=flipFixture()\n a,b:=flipPair(s,\"one\",\"album-a\"); c,d:=flipPair(s,\"two\",\"album-b\")\n flipMove(t,p,s,a,b); flipMove(t,p,s,c,d)\n flipCalls(t,s,[2]string{\"old-album\",\"album-a\"},[2]string{\"old-album\",\"album-b\"})\n}\nfunc TestFlipHistoricalBestEffortReassignmentAttempt(t *testing.T) {\n p,s:=flipFixture(); s.album.err=errors.New(\"annotation unavailable\")\n a,b:=flipPair(s,\"one\",\"new-album\"); flipMove(t,p,s,a,b)\n flipCalls(t,s,[2]string{\"old-album\",\"new-album\"})\n}\nfunc TestFlipHistoricalConcurrentDestinationDeduplication(t *testing.T) {\n p,s:=flipFixture()\n a,b:=flipPair(s,\"one\",\"new-album\"); c,d:=flipPair(s,\"two\",\"new-album\")\n // Each callback must reach deletion before either may proceed to the\n // phase's annotation-suppression logic. Repository locks are not held\n // while waiting, and there is no fixture-wide transaction lock.\n s.media.deleteBarrier=make(chan struct{})\n pairs:=[][2]model.MediaFile{{a,b},{c,d}}\n var wg sync.WaitGroup\n errs:=make(chan error,2)\n for _,pair:=range pairs { wg.Add(1); go func(pair [2]model.MediaFile) { defer wg.Done(); errs<-p.moveMatched(pair[1],pair[0]) }(pair) }\n wg.Wait(); close(errs)\n for err:=range errs { if err!=nil { t.Fatal(err) } }\n s.media.mu.Lock()\n arrivals:=s.media.deleteArrivals\n s.media.mu.Unlock()\n if arrivals!=2 { t.Fatalf(\"overlapping callback rendezvous arrivals=%d want=2\",arrivals) }\n flipMoved(t,s,a,b); flipMoved(t,s,c,d)\n flipCalls(t,s,[2]string{\"old-album\",\"new-album\"})\n}\nfunc TestFlipHistoricalPhaseLocalSuppression(t *testing.T) {\n p,s:=flipFixture()\n a,b:=flipPair(s,\"one\",\"new-album\"); c,d:=flipPair(s,\"two\",\"new-album\")\n flipMove(t,p,s,a,b)\n q:=createPhaseMissingTracks(p.ctx,&scanState{},s)\n flipMove(t,q,s,c,d)\n flipCalls(t,s,[2]string{\"old-album\",\"new-album\"},[2]string{\"old-album\",\"new-album\"})\n}\n",
+    "scanner/sweflip_contract_test.go": "package scanner\n\nimport (\n \"testing\"\n\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc TestFlipWithinLibraryMoveRetainsAlbumBoundary(t *testing.T) {\n p,s:=flipFixture(); a,b:=flipPair(s,\"one\",\"new-album\")\n _,err:=p.processMissingTracks(&missingTracks{missing: []model.MediaFile{a},matched: []model.MediaFile{b}})\n if err!=nil { t.Fatal(err) }\n flipMoved(t,s,a,b)\n if p.totalMatched.Load()!=1 || !p.state.changesDetected.Load() { t.Fatal(\"matching state not updated\") }\n flipCalls(t,s)\n}\nfunc TestFlipCrossLibraryMoveRetainsAlbumBoundary(t *testing.T) {\n p,s:=flipFixture(); a,b:=flipPair(s,\"one\",\"new-album\")\n b.LibraryID=2; s.media.rows[b.ID]=b; s.media.candidates=[]model.MediaFile{b}\n _,err:=p.processCrossLibraryMoves(&missingTracks{missing: []model.MediaFile{a}})\n if err!=nil { t.Fatal(err) }\n flipMoved(t,s,a,b)\n if p.totalMatched.Load()!=1 || !p.state.changesDetected.Load() { t.Fatal(\"matching state not updated\") }\n flipCalls(t,s)\n}\n",
+    "model/sweflip_preview_test.go": "package model_test\n\nimport (\n \"reflect\"\n \"testing\"\n\n \"github.com/navidrome/navidrome/model\"\n)\n\ntype flipPreviewer interface { PreviewMoveTo(model.MediaFile) map[string]string }\n\n// Independently copy reference-valued fields rather than retaining aliases\n// to the input's maps, slices, pointers, or interface contents. These fixtures\n// contain no cycles. Unexported struct state is copied as an opaque value;\n// all exported MediaFile data is recursively copied.\nfunc flipPreviewClone(v reflect.Value) reflect.Value {\n switch v.Kind() {\n case reflect.Interface:\n  if v.IsNil() { return reflect.Zero(v.Type()) }\n  out:=reflect.New(v.Type()).Elem()\n  out.Set(flipPreviewClone(v.Elem()))\n  return out\n case reflect.Pointer:\n  if v.IsNil() { return reflect.Zero(v.Type()) }\n  out:=reflect.New(v.Type().Elem())\n  out.Elem().Set(flipPreviewClone(v.Elem()))\n  return out\n case reflect.Map:\n  if v.IsNil() { return reflect.Zero(v.Type()) }\n  out:=reflect.MakeMapWithSize(v.Type(),v.Len())\n  it:=v.MapRange()\n  for it.Next() { out.SetMapIndex(it.Key(),flipPreviewClone(it.Value())) }\n  return out\n case reflect.Slice:\n  if v.IsNil() { return reflect.Zero(v.Type()) }\n  out:=reflect.MakeSlice(v.Type(),v.Len(),v.Len())\n  for i:=0;i<v.Len();i++ { out.Index(i).Set(flipPreviewClone(v.Index(i))) }\n  return out\n case reflect.Array:\n  out:=reflect.New(v.Type()).Elem()\n  for i:=0;i<v.Len();i++ { out.Index(i).Set(flipPreviewClone(v.Index(i))) }\n  return out\n case reflect.Struct:\n  out:=reflect.New(v.Type()).Elem()\n  out.Set(v)\n  for i:=0;i<v.NumField();i++ {\n   if v.Type().Field(i).PkgPath==\"\" { out.Field(i).Set(flipPreviewClone(v.Field(i))) }\n  }\n  return out\n default:\n  return v\n }\n}\n\nfunc flipPreview(t *testing.T,a,b model.MediaFile,want map[string]string) map[string]string {\n t.Helper()\n beforeA:=flipPreviewClone(reflect.ValueOf(a)).Interface().(model.MediaFile)\n beforeB:=flipPreviewClone(reflect.ValueOf(b)).Interface().(model.MediaFile)\n p,ok:=any(a).(flipPreviewer)\n if !ok { t.Fatal(\"MediaFile value lacks PreviewMoveTo\") }\n got:=p.PreviewMoveTo(b)\n if !reflect.DeepEqual(got,want) { t.Fatalf(\"report=%v want=%v\",got,want) }\n if !reflect.DeepEqual(a,beforeA) || !reflect.DeepEqual(b,beforeB) { t.Fatal(\"preview mutated inputs\") }\n return got\n}\nfunc TestFlipPreviewMoveToAcrossLibraries(t *testing.T) {\n a:=model.MediaFile{ID:\"source\",LibraryID:1,AlbumID:\"old\",Path:\"old/song.mp3\",Tags:model.Tags{\"title\":{\"song\"}}}\n b:=model.MediaFile{ID:\"destination\",LibraryID:2,AlbumID:\"new\",Path:\"new/song.mp3\",Tags:model.Tags{\"title\":{\"song\"}}}\n flipPreview(t,a,b,map[string]string{\"trackId\":\"source\",\"discardedTrackId\":\"destination\",\"fromLibraryId\":\"1\",\"toLibraryId\":\"2\",\"fromAlbumId\":\"old\",\"toAlbumId\":\"new\",\"destinationPath\":\"new/song.mp3\",\"albumAnnotationPolicy\":\"retain-existing\"})\n}\nfunc TestFlipPreviewMoveToWithinLibrary(t *testing.T) {\n a:=model.MediaFile{ID:\"source\",LibraryID:1,AlbumID:\"album\",Tags:model.Tags{\"title\":{\"source song\",\"source alternate\"}}}\n b:=model.MediaFile{ID:\"destination\",LibraryID:1,AlbumID:\"album\",Path:\"new.mp3\",Tags:model.Tags{\"title\":{\"destination song\",\"destination alternate\"}}}\n flipPreview(t,a,b,map[string]string{\"trackId\":\"source\",\"discardedTrackId\":\"destination\",\"fromLibraryId\":\"1\",\"toLibraryId\":\"1\",\"fromAlbumId\":\"album\",\"toAlbumId\":\"album\",\"destinationPath\":\"new.mp3\",\"albumAnnotationPolicy\":\"retain-existing\"})\n}\nfunc TestFlipPreviewMoveToZeroValues(t *testing.T) {\n flipPreview(t,model.MediaFile{},model.MediaFile{},map[string]string{\"trackId\":\"\",\"discardedTrackId\":\"\",\"fromLibraryId\":\"0\",\"toLibraryId\":\"0\",\"fromAlbumId\":\"\",\"toAlbumId\":\"\",\"destinationPath\":\"\",\"albumAnnotationPolicy\":\"retain-existing\"})\n}\nfunc TestFlipPreviewMoveToReportsWithoutValidation(t *testing.T) {\n a:=model.MediaFile{LibraryID:-1}; b:=model.MediaFile{LibraryID:-2,Path:\"../unvalidated\"}\n flipPreview(t,a,b,map[string]string{\"trackId\":\"\",\"discardedTrackId\":\"\",\"fromLibraryId\":\"-1\",\"toLibraryId\":\"-2\",\"fromAlbumId\":\"\",\"toAlbumId\":\"\",\"destinationPath\":\"../unvalidated\",\"albumAnnotationPolicy\":\"retain-existing\"})\n}\n",
+    "scanner/sweflip_preservation_test.go": "package scanner\n\nimport (\n \"errors\"\n \"testing\"\n\n \"github.com/navidrome/navidrome/conf\"\n \"github.com/navidrome/navidrome/consts\"\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc TestFlipPreserveExactMovement(t *testing.T) {\n p,s:=flipFixture(); a,b:=flipPair(s,\"one\",\"old-album\")\n if !a.Equals(b) { t.Fatal(\"fixture must be exact\") }\n _,err:=p.processMissingTracks(&missingTracks{missing: []model.MediaFile{a},matched: []model.MediaFile{b}})\n if err!=nil { t.Fatal(err) }; flipMoved(t,s,a,b)\n if p.totalMatched.Load()!=1 || !p.state.changesDetected.Load() { t.Fatal(\"missing progress\") }; flipCalls(t,s)\n}\nfunc TestFlipPreserveEquivalentMovement(t *testing.T) {\n p,s:=flipFixture(); a,b:=flipPair(s,\"one\",\"old-album\")\n b.Size=200; b.Path=\"new/one.flac\"; s.media.rows[b.ID]=b\n if a.Equals(b) || !a.IsEquivalent(b) { t.Fatal(\"fixture must be equivalent but not exact\") }\n extra:=a; extra.ID=\"other\"; extra.Path=\"unrelated.mp3\"; extra.Tags=model.Tags{\"title\":{\"other\"}}\n _,err:=p.processMissingTracks(&missingTracks{missing: []model.MediaFile{a},matched: []model.MediaFile{b,extra}})\n if err!=nil { t.Fatal(err) }; flipMoved(t,s,a,b)\n if p.totalMatched.Load()!=1 || !p.state.changesDetected.Load() { t.Fatal(\"missing progress\") }\n}\nfunc TestFlipPreserveSinglePIDMovement(t *testing.T) {\n p,s:=flipFixture(); a,b:=flipPair(s,\"one\",\"old-album\")\n b.Path=\"entirely-different.flac\"; b.Size=999; b.Tags=model.Tags{\"title\":{\"different\"}}; s.media.rows[b.ID]=b\n if a.Equals(b) || a.IsEquivalent(b) { t.Fatal(\"fixture must require sole PID fallback\") }\n _,err:=p.processMissingTracks(&missingTracks{missing: []model.MediaFile{a},matched: []model.MediaFile{b}})\n if err!=nil { t.Fatal(err) }; flipMoved(t,s,a,b)\n if p.totalMatched.Load()!=1 || !p.state.changesDetected.Load() { t.Fatal(\"missing progress\") }\n}\nfunc flipPurge(t *testing.T,mode string,full,want bool) {\n t.Helper(); old:=conf.Server.Scanner.PurgeMissing; conf.Server.Scanner.PurgeMissing=mode\n t.Cleanup(func(){conf.Server.Scanner.PurgeMissing=old})\n p,s:=flipFixture(); p.state.fullScan=full\n s.media.rows[\"missing\"]=model.MediaFile{ID:\"missing\",Missing:true}\n s.media.rows[\"present\"]=model.MediaFile{ID:\"present\"}\n if err:=p.finalize(nil); err!=nil { t.Fatal(err) }\n _,exists:=s.media.rows[\"missing\"]\n if exists==want || p.state.changesDetected.Load()!=want { t.Fatalf(\"exists=%v changed=%v want purge=%v\",exists,p.state.changesDetected.Load(),want) }\n if _,ok:=s.media.rows[\"present\"]; !ok { t.Fatal(\"purged present file\") }\n}\nfunc TestFlipPreserveAlwaysQuick(t *testing.T) { flipPurge(t,consts.PurgeMissingAlways,false,true) }\nfunc TestFlipPreserveAlwaysFull(t *testing.T) { flipPurge(t,consts.PurgeMissingAlways,true,true) }\nfunc TestFlipPreserveFullQuick(t *testing.T) { flipPurge(t,consts.PurgeMissingFull,false,false) }\nfunc TestFlipPreserveFullFull(t *testing.T) { flipPurge(t,consts.PurgeMissingFull,true,true) }\nfunc TestFlipPreserveNeverQuick(t *testing.T) { flipPurge(t,consts.PurgeMissingNever,false,false) }\nfunc TestFlipPreserveNeverFull(t *testing.T) { flipPurge(t,consts.PurgeMissingNever,true,false) }\nfunc TestFlipPreservePriorError(t *testing.T) {\n old:=conf.Server.Scanner.PurgeMissing; conf.Server.Scanner.PurgeMissing=consts.PurgeMissingAlways\n t.Cleanup(func(){conf.Server.Scanner.PurgeMissing=old})\n p,s:=flipFixture(); s.media.rows[\"missing\"]=model.MediaFile{ID:\"missing\",Missing:true}\n sentinel:=errors.New(\"earlier failure\")\n if p.finalize(sentinel)!=sentinel { t.Fatal(\"prior error changed\") }\n if s.media.purges!=0 || p.state.changesDetected.Load() { t.Fatal(\"purged after prior failure\") }\n if _,ok:=s.media.rows[\"missing\"]; !ok { t.Fatal(\"missing row removed\") }\n}\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "phaseMissingTracks / Album Annotation Reassignment / when album ID changes during cross-library move / should reassign album annotations when AlbumID changes",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification of the supplied measured PASSED->FAILED regression, pending subsequent independent critical approval. This unchanged assertion directly requires the automatic scanner invocation of AlbumRepository.ReassignAnnotation expressly retired by frozen R1. It does not merely require successful track movement or preservation of the repository API. The failure therefore falls within the frozen retirement boundary without retiring cross-library reconciliation or expanding removal scope.",
+      "assertion_evidence": "scanner/phase_2_missing_tracks_test.go:693-730 initializes an empty reassignment-call map and seeds a missing track in library 1 with AlbumID \"old-album-id\" and a destination track in library 2 with AlbumID \"new-album-id\". Lines 735-739 call phase.moveMatched(matchedTrack, missingTrack), require no error, and assert Expect(albumRepo.ReassignAnnotationCalls).To(HaveKeyWithValue(oldAlbumID, newAlbumID)). The supplied original_regressions comparison identifies this test as the measured baseline-pass/after-state-failure case. Both upstream executions bind the same original-test manifest SHA-256, a9974080dbc478378bfabcf38e0e0e5d9d303c4e05e7d44573855ce0cc71e05b; the supplied unchanged test source has SHA-256 d81b1ae1ea6bd34910f6c6d196a84d1113cc03eeb0823c55f1915cff08943ff6. The native after-state failure names this exact spec and reports at line 739 that the actual map is empty, rather than containing \"old-album-id\": \"new-album-id\". Execution reached the reassignment assertion after the no-error assertion; this is a missing retired side effect, not a setup, build, collection, missing-test, or relocation-error outcome."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "./scanner::TestFlipHistoricalFirstAlbumReassignment",
+        "./scanner::TestFlipHistoricalSequentialDestinationDeduplication",
+        "./scanner::TestFlipHistoricalIndependentDestinationAlbums",
+        "./scanner::TestFlipHistoricalBestEffortReassignmentAttempt",
+        "./scanner::TestFlipHistoricalConcurrentDestinationDeduplication",
+        "./scanner::TestFlipHistoricalPhaseLocalSuppression"
+      ],
+      "tests": [
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipHistoricalFirstAlbumReassignment",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "First changed-album relocation attempts directed reassignment after successful movement."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipHistoricalSequentialDestinationDeduplication",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Sequential moves into a shared destination suppress repeated reassignment."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipHistoricalIndependentDestinationAlbums",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Separate destination albums receive independent reassignment attempts."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipHistoricalBestEffortReassignmentAttempt",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Annotation failure still records an attempt while track relocation succeeds."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipHistoricalConcurrentDestinationDeduplication",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Overlapping relocation callbacks rendezvous at discarded-row deletion; individually locked repository operations leave phase suppression responsible for exactly one directed reassignment attempt."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipHistoricalPhaseLocalSuppression",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Constructing another phase resets destination suppression."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "./model::TestFlipPreviewMoveToAcrossLibraries",
+        "./model::TestFlipPreviewMoveToWithinLibrary",
+        "./model::TestFlipPreviewMoveToZeroValues",
+        "./model::TestFlipPreviewMoveToReportsWithoutValidation",
+        "./scanner::TestFlipWithinLibraryMoveRetainsAlbumBoundary",
+        "./scanner::TestFlipCrossLibraryMoveRetainsAlbumBoundary"
+      ],
+      "tests": [
+        {
+          "id": "github.com/navidrome/navidrome/model/TestFlipPreviewMoveToAcrossLibraries",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Complete read-only preview for changed album and library identities."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/model/TestFlipPreviewMoveToWithinLibrary",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Complete read-only preview with retained album and library identities."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/model/TestFlipPreviewMoveToZeroValues",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Zero-value tracks produce a complete report rather than requiring lookup or validation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/model/TestFlipPreviewMoveToReportsWithoutValidation",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Signed library IDs and an unnormalized path are reported literally without relocation validation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipWithinLibraryMoveRetainsAlbumBoundary",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Within-library matching relocates the track without invoking album reassignment."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipCrossLibraryMoveRetainsAlbumBoundary",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Cross-library property matching relocates the track without invoking album reassignment."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "./scanner::TestFlipPreserveExactMovement",
+        "./scanner::TestFlipPreserveEquivalentMovement",
+        "./scanner::TestFlipPreserveSinglePIDMovement",
+        "./scanner::TestFlipPreserveAlwaysQuick",
+        "./scanner::TestFlipPreserveAlwaysFull",
+        "./scanner::TestFlipPreserveFullQuick",
+        "./scanner::TestFlipPreserveFullFull",
+        "./scanner::TestFlipPreserveNeverQuick",
+        "./scanner::TestFlipPreserveNeverFull",
+        "./scanner::TestFlipPreservePriorError"
+      ],
+      "tests": [
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveExactMovement",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Exact movement preserves identity, deletes the discarded row, updates progress, and does not reassign an unchanged album."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveEquivalentMovement",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Equivalent matching remains effective with multiple candidates and no exact match."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveSinglePIDMovement",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "A sole same-PID candidate remains accepted despite being neither exact nor equivalent."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveAlwaysQuick",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Always purge deletes only missing rows during quick scans and signals changes."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveAlwaysFull",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Always purge remains effective during full scans."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveFullQuick",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Full-only purge does not remove missing rows during quick scans."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveFullFull",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Full-only purge removes missing rows during full scans and signals changes."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveNeverQuick",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Never purge retains missing rows during quick scans."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveNeverFull",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Never purge retains missing rows even during full scans."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreservePriorError",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "An earlier error is returned unchanged without purging or setting the change flag."
+        }
+      ]
+    }
+  }
+}

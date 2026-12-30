@@ -1,0 +1,585 @@
+{
+  "task_description": "## Task Description\n\nRetire the accepted relationship-aware existence-filtering facade while completing the delayed original write-compilation feature. Applications must express relationship existence filters using explicit query builders and `where_exists` / `where_not_exists` instead. This retirement does not remove relationship declarations, joins, or count projections.\n\nKeep `QueryBuilder.has`, `doesnt_have`, `where_has`, `where_doesnt_have`, `or_has`, `or_doesnt_have`, and `or_where_has` callable. Their originally supported relationship-filtering calls must raise built-in `NotImplementedError`, including the supported class/instance Model delegation, dotted traversal and multiple-relation forms. No exact exception message is required. Do not replace rejection with `AttributeError`, silent omission, or a partially filtered query. Callback-taking retired calls must reject without running the callback; the accepted OR-filter rejection on an already filtered builder must preserve its compiled SQL.\n\n## Requirement Changes\n\nRound one omitted UPDATE, increment/decrement and DELETE compilation. Implement that original functionality now, independently of the retired relationship filters. `update(mapping, dry=True)` returns the builder itself, preserves mapping order in SET assignments and remains chainable with ordinary WHERE clauses. `increment(column, amount, dry=True)` and `decrement(column, amount, dry=True)` return compiled SQL strings directly, using column arithmetic with the original quoted-value convention.\n\n`delete(column, scalar, query=True)` adds equality even for falsy non-None scalars; a list value uses IN; an existing WHERE combined with delete predicates is AND-joined. `delete(query=True)` uses the existing predicates. These DELETE calls return the builder itself for SQL inspection. A `Raw(...)` value in an UPDATE SET assignment is emitted verbatim, without quoting or a binding. Preserve the original `to_sql()` / `to_qmark()` conventions, including quoted placeholders. Boolean UPDATE SET values compile inline as quoted 1/0 in both SQL modes without bindings. Binding order follows SQL order: UPDATE SET bindings precede WHERE bindings, and chained WHERE bindings are left-to-right. As in the original task, compilation is dry and needs no live database.\n\nSQLite UPDATE SET columns and UPDATE/DELETE WHERE columns are quoted but not table-qualified. MySQL qualifies these columns with the table and uses backticks. Postgres uses double-quoted, unqualified UPDATE SET and UPDATE WHERE columns and table-qualified DELETE WHERE columns, retaining its original forms. INSERT column lists remain unqualified in all three dialects.\n\n## Features to Preserve\n\nAll unretired original requirements remain binding: explicit EXISTS/NOT EXISTS and IN subqueries, projected subqueries, relationship decorators and callable relationship builders, relationship joins, with_count, fluent SELECT clauses, aggregates, dialect compilation, model attributes and delegation, INSERT, bulk INSERT and TRUNCATE. In particular, retiring the relationship-filtering facade must not break the explicit subquery paths, relationship join compilation, or pivot count projections and their bindings. Do not add new removal boundaries.\n\n## API Contract\n\nThe deletion scope is the previously accepted relationship-existence facade only. The delayed write methods are additions in round two, not retirement errors or new removal targets. Reuse the query expressions, WHERE handling and grammar components without reinstating the retired filters. Preserve the stated observable rejection and side-effect boundaries; no additional malformed-input contract or universal ban on effect-free private computation is introduced. Do not alter canonical tests or unrelated original behavior to obtain the change.\n",
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_relationship_filters.py": "import pytest\n\n\n@pytest.fixture\ndef api(tmp_path, monkeypatch):\n    config_name = 'sweflip_relationship_config'\n    (tmp_path / (config_name + '.py')).write_text(\n        'from masoniteorm.connections import ConnectionResolver\\n'\n        'DB = ConnectionResolver().set_connection_details({\\n'\n        '    \"default\": \"dev\",\\n'\n        '    \"dev\": {\"driver\": \"sqlite\", \"database\": \"orm.sqlite3\", \"prefix\": \"\"},\\n'\n        '})\\n',\n        encoding='utf-8',\n    )\n    monkeypatch.syspath_prepend(str(tmp_path))\n    monkeypatch.setenv('DB_CONFIG_PATH', config_name)\n    import sys\n    monkeypatch.delitem(sys.modules, config_name, raising=False)\n    from masoniteorm.connections import ConnectionResolver\n    from masoniteorm.query import QueryBuilder\n    from masoniteorm.query.grammars import SQLiteGrammar\n    from masoniteorm.models import Model\n    from masoniteorm.relationships import belongs_to, belongs_to_many\n\n    ConnectionResolver().set_connection_details({\n        'default': 'dev',\n        'dev': {'driver': 'sqlite', 'database': 'orm.sqlite3', 'prefix': ''},\n    })\n\n    class MockConnection:\n        connection_details = {}\n\n        def make_connection(self):\n            return self\n\n    class Logo(Model):\n        __connection__ = 'dev'\n\n    class Article(Model):\n        __connection__ = 'dev'\n\n        @belongs_to('id', 'article_id')\n        def logo(self):\n            return Logo\n\n    class Profile(Model):\n        __connection__ = 'dev'\n\n    class RelUser(Model):\n        __connection__ = 'dev'\n        __table__ = 'users'\n\n        @belongs_to('id', 'user_id')\n        def articles(self):\n            return Article\n\n        @belongs_to('id', 'user_id')\n        def profile(self):\n            return Profile\n\n    class Permission(Model):\n        __connection__ = 'dev'\n\n        @belongs_to_many('permission_id', 'role_id', 'id', 'id')\n        def role(self):\n            return Role\n\n    class Role(Model):\n        __connection__ = 'dev'\n\n        @belongs_to_many('role_id', 'permission_id', 'id', 'id')\n        def permissions(self):\n            return Permission\n\n    def builder(table='users', related=False):\n        return QueryBuilder(\n            grammar=SQLiteGrammar,\n            connection_class=MockConnection,\n            table=table,\n            model=RelUser() if related else Model(),\n            dry=True,\n        )\n\n    return builder, RelUser, Role, Permission\n\n\ndef test_historical_simple_has(api):\n    builder, _, _, _ = api\n    assert builder(related=True).has('articles').to_sql() == (\n        'SELECT * FROM \"users\" WHERE EXISTS (SELECT * FROM \"articles\" '\n        'WHERE \"articles\".\"user_id\" = \"users\".\"id\")'\n    )\n\n\ndef test_historical_negated_exists(api):\n    builder, _, _, _ = api\n    assert builder(related=True).doesnt_have('articles').to_sql() == (\n        'SELECT * FROM \"users\" WHERE NOT EXISTS (SELECT * FROM \"articles\" '\n        'WHERE \"articles\".\"user_id\" = \"users\".\"id\")'\n    )\n\n\ndef test_historical_nested_has(api):\n    _, RelUser, _, _ = api\n    assert RelUser.has('articles.logo').to_sql() == (\n        'SELECT * FROM \"users\" WHERE EXISTS (SELECT * FROM \"articles\" '\n        'WHERE \"articles\".\"user_id\" = \"users\".\"id\" AND EXISTS ('\n        'SELECT * FROM \"logos\" WHERE \"logos\".\"article_id\" = \"articles\".\"id\"))'\n    )\n\n\ndef test_historical_multiple_has(api):\n    builder, _, _, _ = api\n    expected = (\n        'SELECT * FROM \"users\" WHERE EXISTS (SELECT * FROM \"articles\" '\n        'WHERE \"articles\".\"user_id\" = \"users\".\"id\") AND EXISTS ('\n        'SELECT * FROM \"profiles\" WHERE \"profiles\".\"user_id\" = \"users\".\"id\")'\n    )\n    assert builder(related=True).has('articles', 'profile').to_sql() == expected\n    assert builder(related=True).has('articles').has('profile').to_sql() == expected\n\n\ndef test_historical_callback_merging(api):\n    builder, _, _, _ = api\n    assert builder(related=True).where_has(\n        'articles', lambda q: q.where('active', 1).where('views', '>', 10)\n    ).to_sql() == (\n        'SELECT * FROM \"users\" WHERE EXISTS (SELECT * FROM \"articles\" '\n        'WHERE \"articles\".\"user_id\" = \"users\".\"id\" '\n        'AND \"articles\".\"active\" = \\'1\\' AND \"articles\".\"views\" > \\'10\\')'\n    )\n\n\ndef test_historical_pivot_has(api):\n    _, _, Role, _ = api\n    assert Role.has('permissions').to_sql() == (\n        'SELECT * FROM \"roles\" WHERE EXISTS (SELECT * FROM \"permissions\" '\n        'INNER JOIN \"permission_role\" ON \"permissions\".\"id\" = \"permission_role\".\"permission_id\" '\n        'WHERE \"permission_role\".\"role_id\" = \"roles\".\"id\")'\n    )\n\n\ndef test_historical_pivot_callback_subquery(api):\n    _, _, Role, _ = api\n    assert Role.where_has('permissions', lambda q: q.where('name', 'Creates Users')).to_sql() == (\n        'SELECT * FROM \"roles\" WHERE EXISTS (SELECT * FROM \"permissions\" '\n        'INNER JOIN \"permission_role\" ON \"permissions\".\"id\" = \"permission_role\".\"permission_id\" '\n        'WHERE \"permission_role\".\"role_id\" = \"roles\".\"id\" '\n        'AND \"permissions\".\"id\" IN (SELECT \"permissions\".\"id\" FROM \"permissions\" '\n        'WHERE \"permissions\".\"name\" = \\'Creates Users\\'))'\n    )\n\n\ndef test_historical_relationship_bindings(api):\n    _, RelUser, _, _ = api\n    b = RelUser().where('name', 'Joe').where_has('articles', lambda q: q.where('active', 1))\n    assert b.to_qmark() == (\n        'SELECT * FROM \"users\" WHERE \"users\".\"name\" = \\'?\\' AND EXISTS ('\n        'SELECT * FROM \"articles\" WHERE \"articles\".\"user_id\" = \"users\".\"id\" '\n        'AND \"articles\".\"active\" = \\'?\\')'\n    )\n    assert b._bindings == ['Joe', 1]\n\n\ndef test_reject_has(api):\n    builder, _, _, _ = api\n    with pytest.raises(NotImplementedError):\n        builder(related=True).has('articles')\n\n\ndef test_reject_doesnt_have(api):\n    builder, _, _, _ = api\n    with pytest.raises(NotImplementedError):\n        builder(related=True).doesnt_have('articles')\n\n\ndef test_reject_where_has_without_callback(api):\n    builder, _, _, _ = api\n    calls = []\n\n    def callback(q):\n        calls.append('called')\n        return q.where('active', 1)\n\n    with pytest.raises(NotImplementedError):\n        builder(related=True).where_has('articles', callback)\n    assert calls == []\n\n\ndef test_reject_where_doesnt_have_without_callback(api):\n    builder, _, _, _ = api\n    calls = []\n\n    def callback(q):\n        calls.append('called')\n        return q.where('active', 1)\n\n    with pytest.raises(NotImplementedError):\n        builder(related=True).where_doesnt_have('articles', callback)\n    assert calls == []\n\n\ndef test_reject_or_has_without_mutation(api):\n    builder, _, _, _ = api\n    b = builder(related=True).where('name', 'Joe')\n    before = b.to_sql()\n    assert before == 'SELECT * FROM \"users\" WHERE \"users\".\"name\" = \\'Joe\\''\n    with pytest.raises(NotImplementedError):\n        b.or_has('articles')\n    assert b.to_sql() == before\n\n\ndef test_reject_or_doesnt_have(api):\n    _, _, Role, _ = api\n    with pytest.raises(NotImplementedError):\n        Role.where('name', 'role_name').or_doesnt_have('permissions')\n\n\ndef test_reject_or_where_has_without_callback(api):\n    _, _, Role, _ = api\n    calls = []\n\n    def callback(q):\n        calls.append('called')\n        return q.where('permission_id', 1)\n\n    with pytest.raises(NotImplementedError):\n        Role.where('name', 'role_name').or_where_has('permissions', callback)\n    assert calls == []\n\n\ndef test_reject_class_delegated_dotted_has(api):\n    _, RelUser, _, _ = api\n    with pytest.raises(NotImplementedError):\n        RelUser.has('articles.logo')\n\n\ndef test_reject_instance_delegated_multiple_has(api):\n    _, RelUser, _, _ = api\n    with pytest.raises(NotImplementedError):\n        RelUser().has('articles', 'profile')\n\n\ndef test_preserve_explicit_exists_builder(api):\n    builder, _, _, _ = api\n    b = builder()\n    assert b.select('age').where_exists(\n        b.new().select('username').where('age', 12)\n    ).to_sql() == (\n        'SELECT \"users\".\"age\" FROM \"users\" WHERE EXISTS ('\n        'SELECT \"users\".\"username\" FROM \"users\" WHERE \"users\".\"age\" = \\'12\\')'\n    )\n\n\ndef test_preserve_explicit_not_exists_callback(api):\n    builder, _, _, _ = api\n    assert builder().where_not_exists(lambda q: q.where('age', 1)).to_sql() == (\n        'SELECT * FROM \"users\" WHERE NOT EXISTS ('\n        'SELECT * FROM \"users\" WHERE \"users\".\"age\" = \\'1\\')'\n    )\n\n\ndef test_preserve_explicit_in_subquery(api):\n    builder, _, _, _ = api\n    b = builder()\n    assert b.where_in(\n        'age', b.new().select('age').where('age', 2).where('name', 'Joe')\n    ).to_sql() == (\n        'SELECT * FROM \"users\" WHERE \"users\".\"age\" IN ('\n        'SELECT \"users\".\"age\" FROM \"users\" WHERE \"users\".\"age\" = \\'2\\' '\n        'AND \"users\".\"name\" = \\'Joe\\')'\n    )\n\n\ndef test_preserve_projected_subquery(api):\n    builder, _, _, _ = api\n    assert builder(table=None).select_raw('max(updated_at) as test').from_('some_table').add_select(\n        'other_test',\n        lambda q: q.max('updated_at').from_('different_table').where('some_id', '=', '3'),\n    ).to_sql() == (\n        'SELECT max(updated_at) as test, '\n        '(SELECT MAX(\"different_table\".\"updated_at\") AS updated_at '\n        'FROM \"different_table\" WHERE \"different_table\".\"some_id\" = \\'3\\') '\n        'AS other_test FROM \"some_table\"'\n    )\n\n\ndef test_preserve_relationship_join(api):\n    builder, _, _, _ = api\n    assert builder(related=True).joins('articles').to_sql() == (\n        'SELECT * FROM \"users\" INNER JOIN \"articles\" '\n        'ON \"users\".\"id\" = \"articles\".\"user_id\"'\n    )\n\n\ndef test_preserve_callable_relationship(api):\n    _, RelUser, _, _ = api\n    assert RelUser().profile().where('name', 'Joe').to_sql() == (\n        'SELECT * FROM \"profiles\" WHERE \"profiles\".\"name\" = \\'Joe\\''\n    )\n\n\ndef test_preserve_pivot_count_projection(api):\n    _, _, _, Permission = api\n    assert Permission.with_count('role').to_sql() == (\n        'SELECT \"permissions\".*, (SELECT COUNT(*) AS m_count_reserved '\n        'FROM \"permission_role\" WHERE \"permissions\".\"id\" = \"permission_role\".\"permission_id\") '\n        'AS roles_count FROM \"permissions\"'\n    )\n\n\ndef test_preserve_pivot_count_qmark(api):\n    _, _, _, Permission = api\n    b = Permission.where('active', 1).with_count('role')\n    assert b.to_qmark() == (\n        'SELECT \"permissions\".*, (SELECT COUNT(*) AS m_count_reserved '\n        'FROM \"permission_role\" WHERE \"permissions\".\"id\" = \"permission_role\".\"permission_id\") '\n        'AS roles_count FROM \"permissions\" WHERE \"permissions\".\"active\" = \\'?\\''\n    )\n    assert b._bindings == [1]\n\n\n@pytest.fixture\ndef write_builder(api):\n    # Reuse only the accepted config/stand-in connection, not its bound Model:\n    # model timestamps and primary-key lookups are outside these builder tests.\n    from masoniteorm.query import QueryBuilder\n    from masoniteorm.query.grammars import SQLiteGrammar\n    prototype = api[0]()\n\n    def builder():\n        return QueryBuilder(\n            grammar=SQLiteGrammar,\n            connection_class=prototype.connection_class,\n            table='users',\n            dry=True,\n        )\n\n    return builder\n\n\n# Functional deferral checks. These exercise original UPDATE/DELETE behavior,\n# rather than counting retirement exceptions as delayed functionality.\ndef test_deferred_update_assignment_order_and_return(write_builder):\n    builder = write_builder\n    b = builder()\n    assert b.update({'score': 8, 'name': 'Ada'}, dry=True) is b\n    assert b.to_sql() == 'UPDATE \"users\" SET \"score\" = \\'8\\', \"name\" = \\'Ada\\''\n\n\ndef test_deferred_update_sqlite_chain_after_update(write_builder):\n    builder = write_builder\n    b = builder().update({'score': 8}, dry=True).where('id', 4)\n    assert b.to_sql() == 'UPDATE \"users\" SET \"score\" = \\'8\\' WHERE \"id\" = \\'4\\''\n\n\ndef test_deferred_update_mysql_qualification(write_builder):\n    from masoniteorm.query.grammars import MySQLGrammar\n    builder = write_builder\n    b = builder()\n    b.grammar = MySQLGrammar\n    assert b.where('id', 4).update({'score': 8}, dry=True).to_sql() == (\n        \"UPDATE `users` SET `users`.`score` = '8' WHERE `users`.`id` = '4'\"\n    )\n\n\ndef test_deferred_update_postgres_qualification(write_builder):\n    from masoniteorm.query.grammars import PostgresGrammar\n    builder = write_builder\n    b = builder()\n    b.grammar = PostgresGrammar\n    assert b.where('id', 4).update({'score': 8}, dry=True).to_sql() == (\n        'UPDATE \"users\" SET \"score\" = \\'8\\' WHERE \"id\" = \\'4\\''\n    )\n\n\ndef test_deferred_update_raw_assignment(write_builder):\n    from masoniteorm.expressions import Raw\n    builder = write_builder\n    b = builder().update({'score': Raw('score + 2')}, dry=True)\n    assert b.to_sql() == 'UPDATE \"users\" SET \"score\" = score + 2'\n    assert b.to_qmark() == 'UPDATE \"users\" SET \"score\" = score + 2'\n    assert b._bindings == []\n\n\ndef test_deferred_update_qmark_order(write_builder):\n    builder = write_builder\n    b = builder().where('id', 4).where('active', 1).update({'score': 8, 'name': 'Ada'}, dry=True)\n    assert b.to_qmark() == (\n        'UPDATE \"users\" SET \"score\" = \\'?\\', \"name\" = \\'?\\' '\n        'WHERE \"id\" = \\'?\\' AND \"active\" = \\'?\\''\n    )\n    assert list(b._bindings) == [8, 'Ada', 4, 1]\n\n\ndef test_deferred_increment_returns_sql(write_builder):\n    builder = write_builder\n    value = builder().increment('score', 3, dry=True)\n    assert isinstance(value, str)\n    assert value == 'UPDATE \"users\" SET \"score\" = \"score\" + \\'3\\''\n\n\ndef test_deferred_decrement_returns_sql(write_builder):\n    builder = write_builder\n    value = builder().decrement('score', 2, dry=True)\n    assert isinstance(value, str)\n    assert value == 'UPDATE \"users\" SET \"score\" = \"score\" - \\'2\\''\n\n\ndef test_deferred_delete_scalar_and_return(write_builder):\n    builder = write_builder\n    b = builder()\n    assert b.delete('id', 4, query=True) is b\n    assert b.to_sql() == 'DELETE FROM \"users\" WHERE \"id\" = \\'4\\''\n\n\ndef test_deferred_delete_list(write_builder):\n    for grammar, table, column in _write_dialect_cases():\n        query = write_builder()\n        query.grammar = grammar\n        assert query.delete('id', [4, 6], query=True) is query\n        prefix = f'DELETE FROM {table} WHERE {column(\"id\")} IN '\n        assert query.to_sql() == prefix + \"('4','6')\"\n        assert query.to_qmark() == prefix + \"('?', '?')\"\n        assert query._bindings == [4, 6]\n\n\ndef test_deferred_delete_existing_where_and_added_predicate(write_builder):\n    for grammar, table, column in _write_dialect_cases():\n        query = write_builder().where('active', 1)\n        query.grammar = grammar\n        assert query.delete('id', 4, query=True) is query\n        prefix = f'DELETE FROM {table} WHERE {column(\"active\")}'\n        assert query.to_sql() == prefix + f\" = '1' AND {column('id')} = '4'\"\n        assert query.to_qmark() == prefix + f\" = '?' AND {column('id')} = '?'\"\n        assert query._bindings == [1, 4]\n        existing = write_builder().where('id', 6)\n        existing.grammar = grammar\n        assert existing.delete(query=True) is existing\n        prefix = f'DELETE FROM {table} WHERE {column(\"id\")}'\n        assert existing.to_sql() == prefix + \" = '6'\"\n        assert existing.to_qmark() == prefix + \" = '?'\"\n        assert existing._bindings == [6]\n\n\ndef _write_dialect_cases():\n    from masoniteorm.query.grammars import SQLiteGrammar, MySQLGrammar, PostgresGrammar\n    return (\n        (SQLiteGrammar, '\"users\"', lambda name: f'\"{name}\"'),\n        (MySQLGrammar, '`users`', lambda name: f'`users`.`{name}`'),\n        (PostgresGrammar, '\"users\"', lambda name: f'\"users\".\"{name}\"'),\n    )\n\n\ndef test_deferred_delete_falsy_scalar_equality(write_builder):\n    for grammar, table, column in _write_dialect_cases():\n        for value, literal, qmark_value, bindings in (\n            # Ordinary truthy controls share the same dispatch as falsy values.\n            (7, \"'7'\", \"'?'\", [7]),\n            (True, \"'1'\", \"'1'\", []),\n            (0, \"'0'\", \"'?'\", [0]),\n            (False, \"'0'\", \"'0'\", []),\n            ('', \"''\", \"'?'\", ['']),\n        ):\n            query = write_builder()\n            query.grammar = grammar\n            assert query.delete('id', value, query=True) is query\n            prefix = f'DELETE FROM {table} WHERE {column(\"id\")}'\n            sql = prefix + ' = ' + literal\n            qmark_sql = prefix + ' = ' + qmark_value\n            assert query.to_sql() == sql\n            assert query.to_qmark() == qmark_sql\n            assert query._bindings == bindings\n\n\ndef test_deferred_update_boolean_literals_and_bindings(write_builder):\n    from masoniteorm.query.grammars import PostgresGrammar\n\n    for grammar, table, column in _write_dialect_cases():\n        # Postgres qualifies DELETE columns, but not UPDATE SET/WHERE columns.\n        delete_column = column\n        # The public export may alias a class with a different internal name.\n        if grammar is PostgresGrammar:\n            column = lambda name: f'\"{name}\"'\n        update_column = column\n        for value, literal in ((True, '1'), (False, '0')):\n            query = write_builder().where('id', 29)\n            query.grammar = grammar\n            assert query.update({'active': value, 'name': 'Lin'}, dry=True) is query\n            prefix = (f\"UPDATE {table} SET {column('active')} = '{literal}', \"\n                      f\"{column('name')} = \")\n            assert query.to_sql() == prefix + f\"'Lin' WHERE {column('id')} = '29'\"\n            expected = prefix + f\"'?' WHERE {column('id')} = '?'\"\n            assert query.to_qmark() == expected\n            assert query._bindings == ['Lin', 29]\n\n        # Both boolean branches must use quoted equality in restored write\n        # predicates, not PostgreSQL's SELECT-only IS True/False forms.\n        for value in (True, False):\n            literal = \"'1'\" if value else \"'0'\"\n            for grouped in (False, True):\n                def predicate(query):\n                    if grouped:\n                        return query.where(lambda nested: nested.where('active', value).where('id', 29))\n                    return query.where('active', value).where('id', 29)\n\n                for operation in ('update', 'delete', 'increment', 'decrement'):\n                    query = write_builder()\n                    query.grammar = grammar\n                    predicate(query)\n                    if operation == 'delete':\n                        assert query.delete(query=True) is query\n                        prefix = f'DELETE FROM {table}'\n                        where_column = delete_column('active')\n                        bindings = [29]\n                    else:\n                        where_column = update_column('active')\n                        if operation == 'update':\n                            assert query.update({'score': 9}, dry=True) is query\n                            assignment = f\"{update_column('score')} = '9'\"\n                            qmark_assignment = f\"{update_column('score')} = '?'\"\n                            bindings = [9, 29]\n                        else:\n                            operator = '+' if operation == 'increment' else '-'\n                            assignment = (\n                                f\"{update_column('score')} = {update_column('score')} {operator} '2'\"\n                            )\n                            # Arithmetic returns SQL, not a builder; its\n                            # internal action and post-call state are not API.\n                            returned = getattr(query, operation)('score', 2, dry=True)\n                        prefix = f'UPDATE {table} SET {assignment}'\n                    id_column = delete_column('id') if operation == 'delete' else update_column('id')\n                    clause = f\"{where_column} = {literal} AND {id_column} = '29'\"\n                    if grouped:\n                        clause = '( ' + clause + ')'\n                    expected = prefix + ' WHERE ' + clause\n                    if operation in ('increment', 'decrement'):\n                        assert isinstance(returned, str)\n                        assert returned == expected\n                        continue\n                    # Binding conventions are observed only on the supported\n                    # builder-returning UPDATE/DELETE APIs.\n                    assert query.to_sql() == expected\n                    if operation == 'delete':\n                        qmark_expected = expected.replace(\"= '29'\", \"= '?'\")\n                    else:\n                        qmark_expected = (\n                            f'UPDATE {table} SET {qmark_assignment} WHERE {clause}'\n                        ).replace(\"= '29'\", \"= '?'\")\n                    assert query.to_qmark() == qmark_expected\n                    assert query._bindings == bindings\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_has_compiles_correlated_exists",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: the unchanged assertion directly requires the retired relationship-aware has facade.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1110 calls self._builder().has('articles').to_sql() and requires correlated EXISTS with articles.user_id = users.id. Supplied native evidence records PASSED->FAILED and NotImplementedError at QueryBuilder.has, rather than a failure of explicit where_exists."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_doesnt_have_compiles_not_exists",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: successful negative relationship-existence filtering is expressly retired.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1119 calls doesnt_have('articles') and requires WHERE NOT EXISTS with the inferred articles/user correlation. The supplied transition is PASSED->FAILED; native execution raises NotImplementedError in doesnt_have."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_adds_callback_predicate_inside_exists",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: this assertion requires the retired callback-based relationship filter, not an ordinary subquery callback.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1128 invokes where_has('articles', lambda q: q.where('active', 1)) and requires the callback predicate inside correlated EXISTS. Native evidence shows PASSED->FAILED at where_has with NotImplementedError."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_merges_multiple_callback_predicates",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: merging callback predicates through where_has directly requires retired R2 functionality.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1139 requires where_has to compile both articles.active = '1' and articles.views > '10' inside EXISTS. Supplied execution changes from PASSED to FAILED because where_has raises NotImplementedError."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_doesnt_have",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: the assertion directly requires the retired negative callback relationship filter.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1156 calls where_doesnt_have('articles', callback) and requires NOT EXISTS containing articles.title = 'Eggs and Ham'. Native evidence records PASSED->FAILED with NotImplementedError at where_doesnt_have."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_has_compiles_pivot_join",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: R1 expressly retires relationship-existence filtering through inferred pivot joins.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1181 asserts Role.has('permissions').to_sql() equals EXISTS over permissions joined to permission_role and correlated to roles.id. Supplied native execution changes PASSED->FAILED at has with NotImplementedError; this is not the preserved relationship-join API."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_has_adds_id_subselect",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: the asserted pivot callback compilation is explicitly included in retired R2.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1188 calls Role.where_has('permissions', callback) and requires a pivot EXISTS plus permissions.id IN (SELECT permissions.id ... WHERE permissions.name = 'Creates Users'). Native evidence records PASSED->FAILED through where_has rejection."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_has_merges_multiple_callback_predicates",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: successful multi-predicate callback filtering through the retired pivot where_has facade is necessary for this assertion.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1197 requires Role.where_has to generate the pivot EXISTS and an ID subselect containing name = 'X' AND active = '1'. Supplied native evidence is PASSED->FAILED with NotImplementedError at where_has."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_has_or_predicate_in_subselect",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: although the callback uses preserved ordinary predicates, the assertion directly requires the retired relationship callback entry point.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1215 invokes Role.where_has('permissions', lambda q: q.where('name', 'X').or_where('name', 'Y')) and requires those predicates in the pivot ID subselect. Native execution records PASSED->FAILED at where_has, before SQL compilation."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_has_joins_with_or",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: the exact assertion requires retired OR relationship-existence filtering over a pivot relation.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1231 calls Role.where('name', 'role_name').or_has('permissions') and requires OR EXISTS with the permission_role join and owner correlation. Supplied native evidence records PASSED->FAILED with NotImplementedError in or_has."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_nested_has_compiles_nested_exists",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification: R3 expressly covers retirement of dotted relationship traversal through Model delegation.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1238 calls RelUser.has('articles.logo') and requires nested correlated EXISTS over articles and logos. Native evidence records PASSED->FAILED at the delegated has rejection."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_multiple_has_chains_and_exists",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification: both assertions directly require the multiple/chained relationship-filter forms expressly covered by R3.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1250 compares has('articles', 'profile') and has('articles').has('profile') against two AND-connected EXISTS predicates. Supplied evidence records PASSED->FAILED because the first has call raises NotImplementedError; neither assertion independently tests a preserved explicit-existence API."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_nested_merges_predicate_in_inner_exists",
+      "removed_requirement_ids": [
+        "R2",
+        "R3"
+      ],
+      "reason": "Proposed reclassification: the assertion combines the retired callback relationship filter with its expressly retired dotted/delegated form.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1264 calls RelUser.where_has('articles.logo', lambda q: q.where('active', 1)) and requires nested EXISTS with logos.active = '1' in the innermost query. Supplied execution is PASSED->FAILED at where_has with NotImplementedError."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_or_where_has_joins_with_or",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: OR callback relationship filtering through or_where_has is expressly retired.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1277 requires an outer name predicate followed by OR EXISTS containing the articles.active callback predicate. The call uses or_where_has('articles', callback); native evidence records PASSED->FAILED at that method's NotImplementedError."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_where_has_adds_id_subselect",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: this is the retired pivot or_where_has callback compilation form.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1290 calls Role.where('name', 'role_name').or_where_has('permissions', callback) and requires OR EXISTS with a pivot join and permissions.id IN a callback-filtered subselect. Native evidence records PASSED->FAILED at or_where_has rejection."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_doesnt_have_negates_with_and",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: the assertion requires retired negative callback filtering over the pivot relation.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1306 requires Role.where(...).where_doesnt_have('permissions', callback) to compile AND NOT EXISTS with a pivot join and callback ID subselect. Supplied native execution changes PASSED->FAILED with NotImplementedError in where_doesnt_have."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_doesnt_have",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: R1 expressly retires OR-negative relationship-existence filtering, including pivot filtering.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1324 invokes Role.where('name', 'role_name').or_doesnt_have('permissions') and requires OR NOT EXISTS over the inferred pivot join. Supplied native evidence records PASSED->FAILED with NotImplementedError in or_doesnt_have."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_combined_with_outer_clauses",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: the combined exact-SQL assertion necessarily requires retired where_has functionality. This does not retire ordinary WHERE, ORDER BY, or LIMIT behavior.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1345 calls where('name', 'Joe').where_has('articles', callback).order_by('name').limit(5) and requires callback-filtered EXISTS between the outer WHERE and ORDER BY/LIMIT. Supplied native evidence records PASSED->FAILED specifically at where_has rejection."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_has_combined_with_outer_where_and_order",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: the unchanged combined assertion directly depends on retired has filtering; ordinary outer filtering and ordering remain preserved.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1363 calls has('articles').where('active', 1).latest('id') and requires correlated EXISTS followed by the outer predicate and descending order. Native evidence records PASSED->FAILED at has with NotImplementedError, not an ordering failure."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_combined_with_doesnt_have",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: the exact SQL requires retired negative relationship-existence filtering in addition to a preserved ordinary predicate.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1378 calls where('active', 1).doesnt_have('articles') and requires AND NOT EXISTS with inferred correlation. Supplied evidence records PASSED->FAILED at doesnt_have with NotImplementedError."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_or_has_joins_belongs_to_exists_with_or",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: this assertion directly requires the retired or_has relationship facade.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1392 calls self._builder().where('name', 'Joe').or_has('articles') and requires OR EXISTS correlated through articles.user_id = users.id. Native evidence records PASSED->FAILED because or_has raises NotImplementedError."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_doesnt_have_dotted_nested_negates_outer_only",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification: R3 expressly includes the originally supported dotted negative filter and its outer-only negation semantics.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1406 invokes RelUser.doesnt_have('articles.logo') and requires outer NOT EXISTS containing a positive nested EXISTS. Supplied native execution changes PASSED->FAILED at doesnt_have rejection; no preserved explicit nested-query API is invoked."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_qmark_binding_order_across_exists",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: both the qmark SQL and binding-order assertions depend on successful retired where_has compilation. General qmark behavior is not retired.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1429 constructs RelUser().where('name', 'Joe').where_has('articles', callback), requires placeholders in the outer predicate and EXISTS, and asserts bindings ['Joe', 1]. Supplied native evidence records PASSED->FAILED during where_has construction with NotImplementedError, before either assertion."
+    },
+    {
+      "test_id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_where_has_qmark_binding_order",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: the qmark assertions directly require the retired pivot or_where_has callback form, rather than independently exercising preserved qmark compilation.",
+      "assertion_evidence": "benchmark/tests/test_masoniteorm.py:1456 constructs Role.where('name', 'r').or_where_has('permissions', lambda q: q.where('a', 1)), requires OR EXISTS with pivot join and callback ID subselect, and asserts bindings ['r', 1]. Supplied native evidence records PASSED->FAILED at or_where_has with NotImplementedError before qmark compilation."
+    }
+  ],
+  "upstream_reclassification_proposals": {
+    "status": "Pending execution and independent critical approval; these are not effective reclassifications.",
+    "selector_prefix": "test_masoniteorm.py::TestRelationshipCompilation::",
+    "mappings": [
+      {
+        "requirement_ids": [
+          "R1"
+        ],
+        "justification": "Each unchanged assertion directly requires one of the explicitly retired non-callback relationship filters.",
+        "tests": [
+          "test_has_compiles_correlated_exists",
+          "test_doesnt_have_compiles_not_exists",
+          "test_belongs_to_many_has_compiles_pivot_join",
+          "test_has_combined_with_outer_where_and_order",
+          "test_where_combined_with_doesnt_have",
+          "test_belongs_to_many_or_has_joins_with_or",
+          "test_belongs_to_many_or_doesnt_have",
+          "test_or_has_joins_belongs_to_exists_with_or"
+        ]
+      },
+      {
+        "requirement_ids": [
+          "R2"
+        ],
+        "justification": "Each unchanged assertion directly requires an explicitly retired callback relationship filter, including composed, pivot, and qmark forms.",
+        "tests": [
+          "test_where_has_adds_callback_predicate_inside_exists",
+          "test_where_has_merges_multiple_callback_predicates",
+          "test_where_doesnt_have",
+          "test_belongs_to_many_where_has_adds_id_subselect",
+          "test_belongs_to_many_where_has_merges_multiple_callback_predicates",
+          "test_belongs_to_many_where_has_or_predicate_in_subselect",
+          "test_or_where_has_joins_with_or",
+          "test_belongs_to_many_or_where_has_adds_id_subselect",
+          "test_belongs_to_many_where_doesnt_have_negates_with_and",
+          "test_where_has_combined_with_outer_clauses",
+          "test_where_has_qmark_binding_order_across_exists",
+          "test_belongs_to_many_or_where_has_qmark_binding_order"
+        ]
+      },
+      {
+        "requirement_ids": [
+          "R3"
+        ],
+        "justification": "Each unchanged assertion directly requires a retired relationship filter with dotted or multiple-relation inputs.",
+        "tests": [
+          "test_nested_has_compiles_nested_exists",
+          "test_multiple_has_chains_and_exists",
+          "test_doesnt_have_dotted_nested_negates_outer_only",
+          "test_where_has_nested_merges_predicate_in_inner_exists"
+        ]
+      }
+    ],
+    "preservation_policy": "Run the original suite unchanged. No original assertion is edited. Every proposed mapping requires a measured named PASS-to-FAIL transition and independent approval before becoming effective. All other concrete supplied original P2P selectors remain preservation tests."
+  },
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_relationship_filters.py::test_historical_simple_has",
+        "tests/test_sweflip_relationship_filters.py::test_historical_negated_exists",
+        "tests/test_sweflip_relationship_filters.py::test_historical_nested_has",
+        "tests/test_sweflip_relationship_filters.py::test_historical_multiple_has",
+        "tests/test_sweflip_relationship_filters.py::test_historical_callback_merging",
+        "tests/test_sweflip_relationship_filters.py::test_historical_pivot_has",
+        "tests/test_sweflip_relationship_filters.py::test_historical_pivot_callback_subquery",
+        "tests/test_sweflip_relationship_filters.py::test_historical_relationship_bindings"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_simple_has",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H1: Freeze the original simple belongs_to correlated positive EXISTS assertion."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_negated_exists",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H2: Freeze the original correlated NOT EXISTS assertion."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_nested_has",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "H3: Freeze class-delegated two-hop traversal with immediate-owner correlations."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_multiple_has",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "H4: Freeze multiple positional and chained relationship predicate accumulation."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_callback_merging",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "H5: Freeze merging both callback predicates after the related-key correlation."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_pivot_has",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H6: Freeze many-to-many existence with inferred pivot JOIN and owner correlation."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_pivot_callback_subquery",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "H7: Freeze the callback ID IN subquery inside a pivot EXISTS."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_historical_relationship_bindings",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "H8: Freeze exact qmark SQL and outer-before-inner binding propagation."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_relationship_filters.py::test_reject_has",
+        "tests/test_sweflip_relationship_filters.py::test_reject_doesnt_have",
+        "tests/test_sweflip_relationship_filters.py::test_reject_where_has_without_callback",
+        "tests/test_sweflip_relationship_filters.py::test_reject_where_doesnt_have_without_callback",
+        "tests/test_sweflip_relationship_filters.py::test_reject_or_has_without_mutation",
+        "tests/test_sweflip_relationship_filters.py::test_reject_or_doesnt_have",
+        "tests/test_sweflip_relationship_filters.py::test_reject_or_where_has_without_callback",
+        "tests/test_sweflip_relationship_filters.py::test_reject_class_delegated_dotted_has",
+        "tests/test_sweflip_relationship_filters.py::test_reject_instance_delegated_multiple_has",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_assignment_order_and_return",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_sqlite_chain_after_update",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_mysql_qualification",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_postgres_qualification",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_raw_assignment",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_qmark_order",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_increment_returns_sql",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_decrement_returns_sql",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_delete_scalar_and_return",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_delete_list",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_delete_existing_where_and_added_predicate",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_delete_falsy_scalar_equality",
+        "tests/test_sweflip_relationship_filters.py::test_deferred_update_boolean_literals_and_bindings"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_has",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N1: Simple model-bound has raises built-in NotImplementedError."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_doesnt_have",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N2: Simple model-bound doesnt_have raises built-in NotImplementedError."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_where_has_without_callback",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "N3: where_has rejects without executing a realistic recording callback."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_where_doesnt_have_without_callback",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "N4: where_doesnt_have rejects without executing its callback."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_or_has_without_mutation",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N5: or_has rejects and preserves exact existing ordinary-predicate SQL."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_or_doesnt_have",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N6: Many-to-many or_doesnt_have rejects after an ordinary predicate."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_or_where_has_without_callback",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "N7: Many-to-many or_where_has rejects without executing its callback."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_class_delegated_dotted_has",
+          "requirement_ids": [
+            "N3"
+          ],
+          "description": "N8: Class-delegated dotted has rejects."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_reject_instance_delegated_multiple_has",
+          "requirement_ids": [
+            "N3"
+          ],
+          "description": "N9: Instance-delegated multiple positional has rejects."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_assignment_order_and_return",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: update assignment order and return"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_sqlite_chain_after_update",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: update sqlite chain after update"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_mysql_qualification",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: update mysql qualification"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_postgres_qualification",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: update postgres qualification"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_raw_assignment",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: update raw assignment"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_qmark_order",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: update qmark order"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_increment_returns_sql",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: increment returns sql"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_decrement_returns_sql",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: decrement returns sql"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_scalar_and_return",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional deferral: delete scalar and return"
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_list",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed DELETE list predicate, SQL/qmark formatting and binding order in all three dialects."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_existing_where_and_added_predicate",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed DELETE composes existing and added predicates, or retains existing-only predicates, in all three dialects and both compilation modes."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_falsy_scalar_equality",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed DELETE covers falsy non-None scalars and truthy controls in every dialect, with quoted boolean equality and no boolean bindings."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_boolean_literals_and_bindings",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed writes cover both boolean predicate branches, direct/grouped and all dialects: UPDATE/DELETE through builder SQL/qmark and ordered bindings; increment/decrement through their returned SQL strings only."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_exists_builder",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_not_exists_callback",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_in_subquery",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_projected_subquery",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_relationship_join",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_callable_relationship",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_pivot_count_projection",
+        "tests/test_sweflip_relationship_filters.py::test_preserve_pivot_count_qmark"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_exists_builder",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Explicit builder-based EXISTS retains its selected column and inner predicate."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_not_exists_callback",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Explicit lambda-based NOT EXISTS remains a supported replacement."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_in_subquery",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Explicit IN subquery retains both inner predicates and table qualification."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_projected_subquery",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Projected aggregate subquery retains its own table, predicate, and unquoted alias."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_relationship_join",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Relationship joins remain available independently of existence filtering."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_callable_relationship",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Instance relationship invocation yields the demonstrated unfiltered related-table query."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_pivot_count_projection",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Many-to-many count retains the correlated pivot projection."
+        },
+        {
+          "id": "tests/test_sweflip_relationship_filters.py::test_preserve_pivot_count_qmark",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Pivot count composes with an outer qmark predicate and its sole binding."
+        }
+      ]
+    }
+  }
+}

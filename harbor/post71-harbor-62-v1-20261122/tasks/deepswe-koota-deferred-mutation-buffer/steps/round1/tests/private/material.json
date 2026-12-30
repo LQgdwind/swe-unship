@@ -1,0 +1,560 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_native_support.py": "import hashlib\nimport json\nfrom pathlib import Path\nimport subprocess\nimport tempfile\nimport uuid\n\n\nclass NativeInfrastructureError(RuntimeError):\n    def __init__(self, label, diagnostics):\n        self.label = label\n        self.diagnostics = diagnostics\n        super().__init__('Native execution validation: ' + label + diagnostics)\n\n\ndef execute(body, scenario):\n    \"\"\"Audit failure classification, then execute this exact scenario in fixture setup.\"\"\"\n    audits = []\n    controls = [\n        ('runtime-error', \"throw new Error('sweflip protocol negative control');\"),\n        ('assertion-like-product-error', \"throw Object.assign(new Error('sweflip protocol negative control'), { name: 'AssertionError' });\"),\n    ]\n    for kind, control_body in controls:\n        control_id = scenario + '::protocol-control::' + kind\n        try:\n            _execute_native(control_body, control_id)\n        except NativeInfrastructureError as error:\n            if error.label != 'instrumented matcher failure':\n                raise RuntimeError('Negative control did not reach the expected executed-body classifier: ' + control_id + '\\n' + error.diagnostics) from error\n            audits.append({'scenario': control_id, 'classification': 'infrastructure',\n                           'reason': error.label, 'diagnostics': error.diagnostics})\n        else:\n            raise RuntimeError('Nonbehavioral negative control was accepted: ' + control_id)\n    result = _execute_native(body, scenario)\n    result['protocol_audit'] = audits\n    print('SWEFLIP_EXECUTED_ASSERTION_ATTESTATION=' + json.dumps({\n        'assertion_identity': result['executed_assertion_attestation'],\n        'negative_controls': audits,\n    }, sort_keys=True))\n    return result\n\n\ndef _execute_native(body, scenario):\n    \"\"\"Validate native execution in fixture setup, leaving behavioral status to the test.\"\"\"\n    root = Path.cwd().resolve()\n    if root != Path('/app').resolve():\n        raise NativeInfrastructureError('trusted checkout root', '\\ncwd=' + str(root))\n    required_files = ('package.json', 'pnpm-workspace.yaml',\n                      'packages/core/package.json', 'packages/core/src/index.ts')\n    if not all((root / path).is_file() for path in required_files):\n        raise NativeInfrastructureError('trusted checkout layout', '\\nroot=' + str(root))\n    if not (root / 'packages/core/tests').is_dir() or not (root / 'node_modules').is_dir():\n        raise NativeInfrastructureError('prepared native checkout', '\\nroot=' + str(root))\n    package = json.loads((root / 'packages/core/package.json').read_text(encoding='utf-8'))\n    if package.get('name') != '@koota/core' or not package.get('scripts', {}).get('test'):\n        raise NativeInfrastructureError('installed core test interface', '\\nroot=' + str(root))\n    name = 'sweflip_' + uuid.uuid4().hex + '.test.ts'\n    target = root / 'packages/core/tests' / name\n    body_sha256 = hashlib.sha256(body.encode('utf-8')).hexdigest()\n    title = scenario + ' [' + body_sha256 + ']'\n    with tempfile.TemporaryDirectory(prefix='sweflip_native_') as directory:\n        report_path = Path(directory) / 'vitest.json'\n        evidence_path = Path(directory) / 'execution.json'\n        prefix = '''import { it, expect as nativeExpect } from 'vitest';\nimport { writeFileSync } from 'node:fs';\nimport { createWorld, trait, relation, $internal } from '../src';\nit('sweflip public deferred scenario', () => {\n    const Position = trait({ x: 0, y: 0 });\n    const Velocity = trait({ vx: 0, vy: 0 });\n    const Health = trait({ value: 100 });\n    const Marker = trait();\n    const Particle = trait();\n    const ChildOf = relation();\n    const Targeting = relation({ exclusive: true });\n    const world = createWorld();\n    const deferred = world.deferred;\n    const evidence: any = {\n        entered: true, completed: false, cleanup: false, error: null,\n        scenario: SCENARIO_ID, bodySha256: BODY_SHA256, matcherFailure: null\n    };\n    function observeAssertion(assertion: any): any {\n        return new Proxy(assertion, {\n            get(target, property) {\n                const value = Reflect.get(target, property, target);\n                if (typeof value === 'function') {\n                    return (...args: any[]) => {\n                        try {\n                            return Reflect.apply(value, target, args);\n                        } catch (error: any) {\n                            evidence.matcherFailure = {\n                                scenario: evidence.scenario,\n                                bodySha256: evidence.bodySha256,\n                                matcher: String(property),\n                                name: typeof error?.name === 'string' ? error.name : null,\n                                message: typeof error?.message === 'string' ? error.message : null\n                            };\n                            throw error;\n                        }\n                    };\n                }\n                if (value !== null && typeof value === 'object') {\n                    return observeAssertion(value);\n                }\n                return value;\n            }\n        });\n    }\n    const expect = new Proxy(nativeExpect, {\n        apply(target, thisArg, args) {\n            return observeAssertion(Reflect.apply(target, thisArg, args));\n        }\n    });\n    try {\n        try {\n'''\n        suffix = '''\n            evidence.completed = true;\n        } catch (error: any) {\n            evidence.error = {\n                name: typeof error?.name === 'string' ? error.name : null,\n                message: typeof error?.message === 'string' ? error.message : null\n            };\n            throw error;\n        }\n    } finally {\n        try {\n            world.destroy();\n            evidence.cleanup = true;\n        } finally {\n            writeFileSync(EVIDENCE_PATH, JSON.stringify(evidence));\n        }\n    }\n});\n'''.replace('EVIDENCE_PATH', json.dumps(str(evidence_path)))\n        prefix = prefix.replace(\"it('sweflip public deferred scenario',\", 'it(' + json.dumps(title) + ',')\n        prefix = prefix.replace('SCENARIO_ID', json.dumps(scenario))\n        prefix = prefix.replace('BODY_SHA256', json.dumps(body_sha256))\n        generated_source = prefix + body + suffix\n        source_sha256 = hashlib.sha256(generated_source.encode('utf-8')).hexdigest()\n        try:\n            target.write_text(generated_source, encoding='utf-8')\n            result = subprocess.run(\n                ['pnpm', '-F', 'core', 'test', 'run', 'tests/' + name,\n                 '--reporter=json', '--outputFile=' + str(report_path)],\n                cwd=root, text=True, stdout=subprocess.PIPE,\n                stderr=subprocess.STDOUT, timeout=120,\n            )\n            raw_report = report_path.read_text(encoding='utf-8') if report_path.is_file() else '<missing>'\n            raw_evidence = evidence_path.read_text(encoding='utf-8') if evidence_path.is_file() else '<missing>'\n            diagnostics = '\\nexit=' + str(result.returncode) + '\\nreport=' + raw_report + '\\nevidence=' + raw_evidence + '\\n' + result.stdout\n\n            def require(condition, label):\n                if not condition:\n                    raise NativeInfrastructureError(label, diagnostics)\n\n            require(target.is_file(), 'generated native source still present')\n            require(hashlib.sha256(target.read_bytes()).hexdigest() == source_sha256,\n                    'generated native source identity unchanged after execution')\n            require(result.returncode in (0, 1), 'unexpected pnpm exit')\n            require(report_path.is_file(), 'missing Vitest report')\n            require(evidence_path.is_file(), 'missing body/cleanup evidence')\n            try:\n                report = json.loads(raw_report)\n                evidence = json.loads(raw_evidence)\n            except ValueError as error:\n                raise RuntimeError('Invalid native JSON: ' + str(error) + diagnostics) from error\n            require(isinstance(report, dict), 'report object')\n            require(isinstance(evidence, dict), 'evidence object')\n            require(report.get('numTotalTests') == 1, 'exactly one collected test')\n            require(report.get('numPendingTests') == 0, 'no pending tests')\n            require(report.get('numTodoTests', 0) == 0, 'no todo tests')\n            require(report.get('numRuntimeErrorTestSuites', 0) == 0, 'no runtime-error suites')\n            suites = report.get('testResults')\n            require(isinstance(suites, list) and len(suites) == 1, 'one native file')\n            suite = suites[0]\n            require(Path(suite.get('name', '')).resolve() == target.resolve(), 'native filename')\n            cases = suite.get('assertionResults')\n            require(isinstance(cases, list) and len(cases) == 1, 'one native assertion result')\n            case = cases[0]\n            require(case.get('title') == title, 'native title')\n            require(case.get('fullName') == title, 'native fullName')\n            require(case.get('ancestorTitles') == [], 'native ancestors')\n            require(evidence.get('scenario') == scenario, 'executed scenario marker')\n            require(evidence.get('bodySha256') == body_sha256, 'executed body digest marker')\n            require(evidence.get('entered') is True, 'body entered')\n            require(evidence.get('cleanup') is True, 'cleanup completed')\n            status = case.get('status')\n            require(status in ('passed', 'failed'), 'executed native status')\n            if status == 'passed':\n                require(result.returncode == 0, 'pass exit')\n                require(report.get('success') is True, 'pass report success')\n                require(report.get('numPassedTests') == 1, 'pass counter')\n                require(report.get('numFailedTests') == 0, 'no failed counter')\n                require(evidence.get('completed') is True, 'passed body completed')\n                require(evidence.get('error') is None, 'no caught body exception')\n                require(evidence.get('matcherFailure') is None, 'no caught matcher failure')\n            else:\n                require(result.returncode == 1, 'failure exit')\n                require(report.get('success') is False, 'failure report success')\n                require(report.get('numFailedTests') == 1, 'failure counter')\n                require(report.get('numPassedTests') == 0, 'no passed counter')\n                require(evidence.get('completed') is False, 'failed body did not complete')\n                error = evidence.get('error')\n                require(isinstance(error, dict), 'caught body exception evidence')\n                marker = evidence.get('matcherFailure')\n                require(isinstance(marker, dict), 'instrumented matcher failure')\n                require(marker.get('scenario') == scenario, 'failed matcher scenario')\n                require(marker.get('bodySha256') == body_sha256, 'failed matcher body digest')\n                require(isinstance(marker.get('matcher'), str) and bool(marker['matcher']),\n                        'failed matcher identity')\n                require(marker.get('name') == error.get('name') and\n                        marker.get('message') == error.get('message'),\n                        'caught exception is the instrumented matcher failure')\n                require(error.get('name') == 'AssertionError', 'Vitest/Chai assertion name')\n                require(isinstance(error.get('message'), str) and bool(error['message']), 'assertion message')\n                require(bool(case.get('failureMessages')), 'native failure diagnostics')\n            attestation = {\n                'scenario': scenario, 'native_title': title,\n                'body_sha256': body_sha256, 'generated_source_sha256': source_sha256,\n                'generated_source_verified_after_execution': True,\n                'native_status': status, 'body_entered': True, 'cleanup_completed': True,\n                'matcher_failure': evidence.get('matcherFailure'),\n            }\n            return {'passed': status == 'passed', 'diagnostics': diagnostics,\n                    'native_report': report, 'execution': evidence,\n                    'executed_assertion_attestation': attestation}\n        finally:\n            target.unlink(missing_ok=True)\n",
+    "tests/test_sweflip_committed_reads.py": "import pytest\nfrom test_sweflip_native_support import execute\n\n\nCASES = {\n    'test_legacy_add_presence': '''\n        const e = world.spawn(Position);\n        deferred.add(e, Velocity);\n        expect(e.has(Velocity)).toBe(true);\n''',\n    'test_legacy_remove_visibility': '''\n        const e = world.spawn(Position, Velocity({ vx: 10, vy: 20 }));\n        deferred.remove(e, Velocity);\n        expect(e.has(Velocity)).toBe(false);\n        expect(e.get(Velocity)).toBeUndefined();\n''',\n    'test_legacy_value_replacement': '''\n        const e = world.spawn(Position, Velocity({ vx: 1, vy: 2 }));\n        deferred.add(e, Velocity({ vx: 5, vy: 6 }));\n        deferred.add(e, Velocity({ vx: 50, vy: 60 }));\n        expect(e.get(Velocity)).toEqual({ vx: 50, vy: 60 });\n''',\n    'test_legacy_destroy_visibility': '''\n        const e = world.spawn(Position, Velocity);\n        deferred.destroy(e);\n        expect(e.has(Position)).toBe(false);\n        expect(e.has(Velocity)).toBe(false);\n''',\n    'test_legacy_spawn_visibility': '''\n        const e = deferred.spawn(Position, Velocity({ vx: 5, vy: 10 }));\n        deferred.add(e, Health({ value: 75 }));\n        expect(e.has(Position)).toBe(true);\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.has(Health)).toBe(true);\n        expect(e.get(Velocity)).toEqual({ vx: 5, vy: 10 });\n        expect(e.get(Health)).toEqual({ value: 75 });\n''',\n    'test_legacy_relation_transformation': '''\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const c = world.spawn(Position);\n        const child = world.spawn(Position, ChildOf(a), ChildOf(b));\n        deferred.remove(child, ChildOf('*'));\n        deferred.add(child, ChildOf(c));\n        expect(child.has(ChildOf(a))).toBe(false);\n        expect(child.has(ChildOf(b))).toBe(false);\n        expect(child.has(ChildOf(c))).toBe(true);\n''',\n    'test_legacy_cross_scope_visibility': '''\n        world.spawn(Position);\n        world.spawn(Velocity);\n        let calls = 0;\n        world.query(Position).updateEach(([_], outer) => {\n            deferred.add(outer, Health);\n            world.query(Velocity).updateEach(() => {\n                calls++;\n                expect(outer.has(Health)).toBe(true);\n            });\n        });\n        expect(calls).toBe(1);\n''',\n}\n\n\n@pytest.fixture\ndef native_result(request):\n    return execute(CASES[request.node.name], request.node.nodeid)\n\n\ndef test_legacy_add_presence(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_legacy_remove_visibility(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_legacy_value_replacement(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_legacy_destroy_visibility(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_legacy_spawn_visibility(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_legacy_relation_transformation(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_legacy_cross_scope_visibility(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n",
+    "tests/test_sweflip_new_reads.py": "import pytest\nfrom test_sweflip_native_support import execute\n\n\nCASES = {\n    'test_new_unrelated_pending_read_isolation': '''\n        const affected = world.spawn(Position({ x: 3, y: 4 }));\n        const unaffected = world.spawn(Position({ x: 7, y: 8 }), Health({ value: 33 }));\n        const added: number[] = [];\n        world.onAdd(Velocity, entity => added.push(entity));\n        deferred.add(affected, Velocity({ vx: 9, vy: 10 }));\n        expect(affected.has(Position)).toBe(true);\n        expect(affected.get(Position)).toEqual({ x: 3, y: 4 });\n        expect(unaffected.has(Position)).toBe(true);\n        expect(unaffected.get(Position)).toEqual({ x: 7, y: 8 });\n        expect(unaffected.has(Health)).toBe(true);\n        expect(unaffected.get(Health)).toEqual({ value: 33 });\n        expect(affected.has(Velocity)).toBe(false);\n        expect(affected.get(Velocity)).toBeUndefined();\n        expect(world.query(Position)).toHaveLength(2);\n        expect(world.query(Position)).toContain(affected);\n        expect(world.query(Position)).toContain(unaffected);\n        expect(world.query(Health)).toHaveLength(1);\n        expect(world.query(Health)).toContain(unaffected);\n        expect(world.query(Velocity)).toHaveLength(0);\n        expect(added).toEqual([]);\n        deferred.flush();\n        expect(affected.has(Velocity)).toBe(true);\n        expect(affected.get(Velocity)).toEqual({ vx: 9, vy: 10 });\n        expect(affected.get(Position)).toEqual({ x: 3, y: 4 });\n        expect(unaffected.get(Position)).toEqual({ x: 7, y: 8 });\n        expect(unaffected.get(Health)).toEqual({ value: 33 });\n        expect(world.query(Position)).toHaveLength(2);\n        expect(world.query(Health)).toHaveLength(1);\n        expect(world.query(Velocity)).toHaveLength(1);\n        expect(world.query(Velocity)).toContain(affected);\n        expect(added).toEqual([affected]);\n''',\n    'test_new_factory_trait_committed_only': '''\n        const Payload = trait(() => ({ items: [] as number[], label: 'default' }));\n        const absent = world.spawn(Position);\n        const replaced = world.spawn(Position, Payload({ items: [1], label: 'committed' }));\n        const removed = world.spawn(Position, Payload({ items: [2], label: 'retained' }));\n        const additions: number[] = [];\n        const removals: number[] = [];\n        world.onAdd(Payload, entity => additions.push(entity));\n        world.onRemove(Payload, entity => removals.push(entity));\n        expect(replaced.get(Payload)).toEqual({ items: [1], label: 'committed' });\n        expect(removed.get(Payload)).toEqual({ items: [2], label: 'retained' });\n        deferred.add(absent, Payload({ items: [3], label: 'added' }));\n        deferred.add(replaced, Payload({ items: [4], label: 'replacement' }));\n        deferred.remove(removed, Payload);\n        expect(absent.has(Payload)).toBe(false);\n        expect(absent.get(Payload)).toBeUndefined();\n        expect(replaced.has(Payload)).toBe(true);\n        expect(replaced.get(Payload)).toEqual({ items: [1], label: 'committed' });\n        expect(removed.has(Payload)).toBe(true);\n        expect(removed.get(Payload)).toEqual({ items: [2], label: 'retained' });\n        expect(world.query(Payload)).not.toContain(absent);\n        expect(world.query(Payload)).toContain(replaced);\n        expect(world.query(Payload)).toContain(removed);\n        expect(additions).toEqual([]);\n        expect(removals).toEqual([]);\n        deferred.flush();\n        expect(absent.has(Payload)).toBe(true);\n        expect(absent.get(Payload)).toEqual({ items: [3], label: 'added' });\n        expect(replaced.has(Payload)).toBe(true);\n        expect(replaced.get(Payload)).toEqual({ items: [4], label: 'replacement' });\n        expect(removed.has(Payload)).toBe(false);\n        expect(removed.get(Payload)).toBeUndefined();\n        expect(world.query(Payload)).toContain(absent);\n        expect(world.query(Payload)).toContain(replaced);\n        expect(world.query(Payload)).not.toContain(removed);\n        expect(additions).toEqual([absent]);\n        expect(removals).toEqual([removed]);\n''',\n    'test_new_add_committed_only': '''\n        const e = world.spawn(Position);\n        const added: number[] = [];\n        world.onAdd(Velocity, entity => added.push(entity));\n        deferred.add(e, Velocity({ vx: 42, vy: 84 }));\n        expect(e.has(Velocity)).toBe(false);\n        expect(e.get(Velocity)).toBeUndefined();\n        expect(world.query(Velocity)).not.toContain(e);\n        expect(added).toEqual([]);\n        deferred.flush();\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.get(Velocity)).toEqual({ vx: 42, vy: 84 });\n        expect(world.query(Velocity)).toContain(e);\n        expect(added).toEqual([e]);\n''',\n    'test_new_remove_committed_only': '''\n        const e = world.spawn(Position, Velocity({ vx: 10, vy: 20 }));\n        const removed: number[] = [];\n        world.onRemove(Velocity, entity => removed.push(entity));\n        deferred.remove(e, Velocity);\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.get(Velocity)).toEqual({ vx: 10, vy: 20 });\n        expect(world.query(Velocity)).toContain(e);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(e.has(Velocity)).toBe(false);\n        expect(e.get(Velocity)).toBeUndefined();\n        expect(world.query(Velocity)).not.toContain(e);\n        expect(removed).toEqual([e]);\n''',\n    'test_new_values_committed_only': '''\n        const e = world.spawn(Position, Velocity({ vx: 1, vy: 2 }));\n        let changes = 0;\n        world.onChange(Velocity, () => changes++);\n        deferred.add(e, Velocity({ vx: 5, vy: 6 }));\n        expect(e.get(Velocity)).toEqual({ vx: 1, vy: 2 });\n        const first: any[] = [];\n        world.query(Velocity).readEach(([value], entity) => {\n            expect(value).toEqual({ vx: 1, vy: 2 });\n            first.push({ entity, vx: value.vx, vy: value.vy });\n        });\n        expect(first).toEqual([{ entity: e, vx: 1, vy: 2 }]);\n        expect(e.get(Velocity)).toEqual({ vx: 1, vy: 2 });\n        expect(changes).toBe(0);\n        deferred.add(e, Velocity({ vx: 50, vy: 60 }));\n        const second: any[] = [];\n        world.query(Velocity).readEach(([value], entity) => {\n            expect(value).toEqual({ vx: 1, vy: 2 });\n            second.push({ entity, vx: value.vx, vy: value.vy });\n        });\n        expect(second).toEqual([{ entity: e, vx: 1, vy: 2 }]);\n        expect(e.get(Velocity)).toEqual({ vx: 1, vy: 2 });\n        expect(changes).toBe(0);\n        deferred.flush();\n        expect(e.get(Velocity)).toEqual({ vx: 50, vy: 60 });\n''',\n    'test_new_destroy_committed_only': '''\n        const e = world.spawn(Position({ x: 3, y: 4 }), Velocity({ vx: 10, vy: 20 }));\n        const removed: number[] = [];\n        world.onRemove(Position, entity => removed.push(entity));\n        deferred.destroy(e);\n        expect(e.has(Position)).toBe(true);\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.get(Position)).toEqual({ x: 3, y: 4 });\n        expect(e.get(Velocity)).toEqual({ vx: 10, vy: 20 });\n        expect(world.has(e)).toBe(true);\n        expect(world.query(Position, Velocity)).toContain(e);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(world.has(e)).toBe(false);\n        expect(world.query(Position, Velocity)).not.toContain(e);\n        expect(removed).toEqual([e]);\n''',\n    'test_new_spawn_committed_only': '''\n        const added: number[] = [];\n        world.onAdd(Velocity, entity => added.push(entity));\n        const e = deferred.spawn(Position, Velocity({ vx: 5, vy: 10 }));\n        deferred.add(e, Health({ value: 75 }));\n        expect(e.has(Position)).toBe(false);\n        expect(e.has(Velocity)).toBe(false);\n        expect(e.has(Health)).toBe(false);\n        expect(e.get(Position)).toBeUndefined();\n        expect(e.get(Velocity)).toBeUndefined();\n        expect(e.get(Health)).toBeUndefined();\n        expect(world.query(Position)).not.toContain(e);\n        expect(world.query(Velocity)).not.toContain(e);\n        expect(world.query(Health)).not.toContain(e);\n        expect(added).toEqual([]);\n        deferred.flush();\n        expect(e.has(Position)).toBe(true);\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.has(Health)).toBe(true);\n        expect(e.get(Position)).toEqual({ x: 0, y: 0 });\n        expect(e.get(Velocity)).toEqual({ vx: 5, vy: 10 });\n        expect(e.get(Health)).toEqual({ value: 75 });\n        expect(added).toEqual([e]);\n''',\n    'test_new_plain_relation_add_committed_only': '''\n        const parent = world.spawn(Position);\n        const child = world.spawn(Position);\n        const added: any[] = [];\n        world.onAdd(ChildOf, (source, target) => added.push([source, target]));\n        deferred.add(child, ChildOf(parent));\n        expect(child.has(ChildOf(parent))).toBe(false);\n        expect(world.query(ChildOf(parent))).not.toContain(child);\n        expect(added).toEqual([]);\n        deferred.flush();\n        expect(child.has(ChildOf(parent))).toBe(true);\n        expect(world.query(ChildOf(parent))).toContain(child);\n        expect(added).toEqual([[child, parent]]);\n''',\n    'test_new_wildcard_committed_only': '''\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const c = world.spawn(Position);\n        const child = world.spawn(Position, ChildOf(a), ChildOf(b));\n        const added: any[] = [];\n        const removed: any[] = [];\n        world.onAdd(ChildOf, (source, target) => added.push([source, target]));\n        world.onRemove(ChildOf, (source, target) => removed.push([source, target]));\n        deferred.remove(child, ChildOf('*'));\n        deferred.add(child, ChildOf(c));\n        expect(child.has(ChildOf(a))).toBe(true);\n        expect(child.has(ChildOf(b))).toBe(true);\n        expect(child.has(ChildOf(c))).toBe(false);\n        expect(world.query(ChildOf(a))).toContain(child);\n        expect(world.query(ChildOf(b))).toContain(child);\n        expect(world.query(ChildOf(c))).not.toContain(child);\n        expect(added).toEqual([]);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(child.has(ChildOf(a))).toBe(false);\n        expect(child.has(ChildOf(b))).toBe(false);\n        expect(child.has(ChildOf(c))).toBe(true);\n''',\n    'test_new_exclusive_committed_only': '''\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const child = world.spawn(Position, Targeting(a));\n        const added: any[] = [];\n        const removed: any[] = [];\n        world.onAdd(Targeting, (source, target) => added.push([source, target]));\n        world.onRemove(Targeting, (source, target) => removed.push([source, target]));\n        deferred.addExclusive(child, Targeting(b));\n        expect(child.has(Targeting(a))).toBe(true);\n        expect(child.has(Targeting(b))).toBe(false);\n        expect(world.query(Targeting(a))).toContain(child);\n        expect(world.query(Targeting(b))).not.toContain(child);\n        expect(added).toEqual([]);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(child.has(Targeting(a))).toBe(false);\n        expect(child.has(Targeting(b))).toBe(true);\n''',\n    'test_new_nested_committed_only': '''\n        const outerEntity = world.spawn(Position);\n        const innerEntity = world.spawn(Velocity);\n        const added: number[] = [];\n        world.onAdd(Health, entity => added.push(entity));\n        let calls = 0;\n        world.query(Position).updateEach(([_], outer) => {\n            deferred.add(outer, Health({ value: 75 }));\n            expect(outer.has(Health)).toBe(false);\n            expect(outer.get(Health)).toBeUndefined();\n            world.query(Velocity).updateEach(([_], inner) => {\n                calls++;\n                deferred.add(inner, Health({ value: 25 }));\n                expect(outer.has(Health)).toBe(false);\n                expect(outer.get(Health)).toBeUndefined();\n                expect(inner.has(Health)).toBe(false);\n                expect(inner.get(Health)).toBeUndefined();\n                expect(world.query(Health)).not.toContain(outer);\n                expect(world.query(Health)).not.toContain(inner);\n                expect(added).toEqual([]);\n            });\n            expect(innerEntity.has(Health)).toBe(true);\n            expect(innerEntity.get(Health)).toEqual({ value: 25 });\n            expect(outer.has(Health)).toBe(false);\n            expect(outer.get(Health)).toBeUndefined();\n            expect(world.query(Health)).not.toContain(outer);\n            expect(added).toEqual([innerEntity]);\n        });\n        expect(calls).toBe(1);\n        expect(outerEntity.get(Health)).toEqual({ value: 75 });\n        expect(added).toEqual([innerEntity, outerEntity]);\n''',\n    'test_new_stored_relation_add_get_committed_only': '''\n        const WithData = relation({ store: { order: 0 } });\n        const parent = world.spawn(Position);\n        const child = world.spawn(Position);\n        const added: any[] = [];\n        world.onAdd(WithData, (source, target) => added.push([source, target]));\n        deferred.add(child, WithData(parent, { order: 9 }));\n        expect(child.get(WithData(parent))).toBeUndefined();\n        expect(world.query(WithData(parent))).not.toContain(child);\n        expect(added).toEqual([]);\n        deferred.flush();\n        expect(child.get(WithData(parent))).toEqual({ order: 9 });\n        expect(added).toEqual([[child, parent]]);\n''',\n    'test_new_stored_relation_remove_get_committed_only': '''\n        const WithData = relation({ store: { order: 0 } });\n        const parent = world.spawn(Position);\n        const child = world.spawn(Position, WithData(parent, { order: 7 }));\n        const removed: any[] = [];\n        world.onRemove(WithData, (source, target) => removed.push([source, target]));\n        expect(child.get(WithData(parent))).toEqual({ order: 7 });\n        deferred.remove(child, WithData(parent));\n        expect(child.has(WithData(parent))).toBe(true);\n        expect(child.get(WithData(parent))).toEqual({ order: 7 });\n        expect(world.query(WithData(parent))).toContain(child);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(child.has(WithData(parent))).toBe(false);\n        expect(child.get(WithData(parent))).toBeUndefined();\n        expect(world.query(WithData(parent))).not.toContain(child);\n        expect(removed).toEqual([[child, parent]]);\n''',\n    'test_new_pending_tag_reads': '''\n        const e = world.spawn(Position, Marker);\n        const added: number[] = [];\n        const removed: number[] = [];\n        world.onAdd(Particle, entity => added.push(entity));\n        world.onRemove(Marker, entity => removed.push(entity));\n        deferred.add(e, Particle);\n        deferred.remove(e, Marker);\n        expect(e.get(Particle)).toBeUndefined();\n        expect(e.get(Marker)).toBeUndefined();\n        expect(e.has(Particle)).toBe(false);\n        expect(e.has(Marker)).toBe(true);\n        expect(world.query(Particle)).not.toContain(e);\n        expect(world.query(Marker)).toContain(e);\n        expect(added).toEqual([]);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(e.has(Particle)).toBe(true);\n        expect(e.has(Marker)).toBe(false);\n        expect(e.get(Particle)).toBeUndefined();\n        expect(e.get(Marker)).toBeUndefined();\n        expect(added).toEqual([e]);\n        expect(removed).toEqual([e]);\n''',\n    'test_new_same_entity_nested_remove_and_replace': '''\n        const e = world.spawn(Position, Velocity({ vx: 1, vy: 2 }));\n        let outerCalls = 0;\n        let innerCalls = 0;\n        const removed: number[] = [];\n        world.onRemove(Velocity, entity => removed.push(entity));\n        world.query(Position).updateEach(() => {\n            outerCalls++;\n            deferred.remove(e, Velocity);\n            expect(e.has(Velocity)).toBe(true);\n            expect(e.get(Velocity)).toEqual({ vx: 1, vy: 2 });\n            world.query(Position).updateEach(() => {\n                innerCalls++;\n                deferred.add(e, Velocity({ vx: 9, vy: 8 }));\n                expect(e.has(Velocity)).toBe(true);\n                expect(e.get(Velocity)).toEqual({ vx: 1, vy: 2 });\n                expect(world.query(Velocity)).toContain(e);\n                expect(removed).toEqual([]);\n            });\n            expect(e.has(Velocity)).toBe(true);\n            expect(e.get(Velocity)).toEqual({ vx: 9, vy: 8 });\n            expect(world.query(Velocity)).toContain(e);\n            expect(removed).toEqual([]);\n        });\n        expect(outerCalls).toBe(1);\n        expect(innerCalls).toBe(1);\n        expect(e.has(Velocity)).toBe(false);\n        expect(e.get(Velocity)).toBeUndefined();\n        expect(removed).toEqual([e]);\n''',\n    'test_new_stored_wildcard_get_committed_only': '''\n        const WithData = relation({ store: { order: 0 } });\n        const parent = world.spawn(Position);\n        const child = world.spawn(Position, WithData(parent, { order: 7 }));\n        const removed: any[] = [];\n        world.onRemove(WithData, (source, target) => removed.push([source, target]));\n        deferred.remove(child, WithData('*'));\n        expect(child.get(WithData(parent))).toEqual({ order: 7 });\n        expect(child.has(WithData(parent))).toBe(true);\n        expect(world.query(WithData(parent))).toContain(child);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(child.get(WithData(parent))).toBeUndefined();\n        expect(child.has(WithData(parent))).toBe(false);\n        expect(removed).toEqual([[child, parent]]);\n''',\n    'test_new_stored_exclusive_get_committed_only': '''\n        const WithData = relation({ exclusive: true, store: { order: 0 } });\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const child = world.spawn(Position, WithData(a, { order: 7 }));\n        const added: any[] = [];\n        const removed: any[] = [];\n        world.onAdd(WithData, (source, target) => added.push([source, target]));\n        world.onRemove(WithData, (source, target) => removed.push([source, target]));\n        deferred.addExclusive(child, WithData(b, { order: 9 }));\n        expect(child.get(WithData(a))).toEqual({ order: 7 });\n        expect(child.get(WithData(b))).toBeUndefined();\n        expect(child.has(WithData(a))).toBe(true);\n        expect(child.has(WithData(b))).toBe(false);\n        expect(world.query(WithData(a))).toContain(child);\n        expect(world.query(WithData(b))).not.toContain(child);\n        expect(added).toEqual([]);\n        expect(removed).toEqual([]);\n        deferred.flush();\n        expect(child.get(WithData(a))).toBeUndefined();\n        expect(child.get(WithData(b))).toEqual({ order: 9 });\n        expect(added).toEqual([[child, b]]);\n        expect(removed).toEqual([[child, a]]);\n''',\n}\n\n\n@pytest.fixture\ndef native_result(request):\n    return execute(CASES[request.node.name], request.node.nodeid)\n\n\ndef test_new_add_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_remove_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_values_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_destroy_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_spawn_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_plain_relation_add_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_wildcard_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_exclusive_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_nested_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_stored_relation_add_get_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_stored_relation_remove_get_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_pending_tag_reads(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_same_entity_nested_remove_and_replace(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_stored_wildcard_get_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_stored_exclusive_get_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_factory_trait_committed_only(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_new_unrelated_pending_read_isolation(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n",
+    "tests/test_sweflip_preservation.py": "import pytest\nfrom test_sweflip_native_support import execute\n\n\nCASES = {\n    'test_preserve_present_trait_remove_add_notifications': '''\n        const e = world.spawn(Position, Velocity({ vx: 1, vy: 2 }));\n        let adds = 0;\n        let removes = 0;\n        world.onAdd(Velocity, () => adds++);\n        world.onRemove(Velocity, () => removes++);\n        deferred.remove(e, Velocity);\n        deferred.add(e, Velocity({ vx: 50, vy: 60 }));\n        deferred.flush();\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.get(Velocity)).toEqual({ vx: 50, vy: 60 });\n        expect(adds).toBe(0);\n        expect(removes).toBe(0);\n''',\n    'test_preserve_last_value_flush': '''\n        const e = world.spawn(Position);\n        deferred.add(e, Velocity({ vx: 1, vy: 2 }));\n        deferred.add(e, Velocity({ vx: 50, vy: 60 }));\n        deferred.flush();\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.get(Velocity)).toEqual({ vx: 50, vy: 60 });\n        deferred.flush();\n        expect(e.get(Velocity)).toEqual({ vx: 50, vy: 60 });\n''',\n    'test_preserve_partial_configuration_defaults': '''\n        const e = world.spawn(Position);\n        deferred.add(e, Velocity({ vx: 100 }));\n        deferred.flush();\n        expect(e.get(Velocity)).toEqual({ vx: 100, vy: 0 });\n''',\n    'test_preserve_canceled_trait_notifications': '''\n        const e = world.spawn(Position);\n        let adds = 0;\n        let removes = 0;\n        world.onAdd(Velocity, () => adds++);\n        world.onRemove(Velocity, () => removes++);\n        deferred.add(e, Velocity);\n        deferred.remove(e, Velocity);\n        deferred.flush();\n        expect(e.has(Velocity)).toBe(false);\n        expect(adds).toBe(0);\n        expect(removes).toBe(0);\n''',\n    'test_preserve_immediate_add_trigger': '''\n        const e = world.spawn(Position);\n        const events: string[] = [];\n        world.onAdd(Velocity, () => events.push('Velocity'));\n        world.onAdd(Health, entity => {\n            expect(entity).toBe(e);\n            expect(world.query(Velocity)).toContain(e);\n            expect(e.get(Velocity)).toEqual({ vx: 10, vy: 20 });\n            expect(events).toEqual(['Velocity']);\n            events.push('Health');\n        });\n        deferred.add(e, Velocity({ vx: 10, vy: 20 }));\n        e.add(Health);\n        expect(e.has(Velocity)).toBe(true);\n        expect(e.has(Health)).toBe(true);\n        expect(events).toEqual(['Velocity', 'Health']);\n''',\n    'test_preserve_immediate_remove_trigger': '''\n        const e = world.spawn(Position, Velocity);\n        const events: string[] = [];\n        world.onAdd(Health, () => events.push('Health'));\n        world.onRemove(Velocity, entity => {\n            expect(entity).toBe(e);\n            expect(world.query(Health)).toContain(e);\n            expect(e.get(Health)).toEqual({ value: 75 });\n            expect(events).toEqual(['Health']);\n            events.push('Velocity');\n        });\n        deferred.add(e, Health({ value: 75 }));\n        e.remove(Velocity);\n        expect(e.has(Velocity)).toBe(false);\n        expect(e.has(Health)).toBe(true);\n        expect(events).toEqual(['Health', 'Velocity']);\n''',\n    'test_preserve_nested_execution': '''\n        world.spawn(Position);\n        world.spawn(Velocity);\n        let outerCalls = 0;\n        let innerCalls = 0;\n        world.query(Position).updateEach(() => {\n            outerCalls++;\n            deferred.spawn(Marker);\n            world.query(Velocity).updateEach(() => {\n                innerCalls++;\n                deferred.spawn(Particle);\n            });\n            expect(world.query(Particle).length).toBe(1);\n            expect(world.query(Marker).length).toBe(0);\n        });\n        expect(outerCalls).toBe(1);\n        expect(innerCalls).toBe(1);\n        expect(world.query(Particle).length).toBe(1);\n        expect(world.query(Marker).length).toBe(1);\n''',\n    'test_preserve_spawn_destroy_cancellation': '''\n        const e = deferred.spawn(Position, Velocity);\n        deferred.destroy(e);\n        deferred.flush();\n        expect(world.has(e)).toBe(false);\n        expect(world.query(Position).length).toBe(0);\n''',\n    'test_preserve_destroyed_target_skipping': '''\n        const e = world.spawn(Position);\n        let adds = 0;\n        world.onAdd(Velocity, () => adds++);\n        e.destroy();\n        deferred.add(e, Velocity);\n        deferred.flush();\n        expect(adds).toBe(0);\n        expect(world.has(e)).toBe(false);\n''',\n    'test_preserve_world_destruction_rejection': '''\n        const e = world[$internal].worldEntity;\n        expect(() => deferred.destroy(e)).not.toThrow();\n        expect(() => deferred.flush()).toThrow();\n''',\n    'test_preserve_wildcard_pair_notifications': '''\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const child = world.spawn(Position, ChildOf(a), ChildOf(b));\n        const removed: any[] = [];\n        world.onRemove(ChildOf, (source, target) => removed.push([source, target]));\n        deferred.remove(child, ChildOf('*'));\n        deferred.flush();\n        expect(child.has(ChildOf(a))).toBe(false);\n        expect(child.has(ChildOf(b))).toBe(false);\n        expect(removed).toHaveLength(2);\n        expect(removed).toEqual(expect.arrayContaining([[child, a], [child, b]]));\n''',\n    'test_preserve_exclusive_execution_notifications': '''\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const child = world.spawn(Position, Targeting(a));\n        const added: any[] = [];\n        const removed: any[] = [];\n        world.onAdd(Targeting, (source, target) => added.push([source, target]));\n        world.onRemove(Targeting, (source, target) => removed.push([source, target]));\n        deferred.addExclusive(child, Targeting(b));\n        deferred.flush();\n        expect(child.has(Targeting(a))).toBe(false);\n        expect(child.has(Targeting(b))).toBe(true);\n        expect(added).toEqual([[child, b]]);\n        expect(removed).toEqual([[child, a]]);\n        deferred.addExclusive(child, Targeting(b));\n        deferred.flush();\n        expect(added).toEqual([[child, b]]);\n        expect(removed).toEqual([[child, a]]);\n''',\n    'test_preserve_set_trigger_and_changed_boundary': '''\n        const e = world.spawn(Position({ x: 1, y: 2 }));\n        const events: string[] = [];\n        world.onAdd(Health, entity => {\n            expect(entity).toBe(e);\n            events.push('Health');\n        });\n        world.onChange(Position, entity => {\n            expect(entity).toBe(e);\n            events.push('Position');\n        });\n        deferred.add(e, Position({ x: 9, y: 10 }), Health({ value: 75 }));\n        let setterCalls = 0;\n        e.set(Position, previous => {\n            setterCalls++;\n            expect(previous).toEqual({ x: 9, y: 10 });\n            expect(world.query(Health)).toContain(e);\n            expect(e.get(Health)).toEqual({ value: 75 });\n            expect(events).toEqual(['Health']);\n            return { x: previous.x + 3, y: previous.y + 4 };\n        });\n        expect(setterCalls).toBe(1);\n        expect(e.get(Position)).toEqual({ x: 12, y: 14 });\n        expect(e.get(Health)).toEqual({ value: 75 });\n        expect(events).toEqual(['Health', 'Position']);\n        deferred.flush();\n        expect(e.get(Position)).toEqual({ x: 12, y: 14 });\n        expect(events).toEqual(['Health', 'Position']);\n\n        const particles: number[] = [];\n        world.onAdd(Particle, entity => particles.push(entity));\n        deferred.add(e, Particle);\n        e.changed(Position);\n        expect(events).toEqual(['Health', 'Position', 'Position']);\n        expect(world.query(Particle)).not.toContain(e);\n        expect(particles).toEqual([]);\n        deferred.flush();\n        expect(e.has(Particle)).toBe(true);\n        expect(particles).toEqual([e]);\n''',\n    'test_preserve_relation_target_reads_do_not_flush': '''\n        const a = world.spawn(Position);\n        const b = world.spawn(Position);\n        const child = world.spawn(Position, ChildOf(a));\n        const additions: any[] = [];\n        const removals: any[] = [];\n        world.onAdd(ChildOf, (source, target) => additions.push([source, target]));\n        world.onRemove(ChildOf, (source, target) => removals.push([source, target]));\n        deferred.remove(child, ChildOf(a));\n        deferred.add(child, ChildOf(b));\n        expect(child.targetsFor(ChildOf)).toEqual([a]);\n        expect(child.targetFor(ChildOf)).toBe(a);\n        expect(world.query(ChildOf(a))).toContain(child);\n        expect(world.query(ChildOf(b))).not.toContain(child);\n        expect(additions).toEqual([]);\n        expect(removals).toEqual([]);\n        deferred.flush();\n        expect(child.targetsFor(ChildOf)).toEqual([b]);\n        expect(child.targetFor(ChildOf)).toBe(b);\n        expect(additions).toEqual([[child, b]]);\n        expect(removals).toEqual([[child, a]]);\n''',\n    'test_preserve_immediate_destroy_trigger': '''\n        const e = world.spawn(Position);\n        const events: string[] = [];\n        world.onAdd(Health, entity => {\n            expect(entity).toBe(e);\n            expect(e.get(Health)).toEqual({ value: 75 });\n            expect(world.query(Health)).toContain(e);\n            events.push('addHealth');\n        });\n        world.onRemove(Position, entity => {\n            expect(entity).toBe(e);\n            expect(events).toContain('addHealth');\n            events.push('removePosition');\n        });\n        world.onRemove(Health, entity => {\n            expect(entity).toBe(e);\n            expect(events).toContain('addHealth');\n            events.push('removeHealth');\n        });\n        deferred.add(e, Health({ value: 75 }));\n        e.destroy();\n        expect(world.has(e)).toBe(false);\n        expect(world.query(Position)).not.toContain(e);\n        expect(world.query(Health)).not.toContain(e);\n        expect(events).toHaveLength(3);\n        expect(events[0]).toBe('addHealth');\n        expect(events).toEqual(expect.arrayContaining(['addHealth', 'removePosition', 'removeHealth']));\n        const finalEvents = [...events];\n        deferred.flush();\n        expect(world.has(e)).toBe(false);\n        expect(events).toEqual(finalEvents);\n''',\n    'test_preserve_singleton_add_trigger': '''\n        world.add(Position({ x: 1, y: 2 }), Velocity({ vx: 3, vy: 4 }));\n        const singleton = world[$internal].worldEntity;\n        const additions: number[] = [];\n        const removals: number[] = [];\n        world.onAdd(Health, entity => additions.push(entity));\n        world.onRemove(Velocity, entity => removals.push(entity));\n        let immediateCalls = 0;\n        world.onAdd(Marker, entity => {\n            expect(entity).toBe(singleton);\n            expect(world.get(Health)).toEqual({ value: 25 });\n            expect(world.has(Velocity)).toBe(false);\n            expect(additions).toEqual([singleton]);\n            expect(removals).toEqual([singleton]);\n            immediateCalls++;\n        });\n        deferred.add(singleton, Health({ value: 25 }));\n        deferred.remove(singleton, Velocity);\n        expect(world.has(Health)).toBe(false);\n        expect(world.get(Health)).toBeUndefined();\n        expect(world.has(Velocity)).toBe(true);\n        expect(world.get(Velocity)).toEqual({ vx: 3, vy: 4 });\n        expect(additions).toEqual([]);\n        expect(removals).toEqual([]);\n        world.add(Marker);\n        expect(immediateCalls).toBe(1);\n        expect(world.has(Marker)).toBe(true);\n        expect(world.get(Health)).toEqual({ value: 25 });\n        expect(world.has(Velocity)).toBe(false);\n        expect(world.get(Velocity)).toBeUndefined();\n        expect(world.get(Position)).toEqual({ x: 1, y: 2 });\n        deferred.flush();\n        expect(additions).toEqual([singleton]);\n        expect(removals).toEqual([singleton]);\n        expect(immediateCalls).toBe(1);\n''',\n    'test_preserve_singleton_remove_trigger': '''\n        world.add(Position({ x: 1, y: 2 }), Velocity({ vx: 3, vy: 4 }), Marker);\n        const singleton = world[$internal].worldEntity;\n        const additions: number[] = [];\n        const removals: number[] = [];\n        world.onAdd(Health, entity => additions.push(entity));\n        world.onRemove(Velocity, entity => removals.push(entity));\n        let immediateCalls = 0;\n        world.onRemove(Marker, entity => {\n            expect(entity).toBe(singleton);\n            expect(world.get(Health)).toEqual({ value: 25 });\n            expect(world.has(Velocity)).toBe(false);\n            expect(additions).toEqual([singleton]);\n            expect(removals).toEqual([singleton]);\n            immediateCalls++;\n        });\n        deferred.add(singleton, Health({ value: 25 }));\n        deferred.remove(singleton, Velocity);\n        expect(world.has(Health)).toBe(false);\n        expect(world.get(Health)).toBeUndefined();\n        expect(world.has(Velocity)).toBe(true);\n        expect(world.get(Velocity)).toEqual({ vx: 3, vy: 4 });\n        expect(additions).toEqual([]);\n        expect(removals).toEqual([]);\n        world.remove(Marker);\n        expect(immediateCalls).toBe(1);\n        expect(world.has(Marker)).toBe(false);\n        expect(world.get(Health)).toEqual({ value: 25 });\n        expect(world.has(Velocity)).toBe(false);\n        expect(world.get(Velocity)).toBeUndefined();\n        expect(world.get(Position)).toEqual({ x: 1, y: 2 });\n        deferred.flush();\n        expect(additions).toEqual([singleton]);\n        expect(removals).toEqual([singleton]);\n        expect(immediateCalls).toBe(1);\n''',\n    'test_preserve_singleton_set_trigger': '''\n        world.add(Position({ x: 1, y: 2 }), Velocity({ vx: 3, vy: 4 }));\n        const singleton = world[$internal].worldEntity;\n        const additions: number[] = [];\n        const removals: number[] = [];\n        world.onAdd(Health, entity => additions.push(entity));\n        world.onRemove(Velocity, entity => removals.push(entity));\n        let changeCalls = 0;\n        world.onChange(Position, entity => {\n            expect(entity).toBe(singleton);\n            expect(world.get(Health)).toEqual({ value: 25 });\n            expect(world.has(Velocity)).toBe(false);\n            expect(additions).toEqual([singleton]);\n            expect(removals).toEqual([singleton]);\n            changeCalls++;\n        });\n        deferred.add(singleton, Health({ value: 25 }));\n        deferred.remove(singleton, Velocity);\n        expect(world.has(Health)).toBe(false);\n        expect(world.get(Health)).toBeUndefined();\n        expect(world.has(Velocity)).toBe(true);\n        expect(world.get(Velocity)).toEqual({ vx: 3, vy: 4 });\n        expect(additions).toEqual([]);\n        expect(removals).toEqual([]);\n        deferred.add(singleton, Position({ x: 9, y: 10 }));\n        let setterCalls = 0;\n        world.set(Position, previous => {\n            setterCalls++;\n            expect(previous).toEqual({ x: 9, y: 10 });\n            expect(world.get(Health)).toEqual({ value: 25 });\n            expect(world.has(Velocity)).toBe(false);\n            expect(additions).toEqual([singleton]);\n            expect(removals).toEqual([singleton]);\n            return { x: previous.x + 3, y: previous.y + 4 };\n        });\n        expect(setterCalls).toBe(1);\n        expect(changeCalls).toBe(1);\n        expect(world.get(Position)).toEqual({ x: 12, y: 14 });\n        expect(world.get(Health)).toEqual({ value: 25 });\n        expect(world.has(Velocity)).toBe(false);\n        expect(world.get(Velocity)).toBeUndefined();\n        deferred.flush();\n        expect(world.get(Position)).toEqual({ x: 12, y: 14 });\n        expect(additions).toEqual([singleton]);\n        expect(removals).toEqual([singleton]);\n        expect(changeCalls).toBe(1);\n''',\n}\n\n\n@pytest.fixture\ndef native_result(request):\n    return execute(CASES[request.node.name], request.node.nodeid)\n\n\ndef test_preserve_last_value_flush(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_partial_configuration_defaults(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_canceled_trait_notifications(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_immediate_add_trigger(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_immediate_remove_trigger(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_nested_execution(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_spawn_destroy_cancellation(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_destroyed_target_skipping(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_world_destruction_rejection(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_wildcard_pair_notifications(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_exclusive_execution_notifications(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_set_trigger_and_changed_boundary(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_relation_target_reads_do_not_flush(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_immediate_destroy_trigger(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_singleton_add_trigger(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_singleton_remove_trigger(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_singleton_set_trigger(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n\n\ndef test_preserve_present_trait_remove_add_notifications(native_result):\n    assert native_result['passed'], native_result['diagnostics']\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "E1-explicit-flush",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should allow explicit flush of deferred commands', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);\n            expect(entity.has(Velocity)).toBe(true);",
+      "new": "        it('should allow explicit flush of deferred commands', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);",
+      "public_quote": "Retire read-through projection only.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Remove only speculative presence before flush; retain flush and the original post-flush presence assertion."
+    },
+    {
+      "id": "E1-immediate-trigger",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should auto-flush when non-deferred operation is attempted on entity with pending commands', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);\n            expect(entity.has(Velocity)).toBe(true);",
+      "new": "        it('should auto-flush when non-deferred operation is attempted on entity with pending commands', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);",
+      "public_quote": "Immediate Entity.add and Entity.remove execute pending commands targeting the entity before applying the immediate mutation.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Remove only speculative pre-trigger presence. Keep immediate add and both resulting-presence assertions."
+    },
+    {
+      "id": "E1-projection-add-retained-suffix",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should return true for has() after deferred add', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);\n            expect(entity.has(Velocity)).toBe(true);",
+      "new": "        it('should return true for has() after deferred add', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);",
+      "public_quote": "Before execution, has is false and get is undefined; reads leave query membership and notifications unchanged. Flush makes the configured addition readable.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Keep the mixed identity required, preserving its original flush and post-flush assertion."
+    },
+    {
+      "id": "E1-projection-remove-retained-suffix",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should return false for has() after deferred remove', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position, Velocity);\n\n            deferred.remove(entity, Velocity);\n            expect(entity.has(Velocity)).toBe(false);",
+      "new": "        it('should return false for has() after deferred remove', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position, Velocity);\n\n            deferred.remove(entity, Velocity);",
+      "public_quote": "Committed presence and fields remain readable before execution; afterward the removed trait is absent.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Remove only speculative hiding before flush; preserve executed removal and its assertion."
+    },
+    {
+      "id": "E1-spawn-unqueued-health",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should reflect spawn traits for spawned entities before flush', () => {\n            const { deferred } = world;\n\n            const entity = deferred.spawn(Position, Velocity({ vx: 5, vy: 10 }));\n            expect(entity.has(Position)).toBe(true);\n            expect(entity.has(Velocity)).toBe(true);\n            expect(entity.has(Health)).toBe(false);\n\n            const vel = entity.get(Velocity);\n            expect(vel).toBeDefined();\n            expect(vel!.vx).toBe(5);\n            expect(vel!.vy).toBe(10);\n\n            deferred.flush();\n        });",
+      "new": "        it('should reflect spawn traits for spawned entities before flush', () => {\n            const { deferred } = world;\n\n            const entity = deferred.spawn(Position, Velocity({ vx: 5, vy: 10 }));\n            expect(entity.has(Health)).toBe(false);\n\n            const vel = entity.get(Velocity);\n\n            deferred.flush();\n        });",
+      "public_quote": "Supported pre-execution reads return false or undefined without throwing or executing the spawn.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Retain unqueued Health absence, the supported get call, spawn configuration and flush; remove only projected presence/data assertions."
+    },
+    {
+      "id": "E1-add-remove-cancellation",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should respect coalescing in projections - add then remove', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);\n            expect(entity.has(Velocity)).toBe(true);",
+      "new": "        it('should respect coalescing in projections - add then remove', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position);\n\n            deferred.add(entity, Velocity);",
+      "public_quote": "Retire read-through projection only.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Keep both cancellation absence assertions and command ordering; remove only speculative presence before cancellation."
+    },
+    {
+      "id": "E1-remove-add-committed-presence",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should respect coalescing in projections - remove then add', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position, Velocity({ vx: 1, vy: 1 }));\n\n            deferred.remove(entity, Velocity);\n            expect(entity.has(Velocity)).toBe(false);\n\n            deferred.add(entity, Velocity({ vx: 99, vy: 99 }));\n            expect(entity.has(Velocity)).toBe(true);\n            expect(entity.get(Velocity)!.vx).toBe(99);\n\n            deferred.flush();\n        });",
+      "new": "        it('should respect coalescing in projections - remove then add', () => {\n            const { deferred } = world;\n            const entity = world.spawn(Position, Velocity({ vx: 1, vy: 1 }));\n\n            deferred.remove(entity, Velocity);\n\n            deferred.add(entity, Velocity({ vx: 99, vy: 99 }));\n            expect(entity.has(Velocity)).toBe(true);\n\n            deferred.flush();\n        });",
+      "public_quote": "get and non-vacuously observed readEach visits retain committed fields while replacements are queued. Flush retains last-value precedence.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Preserve committed presence, both configured commands and flush. Remove only speculative removal visibility and queued replacement data."
+    },
+    {
+      "id": "E1-canceled-spawn-absence",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should return false for spawned then destroyed entity', () => {\n            const { deferred } = world;\n\n            const entity = deferred.spawn(Position, Velocity);\n            expect(entity.has(Position)).toBe(true);",
+      "new": "        it('should return false for spawned then destroyed entity', () => {\n            const { deferred } = world;\n\n            const entity = deferred.spawn(Position, Velocity);",
+      "public_quote": "Preserve spawn-destroy cancellation, silently skipped destroyed-entity commands, destruction suppressing subsequent queued operations, and queueable world-entity destruction that throws when executed.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Remove only initial speculative presence; retain destruction, both canceled-spawn absence assertions and flush."
+    },
+    {
+      "id": "E1-relation-executed-membership",
+      "root": "app",
+      "path": "packages/core/tests/deferred.test.ts",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        it('should work with relations in projection', () => {\n            const { deferred } = world;\n            const parent = world.spawn(Position);\n            const child = world.spawn(Position);\n\n            deferred.add(child, ChildOf(parent));\n            expect(child.has(ChildOf(parent))).toBe(true);",
+      "new": "        it('should work with relations in projection', () => {\n            const { deferred } = world;\n            const parent = world.spawn(Position);\n            const child = world.spawn(Position);\n\n            deferred.add(child, ChildOf(parent));",
+      "public_quote": "Specific-pair membership and supported pair-data reads remain committed until execution.",
+      "reason": "Exact phase2 evaluation-copy fragment covered by the supplied controller_assertion_approval receipt; verify its matching policy_sha256, canonical_source_sha256 and phase-indexed effective_source_sha256 fields against this successor before execution. Remove only speculative relation presence; preserve original flush and executed membership assertion."
+    }
+  ],
+  "upstream_reclassifications": [
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should merge pending value with schema defaults for get()",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions require data for an ordinary trait that exists only in an unexecuted addition. This maps to retired pre-execution visibility, not to the specifically retained schema-default initialization on execution.",
+      "assertion_evidence": "The entity is spawned with Position only. After deferred.add(entity, Velocity({ vx: 100 })), and before deferred.flush(), the test calls entity.get(Velocity), requires expect(vel).toBeDefined(), and checks vx === 100 and vy === 0. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected undefined to be defined'. No post-flush default assertion is retired by this proposal."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should work during updateEach iteration",
+      "removed_requirement_ids": [
+        "R1",
+        "R7"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The assertions require a current updateEach scope's pending addition to be readable before scope exit. The failure occurs while evaluating that unchanged speculative-read assertion, not during setup or collection.",
+      "assertion_evidence": "Inside updateEach, the test queues deferred.add(e, Velocity({ vx: 77, vy: 88 })), assigns sawVelocity = e.has(Velocity), and immediately evaluates expect(e.get(Velocity)!.vx).toBe(77). After iteration it requires expect(sawVelocity).toBe(true), asserting the captured pre-execution read rather than executed membership. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'Cannot read properties of undefined (reading 'vx')', caused by dereferencing the absent pending trait in the assertion expression."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Deferred Wildcard Relation Removal > should reflect add after wildcard remove in read-through projection",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. Every assertion requires the queued wildcard removal and subsequent relation addition to transform readable specific-pair membership before execution. Executed wildcard clearing and restoration remain mandatory.",
+      "assertion_evidence": "The child initially has ChildOf(parent1) and ChildOf(parent2). Without flushing, the test queues deferred.remove(child, ChildOf('*')) and deferred.add(child, ChildOf(newParent)), then requires both old pairs to be false and the new pair to be true. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected true to be false // Object.is equality', matching the first assertion that hides a still-committed old pair."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should handle nested scopes correctly for projections",
+      "removed_requirement_ids": [
+        "R1",
+        "R7"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions exclusively demand visibility of current-scope and enclosing-scope pending additions. This does not retire independent nested execution or outer-buffer isolation.",
+      "assertion_evidence": "The outer callback queues Health and immediately requires expect(outerEntity.has(Health)).toBe(true). The nested callback queues Enemy, requires expect(innerEntity.has(Enemy)).toBe(true), and again requires the enclosing pending Health to be visible. These checks occur before their respective scope exits. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected false to be true // Object.is equality', matching the first pending-add assertion."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Deferred Wildcard Relation Removal > should reflect wildcard removal in read-through projection",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions require queued wildcard removal to hide committed specific relation pairs without execution.",
+      "assertion_evidence": "The child is spawned with ChildOf(parent1) and ChildOf(parent2). After deferred.remove(child, ChildOf('*')), with no flush or scope-exit trigger, the test requires both child.has calls to return false. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected true to be false // Object.is equality'."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Deferred addExclusive for Relations > should reflect addExclusive in read-through projection",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions require speculative visibility of an addExclusive replacement, rather than execution of that replacement. Executed replacement and its notifications remain retained.",
+      "assertion_evidence": "The child initially has Targeting(parent1). The test queues deferred.addExclusive(child, Targeting(parent2)) and, without executing the buffer, requires Targeting(parent1) to be absent and Targeting(parent2) to be present. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected true to be false // Object.is equality', matching the old-target absence assertion."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should reflect pending add on spawned entity before flush",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions directly require initial and subsequently queued traits to be visible on an unexecuted deferred-spawn handle.",
+      "assertion_evidence": "The test obtains entity = deferred.spawn(Position), queues Velocity({ vx: 15, vy: 25 }), and before flush requires entity.has(Position) and entity.has(Velocity) to be true and entity.get(Velocity)!.vx to equal 15. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected false to be true // Object.is equality', matching the first unexecuted-spawn presence assertion."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should return pending value for get() after deferred add with value",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions demand configured data from an ordinary trait added only by an unexecuted command. They do not assert the retained configured result after execution.",
+      "assertion_evidence": "The entity is spawned with Position only. Before flush, deferred.add(entity, Velocity({ vx: 42, vy: 84 })) is followed by get(Velocity), expect(vel).toBeDefined(), and field assertions for 42 and 84. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected undefined to be defined'. The trailing flush has no post-execution data assertion."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Deferred Wildcard Relation Removal > should reflect add with data after wildcard remove in read-through projection",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. Despite the title mentioning data, the real assertions require only speculative specific-pair membership after queued wildcard removal and addition. No relation-data storage guarantee is being retired or inferred.",
+      "assertion_evidence": "The child initially has ChildOfWithData(parent1, { order: 1 }) and ChildOfWithData(parent2, { order: 2 }). The test queues wildcard removal and ChildOfWithData(newParent, { order: 99 }), then, without flush, asserts the two old has results are false and the new has result is true. There is no get or order-value assertion. before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected true to be false // Object.is equality'."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should return undefined for get() after deferred remove",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertion directly requires a queued removal to hide committed ordinary-trait data before execution.",
+      "assertion_evidence": "The entity is spawned with Velocity({ vx: 10, vy: 20 }). After deferred.remove(entity, Velocity), and before deferred.flush(), the test requires expect(entity.get(Velocity)).toBeUndefined(). before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected { vx: 10, vy: 20 } to be undefined', showing that the committed data remains readable."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should return latest value when multiple adds with values",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions require the latest queued configuration to be readable before execution on an entity lacking the trait. The named failure arises from that direct speculative-read requirement; last-value precedence when commands execute remains mandatory.",
+      "assertion_evidence": "The entity is spawned with Position only. The test queues Velocity({ vx: 1, vy: 1 }) and then Velocity({ vx: 50, vy: 60 }), calls get(Velocity) before flush, and evaluates expect(vel!.vx).toBe(50) and expect(vel!.vy).toBe(60). before.statuses records PASSED; after.statuses records FAILED. Native failure: 'Cannot read properties of undefined (reading 'vx')', caused by the unchanged assertion dereferencing an absent pending trait, not a fixture/import failure. There are no post-flush value assertions in this case."
+    },
+    {
+      "test_id": "tests/deferred.test.ts: Deferred Commands > Read-Through Projection > should return false for has() after deferred destroy",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Proposed reclassification awaiting independent critical review. The unchanged assertions require queued entity destruction alone to hide committed traits. Actual destruction on execution remains retained.",
+      "assertion_evidence": "The entity is spawned with Position and Velocity. After deferred.destroy(entity), before deferred.flush(), the test requires expect(entity.has(Position)).toBe(false) and expect(entity.has(Velocity)).toBe(false). before.statuses records PASSED; after.statuses records FAILED. Native failure: 'expected true to be false // Object.is equality', matching committed Position remaining visible before execution."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_committed_reads.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_add_presence",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "An unexecuted ordinary addition creates readable presence."
+        },
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_remove_visibility",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "An unexecuted ordinary removal hides committed presence and data."
+        },
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_value_replacement",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Repeated queued configurations replace committed read values."
+        },
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_destroy_visibility",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Queued destruction hides live committed traits."
+        },
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_spawn_visibility",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "An unexecuted spawn exposes initial and subsequently queued traits."
+        },
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_relation_transformation",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Queued wildcard removal and addition project a transformed relation set."
+        },
+        {
+          "id": "tests/test_sweflip_committed_reads.py::test_legacy_cross_scope_visibility",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "An inner callback observes an enclosing unexecuted addition."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_new_reads.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_add_committed_only",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Pending addition remains absent, query-invisible and unnotified until flush."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_remove_committed_only",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Pending removal retains committed membership and fields until execution."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_values_committed_only",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "get and nonempty readEach visits retain committed values; post-readEach assertions reject execution at the end of either visit sequence."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_destroy_committed_only",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Queued destruction preserves committed trait reads and world/query membership without premature notification."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_spawn_committed_only",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Unexecuted-spawn reads return false or undefined without execution; flush exposes initialization."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_plain_relation_add_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "A pending specific-pair addition remains absent and unnotified."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_wildcard_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Queued wildcard transformation retains committed pair membership until execution."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_exclusive_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Queued exclusive replacement retains the committed target until execution."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_nested_committed_only",
+          "requirement_ids": [
+            "R7",
+            "P4"
+          ],
+          "description": "Current and enclosing additions become readable at their independently executing scope boundaries."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_stored_relation_add_get_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Single-target relation data remains absent until queued addition executes."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_stored_relation_remove_get_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Specific stored-pair removal preserves committed has, get, query membership, and absent notifications before execution; flush removes membership and data and delivers exactly the pair removal notification."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_pending_tag_reads",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Pending tag changes preserve committed membership and existing undefined tag-get behavior."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_same_entity_nested_remove_and_replace",
+          "requirement_ids": [
+            "R2",
+            "R3",
+            "R7",
+            "P4"
+          ],
+          "description": "Same-entity inner replacement commits independently before an enclosing removal executes."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_stored_wildcard_get_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "A single committed stored pair remains readable through queued wildcard removal."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_stored_exclusive_get_committed_only",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Stored exclusive replacement retains old-target data and absent new-target data until execution, using only one committed target at a time."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_factory_trait_committed_only",
+          "requirement_ids": [
+            "R1",
+            "R2",
+            "R3"
+          ],
+          "description": "Public factory-backed/AoS trait addition, replacement and removal retain committed has/get, query membership and notification silence before flush, then expose executed membership and data. Structural values only; no identity or cloning requirement."
+        },
+        {
+          "id": "tests/test_sweflip_new_reads.py::test_new_unrelated_pending_read_isolation",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "A pending addition does not hide an untouched committed trait on its target or committed traits on another entity. Assert affected pending absence, structural committed values, exact query membership/counts and notification silence before flush, then executed addition and unchanged neighboring data."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_last_value_flush",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Flush preserves last-value precedence and repeated flush is harmless."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_partial_configuration_defaults",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Executed partial ordinary-trait initialization retains defaults."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_canceled_trait_notifications",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Canceled additions to absent traits emit no addition or removal notification."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_immediate_add_trigger",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Immediate add executes pending same-entity commands before its callback observes query-visible data and notifications."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_immediate_remove_trigger",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Immediate remove executes pending same-entity commands before its callback."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_nested_execution",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Inner exit executes its batch without executing an enclosing pending spawn."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_spawn_destroy_cancellation",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Same-buffer spawn and destruction leave no live entity or matching result."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_destroyed_target_skipping",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Commands targeting destroyed entities skip silently without notifications."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_world_destruction_rejection",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "World-entity destruction queues successfully and throws on execution without an exact error-text requirement."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_wildcard_pair_notifications",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Executed wildcard removal preserves exact pair notification count and membership without imposing callback order."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_exclusive_execution_notifications",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Executed exclusive replacement notifies pair changes; repeating the same target suppresses notifications."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_set_trigger_and_changed_boundary",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Entity.set executes queued replacement and addition before its setter callback, preserves the callback's final value across repeated flush, and notifies in execution-before-immediate order. A separate batch retains the tested Entity.changed boundary."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_relation_target_reads_do_not_flush",
+          "requirement_ids": [
+            "P3",
+            "P6"
+          ],
+          "description": "targetsFor and targetFor keep committed targets without executing pending relation mutations."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_immediate_destroy_trigger",
+          "requirement_ids": [
+            "P3",
+            "P5"
+          ],
+          "description": "Immediate destruction executes a pending configured addition first, then removes the entity and its traits. Exact notification counts and addition-before-removal are checked without imposing order among destruction removals; repeated flush adds no events."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_present_trait_remove_add_notifications",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Removing then configured re-adding an initially present ordinary trait preserves final presence and replacement fields while emitting neither onAdd nor onRemove."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_singleton_add_trigger",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "World.has/get leave a singleton batch pending; World.add executes its addition/removal and notifications before the immediate addition callback. Repeated flush does not duplicate delivery."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_singleton_remove_trigger",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "World.remove independently executes the pending singleton batch before its immediate removal callback, retaining final singleton state and exact notification counts."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_singleton_set_trigger",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "World.set executes pending singleton replacement/addition/removal before the setter and change callbacks. The setter consumes executed fields and its final value survives repeated flush."
+        }
+      ]
+    }
+  }
+}

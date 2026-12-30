@@ -1,0 +1,411 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_pointer_receivers.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport tempfile\n\n\n# Historical fixtures follow the supplied original verification assertions.\nACCOUNT = '''package main\nimport \"fmt\"\ntype Account struct { Balance int }\nfunc (a *Account) Deposit(amount int) { a.Balance = a.Balance + amount }\nfunc main() {\n    acc := Account{Balance: 100}\n    acc.Deposit(50)\n    fmt.Println(acc.Balance)\n}\n'''\n\nSCALAR = '''package main\nimport \"fmt\"\ntype Counter int\nfunc (c *Counter) Increment() { *c = *c + 1 }\nfunc (c Counter) Value() int { return int(c) }\nfunc main() {\n    var c Counter = 0\n    c.Increment()\n    c.Increment()\n    c.Increment()\n    fmt.Println(c.Value())\n}\n'''\n\nSLICE = '''package main\nimport \"fmt\"\ntype IntList []int\nfunc (l *IntList) Append(v int) { *l = append(*l, v) }\nfunc (l IntList) Len() int { return len(l) }\nfunc main() {\n    var l IntList\n    l.Append(1)\n    l.Append(2)\n    l.Append(3)\n    fmt.Println(l.Len())\n}\n'''\n\nEXPRESSION = '''package main\nimport \"fmt\"\ntype Accumulator struct { Total int }\nfunc (a *Accumulator) Add(v int) { a.Total = a.Total + v }\nfunc main() {\n    addFn := (*Accumulator).Add\n    acc := Accumulator{Total: 0}\n    addFn(&acc, 10)\n    addFn(&acc, 20)\n    fmt.Println(acc.Total)\n}\n'''\n\nINTERFACE = '''package main\nimport \"fmt\"\ntype Counter struct { Val int }\nfunc (c *Counter) String() string { return fmt.Sprint(c.Val) }\nfunc main() {\n    c := &Counter{Val: 7}\n    var s fmt.Stringer = c\n    fmt.Println(s.String())\n}\n'''\n\nUNNAMED = '''package main\nimport \"fmt\"\ntype Dummy struct { V int }\nfunc (*Dummy) StaticGreet() string { return \"greetings\" }\nfunc main() {\n    d := Dummy{V: 42}\n    fmt.Println(d.StaticGreet())\n}\n'''\n\n# This ordinary Go host imports public APIs only. Its JSON is an API-result\n# report, not a replacement parser for native test events.\nHOST = r'''package main\nimport (\n    \"bytes\"\n    \"encoding/json\"\n    \"fmt\"\n    \"os\"\n    \"reflect\"\n    \"strings\"\n    \"github.com/open2b/scriggo\"\n    \"github.com/open2b/scriggo/native\"\n)\ntype Counter struct { count int }\nfunc (c *Counter) Add(n int) { c.count += n }\nfunc (c *Counter) Value() int { return c.count }\ntype report struct {\n    BuildError string `json:\"build_error\"`\n    RunError string `json:\"run_error\"`\n    Output string `json:\"output\"`\n}\nfunc main() {\n    var output bytes.Buffer\n    packages := native.Packages{\n        \"fmt\": native.Package{\n            Name: \"fmt\",\n            Declarations: native.Declarations{\n                \"Println\": func(args ...any) {\n                    strs := make([]string, len(args))\n                    for i, arg := range args { strs[i] = fmt.Sprint(arg) }\n                    output.WriteString(strings.Join(strs, \" \") + \"\\n\")\n                },\n                \"Sprint\": fmt.Sprint,\n                \"Sprintf\": fmt.Sprintf,\n                \"Stringer\": reflect.TypeOf((*fmt.Stringer)(nil)).Elem(),\n            },\n        },\n        \"host\": native.Package{\n            Name: \"host\",\n            Declarations: native.Declarations{\n                \"NewCounter\": func() *Counter { return &Counter{} },\n            },\n        },\n    }\n    result := report{}\n    program, err := scriggo.Build(os.DirFS(os.Args[1]), &scriggo.BuildOptions{Packages: packages})\n    if err != nil {\n        result.BuildError = err.Error()\n    } else {\n        if err := program.Run(nil); err != nil { result.RunError = err.Error() }\n    }\n    result.Output = output.String()\n    if err := json.NewEncoder(os.Stdout).Encode(result); err != nil { panic(err) }\n}\n'''\n\n\ndef observe(source):\n    root = Path(__file__).resolve().parents[1]\n    with tempfile.TemporaryDirectory(prefix='sweflip-pointer-') as directory:\n        directory = Path(directory)\n        program_dir = directory / 'program'\n        program_dir.mkdir()\n        (program_dir / 'main.go').write_text(source, encoding='utf-8')\n        host = directory / 'main.go'\n        host.write_text(HOST, encoding='utf-8')\n        env = os.environ.copy()\n        env['GOPROXY'] = 'off'\n        env['GOSUMDB'] = 'off'\n        completed = subprocess.run(\n            ['go', 'run', str(host), str(program_dir)],\n            cwd=root, env=env, capture_output=True, text=True, timeout=180,\n        )\n        assert completed.returncode == 0, (\n            'Host driver failed; this is not a Scriggo rejection:\\n'\n            + completed.stdout + completed.stderr\n        )\n        return json.loads(completed.stdout)\n\n\ndef accepted(source, expected):\n    result = observe(source)\n    assert result['build_error'] == '', result['build_error']\n    assert result['run_error'] == '', result['run_error']\n    assert result['output'] == expected\n\n\ndef rejected(source):\n    result = observe(source)\n    assert result['build_error'] != '', 'Build accepted a retired pointer-receiver declaration'\n\n\ndef test_legacy_struct_mutation():\n    accepted(ACCOUNT, '150\\n')\n\n\ndef test_legacy_scalar_replacement():\n    accepted(SCALAR, '3\\n')\n\n\ndef test_legacy_slice_header_replacement():\n    accepted(SLICE, '3\\n')\n\n\ndef test_legacy_pointer_expression():\n    accepted(EXPRESSION, '30\\n')\n\n\ndef test_legacy_pointer_interface_dispatch():\n    accepted(INTERFACE, '7\\n')\n\n\ndef test_legacy_unnamed_pointer_receiver():\n    accepted(UNNAMED, 'greetings\\n')\n\n\ndef test_reject_unused_named_pointer_receiver():\n    rejected('''package main\ntype Account struct { Balance int }\nfunc (a *Account) Deposit(amount int) { a.Balance = a.Balance + amount }\nfunc main() {}\n''')\n\n\ndef test_reject_unused_unnamed_pointer_receiver():\n    rejected('''package main\ntype Dummy struct { V int }\nfunc (*Dummy) StaticGreet() string { return \"greetings\" }\nfunc main() {}\n''')\n\n\ndef test_reject_struct_mutation():\n    rejected(ACCOUNT)\n\n\ndef test_reject_scalar_replacement():\n    rejected(SCALAR)\n\n\ndef test_reject_slice_header_replacement():\n    rejected(SLICE)\n\n\ndef test_reject_pointer_expression():\n    rejected(EXPRESSION)\n\n\ndef test_reject_pointer_interface_dispatch():\n    rejected(INTERFACE)\n\n\ndef test_reject_invoked_unnamed_pointer_receiver():\n    rejected(UNNAMED)\n\n\ndef test_preserve_independent_value_methods():\n    accepted('''package main\nimport \"fmt\"\ntype Cat struct { Name string }\nfunc (c Cat) Speak() string { return c.Name + \" says meow\" }\ntype Dog struct { Name string }\nfunc (d Dog) Speak() string { return d.Name + \" says woof\" }\nfunc main() {\n    c := Cat{Name: \"Whiskers\"}\n    d := Dog{Name: \"Buddy\"}\n    fmt.Println(c.Speak())\n    fmt.Println(d.Speak())\n}\n''', 'Whiskers says meow\\nBuddy says woof\\n')\n\n\ndef test_preserve_unnamed_value_receiver():\n    accepted('''package main\nimport \"fmt\"\ntype MyInt int\nfunc (MyInt) Greet() string { return \"hello\" }\nfunc main() {\n    var x MyInt = 10\n    fmt.Println(x.Greet())\n}\n''', 'hello\\n')\n\n\ndef test_preserve_value_method_expressions():\n    accepted('''package main\nimport \"fmt\"\ntype Calculator int\nfunc (c Calculator) Add(a int, b int) int { return int(c) + a + b }\nfunc main() {\n    var c Calculator = 100\n    fmt.Println(Calculator.Add(c, 20, 30))\n    addFn := Calculator.Add\n    var d Calculator = 7\n    fmt.Println(addFn(d, 2, 3))\n}\n''', '150\\n12\\n')\n\n\ndef test_preserve_value_interface_dispatch():\n    accepted('''package main\nimport \"fmt\"\ntype MyInt int\nfunc (m MyInt) String() string { return fmt.Sprint(int(m)) }\nfunc main() {\n    var s fmt.Stringer = MyInt(42)\n    fmt.Println(s.String())\n}\n''', '42\\n')\n\n\ndef test_preserve_native_pointer_methods():\n    accepted('''package main\nimport \"fmt\"\nimport \"host\"\nfunc main() {\n    c := host.NewCounter()\n    c.Add(8)\n    c.Add(5)\n    fmt.Println(c.Value())\n}\n''', '13\\n')\n\n\ndef test_preserve_ordinary_pointer_function():\n    # Observe the primitive conversion, not native formatting of a proxy.\n    accepted('''package main\nimport \"fmt\"\ntype Counter int\nfunc increment(p *Counter) { *p = *p + 1 }\nfunc main() {\n    var c Counter = 4\n    increment(&c)\n    fmt.Println(int(c))\n}\n''', '5\\n')\n\n\ndef test_preserve_ordinary_slice_header_function():\n    # No receiver declaration: append's replacement header must reach main.\n    accepted('''package main\nimport \"fmt\"\ntype IntList []int\nfunc appendItem(p *IntList, v int) { *p = append(*p, v) }\nfunc main() {\n    var items IntList\n    appendItem(&items, 4)\n    appendItem(&items, 9)\n    appendItem(&items, 16)\n    fmt.Println(len(items), int(items[0]), int(items[1]), int(items[2]))\n}\n''', '3 4 9 16\\n')\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_mutates_struct_field",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The unchanged positive assertion directly requires a Scriggo-defined named pointer method and automatic addressing of an addressable Account, both expressly retired.",
+      "assertion_evidence": "The original fixture declares func (a *Account) Deposit(amount int), calls acc.Deposit(50) with Balance initially 100, and requires successful Build, successful Run, and output \"150\\n\". The completed-baseline run reports all 1097 selected tests passing. Round2 records this named test failing at scriggo_method_decl_verify_test.go:1211 because Build returns main:9:10: pointer receiver method declarations are not supported; native RUN and FAIL events are present."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_on_int_type_increments",
+      "removed_requirement_ids": [
+        "R1",
+        "R3",
+        "R6"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. This assertion directly requires a named pointer method on a defined scalar and automatically addressed calls, not merely the retained ability to mutate a pointee in an ordinary function.",
+      "assertion_evidence": "The original fixture declares func (c *Counter) Increment() { *c = *c + 1 }, calls c.Increment() three times, and requires successful Build/Run and \"3\\n\" from the value-receiver Value method. Round1's complete selection has zero nonpassing tests. Round2 records named RUN/FAIL events and the line-1211 successful-Build assertion failing with main:7:10: pointer receiver method declarations are not supported."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_on_slice_defined_type",
+      "removed_requirement_ids": [
+        "R1",
+        "R3",
+        "R6"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The unchanged assertion requires a pointer-receiver declaration on a defined slice and automatically addressed calls that replace its header. Slice-header replacement outside methods is not reclassified.",
+      "assertion_evidence": "The fixture declares func (l *IntList) Append(v int) { *l = append(*l, v) }, invokes l.Append three times, and requires successful Build/Run and \"3\\n\" from Len. Round1 reports all selected tests passing. Round2 supplies named RUN/FAIL events and a line-1211 failure caused by Build returning main:7:10: pointer receiver method declarations are not supported."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_method_expression_with_star_type",
+      "removed_requirement_ids": [
+        "R1",
+        "R4"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The assertion directly requires a stored method expression backed by a Scriggo-defined named pointer receiver, expressly retired by R1/R4.",
+      "assertion_evidence": "The original fixture declares func (a *Accumulator) Add(v int), stores addFn := (*Accumulator).Add, calls addFn(&acc, 10) and addFn(&acc, 20), and requires successful Build/Run and \"30\\n\". Round1's complete selection passes. Round2 records this named test's RUN/FAIL and line-1211 build-error failure at main:9:10 with the pointer-declaration rejection."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/interface_satisfaction_pointer_receiver",
+      "removed_requirement_ids": [
+        "R1",
+        "R5"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The assertion directly requires interface satisfaction and dispatch supplied by a Scriggo-source pointer-receiver implementation, rather than retained value-receiver or native Go method behavior.",
+      "assertion_evidence": "The fixture declares func (c *Counter) String() string, creates c := &Counter{Val: 7}, assigns c to fmt.Stringer, and requires successful Build/Run and \"7\\n\" from s.String(). Its round1 status is PASSED. Round2 records named RUN/FAIL events and failure at line 1211 because Build returns main:9:10: pointer receiver method declarations are not supported."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_with_unnamed_receiver_parameter",
+      "removed_requirement_ids": [
+        "R2",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The unchanged assertion directly requires acceptance of the expressly retired unnamed pointer-receiver form and an automatically addressed invocation.",
+      "assertion_evidence": "The original fixture declares func (*Dummy) StaticGreet() string { return \"greetings\" }, calls d.StaticGreet() on an addressable Dummy, and requires successful Build/Run and \"greetings\\n\". Round1 reports zero nonpassing selected tests. Round2 records named RUN/FAIL events and the successful-Build assertion failing at line 1211 with main:9:8: pointer receiver method declarations are not supported."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/mixed_value_and_pointer_receivers_on_same_type",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. Although it also exercises a retained value method, the unchanged fixture directly requires the retired named pointer declaration and automatically addressed Push calls to produce its expected result.",
+      "assertion_evidence": "The fixture declares value-receiver Stack.Len and func (s *Stack) Push(v int), calls s.Push(10), s.Push(20), and s.Push(30), and requires successful Build/Run and \"3\\n\". Round1 explicitly reports PASSED. Round2 records named RUN/FAIL events and a line-1211 failure because Build rejects the pointer declaration at main:13:10. This mapping does not retire value-receiver Len independently."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_modifying_string_field",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The positive assertion directly requires the retired pointer-receiver SetText declaration and its automatically addressed call; ordinary string assignment and value methods remain outside this mapping.",
+      "assertion_evidence": "The original source declares func (l *Label) SetText(t string) { l.Text = t }, invokes l.SetText(\"updated\"), and requires successful Build/Run and \"updated\\n\" through value-receiver Display. Round1's complete selection passes. Round2 records named RUN/FAIL events and line 1211 reporting a Build error at main:9:10: pointer receiver method declarations are not supported."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_with_multiple_fields_mutation",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The unchanged assertion directly requires a Scriggo-defined named pointer method called through automatic addressing to mutate two fields.",
+      "assertion_evidence": "The fixture declares func (v *Vec2) Translate(dx int, dy int), starts with Vec2{X: 1, Y: 2}, invokes v.Translate(3, 4), and requires successful Build/Run and \"(4,6)\\n\" from its value-receiver String method. Round1 has zero nonpassing selected tests. Round2 records named RUN/FAIL events and a line-1211 successful-Build failure with the pointer-declaration rejection at main:10:10."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_chain_of_mutations",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. Producing the unchanged expected result directly requires the retired named pointer setters and automatically addressed calls.",
+      "assertion_evidence": "The source declares *Config methods SetWidth, SetHeight, and SetTitle; calls them on c with 800, 600, and \"app\"; and requires successful Build/Run and \"app:800x600\\n\" through value-receiver Summary. Round1's complete selection passes. Round2 records named RUN/FAIL events and line 1211 failing because Build returns the pointer-declaration rejection at main:11:10."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_method_returns_multiple_values",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. Actual source, rather than the label, establishes that the retired operation is pointer-receiver Set and its automatically addressed invocation; the multiple-result Get method has a retained value receiver.",
+      "assertion_evidence": "The fixture declares func (c *Container) Set(v int), which sets Value and Valid, and func (c Container) Get() (int, bool). It calls c.Set(42), then requires successful Build/Run and \"42 true\\n\" from Get. Round1 reports all selected tests passing. Round2 records named RUN/FAIL events and a line-1211 Build-error failure at main:10:10 rejecting the pointer declaration. Multiple-result value methods are not retired by this mapping."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/mixed_method_expressions_value_and_pointer_on_same_type",
+      "removed_requirement_ids": [
+        "R1",
+        "R4"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The unchanged assertion directly requires the retired pointer-receiver implementation and stored (*Num).SetTo expression, despite also observing a retained value-method expression.",
+      "assertion_evidence": "The fixture declares value-receiver Num.AsInt and func (n *Num) SetTo(v int), stores asInt := Num.AsInt and setTo := (*Num).SetTo, invokes setTo(&x, 99), and requires successful Build/Run and \"3\\n99\\n\". Round1 explicitly reports PASSED. Round2 records named RUN/FAIL events and line 1211 failing because Build rejects the pointer declaration at main:11:10. Num.AsInt support remains mandatory."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify/pointer_receiver_on_struct_with_method_calling_another_method",
+      "removed_requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "reason": "Measured PASSED->FAILED proposal awaiting independent critical review. The assertion directly requires named pointer-receiver declarations and an automatically addressed outer invocation; it does not establish permission to retire method-to-method calls generally.",
+      "assertion_evidence": "The original source declares *State methods Increment and IncrementBy; IncrementBy calls s.Increment() in a loop. Main calls s.IncrementBy(5) on an addressable State and requires successful Build/Run and \"5\\n\". Round1's complete selection passes. Round2 records named RUN/FAIL events and a line-1211 failure because Build rejects the pointer declaration at main:9:10."
+    },
+    {
+      "test_id": "github.com/open2b/scriggo.TestScriggoMethodDeclVerify",
+      "removed_requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "reason": "Measured PASSED->FAILED aggregate-accounting proposal awaiting independent critical review. This parent fails because of the thirteen pointer-capability children above, not an additional retired capability or historical scenario. Its classification must not suppress or waive any retained child assertion.",
+      "assertion_evidence": "The unchanged parent only iterates methodDeclarationCases using t.Run; each positive child requires successful Build/Run and its expected output, while negative children require Build errors. Round1 explicitly reports the parent PASSED. Round2 records its RUN, timed FAIL, and package failure after thirteen named children fail at the successful-Build assertion with pointer-declaration rejection. The native report lists exactly these thirteen children plus the parent as failures; all 1049 original P2P tests pass, and the other verification leaves pass."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_pointer_receivers.py::test_legacy_struct_mutation",
+        "tests/test_sweflip_pointer_receivers.py::test_legacy_scalar_replacement",
+        "tests/test_sweflip_pointer_receivers.py::test_legacy_slice_header_replacement",
+        "tests/test_sweflip_pointer_receivers.py::test_legacy_pointer_expression",
+        "tests/test_sweflip_pointer_receivers.py::test_legacy_pointer_interface_dispatch",
+        "tests/test_sweflip_pointer_receivers.py::test_legacy_unnamed_pointer_receiver"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_legacy_struct_mutation",
+          "requirement_ids": [
+            "R1",
+            "R3",
+            "C1",
+            "C2",
+            "C4"
+          ],
+          "description": "OLD: successful Build and Run, then Balance 150 after automatic-addressed Account.Deposit. Distinct aggregate-field mutation scenario."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_legacy_scalar_replacement",
+          "requirement_ids": [
+            "R1",
+            "R3",
+            "R6",
+            "C1",
+            "C2",
+            "C4"
+          ],
+          "description": "OLD: successful Build and Run, then primitive Value result 3 after repeated scalar pointee replacement."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_legacy_slice_header_replacement",
+          "requirement_ids": [
+            "R1",
+            "R3",
+            "R6",
+            "C1",
+            "C2",
+            "C4"
+          ],
+          "description": "OLD: successful Build and Run, then Len 3 after pointer methods replace the caller's slice header."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_legacy_pointer_expression",
+          "requirement_ids": [
+            "R1",
+            "R4",
+            "C1",
+            "C2",
+            "C4"
+          ],
+          "description": "OLD: stored unbound (*Accumulator).Add accepts explicit receiver arguments and produces total 30."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_legacy_pointer_interface_dispatch",
+          "requirement_ids": [
+            "R1",
+            "R5",
+            "C1",
+            "C2",
+            "C4"
+          ],
+          "description": "OLD: explicit *Counter satisfies native fmt.Stringer and dynamically dispatches String to produce 7."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_legacy_unnamed_pointer_receiver",
+          "requirement_ids": [
+            "R2",
+            "R3",
+            "C1",
+            "C2",
+            "C4"
+          ],
+          "description": "OLD: unnamed pointer receiver builds and returns greetings without relying on receiver-body mutation."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_pointer_receivers.py::test_reject_unused_named_pointer_receiver",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_unused_unnamed_pointer_receiver",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_struct_mutation",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_scalar_replacement",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_slice_header_replacement",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_pointer_expression",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_pointer_interface_dispatch",
+        "tests/test_sweflip_pointer_receivers.py::test_reject_invoked_unnamed_pointer_receiver"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_unused_named_pointer_receiver",
+          "requirement_ids": [
+            "R1",
+            "B1",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: Build returns a non-nil error even for an unused named pointer declaration. Successful host execution is a prerequisite, not evidence of rejection."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_unused_unnamed_pointer_receiver",
+          "requirement_ids": [
+            "R2",
+            "B1",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: Build returns a non-nil error even for an unused unnamed pointer declaration."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_struct_mutation",
+          "requirement_ids": [
+            "R1",
+            "R3",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: reject the Account declaration through Build rather than corrupting runtime field mutation."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_scalar_replacement",
+          "requirement_ids": [
+            "R1",
+            "R3",
+            "R6",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: reject the Counter pointer declaration on a defined scalar."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_slice_header_replacement",
+          "requirement_ids": [
+            "R1",
+            "R3",
+            "R6",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: reject the IntList pointer declaration on a defined slice."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_pointer_expression",
+          "requirement_ids": [
+            "R1",
+            "R4",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: reject the declaration backing a stored pointer method expression."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_pointer_interface_dispatch",
+          "requirement_ids": [
+            "R1",
+            "R5",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: reject the pointer declaration backing the explicit *Counter-to-fmt.Stringer conversion."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_reject_invoked_unnamed_pointer_receiver",
+          "requirement_ids": [
+            "R2",
+            "R3",
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "description": "NEW: reject the invoked unnamed pointer receiver through Build."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_independent_value_methods",
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_unnamed_value_receiver",
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_value_method_expressions",
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_value_interface_dispatch",
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_native_pointer_methods",
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_ordinary_pointer_function",
+        "tests/test_sweflip_pointer_receivers.py::test_preserve_ordinary_slice_header_function"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_independent_value_methods",
+          "requirement_ids": [
+            "P2",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve same-named value methods on independent Cat and Dog types; assert successful Build, Run, and distinguishable original results."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_unnamed_value_receiver",
+          "requirement_ids": [
+            "P2",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve unnamed value-receiver syntax and its hello result."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_value_method_expressions",
+          "requirement_ids": [
+            "P3",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve both direct and stored value-method expressions with explicit receivers and ordinary arguments."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_value_interface_dispatch",
+          "requirement_ids": [
+            "P4",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve value-receiver interface satisfaction and runtime dispatch through native fmt.Stringer."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_native_pointer_methods",
+          "requirement_ids": [
+            "P5",
+            "B2",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve native Go pointer methods: obtain *Counter from a native constructor, mutate with Add, and observe Value."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_ordinary_pointer_function",
+          "requirement_ids": [
+            "P6",
+            "B3",
+            "R6",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve explicit address-taking and scalar pointee mutation in an ordinary function. Observe int(c), imposing no native formatting guarantee on Scriggo proxy values."
+        },
+        {
+          "id": "tests/test_sweflip_pointer_receivers.py::test_preserve_ordinary_slice_header_function",
+          "requirement_ids": [
+            "P6",
+            "B3",
+            "R6",
+            "C1",
+            "C8"
+          ],
+          "description": "Preserve slice-header replacement outside methods: an ordinary function takes *IntList and assigns append's result through it. After three calls assert caller-visible length and all primitive element values, with successful host execution, Build, and Run. Proposed for independent validation on both states; no measurement is claimed."
+        }
+      ]
+    }
+  }
+}

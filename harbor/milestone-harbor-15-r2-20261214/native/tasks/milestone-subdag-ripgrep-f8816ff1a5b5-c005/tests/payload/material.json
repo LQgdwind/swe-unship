@@ -1,0 +1,452 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "crates/ignore/tests/sweflip_support/mod.rs": "use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};\nuse ignore::{Error, gitignore::GitignoreBuilder};\n\n#[allow(dead_code)]\npub trait LiteralFallback {\n    fn add_literal_name(&mut self, name: &str) -> Result<&mut Self, Error>;\n}\nimpl LiteralFallback for GitignoreBuilder {\n    fn add_literal_name(&mut self, name: &str) -> Result<&mut Self, Error> {\n        Err(Error::Glob { glob: Some(name.to_owned()), err: \"literal-basename API unavailable\".to_owned() })\n    }\n}\n\npub struct Fixture { pub path: PathBuf }\nimpl Fixture {\n    pub fn new(contents: &str) -> Self {\n        static NEXT: AtomicUsize = AtomicUsize::new(0);\n        let dir = std::env::temp_dir().join(format!(\"sweflip-ignore-{}-{}\", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));\n        fs::create_dir(&dir).unwrap();\n        let path = dir.join(\"rules\");\n        fs::write(&path, contents).unwrap();\n        assert_eq!(fs::read_to_string(&path).unwrap(), contents);\n        Self { path }\n    }\n}\nimpl Drop for Fixture {\n    fn drop(&mut self) { fs::remove_dir_all(self.path.parent().unwrap()).unwrap(); }\n}\n\npub fn builder(compat: bool) -> GitignoreBuilder {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    if compat { b.allow_unclosed_class(true); }\n    b\n}\npub fn direct(compat: bool) {\n    let mut b = builder(compat);\n    assert!(b.add_line(None, \"[abc\").is_ok());\n    assert!(b.build().unwrap().matched(\"nested/[abc\", false).is_ignore());\n}\npub fn whitelist(compat: bool) {\n    let mut b = builder(compat);\n    b.add_line(None, \"*\").unwrap();\n    assert!(b.add_line(None, \"![abc\").is_ok());\n    assert!(b.build().unwrap().matched(\"[abc\", false).is_whitelist());\n}\npub fn directory(compat: bool) {\n    let mut b = builder(compat);\n    assert!(b.add_line(None, \"[cache/\").is_ok());\n    let g = b.build().unwrap();\n    assert!(g.matched(\"[cache\", true).is_ignore());\n    assert!(g.matched(\"[cache\", false).is_none());\n}\npub fn alternation(compat: bool) {\n    let mut b = builder(compat);\n    assert!(b.add_line(None, \"{[abc,xyz}\").is_ok());\n    let g = b.build().unwrap();\n    assert!(g.matched(\"[abc\", false).is_ignore());\n    assert!(g.matched(\"xyz\", false).is_ignore());\n    assert!(g.matched(\"other\", false).is_none());\n}\npub fn case(compat: bool) {\n    let mut b = builder(compat);\n    b.case_insensitive(true).unwrap();\n    assert!(b.add_line(None, \"[AbC\").is_ok());\n    assert!(b.build().unwrap().matched(\"[aBc\", false).is_ignore());\n}\npub fn ingestion(compat: bool) {\n    let f = Fixture::new(\"[abc\\nordinary.txt\\n\");\n    let mut b = builder(compat);\n    let error = b.add(&f.path);\n    let g = b.build().unwrap();\n    assert!(g.matched(\"ordinary.txt\", false).is_ignore());\n    if let Some(ref e) = error { assert!(!e.is_io(), \"unexpected I/O error: {e}\"); }\n    assert!(error.is_none(), \"unexpected parsing error: {error:?}\");\n    assert!(g.matched(\"[abc\", false).is_ignore());\n}\npub fn check_tagged(error: Error, path: &std::path::Path) {\n    match error {\n        Error::WithPath { path: got, err } => {\n            assert_eq!(got, path);\n            match *err {\n                Error::WithLineNumber { line, err } => {\n                    assert_eq!(line, 2);\n                    assert!(matches!(*err, Error::Glob { .. }));\n                }\n                other => panic!(\"missing line association: {other:?}\"),\n            }\n        }\n        other => panic!(\"missing path association: {other:?}\"),\n    }\n}\n",
+    "crates/ignore/tests/sweflip_legacy.rs": "mod sweflip_support;\n#[test]\nfn sweflip_legacy_direct_basename() { sweflip_support::direct(false); }\n#[test]\nfn sweflip_legacy_whitelist() { sweflip_support::whitelist(false); }\n#[test]\nfn sweflip_legacy_directory_only() { sweflip_support::directory(false); }\n#[test]\nfn sweflip_legacy_alternation() { sweflip_support::alternation(false); }\n#[test]\nfn sweflip_legacy_case_configuration() { sweflip_support::case(false); }\n#[test]\nfn sweflip_legacy_file_ingestion() { sweflip_support::ingestion(false); }\n",
+    "crates/ignore/tests/sweflip_new.rs": "mod sweflip_support;\nuse ignore::{Error, gitignore::GitignoreBuilder};\n#[allow(unused_imports)]\nuse sweflip_support::LiteralFallback;\nuse sweflip_support::{Fixture, check_tagged};\n\n#[test]\nfn sweflip_new_strict_direct() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_line(None, \"before\").unwrap();\n    let error = b.add_line(None, \"[abc\").expect_err(\"default must reject an unclosed class\");\n    let mut explicit = GitignoreBuilder::new(\"ROOT\");\n    explicit.allow_unclosed_class(false);\n    let expected = explicit.add_line(None, \"[abc\").unwrap_err();\n    match (&error, &expected) {\n        (Error::Glob { glob, err }, Error::Glob { glob: expected_glob, err: expected_err }) => {\n            assert_eq!(glob.as_deref(), Some(\"[abc\"));\n            assert_eq!(glob, expected_glob);\n            assert_eq!(err, expected_err);\n        }\n        other => panic!(\"expected the existing strict glob error: {other:?}\"),\n    }\n    b.add_line(None, \"after\").unwrap();\n    let g = b.build().unwrap();\n    assert_eq!((g.len(), g.num_ignores(), g.num_whitelists()), (2, 2, 0));\n    assert!(g.matched(\"before\", false).is_ignore());\n    assert!(g.matched(\"after\", false).is_ignore());\n    assert!(g.matched(\"[abc\", false).is_none());\n    assert!(g.matched(\"other\", false).is_none());\n}\n#[test]\nfn sweflip_new_strict_whitelist() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_line(None, \"*\").unwrap();\n    assert!(b.add_line(None, \"![abc\").is_err());\n    let g = b.build().unwrap();\n    assert_eq!((g.len(), g.num_whitelists()), (1, 0));\n    assert!(g.matched(\"[abc\", false).is_ignore());\n}\n#[test]\nfn sweflip_new_strict_directory() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    assert!(b.add_line(None, \"[cache/\").is_err());\n    let g = b.build().unwrap();\n    assert!(g.is_empty());\n    assert!(g.matched(\"[cache\", false).is_none());\n    assert!(g.matched(\"[cache\", true).is_none());\n}\n#[test]\nfn sweflip_new_strict_alternation() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    assert!(b.add_line(None, \"{[abc,xyz}\").is_err());\n    let g = b.build().unwrap();\n    assert!(g.is_empty());\n    assert!(g.matched(\"[abc\", false).is_none());\n    assert!(g.matched(\"xyz\", false).is_none());\n}\n#[test]\nfn sweflip_new_strict_case() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.case_insensitive(true).unwrap();\n    assert!(b.add_line(None, \"[AbC\").is_err());\n    assert!(b.build().unwrap().matched(\"[aBc\", false).is_none());\n}\n#[test]\nfn sweflip_new_strict_file_partial() {\n    let f = Fixture::new(\"before\\n[abc\\nafter\\n\");\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    let error = b.add(&f.path);\n    let g = b.build().unwrap();\n    assert!(g.matched(\"before\", false).is_ignore());\n    assert!(g.matched(\"after\", false).is_ignore());\n    check_tagged(error.expect(\"strict parsing must report an error\"), &f.path);\n    assert_eq!((g.len(), g.num_ignores(), g.num_whitelists()), (2, 2, 0));\n    assert!(g.matched(\"[abc\", false).is_none());\n    assert!(g.matched(\"other\", false).is_none());\n}\nfn literal(name: &str, controls: &[&str]) {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(name).expect(\"literal-basename insertion must succeed\");\n    let g = b.build().unwrap();\n    assert_eq!((g.len(), g.num_ignores(), g.num_whitelists()), (1, 1, 0));\n    assert!(g.matched(name, false).is_ignore());\n    assert!(g.matched(format!(\"nested/{name}\"), false).is_ignore());\n    for control in controls { assert!(g.matched(control, false).is_none(), \"control {control:?}\"); }\n    for control in [format!(\"x{name}\"), format!(\"{name}x\")] {\n        assert!(g.matched(&control, false).is_none(), \"whole-basename control {control:?}\");\n        assert!(g.matched(format!(\"nested/{control}\"), false).is_none(), \"nested whole-basename control {control:?}\");\n    }\n}\n#[test]\nfn sweflip_new_literal_star() { literal(\"a*b\", &[\"axb\", \"ab\"]); }\n#[test]\nfn sweflip_new_literal_question() { literal(\"a?b\", &[\"axb\", \"ab\"]); }\n#[test]\nfn sweflip_new_literal_class() { literal(\"[ab]\", &[\"a\", \"b\"]); }\n#[test]\nfn sweflip_new_literal_alternation() { literal(\"{a,b}\", &[\"a\", \"b\"]); }\n#[test]\nfn sweflip_new_literal_markers() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(\"!keep\").unwrap();\n    b.add_literal_name(\"#cache\").unwrap();\n    let g = b.build().unwrap();\n    for name in [\"!keep\", \"#cache\", \"sub/!keep\", \"sub/#cache\"] { assert!(g.matched(name, false).is_ignore()); }\n    assert!(g.matched(\"keep\", false).is_none());\n    assert!(g.matched(\"cache\", false).is_none());\n    for name in [\"x!keep\", \"!keepx\", \"x#cache\", \"#cachex\", \"sub/x!keep\", \"sub/!keepx\", \"sub/x#cache\", \"sub/#cachex\"] {\n        assert!(g.matched(name, false).is_none());\n    }\n}\n#[test]\nfn sweflip_new_literal_spaces() { literal(\" name \", &[\"name\", \" name\", \"name \"]); }\n#[test]\nfn sweflip_new_literal_unclosed_isolation() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(\"[abc\").unwrap();\n    assert!(b.build().unwrap().matched(\"[abc\", false).is_ignore());\n    assert!(b.add_line(None, \"[def\").is_err());\n    assert_eq!(b.build().unwrap().len(), 1);\n}\n#[test]\nfn sweflip_new_literal_entry_types_and_ancestors() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(\"[cache]\").unwrap();\n    let g = b.build().unwrap();\n    for path in [\"ROOT/[cache]\", \"ROOT/nested/[cache]\"] {\n        assert!(g.matched(path, false).is_ignore());\n        assert!(g.matched(path, true).is_ignore());\n    }\n    assert!(g.matched(\"ROOT/[cache]/child\", false).is_none());\n    assert!(g.matched_path_or_any_parents(\"ROOT/[cache]/child\", false).is_ignore());\n    assert!(g.matched_path_or_any_parents(\"ROOT/other/child\", false).is_none());\n}\n#[test]\nfn sweflip_new_literal_case_per_insertion() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(\"CaseA\").unwrap();\n    b.case_insensitive(true).unwrap();\n    b.add_literal_name(\"CaseB\").unwrap();\n    let g = b.build().unwrap();\n    assert!(g.matched(\"CaseA\", false).is_ignore());\n    assert!(g.matched(\"casea\", false).is_none());\n    assert!(g.matched(\"CaseB\", false).is_ignore());\n    assert!(g.matched(\"caseb\", false).is_ignore());\n}\n#[test]\nfn sweflip_new_literal_precedence() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(\"keep\").unwrap();\n    b.add_line(None, \"!keep\").unwrap();\n    assert!(b.build().unwrap().matched(\"keep\", false).is_whitelist());\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_line(None, \"!keep\").unwrap();\n    b.add_literal_name(\"keep\").unwrap();\n    assert!(b.build().unwrap().matched(\"keep\", false).is_ignore());\n}\n#[test]\nfn sweflip_new_literal_chaining() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    let original = &mut b as *mut GitignoreBuilder;\n    let returned = b.add_literal_name(\"one\").unwrap() as *mut GitignoreBuilder;\n    assert_eq!(original, returned);\n    let g = b.add_literal_name(\"two\").unwrap().build().unwrap();\n    assert!(g.matched(\"one\", false).is_ignore());\n    assert!(g.matched(\"two\", false).is_ignore());\n    assert_eq!(g.len(), 2);\n}\nfn invalid(name: &str) {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_literal_name(\"existing\").expect(\"valid literal prerequisite\");\n    b.add_line(None, \"!white\").unwrap();\n    let before = b.build().unwrap();\n    assert!(b.add_literal_name(name).is_err());\n    let after = b.build().unwrap();\n    assert_eq!((before.len(), before.num_ignores(), before.num_whitelists()), (2, 1, 1));\n    assert_eq!((after.len(), after.num_ignores(), after.num_whitelists()), (before.len(), before.num_ignores(), before.num_whitelists()));\n    for g in [&before, &after] {\n        assert!(g.matched(\"existing\", false).is_ignore());\n        assert!(g.matched(\"white\", false).is_whitelist());\n        assert!(g.matched(\"other\", false).is_none());\n    }\n}\n#[test]\nfn sweflip_new_reject_empty() { invalid(\"\"); }\n#[test]\nfn sweflip_new_reject_dot() { invalid(\".\"); }\n#[test]\nfn sweflip_new_reject_dot_dot() { invalid(\"..\"); }\n#[test]\nfn sweflip_new_reject_slash() { invalid(\"a/b\"); }\n#[test]\nfn sweflip_new_reject_backslash() { invalid(\"a\\\\b\"); }\n#[test]\nfn sweflip_new_reject_nul() { invalid(\"a\\0b\"); }\n#[test]\nfn sweflip_new_reject_cr() { invalid(\"a\\rb\"); }\n#[test]\nfn sweflip_new_reject_lf() { invalid(\"a\\nb\"); }\n",
+    "crates/ignore/tests/sweflip_preserve.rs": "mod sweflip_support;\nuse ignore::{gitignore::GitignoreBuilder, overrides::OverrideBuilder};\nuse globset::GlobBuilder;\nuse sweflip_support::{Fixture, check_tagged};\n\n#[test]\nfn sweflip_preserve_explicit_compatibility_direct() { sweflip_support::direct(true); }\n#[test]\nfn sweflip_preserve_explicit_compatibility_whitelist() { sweflip_support::whitelist(true); }\n#[test]\nfn sweflip_preserve_explicit_compatibility_directory() { sweflip_support::directory(true); }\n#[test]\nfn sweflip_preserve_explicit_compatibility_alternation() { sweflip_support::alternation(true); }\n#[test]\nfn sweflip_preserve_explicit_compatibility_case() { sweflip_support::case(true); }\n#[test]\nfn sweflip_preserve_explicit_compatibility_ingestion() { sweflip_support::ingestion(true); }\n#[test]\nfn sweflip_preserve_explicit_strict() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.allow_unclosed_class(false);\n    b.add_line(None, \"before\").unwrap();\n    assert!(b.add_line(None, \"[abc\").is_err());\n    b.add_line(None, \"after\").unwrap();\n    let g = b.build().unwrap();\n    assert_eq!((g.len(), g.num_ignores(), g.num_whitelists()), (2, 2, 0));\n    assert!(g.matched(\"before\", false).is_ignore());\n    assert!(g.matched(\"after\", false).is_ignore());\n    assert!(g.matched(\"[abc\", false).is_none());\n    assert!(g.matched(\"other\", false).is_none());\n}\n#[test]\nfn sweflip_preserve_explicit_strict_file() {\n    let f = Fixture::new(\"before\\n[abc\\nafter\\n\");\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.allow_unclosed_class(false);\n    let error = b.add(&f.path).unwrap();\n    check_tagged(error, &f.path);\n    let g = b.build().unwrap();\n    assert_eq!((g.len(), g.num_ignores(), g.num_whitelists()), (2, 2, 0));\n    assert!(g.matched(\"before\", false).is_ignore());\n    assert!(g.matched(\"after\", false).is_ignore());\n    assert!(g.matched(\"[abc\", false).is_none());\n    assert!(g.matched(\"other\", false).is_none());\n}\n#[test]\nfn sweflip_preserve_toggle_per_insertion() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.allow_unclosed_class(true).add_line(None, \"[abc\").unwrap();\n    b.allow_unclosed_class(false);\n    assert!(b.add_line(None, \"[def\").is_err());\n    let g = b.build().unwrap();\n    assert_eq!(g.len(), 1);\n    assert!(g.matched(\"[abc\", false).is_ignore());\n    assert!(g.matched(\"[def\", false).is_none());\n}\n#[test]\nfn sweflip_preserve_glob_toggle() {\n    let mut b = GlobBuilder::new(\"[abc\");\n    assert!(b.build().is_err());\n    let g = b.allow_unclosed_class(true).build().unwrap().compile_matcher();\n    assert!(g.is_match(\"[abc\"));\n    assert!(!g.is_match(\"a\"));\n    assert!(b.allow_unclosed_class(false).build().is_err());\n}\n#[test]\nfn sweflip_preserve_override_toggle() {\n    let mut b = OverrideBuilder::new(\"ROOT\");\n    assert!(b.add(\"[abc\").is_err());\n    b.allow_unclosed_class(true).add(\"[abc\").unwrap();\n    let g = b.build().unwrap();\n    assert!(g.matched(\"[abc\", false).is_whitelist());\n    assert!(!g.matched(\"a\", false).is_whitelist());\n    b.allow_unclosed_class(false);\n    assert!(b.add(\"[def\").is_err());\n    assert!(b.build().unwrap().matched(\"[abc\", false).is_whitelist());\n}\n#[test]\nfn sweflip_preserve_valid_syntax() {\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_line(None, \"[ab]\").unwrap();\n    let g = b.build().unwrap();\n    assert!(g.matched(\"a\", false).is_ignore());\n    assert!(g.matched(\"b\", false).is_ignore());\n    assert!(g.matched(\"c\", false).is_none());\n    assert!(g.matched(\"[ab]\", false).is_none());\n    let mut b = GitignoreBuilder::new(\"ROOT\");\n    b.add_line(None, \"{a,b{c,d}}\").unwrap();\n    assert!(b.add_line(None, \"{a,b\").is_err());\n    assert!(b.add_line(None, \"a,b}\").is_err());\n    let g = b.build().unwrap();\n    assert_eq!(g.len(), 1);\n    for name in [\"a\", \"bc\", \"bd\"] { assert!(g.matched(name, false).is_ignore()); }\n    for name in [\"b\", \"be\"] { assert!(g.matched(name, false).is_none()); }\n}\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "regression::r3127_gitignore_allow_unclosed_class",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed P2P-to-P2F mapping, pending independent critical review. The supplied measured original-regression comparison identifies this test as PASSED before and FAILED after. Its unchanged assertion directly requires the retired GitignoreBuilder permissive default: an unclosed-class rule loaded from .gitignore must hide the literal filename [abc without explicit opt-in. The observed failure is the resulting file-listing difference, not a build, collection, fixture, or missing-test outcome. This mapping does not retire explicit permissive opt-in or the strict command-line glob boundary.",
+      "assertion_evidence": "tests/regression.rs:1245–1256 creates .git, writes .gitignore containing \"[abc\", creates files \"[abc\" and \"test\", runs cmd.args(&[\"--files\"]).stdout(), and asserts eqnice!(\"test\\n\", got). The native after-state execution reports the named test FAILED and a panic at tests/regression.rs:1254:9: expected \"test\\n\", got \"[abc\\ntest\\n\". Thus execution reached the original output assertion after fixture creation and successful CLI execution; the formerly ignored literal filename is now listed. The before/after original-test manifest SHA-256 and file count are identical, supporting unchanged original assertions."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "ignore::sweflip_legacy_"
+      ],
+      "tests": [
+        {
+          "id": "sweflip_legacy_direct_basename",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Implicit fallback through direct rule insertion and nested basename matching."
+        },
+        {
+          "id": "sweflip_legacy_whitelist",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Implicit fallback in a negated rule overriding an earlier ignore."
+        },
+        {
+          "id": "sweflip_legacy_directory_only",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Implicit fallback combined with directory-only qualification."
+        },
+        {
+          "id": "sweflip_legacy_alternation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Implicit fallback within an alternation with an ordinary second branch."
+        },
+        {
+          "id": "sweflip_legacy_case_configuration",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Implicit fallback under case-insensitive rule compilation."
+        },
+        {
+          "id": "sweflip_legacy_file_ingestion",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Readable file ingestion accepts the malformed rule without reporting a parsing error."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "ignore::sweflip_new_"
+      ],
+      "tests": [
+        {
+          "id": "sweflip_new_strict_direct",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Strict default returns the same glob error as explicit strict parsing and rejects between valid insertions without mutation."
+        },
+        {
+          "id": "sweflip_new_strict_whitelist",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Rejected malformed whitelist leaves the preceding ignore effective."
+        },
+        {
+          "id": "sweflip_new_strict_directory",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Malformed directory-only rule installs neither a file nor a directory match."
+        },
+        {
+          "id": "sweflip_new_strict_alternation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Malformed alternation installs neither branch."
+        },
+        {
+          "id": "sweflip_new_strict_case",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Case-insensitive configuration does not bypass strict default parsing."
+        },
+        {
+          "id": "sweflip_new_strict_file_partial",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "File parsing reports the malformed line with path and line association while retaining surrounding valid rules."
+        },
+        {
+          "id": "sweflip_new_literal_star",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Literal star is filename data, with root, nested, wildcard-expansion, and whole-basename controls."
+        },
+        {
+          "id": "sweflip_new_literal_question",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Literal question mark matches exactly the whole basename at root and nested depth, not an arbitrary character or substring."
+        },
+        {
+          "id": "sweflip_new_literal_class",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "A bracket expression matches the complete literal basename, not its members or a containing basename."
+        },
+        {
+          "id": "sweflip_new_literal_alternation",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "A brace expression matches the complete literal basename, not alternatives or containing basenames."
+        },
+        {
+          "id": "sweflip_new_literal_markers",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Leading negation and comment markers create exact ordinary literal ignore rules."
+        },
+        {
+          "id": "sweflip_new_literal_spaces",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Both surrounding spaces remain significant and the entire basename must match."
+        },
+        {
+          "id": "sweflip_new_literal_unclosed_isolation",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Malformed-looking literal insertion succeeds without enabling permissive source-line parsing."
+        },
+        {
+          "id": "sweflip_new_literal_entry_types_and_ancestors",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Literal rules cover files, directories, nested basenames, and ancestor inheritance without matching unrelated siblings."
+        },
+        {
+          "id": "sweflip_new_literal_case_per_insertion",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Case configuration affects only subsequent literal insertions."
+        },
+        {
+          "id": "sweflip_new_literal_precedence",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Literal ignores and ordinary whitelists obey insertion precedence in both directions."
+        },
+        {
+          "id": "sweflip_new_literal_chaining",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Successful insertion returns the same builder and supports chaining."
+        },
+        {
+          "id": "sweflip_new_reject_empty",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Empty basename rejection preserves existing rules and counts."
+        },
+        {
+          "id": "sweflip_new_reject_dot",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Current-directory component rejection is non-mutating."
+        },
+        {
+          "id": "sweflip_new_reject_dot_dot",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Parent-directory component rejection is non-mutating."
+        },
+        {
+          "id": "sweflip_new_reject_slash",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Forward-slash path input is rejected without insertion."
+        },
+        {
+          "id": "sweflip_new_reject_backslash",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Backslash-containing input is rejected without insertion."
+        },
+        {
+          "id": "sweflip_new_reject_nul",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "NUL-containing input is rejected without insertion."
+        },
+        {
+          "id": "sweflip_new_reject_cr",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "CR-containing input is rejected without insertion."
+        },
+        {
+          "id": "sweflip_new_reject_lf",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "LF-containing input is rejected without insertion."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "ignore::sweflip_preserve_",
+        "ignore::gitignore::tests::ignot6",
+        "ignore::gitignore::tests::ig8",
+        "ignore::gitignore::tests::case_insensitive",
+        "ignore::gitignore::tests::cs1",
+        "ignore::gitignore::tests::cs2",
+        "ignore::gitignore::tests::cs3",
+        "ignore::gitignore::tests::cs4",
+        "ignore::gitignore_skip_bom",
+        "ignore::test_files_in_root",
+        "ignore::test_files_in_deep",
+        "ignore::test_dirs_in_root",
+        "ignore::test_dirs_in_deep",
+        "ignore::test_path_should_be_under_root"
+      ],
+      "tests": [
+        {
+          "id": "sweflip_preserve_explicit_compatibility_direct",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Explicit permissive parsing retains direct basename fallback."
+        },
+        {
+          "id": "sweflip_preserve_explicit_compatibility_whitelist",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Explicit permissive parsing retains malformed-class whitelist integration."
+        },
+        {
+          "id": "sweflip_preserve_explicit_compatibility_directory",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Explicit permissive parsing retains directory qualification."
+        },
+        {
+          "id": "sweflip_preserve_explicit_compatibility_alternation",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Explicit permissive parsing retains alternation integration."
+        },
+        {
+          "id": "sweflip_preserve_explicit_compatibility_case",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Explicit permissive parsing retains case-insensitive fallback."
+        },
+        {
+          "id": "sweflip_preserve_explicit_compatibility_ingestion",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Explicit permissive file ingestion retains successful installation of both rules."
+        },
+        {
+          "id": "sweflip_preserve_explicit_strict",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Existing explicit strict parsing rejects without mutation."
+        },
+        {
+          "id": "sweflip_preserve_explicit_strict_file",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Existing explicit strict file parsing preserves error tags and partial success."
+        },
+        {
+          "id": "sweflip_preserve_toggle_per_insertion",
+          "requirement_ids": [
+            "B1"
+          ],
+          "description": "Switching from permissive to strict leaves prior rules intact."
+        },
+        {
+          "id": "sweflip_preserve_glob_toggle",
+          "requirement_ids": [
+            "B2"
+          ],
+          "description": "GlobBuilder retains strict default, functional permissive opt-in, and strict reset."
+        },
+        {
+          "id": "sweflip_preserve_override_toggle",
+          "requirement_ids": [
+            "B2"
+          ],
+          "description": "OverrideBuilder retains strict default, permissive literal matching, and strict reset."
+        },
+        {
+          "id": "sweflip_preserve_valid_syntax",
+          "requirement_ids": [
+            "B3"
+          ],
+          "description": "Closed classes, nested alternations, negative matching controls, and malformed-brace errors remain supported."
+        },
+        {
+          "id": "gitignore::tests::ignot6",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied later-whitelist assertion."
+        },
+        {
+          "id": "gitignore::tests::ig8",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied directory-only assertion."
+        },
+        {
+          "id": "gitignore::tests::case_insensitive",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied case-insensitivity assertions."
+        },
+        {
+          "id": "gitignore::tests::cs1",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied case-sensitive positive control."
+        },
+        {
+          "id": "gitignore::tests::cs2",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied differently cased extension control."
+        },
+        {
+          "id": "gitignore::tests::cs3",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied nonmatching extension control."
+        },
+        {
+          "id": "gitignore::tests::cs4",
+          "requirement_ids": [
+            "B4"
+          ],
+          "description": "Unchanged supplied differently cased nonmatching extension control."
+        },
+        {
+          "id": "gitignore_skip_bom",
+          "requirement_ids": [
+            "B5"
+          ],
+          "description": "Unchanged supplied first-line BOM test and fixture."
+        },
+        {
+          "id": "test_files_in_root",
+          "requirement_ids": [
+            "B6"
+          ],
+          "description": "Unchanged supplied root-file matching assertions."
+        },
+        {
+          "id": "test_files_in_deep",
+          "requirement_ids": [
+            "B6"
+          ],
+          "description": "Unchanged supplied nested-file matching assertions."
+        },
+        {
+          "id": "test_dirs_in_root",
+          "requirement_ids": [
+            "B6"
+          ],
+          "description": "Unchanged supplied root-directory and ancestor assertions."
+        },
+        {
+          "id": "test_dirs_in_deep",
+          "requirement_ids": [
+            "B6"
+          ],
+          "description": "Unchanged supplied nested-directory and ancestor assertions."
+        },
+        {
+          "id": "test_path_should_be_under_root - should panic",
+          "requirement_ids": [
+            "B6"
+          ],
+          "description": "Unchanged supplied outside-root panic boundary, identified by the official parser's actual name."
+        }
+      ]
+    }
+  }
+}

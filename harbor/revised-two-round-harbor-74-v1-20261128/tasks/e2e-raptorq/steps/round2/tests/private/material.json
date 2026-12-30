@@ -1,0 +1,231 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_defaults.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\nSUPPORT = r'''\nuse raptorq::{Decoder, Encoder, EncodingPacket, ObjectTransmissionInformation};\nfn bytes(seed: u64, len: usize) -> Vec<u8> {\n    let mut state = seed;\n    (0..len).map(|_| {\n        state = state.wrapping_add(0x9E3779B97F4A7C15);\n        let mut z = state;\n        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);\n        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);\n        ((z ^ (z >> 31)) & 0xFF) as u8\n    }).collect()\n}\nfn recover(config: ObjectTransmissionInformation, packets: Vec<EncodingPacket>) -> Option<Vec<u8>> {\n    let mut decoder = Decoder::new(config);\n    for packet in packets {\n        let result = decoder.decode(packet);\n        if result.is_some() { return result; }\n    }\n    None\n}\n'''\n\n\ndef rust_probe(tmp_path, body):\n    root = Path('/app')  # Product tree; generated probes are mounted outside it.\n    project = tmp_path / 'consumer'\n    (project / 'src').mkdir(parents=True)\n    manifest = '[package]\\nname = \"sweflip_deferred_probe\"\\nversion = \"0.0.0\"\\nedition = \"2021\"\\n\\n[dependencies]\\nraptorq = { path = ' + json.dumps(str(root)) + ' }\\n'\n    (project / 'Cargo.toml').write_text(manifest, encoding='utf-8')\n    (project / 'src' / 'lib.rs').write_text(SUPPORT + '\\n#[test]\\nfn contract() {\\n' + body + '\\n}\\n', encoding='utf-8')\n    env = os.environ.copy()\n    env['CARGO_NET_OFFLINE'] = 'true'\n    env.setdefault('CARGO_HOME', '/usr/local/cargo')\n    env.setdefault('CARGO_TARGET_DIR', '/tmp/target')\n    command = ['cargo', 'test', '--offline', '--manifest-path', str(project / 'Cargo.toml'), '--lib']\n    built = subprocess.run(command + ['--no-run'], cwd=root, env=env, capture_output=True, text=True)\n    assert built.returncode == 0, 'Probe must compile in both states:\\n' + built.stdout + built.stderr\n    result = subprocess.run(command + ['--', '--exact', 'contract', '--nocapture'], cwd=root, env=env, capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_d1_alignment_threshold(tmp_path):\n    rust_probe(tmp_path, r'''\n\n    let low = ObjectTransmissionInformation::with_defaults(137, 63);\n    let high = ObjectTransmissionInformation::with_defaults(137, 64);\n    assert_eq!(low.symbol_alignment(), 1);\n    assert_eq!(high.symbol_alignment(), 8);\n    assert!(low.source_blocks() >= 1 && high.source_blocks() >= 1);\n    ''')\n\n\ndef test_d2_mtu_rounding(tmp_path):\n    rust_probe(tmp_path, r'''\n\n    let config = ObjectTransmissionInformation::with_defaults(4609, 79);\n    assert_eq!(config.symbol_size(), 72);\n    assert_eq!(config.symbol_size() % config.symbol_alignment() as u16, 0);\n    assert!(config.symbol_size() <= 79);\n    assert!(config.sub_blocks() >= 1);\n    ''')\n\n\ndef test_d3_large_metadata_only(tmp_path):\n    rust_probe(tmp_path, r'''\n\n    let length = 5_000_000_003u64;\n    let config = ObjectTransmissionInformation::with_defaults(length, 60_000);\n    assert_eq!(config.transfer_length(), length);\n    // RFC 6330 section 4.3, WS = 10 MiB: Kt = 83334, Z = 2.\n    // K per block = 41667. At N=241, KL=40816 is too small;\n    // at N=242, KL=42067 suffices (Table 2). This is the minimal N.\n    assert_eq!(config.symbol_size(), 60_000);\n    assert_eq!(config.symbol_alignment(), 8);\n    assert_eq!(config.source_blocks(), 2);\n    assert_eq!(config.sub_blocks(), 242);\n    let kt = (length + config.symbol_size() as u64 - 1) / config.symbol_size() as u64;\n    let z = config.source_blocks() as u64;\n    assert!((kt + z - 1) / z <= 56_403);\n    let wire = config.serialize();\n    assert_eq!(ObjectTransmissionInformation::deserialize(&wire), config);\n    assert_eq!(wire[5], 0);\n    ''')\n\n\ndef test_d4_memory_driven_subblocks(tmp_path):\n    rust_probe(tmp_path, r'''\n\n    let config = ObjectTransmissionInformation::with_defaults(40_000_000, 1024);\n    assert_eq!(config.transfer_length(), 40_000_000);\n    assert_eq!(config.source_blocks(), 1);\n    // Kt = 39063; Table 2 gives KL(3)=30037 and KL(4)=40816.\n    // The original WS = 10 MiB therefore requires exactly four sub-blocks.\n    assert_eq!(config.transfer_length(), 40_000_000);\n    assert_eq!(config.symbol_size(), 1024);\n    assert_eq!(config.symbol_alignment(), 8);\n    assert_eq!(config.sub_blocks(), 4);\n    assert!(config.sub_blocks() > 1);\n    assert!(config.sub_blocks() <= config.symbol_size() / config.symbol_alignment() as u16);\n\n    // Straddle the one-to-two-sub-block transition at this memory budget.\n    // floor(10 MiB / 1024) = 10240, whose largest Table 2 K' is 10120.\n    // One extra byte adds a source symbol, so N must increase, not Z.\n    for (length, expected_n) in [(10_362_880u64, 1u16), (10_362_881, 2)] {\n        let edge = ObjectTransmissionInformation::with_defaults(length, 1024);\n        assert_eq!(edge.transfer_length(), length);\n        assert_eq!(edge.symbol_size(), 1024);\n        assert_eq!(edge.symbol_alignment(), 8);\n        assert_eq!(edge.source_blocks(), 1);\n        assert_eq!(edge.sub_blocks(), expected_n);\n    }\n    ''')\n\n\ndef test_d5_small_mtu_source_recovery(tmp_path):\n    rust_probe(tmp_path, r'''\n\n    let data = bytes(31, 307);\n    let config = ObjectTransmissionInformation::with_defaults(data.len() as u64, 31);\n    assert_eq!(config.source_blocks(), 1);\n    let encoder = Encoder::new(&data, config);\n    let packets = encoder.get_encoded_packets(0);\n    assert!(packets.iter().all(|p| p.data().len() <= 31));\n    assert_eq!(recover(config, packets), Some(data));\n    ''')\n\n\ndef test_d6_derived_repair_recovery(tmp_path):\n    rust_probe(tmp_path, r'''\n\n    let data = bytes(67, 1931);\n    let config = ObjectTransmissionInformation::with_defaults(data.len() as u64, 192);\n    assert_eq!(config.source_blocks(), 1);\n    let encoder = Encoder::new(&data, config);\n    let k = (data.len() + config.symbol_size() as usize - 1) / config.symbol_size() as usize;\n    let repairs = encoder.get_encoded_packets(32).into_iter()\n        .filter(|p| p.payload_id().encoding_symbol_id() >= k as u32).collect();\n    assert_eq!(recover(config, repairs), Some(data));\n    ''')\n\n",
+    "tests/test_sweflip_legacy_profile.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\nSUPPORT = r'''\nuse raptorq::{Decoder, Encoder, EncodingPacket, ObjectTransmissionInformation};\nfn bytes(seed: u64, len: usize) -> Vec<u8> {\n    let mut state = seed;\n    (0..len).map(|_| {\n        state = state.wrapping_add(0x9E3779B97F4A7C15);\n        let mut z = state;\n        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);\n        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);\n        ((z ^ (z >> 31)) & 0xFF) as u8\n    }).collect()\n}\nfn recover(config: ObjectTransmissionInformation, packets: Vec<EncodingPacket>) -> Option<Vec<u8>> {\n    let mut decoder = Decoder::new(config);\n    for packet in packets {\n        let result = decoder.decode(packet);\n        if result.is_some() { return result; }\n    }\n    None\n}\n'''\n\n\ndef rust_probe(tmp_path, body):\n    root = Path('/app')  # Product tree; generated probes are mounted outside it.\n    project = tmp_path / 'consumer'\n    (project / 'src').mkdir(parents=True)\n    manifest = '[package]\\nname = \"sweflip_legacy_probe\"\\nversion = \"0.0.0\"\\nedition = \"2021\"\\n\\n[dependencies]\\nraptorq = { path = ' + json.dumps(str(root)) + ' }\\n'\n    (project / 'Cargo.toml').write_text(manifest, encoding='utf-8')\n    (project / 'src' / 'lib.rs').write_text(SUPPORT + '\\n#[test]\\nfn contract() {\\n' + body + '\\n}\\n', encoding='utf-8')\n    env = os.environ.copy()\n    env['CARGO_NET_OFFLINE'] = 'true'\n    env.setdefault('CARGO_HOME', '/usr/local/cargo')\n    env.setdefault('CARGO_TARGET_DIR', '/tmp/target')\n    command = ['cargo', 'test', '--offline', '--manifest-path', str(project / 'Cargo.toml'), '--lib']\n    built = subprocess.run(command + ['--no-run'], cwd=root, env=env, capture_output=True, text=True)\n    assert built.returncode == 0, 'Probe must compile in both states:\\n' + built.stdout + built.stderr\n    result = subprocess.run(command + ['--', '--exact', 'contract', '--nocapture'], cwd=root, env=env, capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_h1_uneven_partition(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(1, 320);\n    let config = ObjectTransmissionInformation::new(320,64,2,1,1);\n    let encoder = Encoder::new(&data, config);\n    let packets = encoder.get_encoded_packets(0);\n    assert_eq!(packets.len(), 5);\n    let first: Vec<_> = packets.iter().filter(|p| p.payload_id().source_block_number() == 0).collect();\n    let second: Vec<_> = packets.iter().filter(|p| p.payload_id().source_block_number() == 1).collect();\n    assert_eq!(first.len(), 3);\n    assert_eq!(second.len(), 2);\n    let first_bytes: Vec<u8> = first.iter().flat_map(|p| p.data().iter().copied()).collect();\n    let second_bytes: Vec<u8> = second.iter().flat_map(|p| p.data().iter().copied()).collect();\n    assert_eq!(first_bytes, data[..192]);\n    assert_eq!(second_bytes, data[192..]);\n    ''')\n\n\ndef test_h2_block_local_ids(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(2, 1280);\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let encoder = Encoder::new(&data, config);\n    let actual: Vec<(u8,u32)> = encoder.get_encoded_packets(0).iter().map(|p|\n        (p.payload_id().source_block_number(), p.payload_id().encoding_symbol_id())).collect();\n    let expected: Vec<(u8,u32)> = (0u8..2).flat_map(|block| (0u32..10).map(move |esi| (block,esi))).collect();\n    assert_eq!(actual, expected);\n    ''')\n\n\ndef test_h3_per_block_repairs(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(3, 1280);\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let encoder = Encoder::new(&data, config);\n    let actual: Vec<(u8,u32)> = encoder.get_encoded_packets(3).iter().map(|p|\n        (p.payload_id().source_block_number(), p.payload_id().encoding_symbol_id())).collect();\n    let expected: Vec<(u8,u32)> = (0u8..2).flat_map(|block| (0u32..13).map(move |esi| (block,esi))).collect();\n    assert_eq!(actual, expected);\n    ''')\n\n\ndef test_h4_whole_object_completion(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(4, 1280);\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let encoder = Encoder::new(&data, config);\n    let mut packets = encoder.get_encoded_packets(0);\n    assert_eq!(packets.len(), 20);\n    assert!(packets[..10].iter().all(|p| p.payload_id().source_block_number() == 0));\n    assert!(packets[10..].iter().all(|p| p.payload_id().source_block_number() == 1));\n    let final_packet = packets.pop().expect(\"final source packet\");\n    let mut decoder = Decoder::new(config);\n    for packet in packets {\n        assert_eq!(decoder.decode(packet), None);\n    }\n    let completed = decoder.decode(final_packet);\n    assert_eq!(completed, Some(data));\n    ''')\n\n\ndef test_h5_arrival_independent_assembly(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(5, 1280);\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let encoder = Encoder::new(&data, config);\n    let mut packets = encoder.get_encoded_packets(0);\n    packets.reverse();\n    assert_eq!(recover(config, packets), Some(data));\n    ''')\n\n\ndef test_h6_multi_block_padding_removed(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(6, 313);\n    let config = ObjectTransmissionInformation::new(313,64,2,1,1);\n    let encoder = Encoder::new(&data, config);\n    let recovered = recover(config, encoder.get_encoded_packets(0)).expect(\"complete object\");\n    assert_eq!(recovered.len(), 313);\n    assert_eq!(recovered, data);\n    ''')\n",
+    "tests/test_sweflip_preserved_profile.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\nSUPPORT = r'''\nuse raptorq::{Decoder, Encoder, EncodingPacket, ObjectTransmissionInformation};\nfn bytes(seed: u64, len: usize) -> Vec<u8> {\n    let mut state = seed;\n    (0..len).map(|_| {\n        state = state.wrapping_add(0x9E3779B97F4A7C15);\n        let mut z = state;\n        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);\n        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);\n        ((z ^ (z >> 31)) & 0xFF) as u8\n    }).collect()\n}\nfn recover(config: ObjectTransmissionInformation, packets: Vec<EncodingPacket>) -> Option<Vec<u8>> {\n    let mut decoder = Decoder::new(config);\n    for packet in packets {\n        let result = decoder.decode(packet);\n        if result.is_some() { return result; }\n    }\n    None\n}\n'''\n\n\ndef rust_probe(tmp_path, body):\n    root = Path('/app')  # Product tree; generated probes are mounted outside it.\n    project = tmp_path / 'consumer'\n    (project / 'src').mkdir(parents=True)\n    manifest = '[package]\\nname = \"sweflip_preserved_probe\"\\nversion = \"0.0.0\"\\nedition = \"2021\"\\n\\n[dependencies]\\nraptorq = { path = ' + json.dumps(str(root)) + ' }\\n'\n    (project / 'Cargo.toml').write_text(manifest, encoding='utf-8')\n    (project / 'src' / 'lib.rs').write_text(SUPPORT + '\\n#[test]\\nfn contract() {\\n' + body + '\\n}\\n', encoding='utf-8')\n    env = os.environ.copy()\n    env['CARGO_NET_OFFLINE'] = 'true'\n    env.setdefault('CARGO_HOME', '/usr/local/cargo')\n    env.setdefault('CARGO_TARGET_DIR', '/tmp/target')\n    command = ['cargo', 'test', '--offline', '--manifest-path', str(project / 'Cargo.toml'), '--lib']\n    built = subprocess.run(command + ['--no-run'], cwd=root, env=env, capture_output=True, text=True)\n    assert built.returncode == 0, 'Probe must compile in both states:\\n' + built.stdout + built.stderr\n    result = subprocess.run(command + ['--', '--exact', 'contract', '--nocapture'], cwd=root, env=env, capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_p1_multi_block_metadata(tmp_path):\n    rust_probe(tmp_path, r'''\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    assert_eq!(config.transfer_length(), 1280);\n    assert_eq!(config.symbol_size(), 64);\n    assert_eq!(config.source_blocks(), 2);\n    assert_eq!(config.sub_blocks(), 1);\n    assert_eq!(config.symbol_alignment(), 1);\n    let wire = config.serialize();\n    assert_eq!(wire, [0,0,0,5,0,0,0,64,2,0,1,1]);\n    assert_eq!(ObjectTransmissionInformation::deserialize(&wire), config);\n    ''')\n\n\ndef test_p2_single_block_repair_only(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(5, 640);\n    let config = ObjectTransmissionInformation::new(640,64,1,1,1);\n    let encoder = Encoder::new(&data, config);\n    let repairs: Vec<EncodingPacket> = encoder.get_encoded_packets(20).into_iter()\n        .filter(|p| p.payload_id().encoding_symbol_id() >= 10).collect();\n    assert_eq!(repairs.len(), 20);\n    assert_eq!(recover(config, repairs), Some(data));\n    ''')\n\n\ndef test_p3_single_block_interleaving(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(9, 768);\n    let config = ObjectTransmissionInformation::new(768,64,1,2,8);\n    let encoder = Encoder::new(&data, config);\n    assert_eq!(recover(config, encoder.get_encoded_packets(8)), Some(data));\n    ''')\n\n\ndef test_p4_encoder_defaults_independent(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(103, 1061);\n    let encoder = Encoder::with_defaults(&data, 128);\n    let config = encoder.get_config();\n    assert_eq!(config.transfer_length(), data.len() as u64);\n    assert_eq!(config.source_blocks(), 1);\n    assert_eq!(config.symbol_alignment(), 8);\n    assert_eq!(recover(config, encoder.get_encoded_packets(14)), Some(data));\n    ''')\n",
+    "tests/test_sweflip_rejection_profile.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\nSUPPORT = r'''\nuse raptorq::{Decoder, Encoder, ObjectTransmissionInformation};\nfn bytes(seed: u64, len: usize) -> Vec<u8> {\n    let mut state = seed;\n    (0..len).map(|_| {\n        state = state.wrapping_add(0x9E3779B97F4A7C15);\n        let mut z = state;\n        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);\n        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);\n        ((z ^ (z >> 31)) & 0xFF) as u8\n    }).collect()\n}\n'''\n\n\ndef rust_probe(tmp_path, body):\n    root = Path('/app')  # Product tree; generated probes are mounted outside it.\n    project = tmp_path / 'consumer'\n    (project / 'src').mkdir(parents=True)\n    manifest = '[package]\\nname = \"sweflip_rejection_probe\"\\nversion = \"0.0.0\"\\nedition = \"2021\"\\n\\n[dependencies]\\nraptorq = { path = ' + json.dumps(str(root)) + ' }\\n'\n    (project / 'Cargo.toml').write_text(manifest, encoding='utf-8')\n    (project / 'src' / 'lib.rs').write_text(SUPPORT + '\\n#[test]\\nfn contract() {\\n' + body + '\\n}\\n', encoding='utf-8')\n    env = os.environ.copy()\n    env['CARGO_NET_OFFLINE'] = 'true'\n    env.setdefault('CARGO_HOME', '/usr/local/cargo')\n    env.setdefault('CARGO_TARGET_DIR', '/tmp/target')\n    command = ['cargo', 'test', '--offline', '--manifest-path', str(project / 'Cargo.toml'), '--lib']\n    built = subprocess.run(command + ['--no-run'], cwd=root, env=env, capture_output=True, text=True)\n    assert built.returncode == 0, 'Probe must compile in both states:\\n' + built.stdout + built.stderr\n    result = subprocess.run(command + ['--', '--exact', 'contract', '--nocapture'], cwd=root, env=env, capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_n1_reject_uneven_encoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(1, 320);\n    let config = ObjectTransmissionInformation::new(320,64,2,1,1);\n    let result = std::panic::catch_unwind(|| Encoder::new(&data, config));\n    assert!(result.is_err(), \"multi-block encoder construction must panic\");\n    ''')\n\n\ndef test_n2_reject_balanced_encoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(3, 1280);\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let result = std::panic::catch_unwind(|| Encoder::new(&data, config));\n    assert!(result.is_err(), \"multi-block encoder construction must panic\");\n    ''')\n\n\ndef test_n3_reject_padded_encoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(6, 313);\n    let config = ObjectTransmissionInformation::new(313,64,2,1,1);\n    let result = std::panic::catch_unwind(|| Encoder::new(&data, config));\n    assert!(result.is_err(), \"multi-block encoder construction must panic\");\n    ''')\n\n\ndef test_n4_reject_balanced_decoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let result = std::panic::catch_unwind(|| Decoder::new(config));\n    assert!(result.is_err(), \"multi-block decoder construction must panic\");\n    ''')\n\n\ndef test_n5_reject_wire_metadata_decoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let config = ObjectTransmissionInformation::new(1280,64,2,1,1);\n    let wire = config.serialize();\n    let restored = ObjectTransmissionInformation::deserialize(&wire);\n    assert_eq!(restored, config);\n    let result = std::panic::catch_unwind(|| Decoder::new(restored));\n    assert!(result.is_err(), \"multi-block decoder construction must panic\");\n    ''')\n\n\ndef test_n6_reject_interleaved_decoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let config = ObjectTransmissionInformation::new(4096,64,2,4,8);\n    let result = std::panic::catch_unwind(|| Decoder::new(config));\n    assert!(result.is_err(), \"multi-block decoder construction must panic\");\n    ''')\n\n\ndef test_n7_reject_three_block_encoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let data = bytes(7, 1920);\n    let config = ObjectTransmissionInformation::new(1920,64,3,1,1);\n    assert_eq!(data.len() as u64, config.transfer_length());\n    assert_eq!(config.source_blocks(), 3);\n    let result = std::panic::catch_unwind(|| Encoder::new(&data, config));\n    assert!(result.is_err(), \"encoder rejection must include more than two source blocks\");\n    ''')\n\n\ndef test_n8_reject_three_block_decoder(tmp_path):\n    rust_probe(tmp_path, r'''\n    let config = ObjectTransmissionInformation::new(1920,64,3,1,1);\n    assert_eq!(config.source_blocks(), 3);\n    let result = std::panic::catch_unwind(|| Decoder::new(config));\n    assert!(result.is_err(), \"decoder rejection must include more than two source blocks\");\n    ''')\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "ctrf::[null,null,\"roundtrip_multiple_source_blocks\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification, subject to subsequent independent critical review: this unchanged test directly requires successful two-source-block construction and joint object recovery, which R1 expressly retires at Encoder::new and Decoder::new. Supplied native evidence measures PASSED before and FAILED afterward, specifically at the new Encoder::new rejection guard.",
+      "assertion_evidence": "benchmark/tests/raptorq_grading.rs:284-296 constructs OTI(data.len(), 64, 2, 1, 1), calls Encoder::new, asserts that packet source-block numbers are exactly [0, 1], and asserts decode_all(config, packets) == Some(data). The after-run failure is a panic at src/encoder.rs:114:9: 'multi-source-block objects are not supported'. Both execution attestations identify the unchanged canonical grading file with SHA-256 6ff78ce7e6f7edebdb881a9bd75c3e7f1518d29a274a155e9e4e1d387ab51c25, matching the actual benchmark file."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"roundtrip_large_multi_block_sparse_with_loss\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification, subject to subsequent independent critical review: the recovery assertion necessarily depends on constructing a two-source-block object, an expressly retired capability. The measured failure is constructor rejection, not a demonstrated regression in preserved single-block sparse recovery or loss handling.",
+      "assertion_evidence": "benchmark/tests/raptorq_grading.rs:433-448 creates 600 symbols of 64 bytes, configures OTI(data.len(), 64, 2, 1, 1), calls Encoder::new, requests 60 repair packets per block, removes 70 packets, and asserts decode_all(config, packets) == Some(data). Supplied statuses are PASSED before and FAILED after; the named after-run failure panics at src/encoder.rs:114:9 with 'multi-source-block objects are not supported'. Canonical and actually executed grading-file hashes match in both phase attestations."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"roundtrip_multi_block_sub_block_with_erasures\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification, subject to subsequent independent critical review: this assertion combines interleaving and erasure recovery with explicitly configured multi-source-block construction. Its measured failure occurs at the retired constructor boundary. This mapping does not retire interleaving or erasure recovery for preserved single-source-block objects.",
+      "assertion_evidence": "benchmark/tests/raptorq_grading.rs:451-464 configures OTI(data.len(), 64, 2, 4, 8), calls Encoder::new, requests 30 repair packets per block, removes 20 packets, and asserts decode_all(config, packets) == Some(data). Supplied statuses measure PASSED before and FAILED after. The named native failure is the src/encoder.rs:114:9 panic 'multi-source-block objects are not supported', matching the actual added source_blocks() <= 1 guard. Both phase attestations bind execution to the unchanged canonical grading file."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy_profile.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy_profile.py::test_h1_uneven_partition",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze uneven partitioning into three and two source packets, with exact per-block payload reconstruction."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_profile.py::test_h2_block_local_ids",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze source ESI reset at the second source-block boundary."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_profile.py::test_h3_per_block_repairs",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze per-block source-then-repair allocation and ordering with K = K' = 10."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_profile.py::test_h4_whole_object_completion",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Require twenty source packets, None for every preceding packet, and unconditional exact-object completion on the final packet."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_profile.py::test_h5_arrival_independent_assembly",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze original object ordering despite reversed block and packet arrival order."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_profile.py::test_h6_multi_block_padding_removed",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze final padding removal after multi-block assembly."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_rejection_profile.py",
+        "tests/test_sweflip_deferred_defaults.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n1_reject_uneven_encoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Assert encoder construction panics for valid uneven two-block metadata and matching data."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n2_reject_balanced_encoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Assert encoder construction panics for the balanced two-block fixture."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n3_reject_padded_encoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Assert encoder construction panics for the two-block fixture requiring final padding."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n4_reject_balanced_decoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Assert decoder rejects directly constructed balanced two-block metadata during construction."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n5_reject_wire_metadata_decoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Successfully round-trip metadata before observing decoder construction rejection."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n6_reject_interleaved_decoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Assert decoder construction rejection for two source blocks with sub-block interleaving."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n7_reject_three_block_encoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Cover the greater-than-two boundary: valid three-block encoder construction must panic with matching data prepared outside catch_unwind."
+        },
+        {
+          "id": "tests/test_sweflip_rejection_profile.py::test_n8_reject_three_block_decoder",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Cover the greater-than-two boundary independently for decoder construction using valid three-block metadata."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_defaults.py::test_d1_alignment_threshold",
+          "requirement_ids": [
+            "D1"
+          ],
+          "purpose": "Check both original alignment regimes on either side of the packet-size threshold."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_defaults.py::test_d2_mtu_rounding",
+          "requirement_ids": [
+            "D1"
+          ],
+          "purpose": "Check that RFC parameter selection rounds an unaligned packet bound down, not up or to an unrelated fixed symbol size."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_defaults.py::test_d3_large_metadata_only",
+          "requirement_ids": [
+            "D1"
+          ],
+          "purpose": "Restore D1 metadata-only defaults for a large transfer with exact RFC T, Z, N and Al under the original 10 MiB budget, without allocating object data."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_defaults.py::test_d4_memory_driven_subblocks",
+          "requirement_ids": [
+            "D1"
+          ],
+          "purpose": "Enforce D1 exact 10 MiB RFC sub-block selection and the minimal-N memory transition while keeping Z=1."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_defaults.py::test_d5_small_mtu_source_recovery",
+          "requirement_ids": [
+            "D1"
+          ],
+          "purpose": "Use the restored low-MTU configuration producer in source-only recovery, including final-symbol padding and exact object truncation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_defaults.py::test_d6_derived_repair_recovery",
+          "requirement_ids": [
+            "D1"
+          ],
+          "purpose": "Use restored high-alignment configuration in repair-only recovery after dropping every source packet."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preserved_profile.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preserved_profile.py::test_p1_multi_block_metadata",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Preserve multi-block metadata construction, all five accessors, exact wire bytes, and deserialization equality without invoking object constructors."
+        },
+        {
+          "id": "tests/test_sweflip_preserved_profile.py::test_p2_single_block_repair_only",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Reproduce the original seed-5 repair-only recovery fixture through originally required public producers and decoder APIs."
+        },
+        {
+          "id": "tests/test_sweflip_preserved_profile.py::test_p3_single_block_interleaving",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Reproduce the original seed-9 single-source-block interleaving recovery fixture."
+        },
+        {
+          "id": "tests/test_sweflip_preserved_profile.py::test_p4_encoder_defaults_independent",
+          "requirement_ids": [
+            "P6"
+          ],
+          "purpose": "Retained Encoder::with_defaults must derive and recover independently in both phases, even while the metadata-only API is deferred."
+        }
+      ]
+    }
+  }
+}

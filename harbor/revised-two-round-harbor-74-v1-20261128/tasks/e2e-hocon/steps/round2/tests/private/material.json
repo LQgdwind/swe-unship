@@ -1,0 +1,230 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_validation.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\ndef _java(tmp_path, body):\n    # Use the installed library outputs, as with the supplied native wrapper.\n    root = Path.cwd()  # Native probes live outside /app; setup builds in the product cwd.\n    outputs = ['out', 'build/classes', 'build/classes/java/main', 'target/classes', 'bin', 'classes']\n    entries = [str(root / p) for p in outputs if (root / p).is_dir()]\n    if os.environ.get('CLASSPATH'):\n        entries.append(os.environ['CLASSPATH'])\n    cp = os.pathsep.join(entries)\n    source = '''import com.lattice.config.*;\npublic class Probe {\n    static Config r(String s) { return ConfigFactory.parseString(s).resolve(); }\n    static String ex(Runnable action) {\n        try { action.run(); return \"NONE\"; }\n        catch (RuntimeException e) { return e.getClass().getSimpleName(); }\n    }\n    public static class ScalarBean {\n        private int count; private long total; private double ratio;\n        private boolean enabled; private String name;\n        public ScalarBean() {}\n        public int getCount() { return count; }\n        public void setCount(int v) { count = v; }\n        public long getTotal() { return total; }\n        public void setTotal(long v) { total = v; }\n        public double getRatio() { return ratio; }\n        public void setRatio(double v) { ratio = v; }\n        public boolean getEnabled() { return enabled; }\n        public void setEnabled(boolean v) { enabled = v; }\n        public String getName() { return name; }\n        public void setName(String v) { name = v; }\n    }\n    public enum Mode { READY, PAUSED }\n    public static class EnumBean {\n        private Mode mode;\n        public EnumBean() {}\n        public Mode getMode() { return mode; }\n        public void setMode(Mode v) { mode = v; }\n    }\n    public static class DurationBean {\n        private java.time.Duration timeout;\n        public DurationBean() {}\n        public java.time.Duration getTimeout() { return timeout; }\n        public void setTimeout(java.time.Duration v) { timeout = v; }\n    }\n    public static void main(String[] args) {\n''' + body + '\\n    }\\n}\\n'\n    path = tmp_path / 'Probe.java'\n    path.write_text(source)\n    built = subprocess.run(['javac', '-cp', cp, '-d', str(tmp_path), str(path)], capture_output=True, text=True, timeout=60)\n    assert built.returncode == 0, 'Probe compilation failed (not a behavioral transition): ' + built.stderr\n    ran = subprocess.run(['java', '-cp', str(tmp_path) + os.pathsep + cp, 'Probe'], capture_output=True, text=True, timeout=30)\n    assert ran.returncode == 0, ran.stderr\n    return ran.stdout.strip()\n\n\ndef _validation(tmp_path, reference, subject, resolved=True, restrictions=None, problems=False):\n    make_subject = 'r' if resolved else 'ConfigFactory.parseString'\n    body = 'Config ref = r(' + json.dumps(reference) + ');\\n'\n    body += 'Config subject = ' + make_subject + '(' + json.dumps(subject) + ');\\n'\n    if problems:\n        body += '''try {\n            subject.checkValid(ref);\n            System.out.print(\"NONE\");\n        } catch (ConfigException.ValidationFailed e) {\n            int count = 0;\n            for (Object problem : e.problems()) count++;\n            System.out.print(\"ValidationFailed/\" + count);\n        } catch (RuntimeException e) {\n            System.out.print(e.getClass().getSimpleName());\n        }'''\n    else:\n        calls = [None] if restrictions is None else restrictions\n        for i, restriction in enumerate(calls):\n            args = 'ref' if restriction is None else 'ref, ' + json.dumps(restriction)\n            if i:\n                body += 'System.out.print(\"|\");\\n'\n            body += 'System.out.print(ex(() -> subject.checkValid(' + args + ')));\\n'\n    return _java(tmp_path, body)\n\n\ndef _source_resolution(tmp_path, body):\n    return _java(tmp_path, \"try { \" + body + \" } catch (RuntimeException e) { \"\n                 + \"System.out.print(e.getClass().getSimpleName()); }\")\n\n\ndef test_old_compatible_schema(tmp_path):\n    assert _validation(tmp_path, 'a = 1\\nb = hello\\nc = true', 'a = 5\\nb = world\\nc = false') == 'NONE'\n\n\ndef test_old_missing_problem_collection(tmp_path):\n    assert _validation(tmp_path, 'a = 1\\nb = hello\\nc = true', 'a = 5\\nc = false', problems=True) == 'ValidationFailed/1'\n\n\ndef test_old_scalar_string_compatibility(tmp_path):\n    assert _validation(tmp_path, 'a = 1\\nb = hi\\nc = true', 'a = \"5\"\\nb = x\\nc = false') == 'NONE'\n\n\ndef test_old_structural_mismatch(tmp_path):\n    assert _validation(tmp_path, 'obj { x = 1 }', 'obj = 5') == 'ValidationFailed'\n\n\ndef test_old_restriction_scoping(tmp_path):\n    assert _validation(tmp_path, 'a = 1\\nb = hello\\nc = true', 'a = 5\\nc = false', restrictions=['c', 'b']) == 'NONE|ValidationFailed'\n\n\ndef test_old_unresolved_precondition(tmp_path):\n    assert _validation(tmp_path, 'a = 1', 'a = ${x}\\nx = 5', resolved=False) == 'NotResolved'\n\n\ndef test_new_compatible_schema_rejected(tmp_path):\n    assert _source_resolution(tmp_path, r'''Config c = ConfigFactory.parseString(\"seed = 7\\nanswer = ${seed}\").resolveWith(r(\"seed = 41\")); System.out.print(c.getInt(\"answer\") + \"|\" + c.getInt(\"seed\"));''') == '41|7'\n    assert _validation(tmp_path, 'a = 1\\nb = hello\\nc = true', 'a = 5\\nb = world\\nc = false') == 'UnsupportedOperationException'\n\n\ndef test_new_missing_diagnostics_retired(tmp_path):\n    assert _source_resolution(tmp_path, r'''Config c = ConfigFactory.parseString(\"answer = ${service.port}\").resolveWith(r(\"service.port = 8383\")); System.out.print(c.getInt(\"answer\"));''') == '8383'\n    assert _validation(tmp_path, 'a = 1\\nb = hello\\nc = true', 'a = 5\\nc = false') == 'UnsupportedOperationException'\n\n\ndef test_new_scalar_compatibility_retired(tmp_path):\n    assert _source_resolution(tmp_path, r'''Config c = ConfigFactory.parseString(\"answer = ${template}\").resolveWith(r(\"template { name = service }\")); System.out.print(c.getString(\"answer.name\"));''') == 'service'\n    assert _validation(tmp_path, 'a = 1\\nb = hi\\nc = true', 'a = \"5\"\\nb = x\\nc = false') == 'UnsupportedOperationException'\n\n\ndef test_new_structural_validation_retired(tmp_path):\n    assert _source_resolution(tmp_path, r'''Config c = ConfigFactory.parseString(\"answer = ${items}\").resolveWith(r(\"items = [2, 5, 8]\")); System.out.print(c.getIntList(\"answer\"));''') == '[2, 5, 8]'\n    assert _validation(tmp_path, 'obj { x = 1 }', 'obj = 5') == 'UnsupportedOperationException'\n\n\ndef test_new_restricted_validation_retired(tmp_path):\n    assert _source_resolution(tmp_path, r'''Config c = ConfigFactory.parseString(\"answer = ${nullable}\").resolveWith(r(\"nullable = null\")); System.out.print(c.getIsNull(\"answer\"));''') == 'true'\n    assert _validation(tmp_path, 'a = 1\\nb = hello\\nc = true', 'a = 5\\nc = false', restrictions=['c', 'b']) == 'UnsupportedOperationException|UnsupportedOperationException'\n\n\ndef test_new_rejection_precedes_resolution_check(tmp_path):\n    assert _source_resolution(tmp_path, r'''Config c = ConfigFactory.parseString(\"phase.local.only = 9\\nanswer = ${phase.local.only}\").resolveWith(ConfigFactory.empty()); System.out.print(c.getInt(\"answer\"));''') == 'UnresolvedSubstitution'\n    assert _validation(tmp_path, 'a = 1', 'a = ${x}\\nx = 5', resolved=False) == 'UnsupportedOperationException'\n\n\ndef test_preserve_missing_bean_validation(tmp_path):\n    assert _java(tmp_path, '''System.out.print(ex(() -> ConfigBeanFactory.create(r(\"count = 1\"), ScalarBean.class)));''') == 'ValidationFailed'\n\n\ndef test_preserve_scalar_bean_coercion(tmp_path):\n    assert _java(tmp_path, r'''ScalarBean b = ConfigBeanFactory.create(\n        r(\"count = 3, total = \\\"400\\\", ratio = 1, enabled = yes, name = svc\"), ScalarBean.class);\n        System.out.print(b.getCount() + \"|\" + b.getTotal() + \"|\" + b.getRatio() + \"|\" + b.getEnabled() + \"|\" + b.getName());''') == '3|400|1.0|true|svc'\n\n\ndef test_preserve_getter_exception_distinctions(tmp_path):\n    assert _java(tmp_path, r'''Config c = ConfigFactory.parseString(\"num = 42\\nnullv = null\\nstr = notanumber\\nobj { x = 1 }\");\n        System.out.print(ex(() -> c.getInt(\"nope\")) + \"|\"\n            + ex(() -> c.getInt(\"nullv\")) + \"|\"\n            + ex(() -> c.getInt(\"str\")) + \"|\"\n            + ex(() -> c.getInt(\"obj\")) + \"|\"\n            + ex(() -> c.getInt(\"a.\")));''') == 'Missing|Null|WrongType|WrongType|BadPath'\n\n\ndef test_preserve_partial_resolution(tmp_path):\n    assert _java(tmp_path, r'''Config c = ConfigFactory.parseString(\"a = ${missing}\\nb = 2\")\n            .resolve(ConfigResolveOptions.defaults().setAllowUnresolved(true));\n        System.out.print(c.getInt(\"b\") + \"|\" + c.isResolved() + \"|\" + ex(() -> c.getInt(\"a\")));''') == '2|false|NotResolved'\n\n\ndef test_preserve_enum_bean_validation(tmp_path):\n    assert _java(tmp_path, r'''try {\n        ConfigBeanFactory.create(r(\"\"), EnumBean.class);\n        System.out.print(\"NONE\");\n    } catch (ConfigException.ValidationFailed e) {\n        int n = 0;\n        for (ConfigException.ValidationProblem p : e.problems()) {\n            if (!p.path().equals(\"mode\")) throw new AssertionError(p.path());\n            n++;\n        }\n        System.out.print(\"ValidationFailed/\" + n);\n    }\n    System.out.print(\"|\" + ConfigBeanFactory.create(r(\"mode = READY\"), EnumBean.class).getMode());\n    ''') == 'ValidationFailed/1|READY'\n\n\ndef test_preserve_duration_bean_validation(tmp_path):\n    assert _java(tmp_path, r'''try {\n        ConfigBeanFactory.create(r(\"\"), DurationBean.class);\n        System.out.print(\"NONE\");\n    } catch (ConfigException.ValidationFailed e) {\n        int n = 0;\n        for (ConfigException.ValidationProblem p : e.problems()) {\n            if (!p.path().equals(\"timeout\")) throw new AssertionError(p.path());\n            n++;\n        }\n        System.out.print(\"ValidationFailed/\" + n);\n    }\n    System.out.print(\"|\" + ConfigBeanFactory.create(r(\"timeout = 2 seconds\"), DurationBean.class).getTimeout().toMillis());\n    ''') == 'ValidationFailed/1|2000'\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "ctrf::[null,null,\"valid_unresolved_throws\"]",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "The measured regression directly requires checkValid's expressly retired unresolved-subject precondition. It does not assert resolution behavior on another API. This mapping is proposed for subsequent independent review.",
+      "assertion_evidence": "benchmark/tests/ValidationHarness.java:72–75 resolves the reference but deliberately leaves the subject unresolved, then captures the exception from subject.checkValid(ref). expected.tsv:135 requires result=NotResolved. The supplied current before/after evidence records PASSED→FAILED, with native_returncode=0 and no infrastructure errors. The executed round-two SimpleConfig source hash matches the local implementation, whose checkValid unconditionally throws UnsupportedOperationException."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"valid_ok\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion directly requires successful reference-schema validation through checkValid, which R1 retires while retaining the callable method. It does not independently assert a preserved getter or bean-validation behavior. This mapping is proposed for subsequent independent review.",
+      "assertion_evidence": "benchmark/tests/ValidationHarness.java:28–31 builds resolved, compatible reference and subject configurations and captures subject.checkValid(ref). expected.tsv:130 requires result=NONE. The supplied current native evidence records PASSED→FAILED, not a build or collection failure. The verified round-two implementation instead throws UnsupportedOperationException at that exact public boundary."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"valid_restrict_paths\"]",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Both assertions directly require restricted-path schema validation: successful comparison of a present selected path and rejection of a missing selected path. R5 expressly retires both behaviors. This mapping is proposed for subsequent independent review.",
+      "assertion_evidence": "benchmark/tests/ValidationHarness.java:64–68 uses a subject missing reference key b and calls checkValid(ref, \"c\") and checkValid(ref, \"b\"). expected.tsv:134 requires restrictPresent=NONE|restrictMissing=ValidationFailed. Current native evidence records PASSED→FAILED. The matching executed round-two source throws UnsupportedOperationException for both calls rather than performing either scoped comparison."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"valid_string_compatible\"]",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The assertion specifically requires checkValid to accept a string against a numeric reference value, the permissive schema-compatibility evaluation retired by R3. It does not exercise preserved typed-getter or JavaBean coercion. This mapping is proposed for subsequent independent review.",
+      "assertion_evidence": "benchmark/tests/ValidationHarness.java:50–53 compares reference a=1 with subject a=\"5\" and captures subject.checkValid(ref). expected.tsv:132 requires result=NONE. The supplied current native results record PASSED→FAILED, with successful native execution and no infrastructure errors. The executed round-two checkValid implementation unconditionally throws UnsupportedOperationException."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"valid_object_mismatch\"]",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "The assertion directly requires structural object-versus-scalar mismatch detection by checkValid, which R4 expressly removes. It does not assert a preserved typed-access failure. This mapping is proposed for subsequent independent review.",
+      "assertion_evidence": "benchmark/tests/ValidationHarness.java:57–60 compares reference obj { x = 1 } with subject obj=5 solely through checkValid. expected.tsv:133 requires result=ValidationFailed. Current native evidence records PASSED→FAILED. The matching executed round-two source replaces structural validation with UnsupportedOperationException."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"valid_missing_key\"]",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "The case directly requires missing-reference-path detection and collection of one validation problem, both expressly retired by R2. The failure does not establish a regression in preserved JavaBean validation or the continued availability of ValidationFailed. This mapping is proposed for subsequent independent review.",
+      "assertion_evidence": "benchmark/tests/ValidationHarness.java:35–46 omits reference key b from the subject, captures the first checkValid exception, then calls checkValid again and counts ValidationFailed.problems(). expected.tsv:131 requires kind=ValidationFailed|problems=1. The replacement UnsupportedOperationException is not caught by the second call's ValidationFailed catch. Supplied native evidence nevertheless records this as an executed PASSED→FAILED test, with native_returncode=0 and no infrastructure errors. The canonical, effective and actually executed ValidationHarness.java hashes match the immutable local benchmark file."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_validation.py::test_old_compatible_schema",
+        "tests/test_sweflip_validation.py::test_old_missing_problem_collection",
+        "tests/test_sweflip_validation.py::test_old_scalar_string_compatibility",
+        "tests/test_sweflip_validation.py::test_old_structural_mismatch",
+        "tests/test_sweflip_validation.py::test_old_restriction_scoping",
+        "tests/test_sweflip_validation.py::test_old_unresolved_precondition"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_validation.py::test_old_compatible_schema",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze successful compatible-schema comparison."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_old_missing_problem_collection",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze ValidationFailed and exactly one iterable problem for the missing path."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_old_scalar_string_compatibility",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Freeze permissive numeric-string schema compatibility."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_old_structural_mismatch",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Freeze object-versus-scalar validation rejection."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_old_restriction_scoping",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Freeze successful restriction excluding a missing path and failure when that path is selected."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_old_unresolved_precondition",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Freeze the unresolved-subject NotResolved precondition."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_validation.py::test_new_compatible_schema_rejected",
+        "tests/test_sweflip_validation.py::test_new_missing_diagnostics_retired",
+        "tests/test_sweflip_validation.py::test_new_scalar_compatibility_retired",
+        "tests/test_sweflip_validation.py::test_new_structural_validation_retired",
+        "tests/test_sweflip_validation.py::test_new_restricted_validation_retired",
+        "tests/test_sweflip_validation.py::test_new_rejection_precedes_resolution_check"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_validation.py::test_new_compatible_schema_rejected",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "First exercise delayed external-source resolution (scalar collision and unchanged local value), then verify the accepted retirement replacement. A formerly successful schema comparison now throws UnsupportedOperationException."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_new_missing_diagnostics_retired",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "First exercise delayed external-source resolution (nested-path lookup), then verify the accepted retirement replacement. Missing-path input rejects the retired operation instead of collecting validation diagnostics."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_new_scalar_compatibility_retired",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "First exercise delayed external-source resolution (object substitution), then verify the accepted retirement replacement. Scalar-string compatibility cannot enable the retired validator."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_new_structural_validation_retired",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "First exercise delayed external-source resolution (list substitution), then verify the accepted retirement replacement. Structural mismatch rejects the operation rather than reporting ValidationFailed."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_new_restricted_validation_retired",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "First exercise delayed external-source resolution (null substitution), then verify the accepted retirement replacement. Invoke and independently capture both present-path and missing-path restricted calls; both must reject."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_new_rejection_precedes_resolution_check",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "First exercise delayed external-source resolution (source-only missing reference rejection), then verify the accepted retirement replacement. UnsupportedOperationException replaces the retired unresolved-subject precondition."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_validation.py::test_preserve_missing_bean_validation",
+        "tests/test_sweflip_validation.py::test_preserve_scalar_bean_coercion",
+        "tests/test_sweflip_validation.py::test_preserve_getter_exception_distinctions",
+        "tests/test_sweflip_validation.py::test_preserve_partial_resolution",
+        "tests/test_sweflip_validation.py::test_preserve_enum_bean_validation",
+        "tests/test_sweflip_validation.py::test_preserve_duration_bean_validation"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_validation.py::test_preserve_missing_bean_validation",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "The two-argument bean factory still raises ValidationFailed for missing required ScalarBean properties."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_preserve_scalar_bean_coercion",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Complete scalar binding retains all five original values and coercions."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_preserve_getter_exception_distinctions",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Preserve exact Missing, Null, WrongType, and BadPath distinctions for the supplied getter fixture."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_preserve_partial_resolution",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Partial resolution retains readable b, unresolved status, and NotResolved when reading a."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_preserve_enum_bean_validation",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Required enum absence yields ValidationFailed with its property path; supplied enum values still bind normally."
+        },
+        {
+          "id": "tests/test_sweflip_validation.py::test_preserve_duration_bean_validation",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Required Duration absence yields ValidationFailed with its property path; supplied durations still bind normally."
+        }
+      ]
+    }
+  }
+}

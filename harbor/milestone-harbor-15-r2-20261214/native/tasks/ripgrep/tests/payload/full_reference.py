@@ -1,0 +1,774 @@
+"""Assemble all original milestone deltas inside an isolated evaluator container.
+
+Never used in the solver session: a solver always retains its own working tree.
+Each delta has its original start as parent, so cherry-pick performs a genuine
+three-way merge instead of replacing earlier independent branches.
+"""
+import hashlib
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+_projected_blobs = {}
+_rust_test_signatures = {}
+
+
+def restore_git_asset(ref, name):
+    """Restore blob contents and Git file type, including fixture symlinks."""
+    entry = git('ls-tree', ref, '--', name).stdout
+    if not entry:
+        raise ValueError('Missing original asset: ' + ref + ':' + name)
+    mode = entry.split()[0]
+    original = subprocess.check_output(['git', 'show', ref + ':' + name])
+    target = Path(name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink() or (mode == '120000' and target.is_file()):
+        target.unlink()
+    if mode == '120000':
+        target.symlink_to(os.fsdecode(original))
+    else:
+        target.write_bytes(original)
+        target.chmod(0o755 if mode == '100755' else 0o644)
+    return {'content_sha256': hashlib.sha256(original).hexdigest(), 'git_mode': mode}
+
+
+def git(*args, check=True, input=None, env=None):
+    result = subprocess.run(['git', *args], input=input, capture_output=True, text=True,
+                            errors='replace', timeout=180, env=env)
+    if check and result.returncode:
+        raise RuntimeError('git ' + ' '.join(args[:3]) + ': ' + result.stderr[-5000:] + result.stdout[-2000:])
+    return result
+
+
+def versioned_test_tools(metadata, inputs_dir):
+    sys.path.insert(0, str(inputs_dir))
+    binary = Path('/tmp/sweflip-reference-tools/ast-grep')
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes((inputs_dir / 'ast-grep-linux').read_bytes())
+    binary.chmod(0o755)
+    os.environ['PATH'] = str(binary.parent) + os.pathsep + os.environ.get('PATH', '')
+    from harness.utils.src_filter import SrcFileFilter
+    from harness.utils.rust_test_filter import _analyze_test_regions, remove_test_regions, merge_src_with_gt_tests
+    def find_test_ranges_from_content(content, name):
+        # Keep nested test helper fields/functions anchored in their lexical
+        # scopes. The official graft can replace those anchors but cannot
+        # insert a removed struct initializer field into an expression.
+        regions, _ = _analyze_test_regions(content, name)
+        return [(region.start, region.end) for region in regions if not region.nested]
+    partition = SrcFileFilter(src_dirs=metadata['repo_src_dirs'], test_dirs=metadata['test_dirs'],
+                              exclude_patterns=metadata.get('exclude_patterns', []),
+                              generated_patterns=metadata.get('generated_patterns', []),
+                              modifiable_test_patterns=metadata.get('modifiable_test_patterns', []))
+    return partition, find_test_ranges_from_content, remove_test_regions, merge_src_with_gt_tests
+
+
+def project_tree(ref, partition, find_ranges, strip_tests, rust_paths):
+    """Project original product deltas independently of their test authority."""
+    entries = git('ls-tree', '-r', ref).stdout.splitlines()
+    with tempfile.TemporaryDirectory(prefix='sweflip-projection-') as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder) / 'index'))
+        git('read-tree', ref, env=env)
+        updates = []
+        for entry in entries:
+            mode, kind, rest = entry.split(' ', 2)
+            blob, name = rest.split('\t', 1)
+            if kind != 'blob':
+                continue
+            if partition.is_test_file(name) and not partition.is_modifiable_test_file(name):
+                updates.append('0 ' + '0' * 40 + '\t' + name)
+            elif name.endswith('.rs'):
+                if blob in _projected_blobs:
+                    updates.append(mode + ' ' + _projected_blobs[blob] + '\t' + name)
+                    continue
+                content = git('cat-file', 'blob', blob).stdout
+                ranges = find_ranges(content, name)
+                _rust_test_signatures[blob] = rust_test_tokens(content, ranges)
+                if ranges:
+                    source = strip_tests(content, ranges)
+                    new_blob = git('hash-object', '-w', '--stdin', input=source).stdout.strip()
+                    updates.append(mode + ' ' + new_blob + '\t' + name)
+                    _projected_blobs[blob] = new_blob
+                else:
+                    _projected_blobs[blob] = blob
+        if updates:
+            git('update-index', '--index-info', input='\n'.join(updates) + '\n', env=env)
+        return git('write-tree', env=env).stdout.strip()
+
+
+def rust_test_tokens(content, ranges):
+    """Ignore code formatting while retaining whitespace inside Rust strings."""
+    lines = content.splitlines(keepends=True)
+    regions = '\n'.join(''.join(lines[start - 1:end]) for start, end in ranges)
+    return re.findall(r'r\#*"[\s\S]*?"\#*|"(?:\\.|[^"\\])*"|\w+|[^\s]', regions)
+
+
+def original_rust_items(content, name, standalone):
+    """Locate complete named original test items with the official Rust AST."""
+    from harness.prepare_repo.split_test_patches.test_detector import _get_kind_ranges_by_kind
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.rs', encoding='utf-8', delete=False) as stream:
+        stream.write(content)
+        temp_name = stream.name
+    try:
+        nodes = _get_kind_ranges_by_kind(temp_name, ['mod_item', 'impl_item', 'function_item', 'macro_invocation',
+                                                    'struct_item', 'enum_item', 'type_item', 'const_item', 'static_item'], strict=True)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+    lines = content.splitlines(keepends=True)
+    modules = []
+    for start, end, text in nodes['mod_item']:
+        match = re.match(r'\s*(?:pub\s+)?mod\s+(\w+)\s*\{', text)
+        if match:
+            modules.append((start, end, match.group(1)))
+    items = {}
+    for kind in ['function_item', 'macro_invocation', 'struct_item', 'enum_item', 'type_item', 'const_item', 'static_item']:
+        for start, end, text in nodes[kind]:
+            if any(a <= start and end <= b for a, b, _ in nodes['impl_item']):
+                continue
+            if any(a < start and end <= b for a, b, _ in nodes['function_item']):
+                continue
+            scope = tuple(m[2] for m in sorted(modules) if m[0] < start and end < m[1])
+            if not standalone and 'tests' not in scope:
+                continue
+            if kind == 'function_item':
+                pattern = r'\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)'
+            elif kind == 'macro_invocation':
+                pattern = r'\s*(?:rgtest|test\w*)!\s*\(\s*(\w+)\s*,'
+            else:
+                pattern = r'\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|type|const|static)\s+(?:mut\s+)?(\w+)'
+            match = re.match(pattern, text)
+            if not match:
+                continue
+            first = start - 1
+            while first > 0 and lines[first - 1].lstrip().startswith(('#[', '///')):
+                first -= 1
+            key = (*scope, kind, match.group(1))
+            if key in items:
+                raise ValueError('Ambiguous original Rust item: ' + name + ': ' + str(key))
+            items[key] = {'start': first, 'end': end, 'content': ''.join(lines[first:end]), 'scope': scope}
+    return items, modules
+
+
+def restore_selected_original_tests(request, inputs_dir, partition, results):
+    """Restore explicitly audited frozen files omitted by source-only deltas."""
+    config = inputs_dir / 'original-test-snapshot-selection.json'
+    if not config.exists():
+        return
+    spec = json.loads(config.read_text())
+    if spec.get('protocol') != 'original-frozen-file-selection-v1':
+        raise ValueError('Unsupported original frozen file selection protocol')
+    stages = request.get('reference_stage_chain', request['stage_chain'])
+    refs = {request.get('original_base_ref'), *(s['end_ref'] for s in stages)}
+    records, seen = [], set()
+    for entry in spec['files']:
+        name, ref = entry['path'], entry['authority_ref']
+        destination = entry.get('destination', name)
+        target = Path(destination)
+        if (target.is_absolute() or '..' in target.parts or destination in seen
+                or ref not in refs or not entry.get('selection_evidence')
+                or not partition.is_test_file(name) or partition.is_modifiable_test_file(name)
+                or not partition.is_test_file(destination) or partition.is_modifiable_test_file(destination)
+                or target.parent != Path(name).parent):
+            raise ValueError('Invalid original frozen file selection: ' + name)
+        seen.add(destination)
+        data = subprocess.run(['git', 'show', ref + ':' + name], capture_output=True, check=True).stdout
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != entry.get('content_sha256'):
+            raise ValueError('Original frozen file hash mismatch: ' + name)
+        if destination == name:
+            receipt = restore_git_asset(ref, name)
+        else:
+            if target.exists() and target.read_bytes() != data:
+                raise ValueError('Original frozen supplement would overwrite another file: ' + destination)
+            target.write_bytes(data)
+            receipt = {'content_sha256': digest, 'supplement_of': name}
+        git('add', '--', destination)
+        records.append({**entry, **receipt})
+    for entry in spec.get('file_migrations', []):
+        name, replacement, ref = entry['path'], entry['replacement_path'], entry['authority_ref']
+        if (ref not in refs or not entry.get('selection_evidence') or name in seen
+                or any(Path(p).is_absolute() or '..' in Path(p).parts for p in [name, replacement])
+                or Path(name).parent != Path(replacement).parent
+                or not all(partition.is_test_file(p) and not partition.is_modifiable_test_file(p)
+                           for p in [name, replacement])
+                or git('cat-file', '-e', ref + ':' + name, check=False).returncode == 0):
+            raise ValueError('Invalid original test file migration: ' + name)
+        original = entry['original_snapshot']
+        if original['ref'] not in refs:
+            raise ValueError('Unselected original migration snapshot')
+        before = subprocess.run(['git', 'show', original['ref'] + ':' + name], capture_output=True, check=True).stdout
+        after = subprocess.run(['git', 'show', ref + ':' + replacement], capture_output=True, check=True).stdout
+        if (hashlib.sha256(before).hexdigest() != original['sha256']
+                or hashlib.sha256(after).hexdigest() != entry['replacement_sha256']):
+            raise ValueError('Original migration snapshot hash mismatch')
+        # Go function IDs are package-scoped and survive file relocation.
+        functions = lambda b: set(re.findall(rb'(?m)^func\s+((?:Test|Benchmark)\w+)\(', b))
+        if Path(name).suffix != '.go' or not functions(before) or not functions(before) <= functions(after):
+            raise ValueError('Original migration loses named test obligations')
+        Path(name).unlink(missing_ok=True)
+        receipt = restore_git_asset(ref, replacement)
+        git('add', '-A', '--', name, replacement, check=False)
+        seen.add(name)
+        records.append({**entry, **receipt})
+    git('commit', '--allow-empty', '-m', 'Restore audited original frozen test snapshots')
+    (results / 'original-test-snapshot-authority.json').write_text(json.dumps(records, indent=2))
+
+
+def apply_original_api_removals(request, partition, results):
+    """Honor original source deletions only with hash-bound historical tests."""
+    records = []
+    for entry in request.get('original_contract_supersessions', []):
+        if entry.get('kind') == 'contract_evolution':
+            validate_original_contract_evolution(entry, partition)
+            records.append(entry)
+            continue
+        name, source = entry['original_test_file'], entry['source_removal_path']
+        if any(Path(p).is_absolute() or '..' in Path(p).parts for p in [name, source]):
+            raise ValueError('Unsafe original API removal path')
+        if not partition.is_test_file(name) or partition.is_modifiable_test_file(name):
+            raise ValueError('Original API removal must identify a frozen test file')
+        original = entry['original_snapshot']
+        data = subprocess.run(['git', 'show', original['ref'] + ':' + name], capture_output=True, check=True).stdout
+        deleted = git('diff', '--name-only', '--diff-filter=D', entry['removal_start_ref'],
+                      entry['removal_end_ref'], '--', source).stdout.splitlines()
+        if (hashlib.sha256(data).hexdigest() != original['sha256'] or source not in deleted
+                or git('cat-file', '-e', entry['removal_end_ref'] + ':' + name, check=False).returncode == 0
+                or Path(source).exists()):
+            raise ValueError('Original API removal is not established by original snapshots: ' + name)
+        target = Path(name)
+        target.unlink(missing_ok=True)
+        git('add', '-A', '--', name, check=False)
+        records.append(entry)
+    if records:
+        git('commit', '--allow-empty', '-m', 'Honor explicit original API removals and retain lifecycle evidence')
+        (results / 'original-contract-lifecycle-authority.json').write_text(json.dumps(records, indent=2))
+
+
+def validate_original_contract_evolution(entry, partition):
+    """Verify original immutable source/assertion evidence without editing tests."""
+    def snapshot(ref, name, digest):
+        target = Path(name)
+        if target.is_absolute() or '..' in target.parts:
+            raise ValueError('Unsafe original contract evolution path')
+        data = subprocess.run(['git', 'show', ref + ':' + name], capture_output=True, check=True).stdout
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError('Original evolution snapshot hash mismatch: ' + name)
+        return data.decode('utf-8')
+    for record in entry['historical_tests'] + entry['replacement_tests']:
+        name = record['path']
+        if not partition.is_test_file(name) or partition.is_modifiable_test_file(name):
+            raise ValueError('Original evolution requires frozen test evidence')
+        content = snapshot(record['ref'], name, record['sha256'])
+        if record['assertion_excerpt'] not in content:
+            raise ValueError('Original evolution assertion evidence is absent: ' + record['id'])
+    for source in entry['source_evolutions']:
+        name = source['path']
+        if partition.is_test_file(name):
+            raise ValueError('Original contract evolution requires production source')
+        before = snapshot(source['before_ref'], name, source['before_sha256'])
+        after = snapshot(source['after_ref'], name, source['after_sha256'])
+        removed, added = source['removed_text'], source['added_text']
+        current = Path(name).read_text(encoding='utf-8')
+        if (removed not in before or removed in after or added in before or added not in after
+                or removed in current or added not in current):
+            raise ValueError('Original contract evolution not established by source: ' + name)
+
+
+def integrate_original_rust_tests(request, inputs_dir, partition, results):
+    """Union independently prepared test items, preserving original assertions."""
+    config = inputs_dir / 'original-test-integration.json'
+    if not config.exists():
+        return
+    spec = json.loads(config.read_text())
+    if spec.get('protocol') != 'named-rust-test-union-v1':
+        raise ValueError('Unsupported original test integration protocol')
+    stages = request.get('reference_stage_chain', request['stage_chain'])
+    base_ref = request.get('original_base_ref', request.get('original_base_tag'))
+    records = []
+    for name in spec.get('supporting_files', []):
+        target = Path(name)
+        if target.is_absolute() or '..' in target.parts or not partition.is_test_file(name):
+            raise ValueError('Invalid original test supporting file: ' + name)
+        initial = git('show', base_ref + ':' + name, check=False).stdout
+        chosen = base_ref
+        for stage in stages:
+            value = git('show', stage['end_ref'] + ':' + name, check=False)
+            if value.returncode == 0 and value.stdout != initial:
+                chosen = stage['end_ref']
+        receipt = restore_git_asset(chosen, name)
+        git('add', '--', name)
+        records.append({'path': name, 'authority_ref': chosen, 'role': 'original test supporting file', **receipt})
+    for name in spec['paths']:
+        target = Path(name)
+        if target.is_absolute() or '..' in target.parts or target.suffix != '.rs' or not target.is_file():
+            raise ValueError('Invalid original Rust test integration path: ' + name)
+        standalone = partition.is_test_file(name)
+        initial = git('show', base_ref + ':' + name, check=False).stdout
+        base_items, _ = original_rust_items(initial, name, standalone)
+        current = target.read_text(encoding='utf-8')
+        seen_snapshots = set()
+        for stage in stages:
+            ref = stage['end_ref']
+            snapshot = git('show', ref + ':' + name, check=False)
+            if snapshot.returncode:
+                continue
+            digest = hashlib.sha256(snapshot.stdout.encode()).hexdigest()
+            if digest in seen_snapshots:
+                continue
+            seen_snapshots.add(digest)
+            incoming, _ = original_rust_items(snapshot.stdout, name, standalone)
+            existing, modules = original_rust_items(current, name, standalone)
+            operations = []
+            for key, item in incoming.items():
+                tokens = rust_test_tokens(item['content'], [(1, len(item['content'].splitlines()))])
+                old = base_items.get(key)
+                if old and tokens == rust_test_tokens(old['content'], [(1, len(old['content'].splitlines()))]):
+                    continue
+                present = existing.get(key)
+                if present:
+                    if tokens == rust_test_tokens(present['content'], [(1, len(present['content'].splitlines()))]):
+                        continue
+                    operations.append((present['start'], present['end'], item['content']))
+                elif item['scope']:
+                    candidates = [(a, b, mod) for a, b, mod in modules if mod == item['scope'][-1]]
+                    if len(candidates) != 1:
+                        raise ValueError('Cannot locate original Rust test scope: ' + name + ': ' + str(key))
+                    line = candidates[0][1] - 1
+                    operations.append((line, line, '\n' + item['content']))
+                else:
+                    line = len(current.splitlines(keepends=True))
+                    operations.append((line, line, '\n' + item['content']))
+                records.append({'path': name, 'item': list(key), 'authority_ref': ref,
+                                'content_sha256': hashlib.sha256(item['content'].encode()).hexdigest()})
+            lines = current.splitlines(keepends=True)
+            for first, last, replacement in sorted(operations, reverse=True):
+                lines[first:last] = [replacement]
+            current = ''.join(lines)
+        target.write_text(current, encoding='utf-8')
+        git('add', '--', name)
+    git('commit', '--allow-empty', '-m', 'Integrate independent original Rust test items without changing assertions')
+    (results / 'original-test-item-authority.json').write_text(json.dumps(records, indent=2))
+
+
+def graft_versioned_tests(stages, metadata, base, partition, merge_tests, results, find_ranges=None):
+    """Use the latest relevant ORIGINAL test snapshot, without rewriting assertions."""
+    base_paths = git('ls-tree', '-r', '--name-only', base).stdout.splitlines()
+    trees = {}
+    def blobs(ref):
+        if ref not in trees:
+            trees[ref] = {line.split('\t', 1)[1]: line.split('\t', 1)[0].split()[2]
+                          for line in git('ls-tree', '-r', ref).stdout.splitlines()}
+        return trees[ref]
+    base_blobs = blobs(base)
+    authority = {p: base for p in base_paths if partition.is_test_file(p) or p.endswith('.rs')}
+    changes = []
+    rust_signatures = {}
+    def test_signature(ref, name):
+        key = (ref, name)
+        if key not in rust_signatures:
+            blob = blobs(ref).get(name)
+            if blob in _rust_test_signatures:
+                rust_signatures[key] = _rust_test_signatures[blob]
+            else:
+                content = git('show', ref + ':' + name, check=False).stdout
+                rust_signatures[key] = rust_test_tokens(content, find_ranges(content, name))
+        return rust_signatures[key]
+    for stage in stages:
+        paths = git('diff', '--name-only', stage['start_ref'], stage['end_ref']).stdout.splitlines()
+        production = [p for p in paths if not partition.is_test_file(p) or partition.is_modifiable_test_file(p)]
+        end_paths = git('ls-tree', '-r', '--name-only', stage['end_ref']).stdout.splitlines()
+        end_blobs = blobs(stage['end_ref'])
+        tests = [p for p in end_paths if partition.is_test_file(p) and not partition.is_modifiable_test_file(p)]
+        for path in paths:
+            if partition.is_test_file(path) and not partition.is_modifiable_test_file(path):
+                authority[path] = stage['end_ref']
+        for path in production:
+            if path.endswith('.rs'):
+                # An independent formatting/source stage may carry the base
+                # tests. It must not erase tests added by an earlier branch.
+                # Compare original test regions, not the source file hash.
+                if (find_ranges and authority.get(path, base) != base
+                        and test_signature(stage['end_ref'], path) == test_signature(base, path)):
+                    continue
+                authority[path] = stage['end_ref']
+        scopes = set()
+        stems = set()
+        scoped_stems = {}
+        for path in production:
+            item = Path(path)
+            scopes.add(item.parent.as_posix())
+            stems.add(item.stem.lstrip('_').lower())
+            scoped_stems.setdefault(item.parent.as_posix(), set()).add(item.stem.lstrip('_').lower())
+        # A prepared later snapshot can already have removed an old test
+        # file before its source delta starts (e.g. a renamed Go module).
+        for path in list(authority):
+            if not partition.is_test_file(path) or path in end_blobs:
+                continue
+            parent = Path(path).parent.as_posix()
+            stem = re.sub(r'(^test_|_test$|[-.]test$|[-.]spec$|Tests?$)', '', Path(path).stem).lstrip('_').lower()
+            related_parents = {parent, parent.replace('/src/test/', '/src/main/'),
+                               parent.replace('test/unit-tests/', 'src/')}
+            same_source = any(stem in scoped_stems.get(parent, set()) for parent in related_parents)
+            if related_parents & scopes and (same_source or path in paths):
+                authority[path] = stage['end_ref']
+        for path in tests:
+            item = Path(path)
+            stem = re.sub(r'(^test_|_test$|[-.]test$|[-.]spec$|Tests?$)', '', item.stem).lstrip('_').lower()
+            parent = item.parent.as_posix()
+            source_parents = {parent, parent.replace('/tests', ''),
+                              parent.replace('/src/test/', '/src/main/'),
+                              parent.replace('/tests', '/src'),
+                              parent.replace('test/unit-tests/', 'src/')}
+            for marker in ['/tests/', '/testdata/']:
+                if marker in parent:
+                    source_parents.add(parent.split(marker, 1)[0])
+            source_parents.update(p.removesuffix('/__snapshots__') for p in list(source_parents))
+            # A basename is not a repository-wide identity: independent Go
+            # packages often all have api_test.go, as do Java modules.
+            related = bool(source_parents & scopes)
+            same_source = any(stem in scoped_stems.get(parent, set()) for parent in source_parents)
+            # Frozen standalone tests/fixtures can change before the source
+            # delta starts, so start->end alone omits their updates. An
+            # unchanged base fixture in an unrelated branch must not undo an
+            # already selected newer fixture (notably Go interface mocks).
+            changed_from_initial = end_blobs[path] != base_blobs.get(path)
+            if path in paths or (related and (authority.get(path, base) == base or
+                                               (same_source and changed_from_initial))):
+                authority[path] = stage['end_ref']
+        changes.append({'stage': stage['id'], 'production_paths': production})
+    # Tests and their imported Java fixture classes must come from compatible
+    # original snapshots. A fixture can live outside the changed source
+    # package (PojoUtilsTest imports model.person.BigPerson, for example).
+    ranks = {base: 0, **{s['end_ref']: i + 1 for i, s in enumerate(stages)}}
+    dependency_origins = {}
+    queue = [(p, ref) for p, ref in authority.items() if p.endswith('.java') and ref != base]
+    visited = set()
+    while queue:
+        name, ref = queue.pop()
+        if (name, ref) in visited:
+            continue
+        visited.add((name, ref))
+        text = git('show', ref + ':' + name, check=False).stdout
+        imports = re.findall(r'(?m)^import\s+(?:static\s+)?([\w.]+)\s*;', text)
+        candidates = set()
+        for imported in imports:
+            parts = imported.split('.')
+            while parts:
+                suffix = '/src/test/java/' + '/'.join(parts) + '.java'
+                candidates.update(p for p in blobs(ref) if p.endswith(suffix))
+                parts.pop()
+        parent = Path(name).parent
+        candidates.update((parent / (word + '.java')).as_posix()
+                          for word in set(re.findall(r'\b[A-Z]\w*\b', text)))
+        for candidate in candidates:
+            if (candidate != name and candidate in blobs(ref) and partition.is_test_file(candidate)
+                    and not partition.is_modifiable_test_file(candidate)
+                    and ranks.get(authority.get(candidate, base), 0) < ranks[ref]):
+                authority[candidate] = ref
+                dependency_origins[candidate] = name
+                queue.append((candidate, ref))
+    module_text = git('show', base + ':go.mod', check=False).stdout
+    module = re.search(r'(?m)^module\s+(\S+)', module_text)
+    queue = [(p, ref) for p, ref in authority.items() if p.endswith('.go') and ref != base]
+    visited = set()
+    while module and queue:
+        name, ref = queue.pop()
+        if (name, ref) in visited:
+            continue
+        visited.add((name, ref))
+        text = git('show', ref + ':' + name, check=False).stdout
+        imports = re.findall(r'(?m)^\s*(?:[.\w]+\s+)?"([^"\n]+)"', text)
+        packages = {p[len(module[1]) + 1:] for p in imports if p.startswith(module[1] + '/')}
+        for candidate, blob in blobs(ref).items():
+            if (Path(candidate).parent.as_posix() in packages and candidate.endswith('.go')
+                    and not candidate.endswith('_test.go') and partition.is_test_file(candidate)
+                    and not partition.is_modifiable_test_file(candidate)
+                    and blob != base_blobs.get(candidate)
+                    and ranks.get(authority.get(candidate, base), 0) < ranks[ref]):
+                authority[candidate] = ref
+                dependency_origins[candidate] = name
+                queue.append((candidate, ref))
+    grafted = []
+    for name, ref in sorted(authority.items()):
+        value = git('show', ref + ':' + name, check=False)
+        target = Path(name)
+        if value.returncode:
+            continue
+        if partition.is_test_file(name):
+            if partition.is_modifiable_test_file(name):
+                continue
+            receipt = restore_git_asset(ref, name)
+            grafted.append({'path': name, 'authority_ref': ref, **receipt,
+                            **({'required_by_test': dependency_origins[name]} if name in dependency_origins else {})})
+        elif name.endswith('.rs') and target.is_file():
+            content, stats = merge_tests(target.read_text(encoding='utf-8'), value.stdout, name)
+            if stats.get('gt_test_regions_unplaced'):
+                raise RuntimeError('Cannot place original inline tests: ' + name)
+            target.write_text(content, encoding='utf-8')
+            grafted.append({'path': name, 'authority_ref': ref, 'rust_graft': stats})
+    git('add', '-A')
+    git('commit', '--allow-empty', '-m', 'Restore original versioned test authorities after source integration')
+    report = {'protocol': 'Original source deltas and versioned frozen test authorities are integrated separately',
+              'files': grafted, 'stage_source_changes': changes}
+    (results / 'original-test-authority.json').write_text(json.dumps(report, indent=2))
+    return report
+
+
+def restore_generated_companions(stages, base, results, partition=None):
+    """Restore immutable generated bindings already prepared in START tags."""
+    authority = {}
+    for stage in stages:
+        for path in git('diff', '--name-only', base, stage['end_ref']).stdout.splitlines():
+            if (path.endswith(('.pb.go', '.pb.gw.go')) or
+                    (partition and partition.is_excluded(path) and not partition.is_test_file(path)
+                     and path not in {'package.json', 'yarn.lock'})):
+                authority[path] = stage['end_ref']
+    restored = []
+    for name, ref in sorted(authority.items()):
+        value = subprocess.run(['git', 'show', ref + ':' + name], capture_output=True)
+        if value.returncode:
+            continue
+        receipt = restore_git_asset(ref, name)
+        git('add', '-f', '--', name)
+        restored.append({'path': name, 'authority_ref': ref,
+                         'sha256': receipt['content_sha256'], 'git_mode': receipt['git_mode']})
+    if restored:
+        git('commit', '--allow-empty', '-m', 'Restore generated bindings prepared in original snapshots')
+    (results / 'original-generated-authority.json').write_text(json.dumps(restored, indent=2))
+
+
+def restore_prepared_dependencies(stages, base, results, inputs_dir=None):
+    """Merge immutable Node dependencies baked into stage START snapshots.
+
+    They are required by the original source, but often absent from the
+    start->end product delta because the benchmark prepared them in advance.
+    """
+    # Pytest configuration is prepared alongside its versioned hooks. A newer
+    # base setup.cfg can register a plugin that an original snapshot replaced
+    # with conftest hooks, resulting in duplicate parametrization.
+    pytest_configs = []
+    for name in ['setup.cfg', 'pytest.ini', '.pytest.ini']:
+        original = git('show', base + ':' + name, check=False)
+        if original.returncode:
+            continue
+        chosen = base
+        for stage in stages:
+            value = git('show', stage['end_ref'] + ':' + name, check=False)
+            if value.returncode == 0 and value.stdout != original.stdout:
+                chosen = stage['end_ref']
+        if chosen != base:
+            receipt = restore_git_asset(chosen, name)
+            git('add', '--', name)
+            pytest_configs.append({'path': name, 'authority_ref': chosen, **receipt})
+    if pytest_configs:
+        git('commit', '--allow-empty', '-m', 'Restore original pytest configuration paired with original hooks')
+        (results / 'original-pytest-config-authority.json').write_text(json.dumps(pytest_configs, indent=2))
+    manifest = Path('package.json')
+    if not manifest.is_file() or not Path('yarn.lock').is_file():
+        return
+    combined = json.loads(manifest.read_text())
+    origins = {}
+    locks = {}
+    preamble = '# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n'
+    for ref in [base] + [s['end_ref'] for s in stages]:
+        value = git('show', ref + ':package.json', check=False)
+        if value.returncode:
+            continue
+        data = json.loads(value.stdout)
+        for section in ['dependencies', 'devDependencies', 'optionalDependencies', 'resolutions']:
+            for name, version in data.get(section, {}).items():
+                combined.setdefault(section, {})[name] = version
+                origins[section + '/' + name] = {'ref': ref, 'version': version}
+        lock = git('show', ref + ':yarn.lock', check=False)
+        if not lock.returncode:
+            for block in lock.stdout.split('\n\n'):
+                lines = block.splitlines()
+                if lines and not lines[0].startswith('#') and lines[0].endswith(':'):
+                    selectors = next(csv.reader([lines[0][:-1]], skipinitialspace=True))
+                    for selector in selectors:
+                        locks[selector] = '\n'.join(lines[1:])
+    manifest.write_text(json.dumps(combined, indent=4) + '\n', encoding='utf-8')
+    Path('yarn.lock').write_text(preamble + '\n' + '\n\n'.join(
+        json.dumps(selector) + ':\n' + body for selector, body in locks.items()) + '\n', encoding='utf-8')
+    lock_receipt = None
+    if inputs_dir and (Path(inputs_dir) / 'full-reference-dependency-lock.json').exists():
+        lock_receipt = json.loads((Path(inputs_dir) / 'full-reference-dependency-lock.json').read_text())
+        if hashlib.sha256(manifest.read_bytes()).hexdigest() != lock_receipt['manifest_sha256']:
+            raise ValueError('Resolved dependency lock does not match the original merged manifest')
+        resolved = (Path(inputs_dir) / 'full-reference-yarn.lock').read_bytes()
+        if hashlib.sha256(resolved).hexdigest() != lock_receipt['lock_sha256']:
+            raise ValueError('Resolved dependency lock checksum mismatch')
+        Path('yarn.lock').write_bytes(resolved)
+    git('add', '--', 'package.json', 'yarn.lock')
+    git('commit', '--allow-empty', '-m', 'Restore dependencies prepared in original milestone snapshots')
+    (results / 'original-dependency-authority.json').write_text(json.dumps({
+        'policy': 'Union original dependency declarations and frozen Yarn lock blocks in original evolution order; no new package versions invented',
+        'declarations': origins, 'lock_blocks': len(locks), 'resolved_lock_receipt': lock_receipt,
+        'manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest()}, indent=2))
+
+
+def assemble(request, root, results, metadata=None, inputs_dir=None):
+    _projected_blobs.clear()
+    _rust_test_signatures.clear()
+    os.chdir(root)
+    metadata = metadata or json.loads(Path('/payload/upstream/metadata.json').read_text())
+    base = request.get('original_base_ref') or metadata['base_tag']
+    git('config', 'user.name', 'SWE Flip full reference builder')
+    git('config', 'user.email', 'sweflip@localhost')
+    os.environ['GIT_AUTHOR_DATE'] = '2026-11-15T00:00:00+00:00'
+    os.environ['GIT_COMMITTER_DATE'] = '2026-11-15T00:00:00+00:00'
+    stages, records = request.get('reference_stage_chain', request['stage_chain']), []
+    inputs_dir = Path(inputs_dir or '/payload/upstream')
+    resolution_path = inputs_dir / 'reference-resolutions.json'
+    resolutions = json.loads(resolution_path.read_text()) if resolution_path.exists() else []
+    versioned = request.get('reference_recipe_version') == 'source-and-versioned-tests-v2'
+    partition = None
+    if versioned:
+        partition, find_ranges, strip_tests, merge_tests = versioned_test_tools(metadata, inputs_dir)
+        resolutions = [r for r in resolutions if r.get('recipe_version') == request['reference_recipe_version']]
+    # This is a fresh disposable reference container. The official carrier can
+    # leave files untracked that are tracked at the initial prepared revision.
+    # Use the authoritative baseline tree without deleting dependency caches.
+    git('checkout', '--force', '--detach', base)
+    if versioned:
+        rust_paths = {p for p in git('ls-tree', '-r', '--name-only', base).stdout.splitlines() if p.endswith('.rs')}
+        tree = project_tree(base, partition, find_ranges, strip_tests, rust_paths)
+        commit = git('commit-tree', tree, '-p', base, input='Original initial source projection\n').stdout.strip()
+        git('checkout', '--force', '--detach', commit)
+    git('tag', '-f', 'sweflip-full-original-base')
+    for stage in stages:
+        start = git('rev-parse', stage['start_ref']).stdout.strip()
+        end = git('rev-parse', stage['end_ref']).stdout.strip()
+        if versioned:
+            changed = set(git('diff', '--name-only', start, end).stdout.splitlines())
+            start_tree = project_tree(start, partition, find_ranges, strip_tests, changed)
+            tree = project_tree(end, partition, find_ranges, strip_tests, changed)
+            delta_parent = git('commit-tree', start_tree, '-p', start,
+                               input='Original stage source base ' + stage['id'] + '\n').stdout.strip()
+        else:
+            tree = git('rev-parse', end + '^{tree}').stdout.strip()
+            delta_parent = start
+        synthetic = git('commit-tree', tree, '-p', delta_parent,
+                        input='Original milestone delta: ' + stage['id'] + '\n').stdout.strip()
+        before = git('rev-parse', 'HEAD').stdout.strip()
+        applied = git('cherry-pick', '--allow-empty', '--keep-redundant-commits', synthetic, check=False)
+        record = {'stage': stage['id'], 'original_start': start, 'original_end': end,
+                  'synthetic_delta': synthetic, 'aggregate_before': before,
+                  'returncode': applied.returncode,
+                  'stdout': applied.stdout[-5000:], 'stderr': applied.stderr[-5000:]}
+        if applied.returncode:
+            record['unmerged'] = git('diff', '--name-only', '--diff-filter=U').stdout.splitlines()
+            record['conflict_diff'] = git('diff').stdout[-60000:]
+            related = git('diff', '--name-only', start, end).stdout.splitlines()
+            related = [p for p in related if Path(p).is_file() and Path(p).suffix in
+                       {'.rs', '.go', '.py', '.ts', '.tsx', '.java', '.cpp', '.h'}][:16]
+            record['related_source_files'] = {p: Path(p).read_text(encoding='utf-8', errors='replace')[:85000]
+                                              for p in related}
+            conflicts = []
+            for name in record['unmerged']:
+                versions = {}
+                for number, label in [(1, 'base'), (2, 'ours'), (3, 'theirs')]:
+                    value = git('show', ':' + str(number) + ':' + name, check=False)
+                    versions[label] = value.stdout if value.returncode == 0 else None
+                identity = {key: hashlib.sha256(value.encode()).hexdigest() if value is not None else None
+                            for key, value in versions.items()}
+                # Removing inline test blocks can leave a different number of
+                # trailing blank lines. That is not an independent source edit
+                # to preserve against an original module deletion/refactor.
+                if (versioned and versions['theirs'] is None and versions['ours'] is not None
+                        and versions['base'] is not None
+                        and versions['ours'].rstrip() == versions['base'].rstrip()):
+                    Path(name).unlink(missing_ok=True)
+                    git('add', '-A', '--', name)
+                    record.setdefault('projection_only_resolutions', []).append({
+                        'path': name, 'input_sha256': identity,
+                        'reason': 'Only trailing whitespace differs after original tests are projected out; honor original deletion'})
+                    continue
+                approved = next((r for r in resolutions if r.get('stage') == stage['id']
+                                 and r.get('path') == name and r.get('input_sha256') == identity), None)
+                if approved is not None:
+                    target = Path(name)
+                    if target.is_absolute() or '..' in target.parts:
+                        raise ValueError('Unsafe reference reconciliation path')
+                    if approved['content'] is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(approved['content'], encoding='utf-8')
+                    git('add', '-A', '--', name)
+                    for edit in approved.get('additional_edits', []):
+                        extra = Path(edit['path'])
+                        if extra.is_absolute() or '..' in extra.parts:
+                            raise ValueError('Unsafe additional reconciliation path')
+                        content = extra.read_text(encoding='utf-8')
+                        if not edit['old'] or content.count(edit['old']) != 1:
+                            raise ValueError('Additional reconciliation anchor mismatch: ' + str(extra))
+                        extra.write_text(content.replace(edit['old'], edit['new'], 1), encoding='utf-8')
+                        git('add', '--', extra.as_posix())
+                else:
+                    conflicts.append({'stage': stage['id'], 'path': name,
+                                      'input_sha256': identity, **versions})
+            if not conflicts and record['unmerged']:
+                git('commit', '--allow-empty', '--no-edit')
+                record['reconciled'] = True
+                record['aggregate_after'] = git('rev-parse', 'HEAD').stdout.strip()
+                records.append(record)
+                continue
+            record['conflicts'] = conflicts
+            records.append(record)
+            (results / 'full-reference-assembly.json').write_text(json.dumps({
+                'passed': False, 'base': base, 'stages': records,
+                'blocked_at': stage['id'], 'reason': 'Original reference deltas require explicit reconciliation'}, indent=2))
+            raise RuntimeError('Full reference merge conflict at ' + stage['id'] + ': ' + ', '.join(record['unmerged']))
+        record['aggregate_after'] = git('rev-parse', 'HEAD').stdout.strip()
+        records.append(record)
+    test_authority = graft_versioned_tests(stages, metadata, base, partition, merge_tests, results, find_ranges) if versioned else None
+    if versioned:
+        restore_generated_companions(stages, base, results, partition)
+        restore_prepared_dependencies(stages, base, results, inputs_dir)
+        restore_selected_original_tests(request, inputs_dir, partition, results)
+        integrate_original_rust_tests(request, inputs_dir, partition, results)
+        apply_original_api_removals(request, partition, results)
+    # Repairs here construct a solution to the ORIGINAL contracts. They are
+    # recorded separately and frozen before any appended-stage generation.
+    repair_path = inputs_dir / 'original-completion-repairs.json'
+    repairs = json.loads(repair_path.read_text()) if repair_path.exists() else []
+    if versioned:
+        repairs = [r for r in repairs if r.get('recipe_version') == request['reference_recipe_version']]
+    for revision in repairs:
+        for edit in [*revision.get('reference_edits', []), *[
+                {**entry, 'create': True} for entry in revision.get('reference_create_files', [])]]:
+            target = Path(edit['path'])
+            allowed_fixture = partition and partition.is_modifiable_test_file(target.as_posix())
+            if (target.is_absolute() or '..' in target.parts or (not allowed_fixture and (
+                    any(p in {'test', 'tests', '__tests__', 'spec', 'specs'} for p in target.parts[:-1]) or
+                    re.search(r'(^test_.*\.py$|_test\.(go|py)$|[.-](test|spec)\.[jt]sx?$|Tests?\.java$)', target.name)))):
+                raise ValueError('Original-completion repairs must not change tests: ' + str(target))
+            if edit.get('create'):
+                if target.exists() or not edit.get('content'):
+                    raise ValueError('Original-completion creation requires a missing file: ' + str(target))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(edit['content'], encoding='utf-8')
+            else:
+                content = target.read_text(encoding='utf-8')
+                if not edit['old'] or content.count(edit['old']) != 1:
+                    raise ValueError('Original-completion repair anchor mismatch: ' + str(target))
+                target.write_text(content.replace(edit['old'], edit['new'], 1), encoding='utf-8')
+            git('add', '--', target.as_posix())
+        git('commit', '--allow-empty', '-m', 'Recorded original-contract completion repair ' + str(revision['revision']))
+    git('tag', '-f', 'sweflip-full-original-complete')
+    manifest = {'passed': True, 'base': base, 'base_commit': git('rev-parse', base).stdout.strip(),
+                'completed_commit': git('rev-parse', 'HEAD').stdout.strip(),
+                'completed_tree': git('rev-parse', 'HEAD^{tree}').stdout.strip(),
+                'final_parents': request['final_parents'], 'stages': records,
+                'original_completion_repairs': repairs,
+                'reference_recipe_version': request.get('reference_recipe_version', 'whole-tree-v1'),
+                'test_authority_count': len(test_authority['files']) if test_authority else None,
+                'purpose': 'Construction reference only; never substitute for agent code between stages'}
+    (results / 'full-reference-assembly.json').write_text(json.dumps(manifest, indent=2))
+    return manifest

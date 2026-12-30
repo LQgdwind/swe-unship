@@ -1,0 +1,365 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_vector.py": "\"\"\"Deferred original vector functionality; deterministic clipping and routing tests.\"\"\"\nfrom unittest import mock\n\nimport numpy as np\nimport pytest\n\n\ndef _aggregate(rows, norm, noise, bound, dimensions=2, **kwargs):\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    from pipeline_dp import dp_computations\n\n    accountant = dp.NaiveBudgetAccountant(10, 1e-5 if noise == dp.NoiseKind.GAUSSIAN else 0)\n    engine = dp.DPEngine(accountant, dp.LocalBackend())\n    params = dp.AggregateParams(\n        metrics=[dp.Metrics.VECTOR_SUM], max_partitions_contributed=2,\n        max_contributions_per_partition=10, vector_size=dimensions,\n        vector_max_norm=bound, vector_norm_kind=norm, noise_kind=noise)\n    extractors = dp.DataExtractors(lambda r: r[0], lambda r: r[1], lambda r: r[2])\n    # Replace the stochastic primitive, not the vector producer or clipping code.\n    with mock.patch.object(dp_computations, 'apply_laplace_mechanism',\n                           side_effect=lambda value, *args: value), \\\n         mock.patch.object(dp_computations, 'apply_gaussian_mechanism',\n                           side_effect=lambda value, *args: value):\n        result = engine.aggregate(rows, params, extractors, public_partitions=kwargs.pop(\"public_partitions\", sorted({r[1] for r in rows})), **kwargs)\n        accountant.compute_budgets()\n        return {key: metric.vector_sum for key, metric in result}\n\n\ndef test_deferred_l1_clipping():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    result = _aggregate([('u', 'p', [6., -2.])], NormKind.L1, dp.NoiseKind.LAPLACE, 4)\n    np.testing.assert_allclose(result['p'], [3., -1.])\n\n\ndef test_deferred_l2_clipping():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    result = _aggregate([('u', 'p', [6., 8.])], NormKind.L2, dp.NoiseKind.GAUSSIAN, 5)\n    np.testing.assert_allclose(result['p'], [3., 4.])\n\n\ndef test_deferred_linf_coordinate_clipping():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    result = _aggregate([('u', 'p', [-9., 2.])], NormKind.Linf, dp.NoiseKind.LAPLACE, 4)\n    np.testing.assert_allclose(result['p'], [-4., 2.])\n\n\ndef test_deferred_in_bound_and_zero_vectors():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    for norm, noise in [(NormKind.L1, dp.NoiseKind.LAPLACE),\n                        (NormKind.L2, dp.NoiseKind.GAUSSIAN),\n                        (NormKind.Linf, dp.NoiseKind.GAUSSIAN)]:\n        result = _aggregate([('u', 'p', [1., -2.]), ('v', 'zero', [0., 0.])], norm, noise, 4)\n        np.testing.assert_allclose(result['p'], [1., -2.])\n        np.testing.assert_allclose(result['zero'], [0., 0.])\n\n\ndef test_deferred_clip_privacy_unit_before_merge():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    rows = [('u', 'p', [3., 4.]), ('u', 'p', [3., 4.]), ('v', 'p', [-3., -4.])]\n    result = _aggregate(rows, NormKind.L2, dp.NoiseKind.GAUSSIAN, 5)\n    # Clip u's sum to [3,4], then merge v's [-3,-4], not per row.\n    np.testing.assert_allclose(result['p'], [0., 0.], atol=1e-12)\n\n\ndef test_deferred_vector_noise_each_coordinate():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    from pipeline_dp import dp_computations as comp\n    params = comp.AdditiveVectorNoiseParams(\n        eps=2, delta=0, max_norm=4, l0_sensitivity=3,\n        linf_sensitivity=1, norm_kind=NormKind.L1, noise_kind=dp.NoiseKind.LAPLACE)\n    with mock.patch.object(comp, 'apply_laplace_mechanism', side_effect=lambda v, eps, s: v + s / eps) as add:\n        result = comp.add_noise_vector(np.array([-2., 0., 7.]), params)\n    np.testing.assert_allclose(result, [4., 6., 13.])\n    assert add.call_count == 3\n    assert [tuple(call.args) for call in add.call_args_list] == [(-2., 2, 12), (0., 2, 12), (7., 2, 12)]\n\n\ndef test_deferred_public_empty_partition_and_norm_boundary():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    for norm, noise, vec in [\n        (NormKind.L1, dp.NoiseKind.LAPLACE, [1., -3.]),\n        (NormKind.L2, dp.NoiseKind.GAUSSIAN, [0., 4.]),\n        (NormKind.Linf, dp.NoiseKind.LAPLACE, [-4., 2.]),\n        (NormKind.Linf, dp.NoiseKind.GAUSSIAN, [2., 4.])]:\n        result = _aggregate([('u', 'p', vec)], norm, noise, 4,\n                            public_partitions=['p', 'empty'])\n        assert set(result) == {'p', 'empty'}\n        np.testing.assert_allclose(result['p'], vec)\n        np.testing.assert_allclose(result['empty'], [0., 0.])\n\n\ndef test_deferred_gaussian_coordinate_calibration():\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n    from pipeline_dp import dp_computations as comp\n    for norm, expected in [(NormKind.L2, 8.), (NormKind.Linf, 8. * np.sqrt(3))]:\n        params = comp.AdditiveVectorNoiseParams(\n            eps=2, delta=1e-5, max_norm=4, l0_sensitivity=4,\n            linf_sensitivity=1, norm_kind=norm, noise_kind=dp.NoiseKind.GAUSSIAN)\n        with mock.patch.object(comp, 'apply_gaussian_mechanism',\n                               side_effect=lambda v, *args: v + 1) as add:\n            result = comp.add_noise_vector(np.array([-2., 0., 7.]), params)\n        np.testing.assert_allclose(result, [-1., 1., 8.])\n        assert add.call_count == 3\n        for call in add.call_args_list:\n            assert call.args[1:3] == (2, 1e-5)\n            assert call.args[3] == pytest.approx(expected)\n",
+    "tests/test_sweflip_history.py": "import math\nimport pytest\n\n\ndef _noise(epsilon, delta, kind, data, l0, linf, l1=None, l2=None, structured=True):\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=epsilon, total_delta=delta)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=kind,\n        l0_sensitivity=l0,\n        linf_sensitivity=linf,\n        l1_sensitivity=l1,\n        l2_sensitivity=l2,\n        output_noise_stddev=structured,\n        budget_weight=1,\n    )\n    result = engine.add_dp_noise(data, params, out_explain_computation_report=None)\n    accountant.compute_budgets()\n    return dict(list(result))\n\n\ndef test_scalar_partition_values():\n    import pipeline_dp\n\n    result = _noise(100, 0, pipeline_dp.NoiseKind.LAPLACE,\n                    [('A', 100.0), ('B', 200.0)], 1, 300.0, structured=False)\n    assert abs(result['A'] - 100) < 60\n    assert abs(result['B'] - 200) < 60\n\n\ndef test_structured_result_protocol():\n    import pipeline_dp\n    from pipeline_dp.dp_engine import DpNoiseAdditionResult\n\n    result = _noise(1, 0, pipeline_dp.NoiseKind.LAPLACE,\n                    [('X', 50.0)], 1, 100.0)\n    r = result['X']\n    assert isinstance(r, DpNoiseAdditionResult)\n    assert r._fields == ('noised_value', 'noise_stddev')\n    assert isinstance(r.noised_value, float)\n    assert isinstance(r.noise_stddev, float)\n    assert r.noise_stddev > 0\n\n\ndef test_laplace_calibration_formula():\n    import pipeline_dp\n\n    for eps, l0, linf in [(0.5, 1, 2.0), (1.0, 1, 1.0), (2.0, 2, 2.0), (0.1, 1, 10.0)]:\n        r = _noise(eps, 0, pipeline_dp.NoiseKind.LAPLACE,\n                   [('X', 0.0)], l0, linf)['X']\n        assert r.noise_stddev == pytest.approx(math.sqrt(2) * l0 * linf / eps, rel=1e-6)\n\n\ndef test_gaussian_samples_match_reported_spread():\n    import pipeline_dp\n    import numpy as np\n\n    noised = []\n    reported_std = None\n    for _ in range(400):\n        r = _noise(1.0, 1e-5, pipeline_dp.NoiseKind.GAUSSIAN,\n                   [('X', 50.0)], 1, 1.0)['X']\n        noised.append(r.noised_value)\n        reported_std = r.noise_stddev\n    assert reported_std > 0\n    assert abs(np.mean(noised) - 50.0) < reported_std\n    assert abs(np.std(noised) - reported_std) < 0.25 * reported_std\n\n\ndef test_gaussian_calibration_sensitivity_and_epsilon():\n    import pipeline_dp\n\n    def reported_std(eps, sensitivity):\n        return _noise(eps, 1e-5, pipeline_dp.NoiseKind.GAUSSIAN,\n                      [('X', 0.0)], 1, sensitivity, l2=sensitivity)['X'].noise_stddev\n\n    low = reported_std(1.0, 1.0)\n    high = reported_std(1.0, 10.0)\n    assert high > low\n    assert abs(high / low - 10.0) < 0.5\n    assert reported_std(0.1, 1.0) > reported_std(10.0, 1.0)\n\n\ndef test_sensitivity_derivation_and_consistency():\n    import pipeline_dp\n\n    one = _noise(1.0, 1e-5, pipeline_dp.NoiseKind.GAUSSIAN,\n                 [('X', 0.0)], 1, 1.0)['X'].noise_stddev\n    four = _noise(1.0, 1e-5, pipeline_dp.NoiseKind.GAUSSIAN,\n                  [('X', 0.0)], 4, 1.0)['X'].noise_stddev\n    assert abs(four / one - 2.0) < 0.1\n    with pytest.raises(ValueError):\n        _noise(1.0, 0, pipeline_dp.NoiseKind.LAPLACE,\n               [('X', 0.0)], 3, 10.0, l1=5.0)\n",
+    "tests/test_sweflip_preservation.py": "import pytest\n\n\ndef _aggregate(data, params, epsilon, delta, partitions):\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=epsilon, total_delta=delta)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    extractors = pipeline_dp.DataExtractors(\n        privacy_id_extractor=lambda x: x[0],\n        partition_extractor=lambda x: x[1],\n        value_extractor=lambda x: x[2])\n    result = engine.aggregate(data, params, extractors, public_partitions=partitions)\n    accountant.compute_budgets()\n    return dict(list(result))\n\n\ndef test_compatibility_names_and_parameters():\n    from pipeline_dp import AddDPNoiseParams, NoiseKind\n    from pipeline_dp.dp_engine import DpNoiseAdditionResult\n\n    assert DpNoiseAdditionResult is not None\n    laplace = AddDPNoiseParams(\n        noise_kind=NoiseKind.LAPLACE, l0_sensitivity=2,\n        linf_sensitivity=3.0, l1_sensitivity=6.0, l2_sensitivity=None,\n        output_noise_stddev=True, budget_weight=3)\n    gaussian = AddDPNoiseParams(\n        noise_kind=NoiseKind.GAUSSIAN, l0_sensitivity=4,\n        linf_sensitivity=3.0, l1_sensitivity=None, l2_sensitivity=6.0,\n        output_noise_stddev=True, budget_weight=1)\n    assert laplace.noise_kind == NoiseKind.LAPLACE\n    assert laplace.l0_sensitivity == 2\n    assert laplace.linf_sensitivity == 3.0\n    assert laplace.l1_sensitivity == 6.0\n    assert laplace.l2_sensitivity is None\n    assert laplace.output_noise_stddev is True\n    assert laplace.budget_weight == 3\n    assert gaussian.noise_kind == NoiseKind.GAUSSIAN\n    assert gaussian.l0_sensitivity == 4\n    assert gaussian.linf_sensitivity == 3.0\n    assert gaussian.l1_sensitivity is None\n    assert gaussian.l2_sensitivity == 6.0\n    assert gaussian.output_noise_stddev is True\n    assert gaussian.budget_weight == 1\n\n\ndef test_count_bounding_and_empty_public_partition():\n    import pipeline_dp\n\n    data = [('A', 'P', 1.0) for _ in range(20)]\n    data += [('B', 'P', 1.0) for _ in range(15)]\n    params = pipeline_dp.AggregateParams(\n        metrics=[pipeline_dp.Metrics.COUNT],\n        max_partitions_contributed=1, max_contributions_per_partition=3,\n        noise_kind=pipeline_dp.NoiseKind.LAPLACE)\n    result = _aggregate(data, params, 10000, 0, ['P', 'empty'])\n    assert set(result) == {'P', 'empty'}\n    assert abs(result['P'].count - 6) < 1\n    assert abs(result['empty'].count) < 1\n\n\ndef test_sum_value_clipping():\n    import pipeline_dp\n\n    data = [('user1', 'X', 10), ('user1', 'X', 20), ('user1', 'X', 100)]\n    params = pipeline_dp.AggregateParams(\n        metrics=[pipeline_dp.Metrics.SUM],\n        max_partitions_contributed=1, max_contributions_per_partition=5,\n        min_value=0, max_value=50, noise_kind=pipeline_dp.NoiseKind.LAPLACE)\n    result = _aggregate(data, params, 1000, 0, ['X'])\n    assert 'X' in result\n    assert abs(result['X'].sum - 80) < 5\n\n\ndef test_gaussian_aggregation_positive_delta():\n    import pipeline_dp\n\n    data = [('u1', 'A', 10.0), ('u2', 'A', 20.0)]\n    params = pipeline_dp.AggregateParams(\n        metrics=[pipeline_dp.Metrics.COUNT, pipeline_dp.Metrics.SUM],\n        max_partitions_contributed=1, max_contributions_per_partition=1,\n        min_value=0, max_value=30, noise_kind=pipeline_dp.NoiseKind.GAUSSIAN)\n    result = _aggregate(data, params, 1000, 1e-5, ['A'])\n    assert abs(result['A'].count - 2) < 2\n    assert abs(result['A'].sum - 30) < 10\n\n\ndef test_gaussian_aggregation_zero_delta_rejected():\n    import pipeline_dp\n\n    params = pipeline_dp.AggregateParams(\n        metrics=[pipeline_dp.Metrics.COUNT],\n        max_partitions_contributed=1, max_contributions_per_partition=1,\n        noise_kind=pipeline_dp.NoiseKind.GAUSSIAN)\n    with pytest.raises(Exception):\n        _aggregate([('u1', 'A', 1.0)], params, 1, 0, ['A'])\n\n\ndef test_externally_bounded_aggregation():\n    import pipeline_dp\n\n    data = [(None, 'A', 10.0), (None, 'A', 20.0), (None, 'B', 30.0)]\n    params = pipeline_dp.AggregateParams(\n        metrics=[pipeline_dp.Metrics.COUNT, pipeline_dp.Metrics.SUM],\n        max_partitions_contributed=1, max_contributions_per_partition=5,\n        min_value=0, max_value=50, noise_kind=pipeline_dp.NoiseKind.LAPLACE,\n        contribution_bounds_already_enforced=True,\n        public_partitions_already_filtered=True)\n    result = _aggregate(data, params, 1000, 0, ['A', 'B'])\n    assert abs(result['A'].count - 2) < 1\n    assert abs(result['A'].sum - 30) < 10\n    assert abs(result['B'].count - 1) < 1\n    assert abs(result['B'].sum - 30) < 10\n",
+    "tests/test_sweflip_reports.py": "\"\"\"Functional coverage of the affected public report workflow and shared stages.\"\"\"\nimport re\n\nimport pytest\n\n\ndef _report_aggregation(vector=False, norm=None, noise=None):\n    import pipeline_dp as dp\n    from pipeline_dp.report_generator import ExplainComputationReport\n\n    assert dp.ExplainComputationReport is ExplainComputationReport\n    report = dp.ExplainComputationReport()\n    with pytest.raises(ValueError):\n        report.text()  # No aggregation has populated it yet.\n    noise = noise or dp.NoiseKind.LAPLACE\n    accountant = dp.NaiveBudgetAccountant(100, 1e-5 if noise == dp.NoiseKind.GAUSSIAN else 0)\n    engine = dp.DPEngine(accountant, dp.LocalBackend())\n    fields = dict(metrics=[dp.Metrics.COUNT, dp.Metrics.SUM], min_value=0, max_value=4)\n    value = 2.\n    if vector:\n        fields = dict(metrics=[dp.Metrics.VECTOR_SUM], vector_size=2,\n                      vector_max_norm=4, vector_norm_kind=norm)\n        value = [1., 2.]\n    params = dp.AggregateParams(max_partitions_contributed=1,\n                               max_contributions_per_partition=2,\n                               noise_kind=noise, **fields)\n    result = engine.aggregate(\n        [('u', 'p', value)], params,\n        dp.DataExtractors(lambda r: r[0], lambda r: r[1], lambda r: r[2]),\n        public_partitions=['p'], out_explain_computation_report=report)\n    with pytest.raises(ValueError):\n        report.text()  # Descriptions resolve the lazy mechanism budget.\n    accountant.compute_budgets()\n    output = dict(result)\n    assert set(output) == {'p'}\n    if vector:\n        assert len(output['p'].vector_sum) == 2\n    else:\n        assert output['p'].count is not None and output['p'].sum is not None\n    text = report.text()\n    assert 'DPEngine method: aggregate' in text\n    assert 'Computation graph:' in text\n    stages = re.findall(r'^\\s*\\d+\\. (.*)$', text, flags=re.MULTILINE)\n    assert stages and all(stage.strip() and stage.strip() != 'None' for stage in stages)\n    return stages\n\n\ndef test_public_scalar_report_lifecycle():\n    stages = _report_aggregation()\n    assert any('Computed DP count' in stage for stage in stages)\n    assert any('Computed DP sum' in stage for stage in stages)\n\n\n@pytest.mark.parametrize('norm,noise', [\n    ('L1', 'LAPLACE'), ('Linf', 'LAPLACE'),\n    ('L2', 'GAUSSIAN'), ('Linf', 'GAUSSIAN'),\n])\ndef test_deferred_vector_report_lifecycle(norm, noise):\n    import pipeline_dp as dp\n    from pipeline_dp.aggregate_params import NormKind\n\n    stages = _report_aggregation(True, getattr(NormKind, norm), getattr(dp.NoiseKind, noise))\n    vector_stages = [stage for stage in stages if 'Computed vector sum' in stage]\n    assert len(vector_stages) == 1\n    assert 'eps=' in vector_stages[0] and 'delta=' in vector_stages[0]\n",
+    "tests/test_sweflip_retirement.py": "import pytest\n\n\ndef test_reject_scalar_laplace():\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=100, total_delta=0)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=pipeline_dp.NoiseKind.LAPLACE,\n        l0_sensitivity=1, linf_sensitivity=300.0,\n        l1_sensitivity=None, l2_sensitivity=None,\n        output_noise_stddev=False, budget_weight=1)\n    with pytest.raises(NotImplementedError):\n        engine.add_dp_noise([('A', 100.0), ('B', 200.0)], params,\n                            out_explain_computation_report=None)\n\n\ndef test_reject_scalar_gaussian():\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=1, total_delta=1e-5)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=pipeline_dp.NoiseKind.GAUSSIAN,\n        l0_sensitivity=4, linf_sensitivity=1.0,\n        l1_sensitivity=None, l2_sensitivity=None,\n        output_noise_stddev=False, budget_weight=1)\n    with pytest.raises(NotImplementedError):\n        engine.add_dp_noise([('X', 50.0)], params,\n                            out_explain_computation_report=None)\n\n\ndef test_reject_structured_laplace():\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=1, total_delta=0)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=pipeline_dp.NoiseKind.LAPLACE,\n        l0_sensitivity=1, linf_sensitivity=100.0,\n        l1_sensitivity=None, l2_sensitivity=None,\n        output_noise_stddev=True, budget_weight=1)\n    with pytest.raises(NotImplementedError):\n        engine.add_dp_noise([('X', 50.0)], params,\n                            out_explain_computation_report=None)\n\n\ndef test_reject_structured_gaussian():\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=1, total_delta=1e-5)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=pipeline_dp.NoiseKind.GAUSSIAN,\n        l0_sensitivity=1, linf_sensitivity=1.0,\n        l1_sensitivity=None, l2_sensitivity=None,\n        output_noise_stddev=True, budget_weight=1)\n    with pytest.raises(NotImplementedError):\n        engine.add_dp_noise([('X', 50.0)], params,\n                            out_explain_computation_report=None)\n\n\ndef test_reject_explicit_l1_and_weight():\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=1, total_delta=0)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=pipeline_dp.NoiseKind.LAPLACE,\n        l0_sensitivity=2, linf_sensitivity=3.0,\n        l1_sensitivity=6.0, l2_sensitivity=None,\n        output_noise_stddev=True, budget_weight=3)\n    with pytest.raises(NotImplementedError):\n        engine.add_dp_noise([('X', 50.0)], params,\n                            out_explain_computation_report=None)\n\n\ndef test_reject_explicit_l2():\n    import pipeline_dp\n\n    accountant = pipeline_dp.NaiveBudgetAccountant(total_epsilon=1, total_delta=1e-5)\n    engine = pipeline_dp.DPEngine(accountant, pipeline_dp.LocalBackend())\n    params = pipeline_dp.AddDPNoiseParams(\n        noise_kind=pipeline_dp.NoiseKind.GAUSSIAN,\n        l0_sensitivity=4, linf_sensitivity=3.0,\n        l1_sensitivity=None, l2_sensitivity=6.0,\n        output_noise_stddev=True, budget_weight=1)\n    with pytest.raises(NotImplementedError):\n        engine.add_dp_noise([('X', 50.0)], params,\n                            out_explain_computation_report=None)\n",
+    "tests/test_sweflip_sensitivities.py": "import math\nimport pytest\n\n\ndef test_derived_l1_and_l2():\n    from pipeline_dp.dp_computations import Sensitivities\n\n    sensitivities = Sensitivities(l0=4, linf=3.0, l1=None, l2=None)\n    assert sensitivities.l1 == pytest.approx(4 * 3.0)\n    assert sensitivities.l2 == pytest.approx(math.sqrt(4) * 3.0)\n\n\ndef test_consistent_explicit_sensitivities():\n    from pipeline_dp.dp_computations import Sensitivities\n\n    sensitivities = Sensitivities(l0=4, linf=3.0, l1=12.0, l2=6.0)\n    assert sensitivities.l1 == pytest.approx(12.0)\n    assert sensitivities.l2 == pytest.approx(6.0)\n\n\ndef test_contradictory_explicit_l1_rejected():\n    from pipeline_dp.dp_computations import Sensitivities\n\n    with pytest.raises(ValueError):\n        Sensitivities(l0=4, linf=3.0, l1=5.0, l2=6.0)\n\n\ndef test_contradictory_explicit_l2_rejected():\n    from pipeline_dp.dp_computations import Sensitivities\n\n    with pytest.raises(ValueError):\n        Sensitivities(l0=4, linf=3.0, l1=12.0, l2=5.0)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_pipelinedp.py::TestAddDpNoise::test_add_dp_noise_returns_noised_values",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The measured regression is the intentional retirement of successful scalar Laplace processing through DPEngine.add_dp_noise, covered by frozen R1.",
+      "assertion_evidence": "Canonical benchmark/tests/test_pipelinedp.py:577 calls add_dp_noise with l0=1 and linf=300, then asserts outputs within 60 of the two input values. The supplied before status is PASSED; after execution raises NotImplementedError at pipeline_dp/dp_engine.py:606 on that call. The actual implementation raises before entering budget scope or producing a collection. Generated test_reject_scalar_laplace checks the replacement synchronous rejection."
+    },
+    {
+      "test_id": "test_pipelinedp.py::TestNoiseMechanisms::test_gaussian_add_dp_noise_matches_reported_stddev",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "The test requires successful Gaussian sampling and standard-deviation reporting through the retired add_dp_noise workflow. This does not justify removing Gaussian mechanisms from preserved aggregation paths.",
+      "assertion_evidence": "Canonical test lines 980–1017 attempt 400 Gaussian add_dp_noise calls and assert positive reported standard deviation, a sample mean within one reported standard deviation of the input, and empirical spread within 25% of the reported value. Before execution passed; after execution raises NotImplementedError at dp_engine.py:606 on the first call at test_pipelinedp.py:1007. Generated test_reject_structured_gaussian exercises the corresponding retirement boundary."
+    },
+    {
+      "test_id": "test_pipelinedp.py::TestSensitivityDerivation::test_sensitivities_are_derived_and_validated",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "The actual failure occurs while measuring derived Gaussian sensitivity through a valid successful add_dp_noise call, the workflow retired by frozen R6. This classification does not retire the separate Sensitivities API or establish that the test's later validation assertion has executed.",
+      "assertion_evidence": "Canonical test_pipelinedp.py:1917 evaluates reported_std(4) / reported_std(1), expecting approximately 2 from L2=sqrt(l0)*linf. Before execution passed. After execution raises NotImplementedError at dp_engine.py:606 on the valid Gaussian call at test line 1911, before reaching either the ratio assertion or the later contradictory-L1 ValueError assertion. Generated test_sweflip_sensitivities.py separately checks direct L1/L2 derivation, consistent explicit sensitivities, and rejection of contradictory explicit sensitivities."
+    },
+    {
+      "test_id": "test_pipelinedp.py::TestAddDpNoise::test_add_dp_noise_with_noise_stddev_output",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Frozen R2 retires successful structured Laplace result production through add_dp_noise while retaining the importable result type. The observed failure is rejection of the retired operation, not loss of that type.",
+      "assertion_evidence": "Canonical test_pipelinedp.py:611 calls add_dp_noise and subsequently asserts a DpNoiseAdditionResult instance, exact fields ('noised_value', 'noise_stddev'), float field values, and positive standard deviation. Before execution passed; after execution raises NotImplementedError at dp_engine.py:606 on the call. The preceding result-type import succeeds. Generated test_reject_structured_laplace checks the replacement rejection."
+    },
+    {
+      "test_id": "test_pipelinedp.py::TestLaplaceNoiseCalibration::test_laplace_add_dp_noise_stddev_matches_formula",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The test obtains Laplace calibration measurements through successful structured add_dp_noise output, a surface retired by frozen R3. The underlying Laplace calibration formula is not thereby retired.",
+      "assertion_evidence": "Canonical test lines 1800–1831 vary epsilon, l0 and linf and assert noise_stddev equals sqrt(2)*(l0*linf)/epsilon with relative tolerance 1e-6. Before execution passed; after execution raises NotImplementedError at dp_engine.py:606 on the first call at test line 1823. Generated retirement tests cover structured Laplace rejection and verify that consistent explicit L1 and non-default budget weight do not restore the retired workflow."
+    },
+    {
+      "test_id": "test_pipelinedp.py::TestGaussianSigmaComputation::test_gaussian_add_dp_noise_stddev_monotonic",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Frozen R5 retires successful Gaussian calibration queries through add_dp_noise with explicit L2 sensitivity. The measured regression is confined to that retired entry point.",
+      "assertion_evidence": "Canonical test lines 1842–1878 obtain reported standard deviations through add_dp_noise, require a tenfold increase when L2 increases tenfold, and require smaller standard deviation for larger epsilon. Before execution passed; after execution raises NotImplementedError at dp_engine.py:606 from test line 1865 during the first reported_std evaluation at line 1870. Generated test_reject_explicit_l2 checks rejection with consistent explicit L2."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_history.py::test_scalar_partition_values",
+        "tests/test_sweflip_history.py::test_structured_result_protocol",
+        "tests/test_sweflip_history.py::test_laplace_calibration_formula",
+        "tests/test_sweflip_history.py::test_gaussian_samples_match_reported_spread",
+        "tests/test_sweflip_history.py::test_gaussian_calibration_sensitivity_and_epsilon",
+        "tests/test_sweflip_history.py::test_sensitivity_derivation_and_consistency"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_history.py::test_scalar_partition_values",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen successful scalar Laplace processing with per-partition input/output correspondence, grounded in the supplied scalar-output assertion body."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_structured_result_protocol",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen structured-result identity, ordered fields, floating-point contents, and positive standard deviation."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_laplace_calibration_formula",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen quantitative Laplace calibration, retaining the supplied calibration inputs and relative tolerance."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_gaussian_samples_match_reported_spread",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen actual Gaussian centering and empirical spread agreement using the supplied 400-draw assertion protocol."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_gaussian_calibration_sensitivity_and_epsilon",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen Gaussian calibration dependence on consistent explicit L2 sensitivity and epsilon."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_sensitivity_derivation_and_consistency",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen sqrt(l0) derivation and contradictory explicit L1 rejection. Retirement interrupts the formerly successful derivation before the malformed-input assertion."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_retirement.py::test_reject_scalar_laplace",
+        "tests/test_sweflip_retirement.py::test_reject_scalar_gaussian",
+        "tests/test_sweflip_retirement.py::test_reject_structured_laplace",
+        "tests/test_sweflip_retirement.py::test_reject_structured_gaussian",
+        "tests/test_sweflip_retirement.py::test_reject_explicit_l1_and_weight",
+        "tests/test_sweflip_retirement.py::test_reject_explicit_l2",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_l1_clipping",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_l2_clipping",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_linf_coordinate_clipping",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_in_bound_and_zero_vectors",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_clip_privacy_unit_before_merge",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_vector_noise_each_coordinate",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_public_empty_partition_and_norm_boundary",
+        "tests/test_sweflip_deferred_vector.py::test_deferred_gaussian_coordinate_calibration",
+        "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[L1-LAPLACE]",
+        "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[Linf-LAPLACE]",
+        "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[L2-GAUSSIAN]",
+        "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[Linf-GAUSSIAN]"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_scalar_laplace",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Synchronous built-in NotImplementedError for valid scalar Laplace processing with two partition keys."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_scalar_gaussian",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Synchronous rejection of valid scalar Gaussian processing with derived sensitivity and positive delta."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_structured_laplace",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Synchronous rejection of the former Laplace structured-result path."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_structured_gaussian",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Synchronous rejection of the former Gaussian sampling and reported-sigma path."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_explicit_l1_and_weight",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Consistent explicit L1 sensitivity and non-unit budget weight do not restore successful noise addition."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_reject_explicit_l2",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Consistent explicit L2 sensitivity does not restore successful Gaussian noise addition."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_l1_clipping",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Deferred vector functionality: test_deferred_l1_clipping"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_l2_clipping",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Deferred vector functionality: test_deferred_l2_clipping"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_linf_coordinate_clipping",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Deferred vector functionality: test_deferred_linf_coordinate_clipping"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_in_bound_and_zero_vectors",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Deferred vector functionality: test_deferred_in_bound_and_zero_vectors"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_clip_privacy_unit_before_merge",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Deferred vector functionality: test_deferred_clip_privacy_unit_before_merge"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_vector_noise_each_coordinate",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Deferred vector functionality: test_deferred_vector_noise_each_coordinate"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_public_empty_partition_and_norm_boundary",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original vector functionality, test_deferred_public_empty_partition_and_norm_boundary"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_vector.py::test_deferred_gaussian_coordinate_calibration",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original vector functionality, test_deferred_gaussian_coordinate_calibration"
+        },
+        {
+          "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[L1-LAPLACE]",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original public reporting lifecycle with descriptive metric stages and lazy budget resolution."
+        },
+        {
+          "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[Linf-LAPLACE]",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original public reporting lifecycle with descriptive metric stages and lazy budget resolution."
+        },
+        {
+          "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[L2-GAUSSIAN]",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original public reporting lifecycle with descriptive metric stages and lazy budget resolution."
+        },
+        {
+          "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[Linf-GAUSSIAN]",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original public reporting lifecycle with descriptive metric stages and lazy budget resolution."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py::test_compatibility_names_and_parameters",
+        "tests/test_sweflip_preservation.py::test_count_bounding_and_empty_public_partition",
+        "tests/test_sweflip_preservation.py::test_sum_value_clipping",
+        "tests/test_sweflip_preservation.py::test_gaussian_aggregation_positive_delta",
+        "tests/test_sweflip_preservation.py::test_gaussian_aggregation_zero_delta_rejected",
+        "tests/test_sweflip_preservation.py::test_externally_bounded_aggregation",
+        "tests/test_sweflip_sensitivities.py::test_derived_l1_and_l2",
+        "tests/test_sweflip_sensitivities.py::test_consistent_explicit_sensitivities",
+        "tests/test_sweflip_sensitivities.py::test_contradictory_explicit_l1_rejected",
+        "tests/test_sweflip_sensitivities.py::test_contradictory_explicit_l2_rejected",
+        "tests/test_sweflip_reports.py::test_public_scalar_report_lifecycle"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_compatibility_names_and_parameters",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Public compatibility imports and explicit Laplace/Gaussian parameter fields remain available without manufacturing retired-operation results."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_count_bounding_and_empty_public_partition",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Real aggregate COUNT independently caps two users' contributions and retains an empty public partition."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_sum_value_clipping",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Real aggregate SUM preserves the supplied 10+20+100 clipped-to-80 workflow."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_gaussian_aggregation_positive_delta",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Real Gaussian COUNT/SUM aggregate succeeds with positive delta using the supplied success fixture and tolerances."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_gaussian_aggregation_zero_delta_rejected",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "The supplied Gaussian zero-delta aggregate/finalize/materialize rejection boundary remains intact."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_externally_bounded_aggregation",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Externally bounded aggregate remains supported with the supplied explicit preprocessing flags and COUNT/SUM assertions."
+        },
+        {
+          "id": "tests/test_sweflip_sensitivities.py::test_derived_l1_and_l2",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Preserves the separately documented Sensitivities API: absent L1 and L2 are derived as l0*linf and sqrt(l0)*linf without invoking the retired producer. Newly added probe; execution on both states remains pending."
+        },
+        {
+          "id": "tests/test_sweflip_sensitivities.py::test_consistent_explicit_sensitivities",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Preserves acceptance and values of consistent explicit L1 and L2 in the separate Sensitivities API. Newly added probe; execution on both states remains pending."
+        },
+        {
+          "id": "tests/test_sweflip_sensitivities.py::test_contradictory_explicit_l1_rejected",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Directly preserves documented ValueError for contradictory explicit L1, independently of historical code made unreachable by retirement. Newly added probe; execution on both states remains pending."
+        },
+        {
+          "id": "tests/test_sweflip_sensitivities.py::test_contradictory_explicit_l2_rejected",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Directly preserves documented ValueError for contradictory explicit L2 in the separate Sensitivities API. Newly added probe; execution on both states remains pending."
+        },
+        {
+          "id": "tests/test_sweflip_reports.py::test_public_scalar_report_lifecycle",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Original public reporting lifecycle with descriptive metric stages and lazy budget resolution."
+        }
+      ]
+    }
+  }
+}

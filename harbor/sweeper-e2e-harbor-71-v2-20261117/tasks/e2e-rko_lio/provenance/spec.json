@@ -1,0 +1,762 @@
+{
+  "format": "sweflip.two_round.v2",
+  "source_instance_id": "rko_lio",
+  "sections": {
+    "01_task": {
+      "eligible": true,
+      "title": "Retire automatic timestamp interpretation in favor of explicit sensor configuration",
+      "task_description": "## Product change\nRequire callers of `rko_lio::core::process_timestamps` to supply both timestamp units and a time basis explicitly. Automatic interpretation can silently assign the wrong units or clock origin to a sensor stream; sensor integrations should instead declare that metadata.\n\nRetire one coherent capability: automatic timestamp interpretation, encompassing unit inference from scan spread and absolute/relative inference from proximity to the header or zero. Keep timestamp conversion and explicit absolute/relative processing available through the existing public API. Do not remove the function, configuration fields, or result fields.\n\n## Baseline and evidence\nThe immutable starting point is the supplied verified GOLD-COMPLETED source, identified by the supplied source hashes, including `process_timestamps.cpp` SHA-256 `72a35a3fe1cab0d1d6f9674298decb0cdb6bd549ed4c49c2f545e0c7cf4a435f` and `process_timestamps.hpp` SHA-256 `49664f9af4dec2ff1d41bc6d1db4bde763346cf0aeb072018faf4796b939f294`. An unchanged ancestry commit is not evidence that it contains the completed implementation. Do not repair or broaden this baseline before constructing the removal.\n\nOriginal requirement evidence:\n- `original_requirement_quote`: \"0 => auto-detect units\"\n- `original_requirement_quote`: \"a spread greater than 100 (seconds is implausibly long for one scan) means the raw values are already nanoseconds; otherwise they are seconds (multiply by 1e9).\"\n- `original_requirement_quote`: \"Treat as absolute (use as-is) when `force_absolute`, or the converted min is within 1 ms of `header_stamp`, or the converted max is within 10 ms of `header_stamp`.\"\n- `original_requirement_quote`: \"Otherwise treat as relative (add `header_stamp` to every time, and to `min`/`max`) when `force_relative`, or the converted min is within 1 ms of 0, or the converted max is within 10 ms of 0.\"\n- `original_requirement_quote`: \"Throw `std::invalid_argument` if `raw_timestamps` is empty.\"\n- `original_requirement_quote`: \"Return the computed absolute `min`, `max`, and the full `times` vector.\"\n\nThese requirements establish the fixtures from the original empty-start task, independently of reference-only implementation details.\n\n## New API contract\nFor the supported inputs exercised below:\n1. Empty `raw_timestamps` continues to throw `std::invalid_argument`, including when metadata is missing.\n2. A nonempty call with `multiplier_to_seconds = 0` throws `std::runtime_error`; automatic unit detection is no longer supported, even if a force flag is supplied.\n3. A nonempty call with both force flags false throws `std::runtime_error`; proximity to the header or zero must no longer select a time basis, even when an explicit multiplier is supplied.\n4. Explicit conversion remains available with multipliers `1`, `1e-9`, and `1e-6`, as exercised by the preservation fixtures. `force_absolute` leaves converted timestamps unshifted; otherwise `force_relative` adds the header. When both flags are true, retain the original absolute-first behavior.\n\nKeep the existing defaults representable: default configuration is now rejected for nonempty input, rather than silently acquiring a different interpretation. Do not require particular exception messages or diagnostic output. This task does not introduce behavior guarantees for negative, nonfinite, or effectively-zero nonzero multipliers, nonfinite raw values, or overflow.\n\n## Six distinct frozen historical scenarios — P2F\nEach scenario must be an independently named test. Each calls the existing public function, with every configuration field explicitly supplied. Assert successful return, `min`, `max`, and the complete `times` vector under the OLD contract. Seconds stated below denote exact expected integer nanosecond counts after conversion. Freeze these assertions; do not change them to expect rejection after removal.\n\nH1 — Automatic seconds-unit conversion with an explicit absolute basis: raw `[12, 12.125]`, header `100 s`, configuration `(multiplier=0, force_absolute=true, force_relative=false)`. Expect `[12 s, 12.125 s]`. This exercises inferred seconds and scaling to nanoseconds, without relying on time-basis inference.\n\nH2 — Automatic nanosecond-unit recognition with an explicit absolute basis: raw `[12000000000, 12125000000]`, header `100 s`, configuration `(0, true, false)`. Expect `[12 s, 12.125 s]`. This exercises the opposite unit-detection branch: nanosecond values remain nanoseconds rather than receiving seconds scaling.\n\nH3 — Absolute classification through the scan minimum: raw `[12, 12.125]`, header `12 s`, configuration `(1, false, false)`. Expect `[12 s, 12.125 s]`. Only the minimum/header proximity predicate applies.\n\nH4 — Absolute classification through the scan maximum: raw `[12, 12.125]`, header `12.125 s`, configuration `(1, false, false)`. Expect `[12 s, 12.125 s]`. The minimum is too far from the header; the maximum/header predicate selects absolute time.\n\nH5 — Relative classification through the scan minimum: raw `[0, 0.125]`, header `100 s`, configuration `(1, false, false)`. Expect `[100 s, 100.125 s]`. The minimum/zero predicate selects relative time, and neither absolute predicate applies.\n\nH6 — Relative classification through the scan maximum: raw `[-0.125, 0]`, header `100 s`, configuration `(1, false, false)`. Expect `[99.875 s, 100 s]`. The minimum is too far from zero; the maximum/zero predicate selects relative time.\n\nThese scenarios distinguish two unit-interpretation algorithms and four separate time-basis predicates. They are not six substitutions of literal values into one branch. All six become rejected calls under the new contract.\n\n## Separate new-contract scenarios — F2P\nCreate six independently named tests using the corresponding H1–H6 inputs. Each must assert `std::runtime_error` from the public call. H1 and H2 establish rejection of auto units despite an explicit basis. H3–H6 establish rejection of every formerly successful proximity-based basis inference despite explicit units.\n\nThese tests assert the NEW behavior only. They must fail as named tests on the completed baseline because the calls return successfully, not because of compilation, setup, or dependency failures.\n\n## Adjacent preservation boundaries — P2P\nProvide explicit generated checks for these six boundaries, in addition to retaining the upstream tests described below:\n\nP1 — Explicit absolute seconds: raw `[0, 0.125]`, header `100 s`, configuration `(1, true, false)` returns `min=0`, `max=0.125 s`, and the complete unshifted vector. This retains the explicit override for timestamps that otherwise look relative.\n\nP2 — Explicit relative seconds: raw `[50, 50.125]`, header `1000 s`, configuration `(1, false, true)` returns `[1050 s, 1050.125 s]`, with matching extrema. This retains explicit processing for timestamps that previously matched neither heuristic.\n\nP3 — Explicit nanosecond conversion in both bases: use raw `[12000000000, 12125000000]`, multiplier `1e-9`, and header `100 s`. With `(force_absolute=true, force_relative=false)`, expect `[12 s, 12.125 s]`; with `(false, true)`, expect `[112 s, 112.125 s]`. Assert complete vectors and extrema for both calls.\n\nP4 — Explicit custom units: raw `[0, 125000]`, header `100 s`, configuration `(1e-6, false, true)` returns `[100 s, 100.125 s]`, with matching extrema. Original requirement evidence: `original_requirement_quote`: \"If `multiplier_to_seconds > 0`, convert with it instead (it maps raw units → seconds).\"\n\nP5 — Absolute-first precedence remains: raw `[0, 0.125]`, header `100 s`, configuration `(1, true, true)` returns the unshifted converted vector and extrema. This follows the original ordered absolute check followed by \"Otherwise treat as relative\"; the removal must not introduce an unrelated conflicting-flags policy.\n\nP6 — Empty-input rejection remains: empty raw input, header `100 s`, configuration `(0, false, false)` throws `std::invalid_argument`, not the new missing-metadata error. This preserves the original empty-input requirement rather than undoing it.\n\nUse exact integer nanosecond expectations for these fixtures. They do not require additional rounding guarantees.\n\n## Proposed upstream reclassification\nUnder the user-authorized policy, propose moving these seven supplied upstream test identifiers from P2P to historical P2F, without changing their assertions:\n- `ctrf::[null,null,\"process_timestamps: absolute seconds, header ~= min -> unchanged\"]`\n- `ctrf::[null,null,\"process_timestamps: relative seconds, min ~= 0 -> header offset added\"]`\n- `ctrf::[null,null,\"process_timestamps: absolute nanoseconds -> heuristic infers ns source\"]`\n- `ctrf::[null,null,\"process_timestamps: relative nanoseconds\"]`\n- `ctrf::[null,null,\"process_timestamps: force_absolute overrides heuristic\"]`\n- `ctrf::[null,null,\"process_timestamps: force_relative overrides heuristic\"]`\n- `ctrf::[null,null,\"process_timestamps: custom multiplier_to_seconds is honored\"]`\n\nThe first four require automatic units and automatic time-basis interpretation. The two force-flag tests still require automatic units. The custom-multiplier test still requires automatic relative-basis interpretation. Each therefore directly depends on an explicitly retired requirement.\n\nRetain every other identifier in the supplied `original_tests.p2p` manifest as P2P. Concretely, this includes both remaining timestamp cases, `process_timestamps: ambiguous case throws` and `process_timestamps: empty raw_timestamps throws instead of UB`, and every supplied graded case from the interval-statistics, voxel-downsampling, scan-preprocessing, IMU-integration, and scan-registration test files. Leave original assertions and the official reporter's handling of non-graded noisy cases unchanged. This is preservation of those concrete supplied tests, not a newly expanded whole-module contract.\n\n## Execution and acceptance\nUse the frozen native runner and adapter conventions only. Generated checks must be standalone, non-parameterized Python pytest probes under `tests/`, with the required `test_sweflip_` naming convention and exact named selectors determined during material construction. Exercise the documented C++ public API using the installed C++20 toolchain; do not inspect production source text, depend on private symbols, replace production behavior with mocks, or add a custom results parser or executable runner.\n\nValidate the historical, new-contract, and preservation groups independently. Historical checks must pass before removal and fail afterward as named behavioral tests; new-contract checks must show the reverse; preservation checks and all unreclassified original tests must pass on both states. Compilation or setup errors are not valid transitions. Record official wrapper exit codes as wrapper codes, and obtain per-test outcomes from the supplied parser/reporting path.\n\nThe upstream mappings above are proposals, not measured or approved results. Subsequent native execution must establish each transition, and independent critical review must approve every upstream reclassification. No tests have been run or outcomes claimed in this specification.",
+      "ineligibility_reason": null
+    },
+    "02_changes": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire automatic timestamp-unit interpretation at rko_lio::core::process_timestamps while retaining explicit conversion through TimestampProcessingConfig. Product motivation: sensor integrations should declare units rather than risk silently interpreting a scan's spread incorrectly. original_requirement_quote: \"0 => auto-detect units\". original_requirement_quote: \"a spread greater than 100 (seconds is implausibly long for one scan) means the raw values are already nanoseconds; otherwise they are seconds (multiply by 1e9).\" The immutable baseline is the supplied GOLD-COMPLETED source, including process_timestamps.cpp SHA-256 72a35a3fe1cab0d1d6f9674298decb0cdb6bd549ed4c49c2f545e0c7cf4a435f, not an assertion that the ancestry commit contains the completed patch.",
+          "legacy_behavior": "For nonempty input and multiplier_to_seconds=0, infer seconds or nanoseconds from the raw spread, including when force_absolute supplies an explicit time basis. H1 and H2 independently exercise the seconds-scaling and nanoseconds-recognition branches.",
+          "new_behavior": "For nonempty input, multiplier_to_seconds=0 must throw std::runtime_error, including when force_absolute=true. Separate, independently named F2P checks must use the exact H1 and H2 fixtures and assert that exception instead of their historical successful results. Keep the existing public function, configuration fields, and result fields. Explicit conversion remains available for the multipliers exercised in B1-B5. Exception messages and diagnostic output are not contractual. No new guarantees are introduced for negative, nonfinite, or effectively-zero nonzero multipliers, nonfinite raw values, or overflow."
+        },
+        {
+          "id": "R2",
+          "description": "Retire automatic absolute-versus-relative interpretation at the same public function. Together with R1, this removes one coherent capability: automatic timestamp interpretation in favor of explicit sensor metadata. original_requirement_quote: \"Treat as absolute (use as-is) when `force_absolute`, or the converted min is within 1 ms of `header_stamp`, or the converted max is within 10 ms of `header_stamp`.\" original_requirement_quote: \"Otherwise treat as relative (add `header_stamp` to every time, and to `min`/`max`) when `force_relative`, or the converted min is within 1 ms of 0, or the converted max is within 10 ms of 0.\"",
+          "legacy_behavior": "With explicit units and both force flags false, any of four proximity predicates can select a time basis: minimum near header, maximum near header, minimum near zero, or maximum near zero. H3-H6 isolate these four predicates.",
+          "new_behavior": "For nonempty input with both force flags false, throw std::runtime_error even when multiplier_to_seconds is explicitly supplied and a former proximity predicate matches. Separate, independently named F2P checks must use the exact H3-H6 fixtures and assert std::runtime_error. Do not change the defaults to silently select another interpretation. Default configuration on nonempty input is consequently rejected; the unchanged proposed upstream P2F cases also exercise that call shape."
+        },
+        {
+          "id": "R3",
+          "description": "Preserve explicit timestamp processing and the existing empty-input guard rather than reintroducing the original undefined-behavior defect. original_requirement_quote: \"If `multiplier_to_seconds > 0`, convert with it instead (it maps raw units → seconds).\" original_requirement_quote: \"Throw `std::invalid_argument` if `raw_timestamps` is empty.\" original_requirement_quote: \"Return the computed absolute `min`, `max`, and the full `times` vector.\"",
+          "legacy_behavior": "Explicit absolute processing returns converted timestamps without a header shift. Explicit relative processing adds the header when the earlier absolute branch does not apply. The ordered absolute branch wins when both force flags are true. Empty input throws std::invalid_argument before processing.",
+          "new_behavior": "Preserve exactly the supported adjacent cases specified by B1-B6, with complete vector and extrema assertions. Absolute-first precedence remains when both flags are true; do not introduce a conflicting-flags error. Empty input with missing metadata must still throw std::invalid_argument rather than the new missing-metadata std::runtime_error. These generated checks belong to P2P, not to the new-contract F2P group."
+        }
+      ],
+      "p2f_scenarios": [
+        {
+          "id": "H1",
+          "description": "Automatic seconds scaling with an explicit absolute basis. Call process_timestamps with raw=[12,12.125], header=Nsec(100000000000), and all configuration fields explicitly supplied as multiplier_to_seconds=0, force_absolute=true, force_relative=false. Freeze historical assertions: min.count()=12000000000, max.count()=12125000000, and times counts=[12000000000,12125000000]. This isolates the inferred-seconds conversion branch. After removal, rejection must make this independently named historical test fail behaviorally.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H2",
+          "description": "Automatic nanosecond recognition with an explicit absolute basis. Use raw=[12000000000,12125000000], header=Nsec(100000000000), and configuration (multiplier_to_seconds=0, force_absolute=true, force_relative=false). Freeze historical assertions: min.count()=12000000000, max.count()=12125000000, and times counts=[12000000000,12125000000]. Unlike H1, the spread selects the nanoseconds branch and avoids seconds scaling. After removal, this successful historical call must instead be rejected.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H3",
+          "description": "Infer absolute time through minimum/header proximity. Use raw=[12,12.125], header=Nsec(12000000000), and configuration (multiplier_to_seconds=1, force_absolute=false, force_relative=false). Freeze min.count()=12000000000, max.count()=12125000000, and times counts=[12000000000,12125000000]. Only the minimum/header predicate selects a basis: the maximum is too far from the header and neither endpoint is near zero. Removal must reject this call.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "H4",
+          "description": "Infer absolute time through maximum/header proximity. Use raw=[12,12.125], header=Nsec(12125000000), and configuration (multiplier_to_seconds=1, force_absolute=false, force_relative=false). Freeze min.count()=12000000000, max.count()=12125000000, and times counts=[12000000000,12125000000]. The minimum/header predicate does not apply; the maximum/header predicate independently enables the historical success. Removal must reject this call.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "H5",
+          "description": "Infer relative time through minimum/zero proximity. Use raw=[0,0.125], header=Nsec(100000000000), and configuration (multiplier_to_seconds=1, force_absolute=false, force_relative=false). Freeze min.count()=100000000000, max.count()=100125000000, and times counts=[100000000000,100125000000]. Neither absolute predicate applies, and only the minimum is near zero. Removal must reject this formerly header-shifted result.",
+          "requirement_id": "R2"
+        },
+        {
+          "id": "H6",
+          "description": "Infer relative time through maximum/zero proximity. Use raw=[-0.125,0], header=Nsec(100000000000), and configuration (multiplier_to_seconds=1, force_absolute=false, force_relative=false). Freeze min.count()=99875000000, max.count()=100000000000, and times counts=[99875000000,100000000000]. Neither absolute predicate applies and the minimum is too far from zero; the maximum/zero predicate independently enables relative processing. Removal must reject this call.",
+          "requirement_id": "R2"
+        }
+      ],
+      "preserved_boundaries": [
+        {
+          "id": "B1",
+          "description": "P2P: explicit absolute seconds still override a relative-looking input. Use raw=[0,0.125], header=Nsec(100000000000), and configuration (multiplier_to_seconds=1, force_absolute=true, force_relative=false). Assert min.count()=0, max.count()=125000000, and the full times counts=[0,125000000]."
+        },
+        {
+          "id": "B2",
+          "description": "P2P: explicit relative seconds still support timestamps matching neither former heuristic. Use raw=[50,50.125], header=Nsec(1000000000000), and configuration (multiplier_to_seconds=1, force_absolute=false, force_relative=true). Assert min.count()=1050000000000, max.count()=1050125000000, and the full times counts=[1050000000000,1050125000000]."
+        },
+        {
+          "id": "B3",
+          "description": "P2P: explicit nanosecond conversion remains usable in both bases. Use raw=[12000000000,12125000000], header=Nsec(100000000000), and multiplier_to_seconds=1e-9. With force_absolute=true and force_relative=false, assert full times counts=[12000000000,12125000000] and corresponding extrema. With force_absolute=false and force_relative=true, assert full times counts=[112000000000,112125000000] and corresponding extrema. Supply every configuration field explicitly in both calls."
+        },
+        {
+          "id": "B4",
+          "description": "P2P: explicit custom units remain supported. Use raw=[0,125000], header=Nsec(100000000000), and configuration (multiplier_to_seconds=1e-6, force_absolute=false, force_relative=true). Assert min.count()=100000000000, max.count()=100125000000, and full times counts=[100000000000,100125000000]."
+        },
+        {
+          "id": "B5",
+          "description": "P2P: preserve the original ordered absolute-first behavior when both force flags are true. Use raw=[0,0.125], header=Nsec(100000000000), and configuration (multiplier_to_seconds=1, force_absolute=true, force_relative=true). Assert min.count()=0, max.count()=125000000, and full times counts=[0,125000000]."
+        },
+        {
+          "id": "B6",
+          "description": "P2P: empty-input validation takes precedence over missing metadata. Use empty raw input, header=Nsec(100000000000), and configuration (multiplier_to_seconds=0, force_absolute=false, force_relative=false). Assert std::invalid_argument. This guard must not be deleted or replaced by missing-metadata rejection."
+        },
+        {
+          "id": "B7",
+          "description": "Retain original assertions unchanged. Propose reclassifying only these seven supplied upstream test names from P2P to historical P2F: 'process_timestamps: absolute seconds, header ~= min -> unchanged'; 'process_timestamps: relative seconds, min ~= 0 -> header offset added'; 'process_timestamps: absolute nanoseconds -> heuristic infers ns source'; 'process_timestamps: relative nanoseconds'; 'process_timestamps: force_absolute overrides heuristic'; 'process_timestamps: force_relative overrides heuristic'; 'process_timestamps: custom multiplier_to_seconds is honored'. The first four require R1 and R2, the force-flag tests require R1, and the custom-multiplier test requires R2. Preserve the remaining supplied upstream P2P tests: 'process_timestamps: ambiguous case throws'; 'process_timestamps: empty raw_timestamps throws instead of UB'; 'Constant body acceleration: position grows as 0.5 * a * t^2'; 'Extrinsic overload: identity extrinsic delegates to base-frame'; 'Extrinsic overload: pure-rotation extrinsic transforms omega'; 'First scan: empty map -> populated, single pose at lidar_state.time'; 'Full SE(3): translation + rotation combined'; 'Gyro bias is subtracted before integration'; 'IMU before first LiDAR is silently dropped'; 'Identity registration: same cloud twice -> pose ~= identity'; 'IntervalStats: constant accel magnitude over N updates -> variance = 0'; 'IntervalStats: reset zeros every field'; 'IntervalStats: single update'; 'IntervalStats: sums accumulate across updates'; 'IntervalStats: variance matches naive formula'; 'Pure rotation: gyro integration matches exp(omega*T)'; 'Pure rotation: recover 5 deg yaw'; 'Pure translation: recover +1m in x'; 'Static IMU at rest: gravity is compensated'; 'Static IMU at rest: imu_state translation stays zero'; 'deskew = false: register_scan still produces a valid pose'; 'preprocess_scan: clipping by min/max range'; 'preprocess_scan: double_downsample = false -> no map_frame'; 'preprocess_scan: double_downsample = true -> all three populated'; 'register_scan resets imu_state to optimized pose'; 'register_scan: empty timestamps throws instead of UB'; 'voxel_down_sample: N well-separated points -> N outputs'; 'voxel_down_sample: all points within one voxel -> 1 output'; 'voxel_down_sample: doubling voxel size collapses points'; 'voxel_down_sample: empty input -> empty output'; 'voxel_down_sample: order independence'. This preserves concrete supplied tests, not an expanded whole-module contract. The seven reclassifications are proposals requiring measured named PASS-to-FAIL transitions and independent critical approval; neither measurement nor approval is claimed here. Validate historical P2F, separate new-contract F2P, and P2P groups independently using the frozen native conventions. Generated probes must exercise the documented C++ public API through the installed toolchain without source inspection or mocks. Build, collection, and setup errors do not establish transitions. Official wrapper exit codes are wrapper codes; per-test outcomes come from the supplied reporting/parser path."
+        }
+      ],
+      "measured_upstream_reclassifications": [
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: absolute seconds, header ~= min -> unchanged\"]",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. The unchanged successful-result assertions directly require undeclared seconds-unit interpretation and inferred absolute time, both expressly retired. The official named outcome is PASSED on the completed round1 baseline and FAILED on round2.",
+          "assertion_evidence": "test_process_timestamps.cpp calls process_timestamps(linspace(1234.0,1234.1,100), ns_from_seconds(1234.0), {}). The default configuration has multiplier=0 and both force flags false. Assertions require min/front=1234.0 s and max/back=1234.1 s within 1e-9 s, plus times.size()==raw.size(). These results require seconds scaling and minimum/header absolute classification. The removal's nonempty metadata guard rejects this configuration with std::runtime_error. Native output confirms successful compilation and linking; the official per-test statuses establish the named failure, not a build or collection failure."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: relative seconds, min ~= 0 -> header offset added\"]",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. The unchanged assertions directly require automatic seconds-unit conversion and automatic relative-basis selection. The official named outcome changes from PASSED on the completed round1 baseline to FAILED on round2.",
+          "assertion_evidence": "The test calls process_timestamps(linspace(0.0,0.1,100), ns_from_seconds(1234.5), {}). It asserts min/front=1234.5 s and max/back=1234.6 s within 1e-9 s. With multiplier=0 and neither basis forced, those expectations require inferred seconds units followed by minimum/zero relative classification and a header shift. The removal rejects this missing-metadata call with std::runtime_error. Native output shows the executable built successfully, and the supplied official report records this individual case as FAILED."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: absolute nanoseconds -> heuristic infers ns source\"]",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. The actual call and assertions require automatic recognition of nanosecond units and inferred absolute time, rather than merely retained explicit nanosecond conversion. The official named transition is PASSED on round1 to FAILED on round2.",
+          "assertion_evidence": "The unchanged test uses raw=linspace(1234.0e9,1234.1e9,100), header=ns_from_seconds(1234.0), and configuration {}. It asserts to_seconds(result.min)=1234.0 and to_seconds(result.max)=1234.1 within 1e-3 s. The raw spread exceeds 100, requiring the retired nanosecond-recognition branch; neither force flag is set, requiring minimum/header absolute classification. The removal's metadata guard rejects the call. Native compilation and linking succeed, and the official reporter supplies a named FAILED outcome."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: relative nanoseconds\"]",
+          "removed_requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. The unchanged successful-result assertions directly require both undeclared nanosecond recognition and automatic relative classification. The official named outcome is PASSED on the completed round1 baseline and FAILED on round2.",
+          "assertion_evidence": "The test calls process_timestamps(linspace(0.0,1.0e8,100), ns_from_seconds(1234.5), {}). Assertions require min=1234.5 s and max=1234.6 s within 1e-3 s. Producing these values requires interpreting the raw spread as nanoseconds and inferring relative time from the zero minimum before adding the header. The removal rejects the zero multiplier and missing basis. Native output confirms a successfully built executable; the supplied per-test report records this named behavioral failure."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: force_absolute overrides heuristic\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. Although explicit absolute processing remains mandatory, this unchanged test leaves units undeclared and directly requires retired automatic seconds inference. Its official outcome changes from PASSED on round1 to FAILED on round2; this proposal does not waive absolute processing with declared units.",
+          "assertion_evidence": "The test default-constructs TimestampProcessingConfig and assigns only cfg.force_absolute=true, leaving multiplier_to_seconds=0. It processes linspace(0.0,0.1,100) with header=1234.5 s and asserts min=0.0 s and max=0.1 s within 1e-9 s. The absolute basis is explicit, but obtaining the asserted conversion requires automatic seconds inference. The removal expressly rejects multiplier=0 even with a force flag. Native compilation/linking succeeds, and the official report records this individual test as FAILED."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: force_relative overrides heuristic\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. The unchanged assertion requires automatic seconds-unit inference despite supplying an explicit relative basis. The official named transition is PASSED on round1 to FAILED on round2. Explicit relative processing with declared units remains required.",
+          "assertion_evidence": "The test default-constructs cfg and sets only cfg.force_relative=true, leaving multiplier_to_seconds=0. For raw=linspace(50.0,50.1,100) and header=ns_from_seconds(1000.0), it asserts min=1050.0 s and max=1050.1 s within 1e-9 s. Those results require inferred seconds conversion; basis inference is unnecessary because force_relative is set and the input matches neither absolute proximity predicate. The removal rejects the zero multiplier. Native output shows a successful build, and the official per-test status is FAILED after removal."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"process_timestamps: custom multiplier_to_seconds is honored\"]",
+          "removed_requirement_ids": [
+            "R2"
+          ],
+          "reason": "Measured historical P2F proposal awaiting independent critical review. Despite declaring custom units, the unchanged call directly requires retired automatic relative-basis interpretation. The official named outcome changes from PASSED on round1 to FAILED on round2. This proposal does not waive custom-unit conversion when a basis is explicit.",
+          "assertion_evidence": "The test uses raw=linspace(0.0,1.0e5,100), header=ns_from_seconds(1234.5), and a default-constructed cfg with only multiplier_to_seconds=1e-6 assigned. Both force flags remain false. Assertions require min=1234.5 s and max=1234.6 s within 1e-3 s, requiring minimum/zero relative classification and a header shift after explicit microsecond conversion. The removal rejects the missing basis, not the custom multiplier. Native compilation and linking succeed, and the official report records this named test as FAILED."
+        }
+      ]
+    },
+    "03_preserved": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire automatic unit inference from rko_lio::core::process_timestamps. Sensor integrations must declare timestamp units to avoid silently interpreting a scan's spread incorrectly. For nonempty input, multiplier_to_seconds=0 must throw std::runtime_error even when a force flag supplies the time basis. Keep the existing public function, configuration fields, result fields, and defaults representable. original_requirement_quote: \"0 => auto-detect units\". original_requirement_quote: \"a spread greater than 100 (seconds is implausibly long for one scan) means the raw values are already nanoseconds; otherwise they are seconds (multiply by 1e9).\" This is a deletion from the immutable supplied GOLD-COMPLETED baseline, including process_timestamps.cpp SHA-256 72a35a3fe1cab0d1d6f9674298decb0cdb6bd549ed4c49c2f545e0c7cf4a435f; do not repair or broaden that baseline first. No new guarantees cover negative, nonfinite, or effectively-zero nonzero multipliers, nonfinite timestamps, or overflow. Exception messages and diagnostic output are not contractual.",
+          "test_plan": "Create two independently named frozen historical P2F tests and two separate new-contract F2P tests. Supply every configuration field explicitly. H1: raw=[12,12.125], header=Nsec(100000000000), configuration=(0,true,false). Historically assert min.count()=12000000000, max.count()=12125000000, and complete times counts=[12000000000,12125000000]. H2: raw=[12000000000,12125000000], the same header and configuration; historically assert the same result counts. H1 exercises inferred seconds scaling; H2 exercises recognition of already-nanosecond values, not another literal substitution into the same conversion branch. The separate F2P tests use the corresponding inputs and assert std::runtime_error. Historical assertions remain unchanged after removal. Add a separate F2P check that nonempty raw=[0,0.125], header=Nsec(100000000000), configuration=(0,false,false) throws std::runtime_error, establishing rejection of the existing default configuration. Run the historical, new-contract, and preservation groups independently through the frozen native conventions. These are proposed transitions, not measured outcomes."
+        },
+        {
+          "id": "R2",
+          "description": "Retire automatic absolute-versus-relative classification at the same public API. Together with R1, this removes automatic timestamp interpretation while retaining explicit conversion and explicit time bases. For nonempty input with an explicit tested multiplier and both force flags false, throw std::runtime_error instead of selecting a basis from proximity to the header or zero. original_requirement_quote: \"Treat as absolute (use as-is) when `force_absolute`, or the converted min is within 1 ms of `header_stamp`, or the converted max is within 10 ms of `header_stamp`.\" original_requirement_quote: \"Otherwise treat as relative (add `header_stamp` to every time, and to `min`/`max`) when `force_relative`, or the converted min is within 1 ms of 0, or the converted max is within 10 ms of 0.\"",
+          "test_plan": "Create four independently named frozen historical P2F tests, each with multiplier_to_seconds=1, force_absolute=false, and force_relative=false, and four separately named F2P counterparts asserting std::runtime_error. H3, minimum/header classification: raw=[12,12.125], header=Nsec(12000000000), historical times counts=[12000000000,12125000000]. H4, maximum/header classification: raw=[12,12.125], header=Nsec(12125000000), historical times counts=[12000000000,12125000000]. H5, minimum/zero classification: raw=[0,0.125], header=Nsec(100000000000), historical times counts=[100000000000,100125000000]. H6, maximum/zero classification: raw=[-0.125,0], header=Nsec(100000000000), historical times counts=[99875000000,100000000000]. Each historical test asserts successful return, the entire vector, and matching minimum and maximum. Each fixture isolates its named predicate: the other endpoint is outside the applicable proximity threshold, and competing absolute or relative classifications do not apply. Together with H1-H2, these establish six distinct historical behaviors. Require measured named PASS-to-FAIL transitions, not compilation, collection, or setup failures."
+        },
+        {
+          "id": "R3",
+          "description": "Retain explicit absolute processing in seconds, including a relative-looking input whose zero minimum must not cause a header shift when force_absolute=true. original_requirement_quote: \"If `multiplier_to_seconds > 0`, convert with it instead (it maps raw units → seconds).\" original_requirement_quote: \"Treat as absolute (use as-is) when `force_absolute`\". original_requirement_quote: \"Return the computed absolute `min`, `max`, and the full `times` vector.\"",
+          "test_plan": "Add an independently named P2P test calling the documented public function with raw=[0,0.125], header=Nsec(100000000000), multiplier_to_seconds=1, force_absolute=true, and force_relative=false. Assert min.count()=0, max.count()=125000000, and complete times counts=[0,125000000]. Run unchanged on both states. Use exact integer expectations for this fixture without adding a general rounding contract."
+        },
+        {
+          "id": "R4",
+          "description": "Retain explicit relative processing in seconds for input that previously matched neither proximity heuristic. The header is added to every converted timestamp and both extrema for the supported fixture. original_requirement_quote: \"Otherwise treat as relative (add `header_stamp` to every time, and to `min`/`max`) when `force_relative`\".",
+          "test_plan": "Add an independently named P2P test with raw=[50,50.125], header=Nsec(1000000000000), multiplier_to_seconds=1, force_absolute=false, and force_relative=true. Assert min.count()=1050000000000, max.count()=1050125000000, and complete times counts=[1050000000000,1050125000000]. This establishes retained explicit relative processing without requiring a new guarantee about force_relative overriding an otherwise matching absolute heuristic."
+        },
+        {
+          "id": "R5",
+          "description": "Retain explicit nanosecond-unit conversion in both supported explicit time bases; deletion of unit inference must not delete the ability to process nanosecond data with declared units. original_requirement_quote: \"If `multiplier_to_seconds > 0`, convert with it instead (it maps raw units → seconds).\" original_requirement_quote: \"Normalize per-point scan timestamps to **absolute nanoseconds**.\"",
+          "test_plan": "Add a P2P test using raw=[12000000000,12125000000], header=Nsec(100000000000), and multiplier_to_seconds=1e-9. First call with force_absolute=true and force_relative=false; assert complete times counts=[12000000000,12125000000] and matching extrema. Then call with force_absolute=false and force_relative=true; assert complete times counts=[112000000000,112125000000] and matching extrema. Supply all configuration fields explicitly for each call. Both calls must pass on both states."
+        },
+        {
+          "id": "R6",
+          "description": "Retain explicit custom-unit conversion rather than narrowing the API to seconds and nanoseconds only. The supported preservation fixture declares microseconds and a relative time basis. original_requirement_quote: \"If `multiplier_to_seconds > 0`, convert with it instead (it maps raw units → seconds).\"",
+          "test_plan": "Add an independently named P2P test with raw=[0,125000], header=Nsec(100000000000), multiplier_to_seconds=1e-6, force_absolute=false, and force_relative=true. Assert min.count()=100000000000, max.count()=100125000000, and complete times counts=[100000000000,100125000000]. Keep this generated preservation check separate from the original custom-multiplier test, whose unchanged assertions require the retired automatic relative-basis classification."
+        },
+        {
+          "id": "R7",
+          "description": "Retain absolute-first precedence when both force flags are true. Removing inference must not introduce a separate conflicting-flags rejection or switch this supported call to relative processing. original_requirement_quote: \"Treat as absolute (use as-is) when `force_absolute`\". original_requirement_quote: \"Otherwise treat as relative\". The original ordered checks and supplied implementation establish this precedence.",
+          "test_plan": "Add an independently named P2P test with raw=[0,0.125], header=Nsec(100000000000), multiplier_to_seconds=1, force_absolute=true, and force_relative=true. Assert successful return, min.count()=0, max.count()=125000000, and complete times counts=[0,125000000]. This test must pass unchanged before and after removal."
+        },
+        {
+          "id": "R8",
+          "description": "Retain empty-input rejection, including precedence over the new missing-metadata rejection, and retain all supplied upstream tests that do not directly require the removed capability. Do not reintroduce the original empty-input undefined behavior. original_requirement_quote: \"Throw `std::invalid_argument` if `raw_timestamps` is empty.\" Upstream preservation means the concrete supplied assertions, not an expanded guarantee about all unchanged internals or other public APIs.",
+          "test_plan": "Add a P2P test with empty raw input, header=Nsec(100000000000), and configuration=(0,false,false), asserting std::invalid_argument rather than std::runtime_error. Also check empty input with configuration=(1,true,false). Propose reclassifying exactly seven supplied upstream cases from P2P to historical P2F, without changing their assertions: 'process_timestamps: absolute seconds, header ~= min -> unchanged'; 'process_timestamps: relative seconds, min ~= 0 -> header offset added'; 'process_timestamps: absolute nanoseconds -> heuristic infers ns source'; 'process_timestamps: relative nanoseconds'; 'process_timestamps: force_absolute overrides heuristic'; 'process_timestamps: force_relative overrides heuristic'; and 'process_timestamps: custom multiplier_to_seconds is honored'. The first four require removed unit and basis inference, the two force-flag tests require removed unit inference, and the custom-multiplier test requires removed basis inference. Each mapping requires subsequent measured named PASS-to-FAIL evidence and independent critical approval. Retain every other identifier in the supplied original_tests.p2p manifest: the two remaining timestamp cases ('process_timestamps: ambiguous case throws' and 'process_timestamps: empty raw_timestamps throws instead of UB'), all five supplied IntervalStats cases, all five voxel-downsampling cases, all three scan-preprocessing cases, all nine IMU-integration cases, and all seven graded scan-registration cases. Leave the official reporter's exclusion of noisy may-fail cases unchanged. Use the frozen official test.sh path for upstream execution and its supplied parser for per-test outcomes; any recorded exit code is the wrapper's code. Generated tests must be standalone, non-parameterized Python pytest probes under tests/ using the required test_sweflip_ naming convention and installed C++20 toolchain to exercise documented public APIs. Do not inspect source text, depend on private structure, mock production behavior, or add a custom executable runner or results parser. Selectors and filenames are determined during native material construction. Validate P2F, F2P, and P2P independently; build, setup, or collection errors are not behavioral transitions. No measurements or approvals are claimed here."
+        }
+      ]
+    },
+    "04_contract": {
+      "api_contract": [
+        {
+          "id": "API",
+          "interface": {
+            "header": "rko_lio/core/process_timestamps.hpp",
+            "namespace": "rko_lio::core",
+            "signature": "Timestamps process_timestamps(const std::vector<double>& raw_timestamps, Nsec header_stamp, const TimestampProcessingConfig& config);",
+            "types": [
+              "using Nsec = std::chrono::nanoseconds;",
+              "using TimestampVector = std::vector<Nsec>;",
+              "struct Timestamps { Nsec min; Nsec max; TimestampVector times; };",
+              "struct TimestampProcessingConfig { double multiplier_to_seconds = 0; bool force_absolute = false; bool force_relative = false; };"
+            ],
+            "product_change": "Retire automatic timestamp interpretation. Sensor integrations must declare units and a time basis instead of allowing scan spread or endpoint proximity to silently select them. Retain the existing function, configuration fields, result fields, and representable defaults.",
+            "original_requirement_quote": "Keep the public type names, struct fields, and function signatures below **exactly** as given — they are the contract."
+          },
+          "inputs": "The executable fixtures below use finite raw values, integer nanosecond headers, and multipliers 0, 1, 1e-9, or 1e-6. Generated fixtures explicitly supply all three configuration fields. The existing default configuration remains representable but is rejected for nonempty input.",
+          "outputs": "Successful calls return min, max, and the complete times vector. Exact expected nanosecond counts are specified in the preservation fixtures.",
+          "errors": "Use the existing standard exception types specified below. Exception messages and diagnostic output are not contractual. No new guarantees are introduced for negative, nonfinite, or effectively-zero nonzero multipliers, nonfinite raw values, or overflow."
+        },
+        {
+          "id": "REMOVE_UNITS",
+          "interface": "rko_lio::core::process_timestamps",
+          "inputs": {
+            "condition": "Nonempty raw_timestamps with multiplier_to_seconds=0, including calls that explicitly supply a time basis.",
+            "original_requirement_quote": "a spread greater than 100 (seconds is implausibly long for one scan) means the raw values are already nanoseconds; otherwise they are seconds (multiply by 1e9)."
+          },
+          "outputs": "Do not infer seconds or nanoseconds from scan spread. Do not return a timestamp result for these calls.",
+          "errors": "Throw std::runtime_error. Historical fixtures H1 and H2 and their separate new-contract counterparts exercise both former unit-inference branches."
+        },
+        {
+          "id": "REMOVE_BASIS",
+          "interface": "rko_lio::core::process_timestamps",
+          "inputs": {
+            "condition": "Nonempty raw_timestamps with both force_absolute=false and force_relative=false, including calls with explicit units.",
+            "original_requirement_quotes": [
+              "Treat as absolute (use as-is) when `force_absolute`, or the converted min is within 1 ms of `header_stamp`, or the converted max is within 10 ms of `header_stamp`.",
+              "Otherwise treat as relative (add `header_stamp` to every time, and to `min`/`max`) when `force_relative`, or the converted min is within 1 ms of 0, or the converted max is within 10 ms of 0."
+            ]
+          },
+          "outputs": "Do not select a time basis from proximity to the header or zero. Do not return a timestamp result for these calls.",
+          "errors": "Throw std::runtime_error. H3-H6 independently exercise the four retired proximity predicates. N7 explicitly exercises the existing default configuration."
+        },
+        {
+          "id": "KEEP_EXPLICIT",
+          "interface": "rko_lio::core::process_timestamps",
+          "inputs": {
+            "scope": "Retain explicit processing for preservation fixtures P1-P5. With declared units, force_absolute preserves converted timestamps without a header shift. The explicit relative fixtures add the header. When both force flags are true, preserve absolute-first precedence.",
+            "original_requirement_quotes": [
+              "If `multiplier_to_seconds > 0`, convert with it instead (it maps raw units → seconds).",
+              "Return the computed absolute `min`, `max`, and the full `times` vector.",
+              "Otherwise treat as relative"
+            ]
+          },
+          "outputs": "Return the complete expected vectors and extrema specified by P1-P5. These fixtures retain seconds, declared nanoseconds, custom microsecond units, explicit relative processing, and absolute-first precedence. Their exact integer expectations do not establish an additional general rounding contract.",
+          "errors": "The P1-P5 calls succeed. Do not introduce a conflicting-force-flags exception for P5."
+        },
+        {
+          "id": "KEEP_EMPTY_GUARD",
+          "interface": "rko_lio::core::process_timestamps",
+          "inputs": {
+            "condition": "Empty raw_timestamps, tested with missing metadata and with explicit absolute metadata.",
+            "original_requirement_quote": "Throw `std::invalid_argument` if `raw_timestamps` is empty."
+          },
+          "outputs": "No timestamp result.",
+          "errors": "Throw std::invalid_argument before missing-metadata rejection. Do not reintroduce the original empty-input undefined behavior."
+        }
+      ],
+      "test_protocol": {
+        "comparison": {
+          "baseline": {
+            "identity": "The immutable baseline is the supplied verified GOLD-COMPLETED source, not the ancestry commit alone.",
+            "source_sha256": {
+              "rko_lio/core/process_timestamps.cpp": "72a35a3fe1cab0d1d6f9674298decb0cdb6bd549ed4c49c2f545e0c7cf4a435f",
+              "rko_lio/core/process_timestamps.hpp": "49664f9af4dec2ff1d41bc6d1db4bde763346cf0aeb072018faf4796b939f294",
+              "rko_lio/core/util.hpp": "d38ffce362c2a35c21f82e4daf699b521ac338c4ba804f484db55dc970e3ae39"
+            },
+            "constraint": "Do not repair or broaden this completed state before applying the removal."
+          },
+          "execution": [
+            "Use the frozen native_runner and native_adapter_contract for executable conventions only.",
+            "Generated checks are standalone, non-parameterized Python pytest probes under tests/ with the required test_sweflip_ naming convention. Native material determines actual filenames and exact selectors.",
+            "Exercise the documented C++ public API through subprocess and the installed offline C++20 toolchain. Do not inspect production source, require private symbols or reference-only implementation structure, mock production behavior, or introduce a custom results parser or executable test runner.",
+            "Compile public-API consumers successfully in both states before treating their behavioral outcomes as transitions. Each independently named probe exercises its own specified scenario.",
+            "Run the historical, new-contract, and preservation groups independently on both states. Run supplied upstream tests through the official test.sh and its supplied reporting/parser path.",
+            "Record the official wrapper exit code as the wrapper code, not as a promise of access to the underlying test program's exit code. Obtain named outcomes through the supplied parser or capture plugin."
+          ],
+          "fixture_conventions": {
+            "raw": "Arrays below denote std::vector<double> inputs.",
+            "header_ns": "Integer count supplied through Nsec.",
+            "config": "Tuples are [multiplier_to_seconds, force_absolute, force_relative]; explicitly assign every field.",
+            "expected_counts": "Assert result.times has the exact listed size and every listed Nsec count in order, result.min.count() equals the smallest expected count, and result.max.count() equals the largest expected count.",
+            "historical_failure": "A formerly successful production call throwing inside an independently named historical test is a behavioral failure. Compilation, collection, setup, missing dependencies, or serialization errors are not valid transitions."
+          },
+          "acceptance": {
+            "legacy_p2f": "Every generated H1-H6 check must pass on the immutable completed baseline and fail as a named behavioral test after removal. Frozen historical assertions are not rewritten to expect rejection.",
+            "new_f2p": "Every N1-N7 check must fail as a named behavioral test on the completed baseline and pass after removal.",
+            "p2p": "Generated P1-P6 checks and all unreclassified supplied upstream tests must pass on both states.",
+            "upstream_reclassification": "The seven mappings below are proposals under the user-authorized policy. Each original assertion remains unchanged. Each mapping requires measured named PASS-to-FAIL evidence and subsequent independent critical approval.",
+            "measurement_status": "This specification reports no test executions, measured outcomes, or approvals."
+          }
+        },
+        "legacy_p2f": {
+          "generated": [
+            {
+              "id": "H1",
+              "requirement_ids": [
+                "REMOVE_UNITS"
+              ],
+              "behavior": "Infer seconds and scale to nanoseconds while the absolute basis is explicit.",
+              "raw": [
+                12,
+                12.125
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                0,
+                true,
+                false
+              ],
+              "expected_counts": [
+                12000000000,
+                12125000000
+              ]
+            },
+            {
+              "id": "H2",
+              "requirement_ids": [
+                "REMOVE_UNITS"
+              ],
+              "behavior": "Recognize already-nanosecond values from their spread while the absolute basis is explicit.",
+              "raw": [
+                12000000000,
+                12125000000
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                0,
+                true,
+                false
+              ],
+              "expected_counts": [
+                12000000000,
+                12125000000
+              ]
+            },
+            {
+              "id": "H3",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "behavior": "Select absolute time solely through minimum/header proximity.",
+              "raw": [
+                12,
+                12.125
+              ],
+              "header_ns": 12000000000,
+              "config": [
+                1,
+                false,
+                false
+              ],
+              "expected_counts": [
+                12000000000,
+                12125000000
+              ]
+            },
+            {
+              "id": "H4",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "behavior": "Select absolute time through maximum/header proximity; the minimum is outside its threshold.",
+              "raw": [
+                12,
+                12.125
+              ],
+              "header_ns": 12125000000,
+              "config": [
+                1,
+                false,
+                false
+              ],
+              "expected_counts": [
+                12000000000,
+                12125000000
+              ]
+            },
+            {
+              "id": "H5",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "behavior": "Select relative time solely through minimum/zero proximity and add the header.",
+              "raw": [
+                0,
+                0.125
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                1,
+                false,
+                false
+              ],
+              "expected_counts": [
+                100000000000,
+                100125000000
+              ]
+            },
+            {
+              "id": "H6",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "behavior": "Select relative time through maximum/zero proximity; the minimum is outside its threshold.",
+              "raw": [
+                -0.125,
+                0
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                1,
+                false,
+                false
+              ],
+              "expected_counts": [
+                99875000000,
+                100000000000
+              ]
+            }
+          ],
+          "distinctness": "H1-H2 exercise opposite unit-interpretation algorithms. H3-H6 isolate four separately specified basis-selection predicates. These are not six literal substitutions into one assertion scenario.",
+          "proposed_upstream_reclassifications": [
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: absolute seconds, header ~= min -> unchanged\"]",
+              "requirement_ids": [
+                "REMOVE_UNITS",
+                "REMOVE_BASIS"
+              ],
+              "justification": "The unchanged test supplies default configuration and requires both automatic seconds conversion and automatic absolute classification."
+            },
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: relative seconds, min ~= 0 -> header offset added\"]",
+              "requirement_ids": [
+                "REMOVE_UNITS",
+                "REMOVE_BASIS"
+              ],
+              "justification": "The unchanged test supplies default configuration and requires automatic seconds conversion and minimum/zero relative classification."
+            },
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: absolute nanoseconds -> heuristic infers ns source\"]",
+              "requirement_ids": [
+                "REMOVE_UNITS",
+                "REMOVE_BASIS"
+              ],
+              "justification": "The unchanged test requires automatic nanosecond recognition and automatic absolute classification."
+            },
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: relative nanoseconds\"]",
+              "requirement_ids": [
+                "REMOVE_UNITS",
+                "REMOVE_BASIS"
+              ],
+              "justification": "The unchanged test requires automatic nanosecond recognition and automatic relative classification."
+            },
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: force_absolute overrides heuristic\"]",
+              "requirement_ids": [
+                "REMOVE_UNITS"
+              ],
+              "justification": "Although the time basis is explicit, the unchanged test leaves multiplier_to_seconds=0 and requires automatic seconds conversion."
+            },
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: force_relative overrides heuristic\"]",
+              "requirement_ids": [
+                "REMOVE_UNITS"
+              ],
+              "justification": "Although the time basis is explicit, the unchanged test leaves multiplier_to_seconds=0 and requires automatic seconds conversion."
+            },
+            {
+              "id": "ctrf::[null,null,\"process_timestamps: custom multiplier_to_seconds is honored\"]",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "justification": "The unchanged test declares microsecond units but leaves both force flags false and requires automatic relative classification."
+            }
+          ]
+        },
+        "new_f2p": {
+          "generated": [
+            {
+              "id": "N1",
+              "requirement_ids": [
+                "REMOVE_UNITS"
+              ],
+              "fixture": "Use exactly H1's raw, header, and configuration.",
+              "assertion": "The public call throws std::runtime_error instead of returning inferred-seconds output."
+            },
+            {
+              "id": "N2",
+              "requirement_ids": [
+                "REMOVE_UNITS"
+              ],
+              "fixture": "Use exactly H2's raw, header, and configuration.",
+              "assertion": "The public call throws std::runtime_error instead of returning inferred-nanoseconds output."
+            },
+            {
+              "id": "N3",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "fixture": "Use exactly H3's raw, header, and configuration.",
+              "assertion": "The public call throws std::runtime_error despite minimum/header proximity."
+            },
+            {
+              "id": "N4",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "fixture": "Use exactly H4's raw, header, and configuration.",
+              "assertion": "The public call throws std::runtime_error despite maximum/header proximity."
+            },
+            {
+              "id": "N5",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "fixture": "Use exactly H5's raw, header, and configuration.",
+              "assertion": "The public call throws std::runtime_error despite minimum/zero proximity."
+            },
+            {
+              "id": "N6",
+              "requirement_ids": [
+                "REMOVE_BASIS"
+              ],
+              "fixture": "Use exactly H6's raw, header, and configuration.",
+              "assertion": "The public call throws std::runtime_error despite maximum/zero proximity."
+            },
+            {
+              "id": "N7",
+              "requirement_ids": [
+                "API",
+                "REMOVE_UNITS",
+                "REMOVE_BASIS"
+              ],
+              "raw": [
+                0,
+                0.125
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                0,
+                false,
+                false
+              ],
+              "assertion": "The public call throws std::runtime_error, establishing rejection of the existing default configuration for nonempty input."
+            }
+          ],
+          "separation": "These are separate independently named tests, not edits to H1-H6. On the completed baseline, their exception assertions must fail because the corresponding public calls succeed."
+        },
+        "p2p": {
+          "generated": [
+            {
+              "id": "P1",
+              "requirement_ids": [
+                "KEEP_EXPLICIT"
+              ],
+              "boundary": "Explicit absolute seconds override a relative-looking zero minimum.",
+              "raw": [
+                0,
+                0.125
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                1,
+                true,
+                false
+              ],
+              "expected_counts": [
+                0,
+                125000000
+              ]
+            },
+            {
+              "id": "P2",
+              "requirement_ids": [
+                "KEEP_EXPLICIT"
+              ],
+              "boundary": "Explicit relative seconds support input matching neither former heuristic.",
+              "raw": [
+                50,
+                50.125
+              ],
+              "header_ns": 1000000000000,
+              "config": [
+                1,
+                false,
+                true
+              ],
+              "expected_counts": [
+                1050000000000,
+                1050125000000
+              ]
+            },
+            {
+              "id": "P3",
+              "requirement_ids": [
+                "KEEP_EXPLICIT"
+              ],
+              "boundary": "Declared nanosecond units remain usable in both explicit bases.",
+              "raw": [
+                12000000000,
+                12125000000
+              ],
+              "header_ns": 100000000000,
+              "calls": [
+                {
+                  "config": [
+                    1e-09,
+                    true,
+                    false
+                  ],
+                  "expected_counts": [
+                    12000000000,
+                    12125000000
+                  ]
+                },
+                {
+                  "config": [
+                    1e-09,
+                    false,
+                    true
+                  ],
+                  "expected_counts": [
+                    112000000000,
+                    112125000000
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "P4",
+              "requirement_ids": [
+                "KEEP_EXPLICIT"
+              ],
+              "boundary": "Explicit custom microsecond units remain supported.",
+              "raw": [
+                0,
+                125000
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                1e-06,
+                false,
+                true
+              ],
+              "expected_counts": [
+                100000000000,
+                100125000000
+              ]
+            },
+            {
+              "id": "P5",
+              "requirement_ids": [
+                "KEEP_EXPLICIT"
+              ],
+              "boundary": "Both force flags retain absolute-first precedence.",
+              "raw": [
+                0,
+                0.125
+              ],
+              "header_ns": 100000000000,
+              "config": [
+                1,
+                true,
+                true
+              ],
+              "expected_counts": [
+                0,
+                125000000
+              ]
+            },
+            {
+              "id": "P6",
+              "requirement_ids": [
+                "KEEP_EMPTY_GUARD"
+              ],
+              "boundary": "Empty-input validation remains intact and precedes missing-metadata rejection.",
+              "raw": [],
+              "header_ns": 100000000000,
+              "calls": [
+                {
+                  "config": [
+                    0,
+                    false,
+                    false
+                  ],
+                  "assertion": "Throws std::invalid_argument."
+                },
+                {
+                  "config": [
+                    1,
+                    true,
+                    false
+                  ],
+                  "assertion": "Throws std::invalid_argument."
+                }
+              ]
+            }
+          ],
+          "retained_upstream_test_names": [
+            "process_timestamps: ambiguous case throws",
+            "process_timestamps: empty raw_timestamps throws instead of UB",
+            "Constant body acceleration: position grows as 0.5 * a * t^2",
+            "Extrinsic overload: identity extrinsic delegates to base-frame",
+            "Extrinsic overload: pure-rotation extrinsic transforms omega",
+            "First scan: empty map -> populated, single pose at lidar_state.time",
+            "Full SE(3): translation + rotation combined",
+            "Gyro bias is subtracted before integration",
+            "IMU before first LiDAR is silently dropped",
+            "Identity registration: same cloud twice -> pose ~= identity",
+            "IntervalStats: constant accel magnitude over N updates -> variance = 0",
+            "IntervalStats: reset zeros every field",
+            "IntervalStats: single update",
+            "IntervalStats: sums accumulate across updates",
+            "IntervalStats: variance matches naive formula",
+            "Pure rotation: gyro integration matches exp(omega*T)",
+            "Pure rotation: recover 5 deg yaw",
+            "Pure translation: recover +1m in x",
+            "Static IMU at rest: gravity is compensated",
+            "Static IMU at rest: imu_state translation stays zero",
+            "deskew = false: register_scan still produces a valid pose",
+            "preprocess_scan: clipping by min/max range",
+            "preprocess_scan: double_downsample = false -> no map_frame",
+            "preprocess_scan: double_downsample = true -> all three populated",
+            "register_scan resets imu_state to optimized pose",
+            "register_scan: empty timestamps throws instead of UB",
+            "voxel_down_sample: N well-separated points -> N outputs",
+            "voxel_down_sample: all points within one voxel -> 1 output",
+            "voxel_down_sample: doubling voxel size collapses points",
+            "voxel_down_sample: empty input -> empty output",
+            "voxel_down_sample: order independence"
+          ],
+          "upstream_scope": "Retain these concrete supplied assertions unchanged, identified by their corresponding entries in original_tests.p2p. Do not expand this into a whole-module preservation wishlist. Leave the official reporter's exclusion of noisy may-fail cases unchanged."
+        }
+      }
+    }
+  },
+  "user_approved_upstream_policy": {
+    "version": "2026-11-14-upstream-reclassification",
+    "user_authorization": "允许按被删需求重新归类（推荐）",
+    "allow_upstream_p2p_to_p2f": true,
+    "constraints": [
+      "Original test assertions remain unchanged",
+      "Each reclassified test directly requires an explicitly removed requirement",
+      "Each test passes on the completed baseline and fails as a named test after removal",
+      "All other original tests and all required generated preservation tests remain passing",
+      "The independent critical model approves every mapping"
+    ]
+  }
+}

@@ -1,0 +1,1061 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# MonkeyType — Runtime Type Collection and Stub Generation\n\nImplement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.\n\n## Dependencies\n\nThe environment is **offline** — all dependencies are already installed and you must **not**\ninstall anything. The project itself is installed by a `setup.sh` that runs offline (an editable\ninstall against the pre-baked dependencies). The pre-installed runtime dependencies are:\n\n- `mypy_extensions`, `libcst>=0.4.4`\n\n## Package Structure\n\n```python\nimport monkeytype\nfrom monkeytype.tracing import CallTrace, CallTraceLogger, trace_calls\nfrom monkeytype.typing import get_type, shrink_types, DEFAULT_REWRITER, NoOpRewriter\nfrom monkeytype.encoding import CallTraceRow, type_to_json, type_from_json\nfrom monkeytype.stubs import (FunctionStub, FunctionKind, FunctionDefinition,\n                               ClassStub, ModuleStub, build_module_stubs,\n                               build_module_stubs_from_traces,\n                               StubIndexBuilder, render_annotation,\n                               ExistingAnnotationStrategy)\nfrom monkeytype.config import Config, DefaultConfig, default_code_filter\nfrom monkeytype.db.base import CallTraceStore, CallTraceThunk, CallTraceStoreLogger\nfrom monkeytype.db.sqlite import SQLiteStore, create_call_trace_table\nfrom monkeytype.exceptions import MonkeyTypeError, NameLookupError, InvalidTypeError\nfrom monkeytype.util import get_name_in_module, pascal_case\nfrom monkeytype.type_checking_imports_transformer import MoveImportsToTypeCheckingBlockVisitor\n```\n\n## 1. Runtime Tracing\n\nUses `sys.setprofile` to intercept function calls/returns, collecting argument and return types.\n\n`CallTrace`: `func`, `arg_types` (dict), `return_type` (None if raised), `yield_type`. Supports equality, hashing. `funcname` property: `func.__module__ + \".\" + func.__qualname__`.\n\n`CallTraceLogger`: abstract base class. `log(trace)` is abstract; `flush()` has a default empty implementation.\n\n`trace_calls(logger, max_typed_dict_size, code_filter=None, sample_rate=None)`: context manager. `code_filter` is `Callable[[CodeType], bool]`. Calls `logger.flush()` on exit.\n\n- Sampling API: `sample_rate=None` and `sample_rate=1` trace every eligible call. Keep the optional argument and configuration plumbing. Random down-sampling for values greater than one is deferred to round two; round one traces all eligible calls even for these values.\n\n`monkeytype.trace(config=None)`: convenience wrapper using Config's `trace_logger()`, `code_filter()`, `sample_rate()`, `max_typed_dict_size()`.\n\n## 2. Type Inference\n\n`get_type(obj, max_typed_dict_size)` maps a runtime value to its static type annotation. Uses `typing` module generics where applicable:\n- Type objects: `int` → `Type[int]`\n- Containers infer element types: `(1, \"a\")` → `Tuple[int, str]`\n- Empty containers: `[]` → `List[Any]`, `{}` → `Dict[Any, Any]`, `()` → `Tuple[()]`\n- Callables → `Callable`\n\n`shrink_types(types, max_typed_dict_size)` reduces an iterable (set or list) of types to a minimal type: deduplicates, produces `Union` for different types, collapses `Union[T, None]` to `Optional[T]`.\n\n**Type rewriters** normalize types. `DEFAULT_REWRITER` is a chain that: converts `Generator[T, None, None]` to `Iterator[T]`, removes empty containers from Unions when concrete alternatives exist, and merges dictionaries with the same key type. `NoOpRewriter` is the identity rewriter.\n\n## 3. Type Encoding (JSON Serialization)\n\n`type_to_json(typ)` / `type_from_json(s)`: round-trip encoding of Python types including generics and `NoneType`. Given input that is not a valid encoded type, `type_from_json` raises rather than returning — either the lookup/value error surfaced by the malformed input, or one of the Section 9 `MonkeyTypeError` types.\n\n`CallTraceRow`: serializes `CallTrace` to/from storable format. `from_trace(trace)` → row with `module`, `qualname`, encoded types. `to_trace()` → reconstructed `CallTrace`.\n\n## 4. Storage\n\n`CallTraceStore`: abstract with `add(traces)` and `filter(module, qualname_prefix=None, limit=2000)` → list of `CallTraceThunk` (has `to_trace()`).\n\n`SQLiteStore(conn)`: SQLite-backed store. `create_call_trace_table(conn)` sets up schema. Deduplicates via GROUP BY. `qualname_prefix` uses LIKE matching. `list_modules()` returns modules by recency.\n\n`CallTraceStoreLogger(store)`: buffers traces, writes on `flush()`. Skips `__main__` module functions.\n\n## 5. Stub Generation\n\n`build_module_stubs_from_traces(traces, max_typed_dict_size, existing_annotation_strategy, rewriter)`: groups traces by function, shrinks types, applies rewriter → dict of module name → `ModuleStub`.\n\n`ExistingAnnotationStrategy`:\n- `REPLICATE` — preserve existing annotations, fill traced types for unannotated params\n- `IGNORE` — use traced types everywhere, replacing existing annotations\n- `OMIT` — drop annotations for already-annotated params, fill only unannotated\n\n`ModuleStub.render()` → full stub text with imports, function stubs, class stubs.\n\n`FunctionStub(name, signature, kind, strip_modules=None, is_async=False)`: renders a function stub. `FunctionKind`: `MODULE`, `CLASS`, `INSTANCE`, `STATIC`, `PROPERTY`. `FunctionKind.from_callable(func)` classifies callables.\n\n`ClassStub(name, function_stubs)`: renders class with sorted, indented method stubs.\n\nWhen a method stub is rendered, the receiver parameter is emitted **without** a type annotation —\n`self` for an instance method (`FunctionKind.INSTANCE`) or a property getter\n(`FunctionKind.PROPERTY`), and `cls` for a classmethod (`FunctionKind.CLASS`) — even when a type was\ncaptured for it during tracing. Every other parameter carries its inferred annotation as usual, and\nthe return type is annotated as usual. So an instance method traced as\n`process(self=<MyClass>, x=5) -> \"str\"` renders `def process(self, x: int) -> str`.\n\nA rendered method stub is preceded by the decorator line that matches its `FunctionKind`, on its\nown line at the method's indentation: `FunctionKind.CLASS` emits a `@classmethod` line above the\n`def`, `FunctionKind.STATIC` emits `@staticmethod`, and `FunctionKind.PROPERTY` emits `@property`;\n`FunctionKind.INSTANCE` and `FunctionKind.MODULE` emit no decorator line. An async function or\nmethod (`is_async=True`) renders with the `async def` keyword instead of `def`.\n\n`FunctionDefinition.from_callable(func)`: introspects a function. `build_module_stubs(entries)`: builds stubs from definitions.\n\n`render_annotation(anno)`: type → string (`int` → `\"int\"`, `NoneType` → `\"None\"`).\n\nA type defined in another module is rendered by its **bare** (unqualified) name — e.g. a class\n`Thing` from module `thing_mod` renders as `Thing`, not `thing_mod.Thing` — and the import\nneeded for it is emitted in the `from <module> import <Name>` form (e.g. `from thing_mod import\nThing`), not `import <module>`. This is the import form that generated stubs declare and that\n`apply` inserts into the target source (and, under `--pep_563`, relocates into the\n`if TYPE_CHECKING:` block per Section 7/8).\n\n`StubIndexBuilder(module_re, max_typed_dict_size)`: `CallTraceLogger` that builds stubs from logged traces, keeping only those whose `funcname` (i.e. `func.__module__ + \".\" + func.__qualname__`) matches `module_re` — so a pattern like `r'.*\\.my_func$'` selects one specific function. `get_stubs()` retrieves them.\n\n### End-to-end in-code usage\n\nThe pieces compose into this pipeline: open a SQLite store, wrap it in a logger, trace some\ncalls, query the traces back, then build and render stubs.\n\n```python\nimport sqlite3\nfrom monkeytype.tracing import trace_calls\nfrom monkeytype.db.sqlite import SQLiteStore, create_call_trace_table\nfrom monkeytype.db.base import CallTraceStoreLogger\nfrom monkeytype.stubs import build_module_stubs_from_traces\nfrom monkeytype.typing import NoOpRewriter\n\nconn = sqlite3.connect(\":memory:\")\ncreate_call_trace_table(conn)\nstore = SQLiteStore(conn)\nlogger = CallTraceStoreLogger(store)\n\nwith trace_calls(logger, max_typed_dict_size=0):\n    my_function(\"world\")  # traced; CallTraceStoreLogger.flush() persists on exit\n\ntraces = [t.to_trace() for t in store.filter(module=my_function.__module__)]\nstubs = build_module_stubs_from_traces(traces, max_typed_dict_size=0,\n                                       existing_annotation_strategy=None,\n                                       rewriter=NoOpRewriter())\nstub_text = stubs[my_function.__module__].render()\n```\n\n## 6. Configuration\n\n`Config`: abstract base with `trace_store()` (abstract), `trace_logger()`, `code_filter()`, `sample_rate()`, `type_rewriter()`, `max_typed_dict_size()`, `query_limit()`, `cli_context(command)`.\n\n`DefaultConfig`: SQLite store from `MT_DB_PATH` env var (default `\"monkeytype.sqlite3\"`), `default_code_filter`, `DEFAULT_REWRITER`.\n\n`default_code_filter(code)`: True for user code, False for stdlib/site-packages.\n\n## 7. CLI\n\n`python -m monkeytype` subcommands: `run <script>`, `stub <module>`, `apply <module>`, `list-modules`. `MT_DB_PATH` controls database path.\n\n`apply <module>` accepts a `--pep_563` flag. When passed, annotation imports newly introduced by the applied stub (i.e. imports the inferred signatures need but the target source did not already have) are relocated into an `if TYPE_CHECKING:` block rather than added at module top level: `from typing import TYPE_CHECKING` is inserted and each new import is indented inside the guarded block. Implemented via the Section 8 `MoveImportsToTypeCheckingBlockVisitor`.\n\n## 8. TYPE_CHECKING Import Transformer\n\n`MoveImportsToTypeCheckingBlockVisitor`: a libcst codemod (importable from\n`monkeytype.type_checking_imports_transformer`) that, given a set of newly-introduced annotation\nimports, inserts `from typing import TYPE_CHECKING`, moves each of those imports into an indented\n`if TYPE_CHECKING:` block, and removes them from the module top level, leaving the module's other\ncontent unchanged. This is the mechanism behind `apply --pep_563` (Section 7).\n\n## 9. Exceptions\n\n`MonkeyTypeError` (base), `NameLookupError`, `InvalidTypeError`.\n",
+  "round1_deliverable": "Complete MonkeyType tracing, SQLite, encoding, type inference, rewrites, stubs, CLI/apply and TYPE_CHECKING imports as originally requested, with structural container collection intact. Preserve sampling API and config but omit only randomized down-sampling: all eligible calls are traced in round one. This is independently usable for full-fidelity collection. Correct the inherited reference gap for callable instances in both phases, as required by the original callable-object contract; that correction is not a deferral or deletion.",
+  "requirements": [
+    {
+      "id": "D1",
+      "description": "Independent random down-sampling: for sample_rate > 1, each eligible call is traced with probability 1/sample_rate, producing a random subset rather than a deterministic stride. None and 1 remain unsampled in both rounds. Treat each generator invocation as one sampling decision across its resume events; selected invocations retain complete yields and final return information.",
+      "origin": "original",
+      "original_quote": "each intercepted call is independently traced with probability `1/sample_rate` (drawn at random)",
+      "source_evidence": "original-task.txt sampling clause; snapshots/full-completion/monkeytype/tracing.py CallTracer.handle_call has a random.randrange(sample_rate) inclusion decision; canonical test_trace_with_sample_rate contains a strict-subset assertion. snapshots/original is empty, so this is original requested functionality rather than preexisting base behavior.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P6"
+      ]
+    },
+    {
+      "id": "R1",
+      "description": "Retire structural runtime inference for values whose exact class is list, set, dict, or tuple, specifically through get_type(value, 0), with 0 supplied explicitly. Product motivation: reduce payload-derived runtime annotations and simplify collection to container-class reporting. original_requirement_quote: \"`get_type(obj, max_typed_dict_size)` maps a runtime value to its static type annotation. Uses `typing` module generics where applicable:\" original_requirement_quote: \"- Containers infer element types: `(1, \\\"a\\\")` → `Tuple[int, str]`\" original_requirement_quote: \"- Empty containers: `[]` → `List[Any]`, `{}` → `Dict[Any, Any]`, `()` → `Tuple[()]`\" This is a deletion from the immutable supplied GOLD-COMPLETED baseline, not a baseline repair. The supplied monkeytype/typing.py SHA-256 is 79ccbbe71c24a76ae44219050f1daa52effdeef6eaafe0379a3d7a7f3e786725; Git ancestry alone does not identify that completed state. Subclasses, other container classes, and other max_typed_dict_size settings are outside this removal contract.",
+      "origin": "original",
+      "original_quote": "- Containers infer element types: `(1, \"a\")` → `Tuple[int, str]`",
+      "source_evidence": "original-task.txt; full-completion/monkeytype/typing.py get_type and tracing.py CallTracer. Exact accepted boundary in benchmark/accepted-flip/spec.json.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Expose the retired container-inference behavior through actual trace_calls collection, while retaining successful execution and trace emission. original_requirement_quote: \"Uses `sys.setprofile` to intercept function calls/returns, collecting argument and return types.\" original_requirement_quote: \"`trace_calls(logger, max_typed_dict_size, code_filter=None, sample_rate=None)`: context manager.\" The source confirms that argument and return collection use get_type; the required public tracing contract supplies the fixture prerequisites independently of that implementation detail.",
+      "origin": "original",
+      "original_quote": "Uses `sys.setprofile` to intercept function calls/returns, collecting argument and return types.",
+      "source_evidence": "original-task.txt; full-completion/monkeytype/typing.py get_type and tracing.py CallTracer. Exact accepted boundary in benchmark/accepted-flip/spec.json.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Retain scalar inference through get_type(value, 0), with 0 supplied explicitly. Integer, string, float, boolean, and None values must continue producing int, str, float, bool, and type(None), respectively. This boundary does not establish behavior for arbitrary user-defined objects. original_requirement_quote: \"`get_type(obj, max_typed_dict_size)` maps a runtime value to its static type annotation.\" Evidence: the supplied get_type implementation returns the runtime type for these scalar inputs, and the original TestTypeInferenceIntegration::test_get_type_all_values asserts all five mappings.",
+      "origin": "original",
+      "original_quote": "Implement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.",
+      "source_evidence": "original-task.txt and archived full-completion/monkeytype implementations. Canonical tests remain required except exact inactive assertion projections.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain original non-container special cases: type objects map to Type[the class], and callable objects, including callable instances as well as lambdas and built-ins, map to Callable. This is the archived original callable-object requirement, not a new signature-introspection or signature-parameterization guarantee. original_requirement_quote: \"- Type objects: `int` ? `Type[int]`\" original_requirement_quote: \"- Callables ? `Callable`\". The inherited reference gap for callable instances is corrected in both phase witnesses without changing deferral or deletion scope.",
+      "origin": "original",
+      "original_quote": "Implement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.",
+      "source_evidence": "original-task.txt and archived full-completion/monkeytype implementations. Canonical tests remain required except exact inactive assertion projections.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain explicit type shrinking independently of runtime container inspection. With max_typed_dict_size supplied as 0, shrink_types must still deduplicate repeated types, construct Union[int, str], and construct Optional[int] from int and type(None). original_requirement_quote: \"`shrink_types(types, max_typed_dict_size)` reduces an iterable (set or list) of types to a minimal type: deduplicates, produces `Union` for different types, collapses `Union[T, None]` to `Optional[T]`.\" Evidence: the supplied shrink_types supports these operations, and the original TestTypeInferenceIntegration::test_type_shrinking_and_rewriting asserts them. Removing runtime-derived container parameters must not disable explicit annotation processing.",
+      "origin": "original",
+      "original_quote": "Implement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.",
+      "source_evidence": "original-task.txt and archived full-completion/monkeytype implementations. Canonical tests remain required except exact inactive assertion projections.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Retain JSON round trips for explicit generic annotations. List[int], Dict[str, int], Set[float], Tuple[int, str], and List[Dict[str, int]] must remain accepted by type_to_json and reconstruct equivalently through type_from_json. The deletion concerns deriving annotations from runtime payloads, not encoding annotations callers already possess. original_requirement_quote: \"`type_to_json(typ)` / `type_from_json(s)`: round-trip encoding of Python types including generics and `NoneType`.\" Evidence: the supplied encoding implementation recursively encodes and reconstructs generic arguments, and the original TestEncodingIntegration::test_encoding_round_trips includes all five listed annotations.",
+      "origin": "original",
+      "original_quote": "Implement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.",
+      "source_evidence": "original-task.txt and archived full-completion/monkeytype implementations. Canonical tests remain required except exact inactive assertion projections.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain explicit generic annotations in trace-to-stub construction. A caller-created CallTrace containing a List[int] parameter annotation and a Dict[str, int] return annotation must still produce those annotations on the corresponding rendered signature. This is a negative boundary against banning generics downstream when automatic container-content inference is retired. original_requirement_quote: \"`build_module_stubs_from_traces(traces, max_typed_dict_size, existing_annotation_strategy, rewriter)`: groups traces by function, shrinks types, applies rewriter → dict of module name → `ModuleStub`.\" original_requirement_quote: \"`CallTrace`: `func`, `arg_types` (dict), `return_type` (None if raised), `yield_type`.\" Evidence: the original tests construct CallTrace objects directly and render stubs through this public builder; the supplied typing implementation retains explicit generic annotations when shrinking identical types.",
+      "origin": "original",
+      "original_quote": "Implement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.",
+      "source_evidence": "original-task.txt and archived full-completion/monkeytype implementations. Canonical tests remain required except exact inactive assertion projections.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Retain all original functionality outside R1/R2 and D1: call identity, argument/return/yield collection, code filters, None/1 tracing, encoding/storage, explicit generic operations, stub rendering, CLI, apply, and TYPE_CHECKING transformation. This includes non-container get_type branches and all unretired canonical assertions.",
+      "origin": "original",
+      "original_quote": "Implement **MonkeyType**: collect runtime types via tracing, store in SQLite, generate type stubs or apply annotations to source.",
+      "source_evidence": "original-task.txt; benchmark/tests/test_monkeytype.py; canonical-test-inventory.json; snapshots/original is the empty original solver start, and snapshots/full-completion contains the requested implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N1",
+      "description": "Accepted replacement output for R1: exact built-in list/set/dict/tuple get_type(value, 0) returns the bare runtime class instead of a payload-derived annotation.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "This is only the final-state expression of accepted R1/R2, benchmark/accepted-flip/spec.json; not an additional removal boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P6"
+      ]
+    },
+    {
+      "id": "N2",
+      "description": "Accepted replacement output for R2: zero-configured tracing reports bare container argument and return types using the same get_type boundary while retaining execution and logging.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "This is only the final-state expression of accepted R1/R2, benchmark/accepted-flip/spec.json; not an additional removal boundary.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P6"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "`sample_rate` is an integer down-sampling rate: each intercepted call is independently traced with probability `1/sample_rate` (drawn at random). `sample_rate=1` (or `None`) traces every call; a value `N > 1` traces only a random subset (roughly 1 in N), so larger `N` captures strictly fewer calls.",
+      "new": "- Sampling API: `sample_rate=None` and `sample_rate=1` trace every eligible call. Keep the optional argument and configuration plumbing. Random down-sampling for values greater than one is deferred to round two; round one traces all eligible calls even for these values."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1 and R2: exact built-in list/set/dict/tuple get_type(value, 0) returns bare class, propagated in CallTracer configured with zero.",
+    "expanded_scope": "UNCHANGED: same accepted R1/R2, no added removal boundaries, internal-call bans, positive-size policy or subclass policy.",
+    "capabilities": [
+      {
+        "id": "accepted-container-inference",
+        "description": "Retire exactly accepted structural inference at get_type(value, 0) and zero-configured tracing collection; retain explicit generic consumers and adjacent non-container branches.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "monkeytype/tracing.py",
+        "old": "        if self.sample_rate and random.randrange(self.sample_rate) != 0:\n            return\n",
+        "new": ""
+      },
+      {
+        "path": "monkeytype/typing.py",
+        "old": "    elif isinstance(obj, _BUILTIN_CALLABLE_TYPES):\n",
+        "new": "    elif isinstance(obj, _BUILTIN_CALLABLE_TYPES) or callable(obj):\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_monkeytype.py::TestTracingIntegration::test_call_trace_identity",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTracingIntegration::test_trace_context_manager",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTracingIntegration::test_trace_generator_function",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTracingIntegration::test_trace_with_sample_rate",
+      "requirement_ids": [
+        "P6",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "defer-sampling-cardinality"
+        ]
+      }
+    },
+    {
+      "id": "test_monkeytype.py::TestTracingIntegration::test_tracing_core",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestEncodingIntegration::test_encoding_round_trips",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestSQLiteStoreIntegration::test_store_logger",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestSQLiteStoreIntegration::test_store_operations",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTraceToStubPipeline::test_trace_store_generate_stub",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTraceToStubPipeline::test_type_shrinking_across_multiple_traces",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values",
+      "requirement_ids": [
+        "P6",
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-container-assertion-15",
+          "retire-container-assertion-16",
+          "retire-container-assertion-17",
+          "retire-container-assertion-18",
+          "retire-container-assertion-21",
+          "retire-container-assertion-22",
+          "retire-container-assertion-25",
+          "retire-container-assertion-26",
+          "retire-container-assertion-33",
+          "retire-container-assertion-34"
+        ]
+      }
+    },
+    {
+      "id": "test_monkeytype.py::TestTypeInferenceIntegration::test_type_shrinking_and_rewriting",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestStubRendering::test_class_stub_rendering",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestStubRendering::test_function_stub_basic_rendering",
+      "requirement_ids": [
+        "P6",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-cli-container-signature"
+        ]
+      }
+    },
+    {
+      "id": "test_monkeytype.py::TestStubRendering::test_function_stub_kind_decorators",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestStubsFromDefinitions::test_build_module_stubs_from_callables",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestExistingAnnotationStrategy::test_existing_annotation_strategies",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestCLIIntegration::test_cli_apply_and_list",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestCLIIntegration::test_cli_run_and_stub",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestStubIndexBuilder::test_stub_index_builder_filters_by_module",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestConfigIntegration::test_config_defaults",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestExceptions::test_exception_handling",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    },
+    {
+      "id": "test_monkeytype.py::TestTypeCheckingApply::test_apply_pep_563_moves_imports_to_type_checking_block",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {}
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_homogeneous",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_heterogeneous",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_empty",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_dictionary",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_positional_tuple",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_nested",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_legacy_tracing",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_homogeneous",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_heterogeneous",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_empty",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_dictionary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_positional_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_nested",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_new_tracing",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_selects_independent_call_subset",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_preserves_selected_argument_return_types",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_bound_method_calls",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_nested_calls_are_not_a_parent_decision",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_rate_controls_probability_not_fixed_stride",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_flows_through_store_and_bare_container_encoding",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_sampling_generator_decision_survives_resumes",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_preserve_scalars",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_preserve_special_cases",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_preserve_shrinking",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_preserve_generic_serialization",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_containers.py::test_preserve_explicit_generic_stubs",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_unsampled_rates_keep_every_call_and_restore_profile",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_original_callables.py::test_callable_instance_retains_original_callable_annotation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sampling.py::test_unsampled_generator_and_exception_lifecycle",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "defer-sampling-cardinality",
+      "purpose": "deferred_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        1
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTracingIntegration::test_trace_with_sample_rate"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "        self.assertLess(len(sampled_traces), N)\n",
+      "new": "",
+      "public_quote": "- Sampling API: `sample_rate=None` and `sample_rate=1` trace every eligible call. Keep the optional argument and configuration plumbing. Random down-sampling for values greater than one is deferred to round two; round one traces all eligible calls even for these values.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(len(inc_traces), 5)",
+          "effective_quote": "self.assertEqual(len(inc_traces), 5)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-15",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type([1, 2, 3], 0), List[int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-16",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type({1, 2}, 0), Set[int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-17",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type((1, \"a\"), 0), Tuple[int, str])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-18",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type({\"a\": 1}, 0), Dict[str, int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-21",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type([], 0), List[Any])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-22",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type({}, 0), Dict[Any, Any])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-25",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type([{'a': 1}], 0), List[Dict[str, int]])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-26",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type({'k': [1, 2]}, 0), Dict[str, List[int]])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-33",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type((), 0), Tuple[()])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-container-assertion-34",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "        self.assertEqual(get_type((1,), 0), Tuple[int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-cli-container-signature",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_monkeytype.py::TestStubRendering::test_function_stub_basic_rendering"
+      ],
+      "requirement_ids": [
+        "R2"
+      ],
+      "old": "        self.assertIn('def transform(items: List[int]) -> Dict[str, List[int]]', stub)\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertIn('def add(a: int, b: int) -> int', stub)",
+          "effective_quote": "self.assertIn('def add(a: int, b: int) -> int', stub)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

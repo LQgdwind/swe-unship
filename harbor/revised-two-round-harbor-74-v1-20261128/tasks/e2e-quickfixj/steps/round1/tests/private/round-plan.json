@@ -1,0 +1,1587 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# FIX Message Codec & Session Engine\n\nImplement a Java library that **encodes, decodes, validates**, and **runs a FIX\nsession** for the FIX (Financial Information eXchange) protocol. Your code must\nlive in the Java package **`io.fix`** — an automated integration-test suite\ncompiles against this package and constructs the classes named in §6 by name.\n\nTarget Java 11+. You may use only the JDK standard library (XML parsing via\n`javax.xml.parsers` / `org.w3c.dom` is available and expected). The SLF4J API\n(`org.slf4j.*`, `slf4j-api.jar`) is pre-staged on the compile + runtime classpath\nat `/opt/deps/*.jar`, with a no-op `slf4j-simple` backend. No other third-party\nJARs are allowed.\n\nOrganised as: (§1) the FIX wire format; (§2–§5) the four capabilities the\nlibrary provides, described via usage examples; (§6) a spec-style contract\nreference naming the surface the integration suite binds to; (§7) the build\ndeliverable.\n\n---\n\n## 1. The FIX wire format\n\nA FIX message is a flat sequence of `tag=value` pairs. Each pair is terminated by\na single **SOH** byte (ASCII `0x01`, written below as `|`). Tags are positive\nintegers; values are strings.\n\n```\n8=FIX.4.4|9=130|35=D|49=SENDER|56=TARGET|34=1|52=20240101-10:00:00.000|11=ORDER1|55=AAPL|54=1|60=20240101-10:00:00.000|38=100|40=2|44=150.50|59=0|10=201|\n```\n\nA message has three ordered sections:\n\n- **Header** — always begins with tag `8` (BeginString), then `9` (BodyLength),\n  then `35` (MsgType), followed by any other header fields.\n- **Body** — the application fields.\n- **Trailer** — always ends with tag `10` (CheckSum). Any other trailer fields\n  come before `10`; where a trailer field carries a length prefix (e.g.\n  `93 SignatureLength` for `89 Signature`) the length precedes its value.\n\n**BodyLength (tag 9)** counts bytes in the message body — everything between the\nSOH that terminates BodyLength and the SOH before the CheckSum field, in the\nconfigured charset. **CheckSum (tag 10)** is the sum of every byte before `10=`,\nmodulo 256, formatted as **exactly three zero-padded ASCII digits** (e.g.\n`10=026|`, not `10=26|`). Both are (re)computed by the library on every encode;\ncallers never set them by hand.\n\n### Repeating groups\nA repeating group is a *count* field whose value is the number of repetitions,\nimmediately followed by that many repetitions. Every repetition begins with a\ndesignated **delimiter** field (the first field of the group). Example — `268`\ncounts entries, each delimited by `269`:\n\n```\n...|268=2|269=0|270=150.10|269=1|270=150.20|...\n```\n\n### Length-prefixed data fields\nSome fields carry free-form data whose value **may itself contain the SOH byte**\n(e.g. `RawData`, tag 96). In the dictionary such a field has type `DATA` and is\n**always immediately preceded by its length field** (type `LENGTH`), whose value\nis the exact number of bytes in the data value:\n\n```\n...|95=3|96=a?b|...        (95=RawDataLength, 96=RawData; the value \"a?b\" is 3 bytes, the middle one an SOH)\n```\n\nWhen decoding, on reaching a `DATA` field you must consume **exactly** the number\nof bytes given by the preceding `LENGTH` field as the value (SOH bytes included),\nthen expect the terminating SOH.\n\n---\n\n## 2. Encoding and decoding messages\n\n### Building a message\n\nA caller assembles a message by setting header fields, body fields, and (where\nneeded) trailer fields, then serialising to the wire. Serialisation orders\nfields canonically: `8`, `9`, `35` first in the header, ascending tag order\notherwise (in both header tail and body), `10` last. Within a repeating-group\nentry the delimiter comes first, then the entry's remaining fields in\nascending tag order. BodyLength and CheckSum are recomputed on every call.\n\n```java\nMessage m = new Message();\nm.getHeader().setString(8, \"FIX.4.4\");\nm.getHeader().setString(35, \"0\");                          // Heartbeat\nm.getHeader().setInt(34, 42);\nm.getHeader().setString(49, \"CLIENT\");\nm.getHeader().setString(56, \"SERVER\");\nm.getHeader().setString(52, \"20240101-10:00:00.000\");\nString wire = m.toString();\n// wire == \"8=FIX.4.4|9=56|35=0|34=42|49=CLIENT|52=...|56=SERVER|10=125|\" (SOH shown as |)\n```\n\nHeader, body, and trailer are separately accessible: `m.getHeader()` returns\nthe header FieldMap, `m.getTrailer()` returns the trailer. Body fields are set\ndirectly on the Message. `isEmpty()` returns `true` iff no field is set in any\nof the three sections (any `setString`/`setInt`/... flips it to `false`).\n`toString()` on a freshly-constructed empty Message is deterministic and emits\njust the recomputed BodyLength/CheckSum framing around an empty body — only the\n`9` and `10` fields, with no BeginString, no MsgType and nothing between them;\nboth values follow from the §1 rules. Two independently-constructed empty\nmessages produce the same output.\n\n### Field storage: `FieldMap`\n\nHeader, body, trailer, and repeating-group entries all share a common\nfield-storage abstraction (a **FieldMap**) offering typed accessors keyed by\ninteger tag. Setters exist for every primitive FIX type: **String, int, double,\nchar, boolean**, plus **BigDecimal** (for exact-precision monetary values where\n`double` would introduce floating-point drift), **byte[]**, and the three\nUTC-time types (**timestamp, time-only, date-only**). Getters mirror the setter\nfamily and raise `FieldNotFound` when the tag is absent. Booleans are encoded on\nthe wire as `Y` / `N` — a `getBoolean` call on a value that isn't exactly `Y` or\n`N` raises `FieldException`. The typed getters likewise reject values that don't\nparse (e.g. `getInt` on `\"100.5\"`, `getChar` on `\"AB\"`) rather than silently\ntruncating.\n\n`setDouble` and `setDecimal` each have a **padding overload** taking an extra\n`int` — the number of **trailing decimal digits** the value is emitted with.\n`setDouble(44, 150.5, 4)` and `setDecimal(44, new BigDecimal(\"150.5\"), 4)` both\nproduce the wire string `\"150.5000\"`.\n\nThe primitive API is what a first-time user reaches for. The library\nadditionally exposes a **typed `Field<T>` subclass per FIX base data type** —\nan integration point for code that generates FIX-message classes from a\ndictionary (including **User-Defined Fields**, whose custom tag numbers extend\none of the base types). A caller wraps a `(tag,value)` pair in the appropriate\nsubclass and hands it to `setField`; the mirror `getField` takes a template\ninstance (whose tag identifies the slot) and returns a populated field of the\nsame subclass. Each subclass carries `getValue` / `setValue` for its type. The\nvalue type for each subclass is:\n\n| Subclass | Value type |\n|---|---|\n| `StringField` | `String` |\n| `IntField` | `Integer` (int primitive overloads too) |\n| `DoubleField` | `Double` |\n| `CharField` | `Character` |\n| `BooleanField` | `Boolean` |\n| `DecimalField` | `BigDecimal` |\n| `BytesField` | `byte[]` |\n| `UtcTimeStampField` | `java.time.LocalDateTime` |\n| `UtcTimeOnlyField` | `java.time.LocalTime` |\n| `UtcDateOnlyField` | `java.time.LocalDate` |\n\n```java\nMessage m = new Message();\nm.setField(new IntField(34, 42));\nIntField got = m.getField(new IntField(34));   // template carries the tag\nassert got.getValue() == 42;\n```\n\n### Repeating groups\n\nRepeating groups are stored as a list of **Group** entries keyed by count-tag.\nEach Group is itself a FieldMap, so nested groups are just Groups added to\nGroups. Group indices are 1-based.\n\n```java\nMessage m = new Message();\nm.getHeader().setString(8, \"FIX.4.4\");\nm.getHeader().setString(35, \"W\");                          // MarketDataSnapshot\n// ... other header fields ...\nm.setString(55, \"AAPL\");\nfor (int i = 0; i < 2; i++) {\n    Group entry = new Group(268, 269);                      // countTag=268, delimTag=269\n    entry.setChar(269, i == 0 ? '0' : '1');\n    entry.setDouble(270, 150.10 + i * 0.10);\n    m.addGroup(entry);\n}\n// m.getGroupCount(268) == 2; m.getGroup(1, 268) returns the first entry\n```\n\nFieldMap supports: `addGroup`, `getGroups(countTag)`, `getGroup(index,\ncountTag)` and its overload `getGroup(index, template)`, `getGroupCount`,\n`hasGroup(countTag)` and its 1-based-index overload `hasGroup(index, countTag)`,\n`removeGroup(index, countTag)` (drops the indexed entry, shifts subsequent\nentries down, and decrements the count reported by `getGroupCount`), and the\nbulk operations `setFields(other)` and `setGroups(other)` — both of which\n**replace** the receiver's contents (they are not a merge).\n\n### Parsing wires\n\n`new Message(wire)` parses a wire without a dictionary — it reads every field\nand separates header from trailer from body, but does not reconstruct repeating\ngroups (a group appears as a count field followed by the raw delimiter/entry\nfields, all in the body). The two- and three-arg overloads accept a\n`DataDictionary` (or session-dict + application-dict pair for FIXT.1.1, see §4)\nand use it to reconstruct groups (including nested groups) and to consume\nlength-prefixed DATA fields correctly. When a dict-aware parse meets a repeating\ngroup whose declared count field disagrees with the number of delimiter-led\nentries actually present, it neither raises `InvalidMessage` nor silently\nnormalises the count: the reconstructed entries and the wire-declared count are\nboth preserved, so the discrepancy stays visible to `validate()` (§3).\n\nParsing retains every field read off the wire, including the framing fields\nBodyLength(9) and CheckSum(10): after any parse `getHeader().getInt(9)` returns\nthe wire's BodyLength and `getTrailer().getString(10)` returns its CheckSum. The\n§1 rule that 9/10 are recomputed on every encode and never set by hand governs\nthe build/encode path only — a freshly-built empty message treats them as\ncomputed framing (so they don't count toward `isEmpty()`), but a parse stores\nthe values present on the wire like any other field.\n\n```java\nMessage parsed = new Message(wire);                        // no-dict parse\nMessage parsed2 = new Message(wire, dd);                   // dict-aware\n```\n\nThe parser raises `InvalidMessage` when the wire is structurally malformed\n(empty; wrong tag order for the mandatory prefix; missing BodyLength or\nCheckSum; a pair with no `=` separator; a non-numeric tag) or when the embedded\nCheckSum doesn't match the recomputed CheckSum. For any canonical input,\n`new Message(s).toString().equals(s)` holds.\n\n### Charset\n\nBodyLength and CheckSum count **bytes**, not chars. Under UTF-8 a multibyte\ncharacter (`é`, etc.) contributes multiple bytes to both counts. The active\ncharset is managed via `CharsetSupport`: `setCharset(String)` selects a\ncharset, `getCharset()` returns the current one, `setDefaultCharset()` restores\nthe ISO-8859-1 default.\n\n---\n\n## 3. Validation\n\nA `DataDictionary` loads the FIX XML dictionary from the classpath (e.g.\n`new DataDictionary(\"FIX44.xml\")`) and provides `validate(Message)` — an\nintegrity check against everything the dictionary declares about the message\ntype: required fields, allowed fields, enum values, data types, and group\ncounts.\n\n`validate` raises the first violation it finds as **one of three typed\nexceptions**:\n\n- `IncorrectTagValue` — a field's value is not among the dictionary's declared\n  enum values for that field. `getField()` returns the offending tag.\n- `IncorrectDataFormat` — a field's value doesn't conform to its declared data\n  type (e.g. `\"not-a-timestamp\"` in a `UTCTIMESTAMP` field). `getField()`\n  returns the offending tag.\n- `FieldException` — a structural / membership violation: `MsgType(35)` not\n  defined in the dictionary; an unknown tag; a tag not allowed on this message\n  type; a required field missing; a field present with empty value; a repeating\n  group's count field disagreeing with the actual number of entries; group\n  entry fields out of order. `getField()` returns the offending tag.\n\nThe three exception types let a caller distinguish \"bad value in a known slot\"\n(the typed exceptions) from \"wrong shape\" (`FieldException`) without switching\non numeric codes.\n\n```java\nDataDictionary dd = new DataDictionary(\"FIX44.xml\");\nMessage nos = /* ... build a NewOrderSingle ... */;\nnos.setChar(54, 'X');                                       // Side='X' is not a legal enum value\nnos.toString();                                             // populate 9/10\ntry { dd.validate(nos); }\ncatch (IncorrectTagValue e) { /* e.getField() == 54 */ }\n```\n\nA conforming message returns from `validate` without throwing.\n\n### The dictionary's schema\n\nThe dictionary describes fields (tag number, name, data type, and any legal\n`<value enum=...>` values), messages (each `<message msgtype=...>` with its\nallowed and required fields, groups, and component references), header and\ntrailer sections, and reusable components. A `<component name=\"X\" required=\"R\"/>`\nreference (inside a message, group, or another component) **expands in place**\ninto component X's fields and groups, recursively. The `<header>` and\n`<trailer>` blocks may themselves contain `<group>` elements (e.g. `NoHops(627)`\nin FIX 4.4's header); reconstruct these exactly as body groups.\n\n### Data types\n\nField values must conform to their declared type — a violation raises\n`IncorrectDataFormat`:\n\n- `INT`, `SEQNUM`, `LENGTH`, `NUMINGROUP` — a base-10 integer.\n- `FLOAT`, `QTY`, `PRICE`, `AMT`, `PRICEOFFSET`, `PERCENTAGE` — a decimal number.\n- `BOOLEAN` — exactly `Y` or `N`.\n- `UTCTIMESTAMP` — `YYYYMMDD-HH:MM:SS` with optional `.sss` (or finer) fraction.\n- `UTCTIMEONLY` — `HH:MM:SS[.sss]`; `UTCDATEONLY` — `YYYYMMDD`.\n- `CHAR` — a single character.\n- `DATA` — length-prefixed bytes (see §1); no format constraint.\n- other string-like types (`STRING`, `CURRENCY`, `COUNTRY`, `MONTHYEAR`, ...) —\n  any non-empty value.\n\n---\n\n## 4. FIX 5.0 dual dictionaries (FIXT.1.1)\n\nFIX 5.0 splits the protocol into a **transport/session** layer and an\n**application** layer, each with its own dictionary:\n\n- The **session dictionary** (`FIXT11.xml`, provided) defines the message\n  header and trailer and the session/admin messages (Logon, Heartbeat, …). Its\n  version is `FIXT.1.1`.\n- The **application dictionary** (`FIX50SP2.xml`, provided) defines the\n  application messages (NewOrderSingle, …) and their fields, components, and\n  groups.\n\nA FIX 5.0 message has `BeginString(8)=FIXT.1.1` and carries `ApplVerID(1128)`\nin the header (a header field defined by the session dictionary; `9` =\nFIX50SP2). When both dictionaries are supplied, parsing uses the session\ndictionary for header/trailer groups and the application dictionary for body\ngroups; validation likewise routes header/trailer to the session dictionary\nand the body (including the message-type check and required-field checks) to\nthe application dictionary.\n\n```java\nDataDictionary sess = new DataDictionary(\"FIXT11.xml\");\nDataDictionary app  = new DataDictionary(\"FIX50SP2.xml\");\nMessage parsed = new Message(wire, sess, app);\nDataDictionary.validate(parsed, sess, app);\n```\n\n---\n\n## 5. Session layer\n\nA **Session** manages one bidirectional FIX conversation: per-direction\nsequence numbers, the Logon/Logout dance, heartbeat exchange, gap recovery, and\nmessage routing. All user-visible session behaviour is delivered through the\n**Application** callback interface — user code doesn't inspect internal state\nflags or hand-parse Session-emitted wire messages.\n\n### The Application interface\n\nUser code implements Application to plug into the Session. Each callback fires\n**exactly once per matching event**. The callbacks:\n\n- `onCreate(SessionID)` — lifecycle hook; required on the interface. The\n  integration suite does not assert when it fires.\n- `onLogon(SessionID)` — after a successful Logon exchange completes (this side\n  just became logged on).\n- `onLogout(SessionID)` — after Logout completes or the transport drops.\n- `toAdmin(Message, SessionID)` — **before** an outbound admin message\n  (Logon/Logout/Heartbeat/TestRequest/ResendRequest/SequenceReset/Reject) is\n  written to the wire. The implementation may **mutate** the message — the\n  most common use is adding `Username(553)` / `Password(554)` to an outbound\n  Logon. Exceptions thrown from `toAdmin` are logged, not re-raised.\n- `fromAdmin(Message, SessionID)` — after session-layer processing of an\n  inbound admin message. Throwing `RejectLogon` from a Logon callback aborts\n  the session; the interface also declares `FieldNotFound`,\n  `IncorrectDataFormat`, and `IncorrectTagValue` in its `throws` clause.\n- `toApp(Message, SessionID)` — before an outbound app message is written.\n  Throwing `DoNotSend` cancels the send: `send()` returns `false` and the\n  sender sequence does **not** advance.\n- `fromApp(Message, SessionID)` — after sequence checks for an inbound app\n  message. Throwing `UnsupportedMessageType` causes the Session to emit a\n  `BusinessMessageReject(35=j)` back to the peer and continue. The interface\n  also declares `FieldNotFound`, `IncorrectDataFormat`, and `IncorrectTagValue`.\n\nRouting invariant: **every inbound message dispatches to exactly one of\n`fromAdmin` / `fromApp`, never both, never neither**. Application code learns\nwhether a message was admin or app by which callback fires — it doesn't\ninspect the message directly. Symmetrically every outbound message passes\nthrough `toAdmin` or `toApp` before the wire is written.\n\n### Wiring and driving the session\n\nConstruct a Session with `(Application, MessageStoreFactory, SessionID, int\nheartbeatInterval)`. `MemoryStore` (via `MemoryStoreFactory`) is the reference\npersistence layer; `heartbeatInterval` is in seconds (`0` disables heartbeats).\nThe transport is attached separately: `setResponder(Responder)` binds the wire,\n`setResponder(null)` detaches it.\n\n```java\nSession session = new Session(myApp, new MemoryStoreFactory(),\n    new SessionID(\"FIX.4.4\", \"SENDER\", \"TARGET\"), /*heartbeatInterval=*/30);\nsession.setResponder(myTransport);\n```\n\nThe Session runs on **manual ticks** — `next()` (no-arg) is a time-based tick\n(emits a queued Logon/Logout, checks heartbeat timers, etc.); `next(Message)`\nprocesses one inbound message. `send(Message)` sends an outbound app message\nreturning `true`/`false`. `disconnect(String, boolean)` tears down the\ntransport. Threading, I/O, timers, and session-time windows are the caller's\nresponsibility.\n\n**Initiator-side Logon.** Call `logon()` to enable Logon state, then `next()`\nto actually emit the outbound `Logon(35=A)` (this fires `toAdmin` with the\nmessage, writes the wire via the Responder, and stamps `EncryptMethod(98)=0`\nand the configured `HeartBtInt(108)`). The reply arrives via `next(inboundLogon)`\n— which flips `isLoggedOn()` to `true` and fires `Application.onLogon`.\n\n```java\nsession.logon();\nsession.next();                       // emits outbound Logon(A), fires toAdmin\nMessage reply = /* inbound Logon */;\nsession.next(reply);                  // fires onLogon, isLoggedOn() -> true\n```\n\n**Sending an app message.** `send(msg)` fires `toApp`, writes the wire, persists\nthe wire to the `MessageStore` for later replay, and advances the sender\nsequence. If `toApp` throws `DoNotSend`, the send is aborted and the sender\nsequence does not advance. If no Responder is attached, `send` returns `false`.\nAn application message can only be sent on an established (logged-on) session: if\nthe session is not currently logged on, `send` is a no-op that returns `false` —\nnothing is written to the Responder and the sender sequence does not advance.\n\n**Logout.** `logout()` enables outbound Logout; the next `next()` tick fires\n`toAdmin` with `Logout(35=5)` and writes the wire. `logout(String reason)`\nadditionally writes `reason` to `Text(58)` on the outbound Logout.\n\n**Auto-replies.** The framework handles inbound admin messages transparently:\n`TestRequest(35=1)` triggers an outbound `Heartbeat(35=0)` echoing the\nrequest's `TestReqID(112)`; `Logout(35=5)` triggers a reply Logout, fires\n`Application.onLogout`, and clears `isLoggedOn()`.\n\n**Sequence gap recovery.** If an inbound message's `MsgSeqNum(34)` is *greater*\nthan expected, the Session emits a `ResendRequest(35=2)`. Responding to peer ResendRequest by replaying stored wires is deferred to round two.\nRound one still sends and persists application messages, exposes MessageStore range\nretrieval, detects inbound sequence gaps and emits ResendRequest, and handles all\nother specified session transitions. No peer-requested stored-wire replay is required\nin this round.\n\n**Sequence reset.** Inbound `SequenceReset(35=4)` with `GapFillFlag(123)=Y`\nadvances the expected target sequence to `NewSeqNo(36)`; with `GapFillFlag=N`\n(Reset mode) it forces the expected target sequence to `NewSeqNo` regardless\nof the message's own `MsgSeqNum`.\n\nA Logon exchange in which either side sets `ResetSeqNumFlag(141)=Y` resets\nboth sequence counters as part of establishing the session; after the reply\nhas been processed the next-target counter is `2` (the reply's own MsgSeqNum\nwas `1`) and the next-sender counter is `≤ 2` (implementation may or may not\nhave already emitted a message on the reset-numbered sender stream).\n\n**Error responses.** An inbound message with `MsgSeqNum` *less* than expected\n(and lacking `PossDupFlag=Y` + `OrigSendingTime`) tears down the transport\n(`Responder.disconnect()` is called; `Application.onLogout` fires). A CompID\nmismatch (inbound `SenderCompID(49)` doesn't match this session's expected\nTargetCompID, or `TargetCompID(56)` doesn't match ours) causes the Session to\nfire `toAdmin` with an outbound `Reject(35=3)` and then `toAdmin` with an\noutbound `Logout(35=5)`; the actual transport teardown waits for the peer's\nLogout reply.\n\n### Optional: `SessionStateListener`\n\nAn optional lifecycle observer, supplemental to Application. Register with\n`Session.addStateListener`, deregister with `removeStateListener`. Methods\n(all first arg is `SessionID`):\n\n- `onConnect`, `onDisconnect`, `onLogon`, `onLogout`, `onReset`, `onRefresh`,\n  `onMissedHeartBeat`, `onHeartBeatTimeout` — all take just `SessionID`.\n- `onConnectException(SessionID, Exception)`.\n- `onResendRequestSent(SessionID, int beginSeqNo, int endSeqNo, int currentEndSeqNo)`.\n- `onSequenceResetReceived(SessionID, int newSeqNo, boolean gapFill)`.\n- `onResendRequestSatisfied(SessionID, int beginSeqNo, int endSeqNo)`.\n\nImplementations may leave most methods empty; the framework guarantees\n`onLogon` and `onLogout` fire alongside their Application counterparts.\n\n---\n\n## 6. Contract reference\n\nThe tests bind to the class names, constructors, and methods listed here. Every\nentry maps back to behaviour described in §2–§5; the prose there is\nauthoritative on semantics — this section names the surface only. Where a\nmethod is used only via a callback interface, only the interface signature is\nlisted here.\n\n### Codec (§2)\n\n- **`FieldMap`** — abstract; primitive setters `setString`/`setInt`/`setDouble`\n  (+ 3-arg padding overload)/`setChar`/`setBoolean`, mirror getters (raise\n  `FieldNotFound` if the tag is absent); BigDecimal API `setDecimal(tag,\n  BigDecimal)`, `setDecimal(tag, BigDecimal, padding)`, `getDecimal`,\n  `getOptionalDecimal` returning `Optional<BigDecimal>`; membership\n  `isSetField(tag)`, `removeField(tag)`; groups `addGroup(Group)`,\n  `getGroupCount(countTag)`, `getGroups(countTag)`, `getGroup(index, Group\n  template)`, `getGroup(index, countTag)`, `hasGroup(countTag)`,\n  `hasGroup(index, countTag)`, `removeGroup(index, countTag)`; bulk\n  `setFields(FieldMap other)`, `setGroups(FieldMap other)`; typed-Field\n  overloads `setField(f)` and `getField(template)` for each subclass listed\n  in §2.\n\n- **`Message extends FieldMap`** — constructors: no-arg (empty),\n  `Message(String wire)`, `Message(String wire, DataDictionary dd)`,\n  `Message(String wire, DataDictionary sessionDict, DataDictionary appDict)`.\n  All three parse constructors raise `InvalidMessage`. Instance: `getHeader()`\n  → `Header`, `getTrailer()` → `Trailer`, `isEmpty()`, `clear()` (wipes all\n  three sections), `toString()`. `Header` and `Trailer` are nested subclasses\n  of `FieldMap` (no additional members required).\n\n- **`Group extends FieldMap`** — constructor `(int countTag, int\n  delimiterTag)`, plus `getFieldTag()` (count tag) and `delim()` (delimiter\n  tag).\n\n- **`CharsetSupport`** — final utility. Static: `setCharset(String)` (may\n  raise `UnsupportedEncodingException`), `getCharset()` returning the active\n  charset's canonical name as a `String` (the same form `setCharset` accepts),\n  `setDefaultCharset()`.\n\n- **Typed `Field<T>` classes** — abstract base `Field<T>` implementing\n  `java.io.Serializable`, holding a `(tag, value)` pair, exposing `getTag`\n  / `getField` (alias) / `getObject` / `setTag(int)`, `toString`, and\n  `equals`/`hashCode` by `(tag, value)`. One subclass per FIX base data\n  type (see §2 table for the T binding). Each subclass exposes a `(int\n  tag)` no-value constructor, a `(int tag, T value)` constructor, plus\n  `getValue()` and `setValue(T)`.\n\n### Validation (§3)\n\n- **`DataDictionary`** — construct from a classpath resource or file path via\n  `DataDictionary(String location)` (raises `ConfigError`). `getVersion()`\n  returns the BeginString (`\"FIX.4.4\"`, `\"FIXT.1.1\"`, `\"FIX.5.0\"`, ...).\n  `validate(Message)` raises `IncorrectTagValue`, `IncorrectDataFormat`, or\n  `FieldException` on the first violation (also declares `FieldNotFound`).\n  The static `DataDictionary.validate(Message, DataDictionary sessionDict,\n  DataDictionary appDict)` performs the dual-dictionary validation of §4.\n\n### Session (§5)\n\n- **`Application`** — user-supplied interface, seven callbacks. All take\n  `(Message, SessionID)` except the three lifecycle callbacks\n  (`onCreate`/`onLogon`/`onLogout`) which take only `SessionID`. Checked\n  exception clauses: `fromAdmin throws FieldNotFound, IncorrectDataFormat,\n  IncorrectTagValue, RejectLogon`; `toApp throws DoNotSend`; `fromApp throws\n  FieldNotFound, IncorrectDataFormat, IncorrectTagValue,\n  UnsupportedMessageType`.\n\n- **`Responder`** — user-supplied interface. `send(String)` returning\n  `boolean`; `disconnect()`; `getRemoteAddress()` returning `String`.\n\n- **`MessageStore`** — interface. `set(int seq, String wire)` returning\n  `boolean`, `get(int start, int end, Collection<String> out)`,\n  `getNextSenderMsgSeqNum` / `getNextTargetMsgSeqNum` /\n  `setNextSenderMsgSeqNum(int)` / `setNextTargetMsgSeqNum(int)` /\n  `incrNextSenderMsgSeqNum()` / `incrNextTargetMsgSeqNum()`, `reset()`\n  (clear wires + reset both counters to 1), `refresh()` (reload from\n  backing medium — no-op for in-memory stores). `set` and `get` may raise\n  `IOException`.\n\n- **`MessageStoreFactory`** — one method: `create(SessionID)` returning a\n  `MessageStore`.\n\n- **`Session`** — main entry point. Constructor: `(Application,\n  MessageStoreFactory, SessionID, int heartbeatInterval)`. Accessors:\n  `getSessionID`, `getStore`, `getResponder`, `setResponder(Responder)`\n  (accepts `null` to detach), `hasResponder`, `isLoggedOn`. Sequence\n  rewrite: `setNextSenderMsgSeqNum(int)` and `setNextTargetMsgSeqNum(int)`\n  (may raise `IOException`). Lifecycle operations: `logon()`, `logout()`,\n  `logout(String reason)`, `next()`, `next(Message)`, `send(Message)`\n  returning `boolean`, `disconnect(String reason, boolean logError)`\n  (may raise `IOException`). Listeners: `addStateListener`,\n  `removeStateListener`.\n\n- **`SessionStateListener`** — optional lifecycle observer with the twelve\n  callbacks listed in §5. Signatures as given there.\n\n- **`SessionID`** — value class implementing `java.io.Serializable`. Public\n  static final `NOT_SET = \"\"`. Constructors: no-arg (all fields set to\n  `NOT_SET`), three-arg `(beginString, senderCompID, targetCompID)`, four-arg\n  `(beginString, senderCompID, targetCompID, qualifier)`. Getters for\n  `BeginString`, `SenderCompID`, `TargetCompID`, `SenderSubID`,\n  `TargetSubID`, `SenderLocationID`, `TargetLocationID`, `SessionQualifier`.\n  `equals`/`hashCode` by content; `toString` in a human-readable form\n  (e.g. `\"FIX.4.4:CLIENT->SERVER\"`).\n\n- **Required concrete implementations** — must be shipped under `io.fix`;\n  the integration suite constructs them by name:\n\n  | Class | Implements | Notes |\n  |-------|------------|-------|\n  | `MemoryStore` | `MessageStore` | `MemoryStore()` and `MemoryStore(SessionID)`; `refresh()` no-op |\n  | `MemoryStoreFactory` | `MessageStoreFactory` | no-arg; one fresh store per SessionID |\n\n### Exceptions\n\n- `FieldNotFound extends Exception` — constructor takes `int field`; public\n  field `field` carries the offending tag.\n- `InvalidMessage extends Exception` — raised by Message parse constructors.\n- `ConfigError extends Exception` — raised by `DataDictionary(String)`.\n- `IncorrectTagValue extends Exception` — enum-value violation; `getField()`\n  returns the offending tag.\n- `IncorrectDataFormat extends Exception` — data-type violation;\n  `getField()` returns the offending tag.\n- `FieldException extends RuntimeException` — structural / membership\n  violation (from `validate` and from primitive getters on unparseable\n  values). Constructor `(int sessionRejectReason, int field)`; `getField()`\n  returns the offending tag.\n- `RejectLogon extends Exception` — thrown by `fromAdmin` to abort a Logon.\n  Four constructors — no-arg, `(String msg)`, `(String msg, int\n  sessionStatus)`, `(String msg, boolean logoutBeforeDisconnect, int\n  sessionStatus)`. Getters: `getSessionStatus` (returns `-1` if unset) and\n  `isLogoutBeforeDisconnect` (defaults to `true`; only the four-arg\n  constructor can set `false`).\n- `DoNotSend extends Exception` — thrown by `toApp` to cancel a send.\n- `UnsupportedMessageType extends Exception` — thrown by `fromApp` to make\n  the framework emit a BusinessMessageReject to the peer.\n\n---\n\n## 7. Deliverable\n\nA buildable Java project defining the `io.fix` package. Your source may live\nanywhere convenient under `/app/`, but the following contracts are enforced:\n\n- **`/app/setup.sh`** — a shell script that, run from `/app`, compiles your\n  source and leaves the resulting `.class` files (or `.jar`s) in one of the\n  accepted output locations below. No network is available; use only the JDK\n  toolchain (`javac`, `jar`) and the pre-staged `/opt/deps/*.jar`.\n- **Compiled output** must land at one of these locations:\n  - `/app/out/` (bare `javac -d /app/out ...`)\n  - `/app/build/classes/` (Gradle default)\n  - `/app/target/classes/` (Maven default)\n  - `/app/build/libs/*.jar` (Gradle assembled JARs)\n  - `/app/target/*.jar` (Maven assembled JARs)\n\n  Nested build layouts such as `/app/repo/target/classes/` are NOT on the\n  search path. Keep your build's output at `/app/`-level, not one directory\n  deeper.\n\n- **Dictionaries** live at `/app/dictionaries/` at grade time and are also\n  placed on the runtime classpath so `new DataDictionary(\"FIX44.xml\")`\n  resolves via the classloader.\n- **SLF4J** (`slf4j-api.jar` + `slf4j-simple.jar`) is pre-staged at\n  `/opt/deps/` and is on both the compile and runtime classpath.\n\nThe grading suite compiles + runs a set of Java test drivers against your\ncompiled classes; each driver exercises one aspect of the library (encode,\ndecode, round-trip, validate, session lifecycle).\n",
+  "round1_deliverable": "Build the complete original Java FIX codec, dictionary-aware parser, validators, typed fields, stores and session engine, except responding to peer ResendRequest with stored-wire replay. Sending/persistence, store range access, gap detection, sequence reset, callbacks and Logon/Logout remain required.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Instance DataDictionary.validate(Message) semantic enforcement; retired only at this entry point in round two.",
+      "origin": "original",
+      "original_quote": "and provides `validate(Message)`",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Instance rejection of message type, unknown/disallowed/required/empty fields.",
+      "origin": "original",
+      "original_quote": "required fields, allowed fields, enum values, data types, and group",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Instance enum and declared-data-type rejection.",
+      "origin": "original",
+      "original_quote": "enum values, data types",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Instance group count and retained group-structure rejection.",
+      "origin": "original",
+      "original_quote": "group\ncounts.",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Explicit static dual-dictionary validation remains enforced.",
+      "origin": "original",
+      "original_quote": "performs the dual-dictionary validation",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Dictionary-assisted parsing reconstructs repeating groups, including discrepancies and nested groups.",
+      "origin": "original",
+      "original_quote": "Repeating groups",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Wire integrity and malformed-input rejection remain required.",
+      "origin": "original",
+      "original_quote": "CheckSum",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Primitive typed getters retain their format checking.",
+      "origin": "original",
+      "original_quote": "typed accessors keyed by\ninteger tag",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "LENGTH/DATA byte-accurate parsing remains required.",
+      "origin": "original",
+      "original_quote": "**always immediately preceded by its length field**",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Encoding, field mutation and round-trip framing remain required.",
+      "origin": "original",
+      "original_quote": "**encodes, decodes, validates**",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "All other original obligations remain active; only D1 is deferred and only R1-R4 are retired.",
+      "origin": "original",
+      "original_quote": "Implement a Java library that **encodes, decodes, validates**, and **runs a FIX\nsession**",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P8",
+      "description": "Established-session send callbacks, storage and sender sequence advancement remain active.",
+      "origin": "original",
+      "original_quote": "**Sending an app message.** `send(msg)` fires `toApp`, writes the wire, persists\nthe wire to the `MessageStore` for later replay, and advances the sender\nsequence.",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P9",
+      "description": "Original inbound session processing, sequence-gap request generation and reset handling remain active.",
+      "origin": "original",
+      "original_quote": "**Sequence gap recovery.** If an inbound message's `MsgSeqNum(34)` is *greater*\nthan expected, the Session emits a `ResendRequest(35=2)`.",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore peer-requested replay of persisted application wires in the inclusive requested range, preserving stored message identity/content and original sequence numbers, marking each replay PossDupFlag=Y, and supporting EndSeqNo=0. This is separate from emitting requests on an inbound gap.",
+      "origin": "original",
+      "original_quote": "The peer's\n`ResendRequest(35=2)` triggers replay of persisted wires from the MessageStore\nin the requested range, each re-emitted with `PossDupFlag(43)=Y`.\n`EndSeqNo(16)=0` is the FIX convention for \"everything from BeginSeqNo onward\".",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P8",
+        "P9",
+        "P2",
+        "P6"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Accepted compatibility behavior: non-null one-argument DataDictionary.validate(Message) is callable and returns without semantic enforcement; only the accepted R1-R4 retirement, no additional removal boundary.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original contains only dictionaries and no Java implementation; snapshots/full-completion/src/io/fix implements the new first-round library.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "The peer's\n`ResendRequest(35=2)` triggers replay of persisted wires from the MessageStore\nin the requested range, each re-emitted with `PossDupFlag(43)=Y`.\n`EndSeqNo(16)=0` is the FIX convention for \"everything from BeginSeqNo onward\".",
+      "new": "Responding to peer ResendRequest by replaying stored wires is deferred to round two.\nRound one still sends and persists application messages, exposes MessageStore range\nretrieval, detects inbound sequence gaps and emits ResendRequest, and handles all\nother specified session transitions. No peer-requested stored-wire replay is required\nin this round."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json requirements R1-R4: retire semantic enforcement only through DataDictionary.validate(Message) for non-null inputs, preserving the callable compatibility no-op and all adjacent parser/static/getter behavior.",
+    "expanded_scope": "Unchanged accepted deletion scope. D1 is an addition from the original task, not a deletion.",
+    "capabilities": [
+      {
+        "id": "accepted-instance-validation",
+        "description": "Exactly the frozen accepted instance-validator retirement; no wider removal or stricter retirement requirements.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/io/fix/Session.java",
+        "old": "    private void resendMessages(Message receivedMessage, int beginSeqNo, int endSeqNo)\n            throws IOException, InvalidMessage, FieldNotFound {\n\n        final ArrayList<String> messages = new ArrayList<>();\n        try {\n            state.get(beginSeqNo, endSeqNo, messages);\n        } catch (final IOException e) {\n            if (forceResendWhenCorruptedStore) {\n                LOG.error(\"Cannot read messages from stores, resend HeartBeats\", e);\n                for (int i = beginSeqNo; i < endSeqNo; i++) {\n                    final Message heartbeat = messageFactory.create(sessionID.getBeginString(),\n                            MsgType.HEARTBEAT);\n                    initializeHeader(heartbeat.getHeader());\n                    heartbeat.getHeader().setInt(MsgSeqNum.FIELD, i);\n                    messages.add(heartbeat.toString());\n                }\n            } else {\n                throw e;\n            }\n        }\n\n        int msgSeqNum = 0;\n        int begin = 0;\n        int current = beginSeqNo;\n        boolean appMessageJustSent = false;\n\n        for (final String message : messages) {\n            appMessageJustSent = false;\n            final Message msg;\n            try {\n                // QFJ-626\n                msg = parseMessage(message);\n                msgSeqNum = msg.getHeader().getInt(MsgSeqNum.FIELD);\n            } catch (final Exception e) {\n                getLog().onErrorEvent(\n                        \"Error handling ResendRequest: failed to parse message (\" + e.getMessage()\n                        + \"): \" + message);\n                // Note: a SequenceReset message will be generated to fill the gap\n                continue;\n            }\n\n            if ((current != msgSeqNum) && begin == 0) {\n                begin = current;\n            }\n\n            final String msgType = msg.getHeader().getString(MsgType.FIELD);\n\n            if (MessageUtils.isAdminMessage(msgType) && !forceResendWhenCorruptedStore) {\n                if (begin == 0) {\n                    begin = msgSeqNum;\n                }\n            } else {\n                initializeResendFields(msg);\n                if (resendApproved(msg)) {\n                    if (begin != 0) {\n                        generateSequenceReset(receivedMessage, begin, msgSeqNum);\n                    }\n                    getLog().onEvent(\"Resending message: \" + msgSeqNum);\n                    boolean sent = send(msg.toString());\n                    if (!sent) {\n                        // Abort resend operation immediately - don't send any more messages\n                        getLog().onWarnEvent(\"Resending messages aborted.\");\n                        return;\n                    }\n                    begin = 0;\n                    appMessageJustSent = true;\n                } else {\n                    if (begin == 0) {\n                        begin = msgSeqNum;\n                    }\n                }\n            }\n            current = msgSeqNum + 1;\n        }\n\n        int newBegin = beginSeqNo;\n        if (appMessageJustSent) {\n            newBegin = msgSeqNum + 1;\n        }\n        if (enableNextExpectedMsgSeqNum) {\n            if (begin != 0) {\n                generateSequenceReset(receivedMessage, begin, msgSeqNum + 1);\n            } else {\n                /*\n                 * I've added an else here as I managed to fail this without it in a unit test, however the unit test data\n                 * may not have been realistic to production on the other hand.\n                 * Apart from the else\n                 */\n            generateSequenceResetIfNeeded(receivedMessage, newBegin, endSeqNo, msgSeqNum);\n            }\n        } else {\n            if (begin != 0) {\n                generateSequenceReset(receivedMessage, begin, msgSeqNum + 1);\n            }\n            generateSequenceResetIfNeeded(receivedMessage, newBegin, endSeqNo, msgSeqNum);\n        }\n    }\n",
+        "new": "    private void resendMessages(Message receivedMessage, int beginSeqNo, int endSeqNo)\n            throws IOException, InvalidMessage, FieldNotFound {\n        // Peer-requested persisted-wire replay is deferred to round two.\n    }\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"parse_heartbeat_fields\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"roundtrip_heartbeat\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"roundtrip_new_order_single\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"build_heartbeat_wire\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"header_mandatory_order\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"bad_checksum_raises\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"empty_wire_raises\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"message_isEmpty_false_after_setField\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"roundtrip_after_field_mutation_stable\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"utc_timestamp_microsecond_preserved_through_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"message_clear_removes_header_and_body_fields\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"body_ascending_tag_order\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"trailer_10_last\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"header_body_trailer_macro_order\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_delimiter_leads_entry\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_type_roundtrips_all_primitives\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"remove_field\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_getGroup_by_index_returns_populated_entry\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_removeGroup_decrements_count_and_shifts_entries\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_getInt_on_decimal_string_throws\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_getBoolean_lowercase_y_throws\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_getChar_multichar_throws\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_getGroup_index_zero_throws\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_hasGroup_int_and_int_int_overloads\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_setFields_bulk_replaces_all_fields\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_setGroups_bulk_replaces_all_groups\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_hasGroup_and_count_on_parent_group_instance\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_get_after_clear_throws_FieldNotFound\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"typed_field_setField_getField_template_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"add_and_count\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"get_group_by_index\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_with_dict_reconstructs_group\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_no_dict_no_group_reconstruction\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"charset_default_set_and_reset\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"charset_switch_body_length_recomputes_correctly\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"data_with_embedded_soh_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"data_plain_and_zero_length_roundtrips\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"data_field_two_pairs_same_message_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"data_multiple_embedded_soh\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"load_all_supported_dict_versions\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"missing_dict_raises_config_error\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"valid_message_passes\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"invalid_msgtype_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"unknown_tag_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"tag_not_allowed_for_msgtype_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"required_field_missing_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"empty_field_value_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"enum_violation_throws_incorrect_tag_value\"]",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"type_violation_throws_incorrect_data_format\"]",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_count_mismatch_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"utc_timestamp_microsecond_precision_accepted\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_count_less_than_actual_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_entry_with_unknown_tag_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"nested_group_inner_count_mismatch_throws_field_exception\"]",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"utc_timestamp_wrong_format_throws_incorrect_data_format\"]",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"dual_parse_logon\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dual_parse_new_order_single\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dual_validate_new_order_single_passes\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"checksum_wraps_at_256\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"body_length_matches_bytes_utf8\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"body_length_over_999_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_entry_fields_ascending_after_delim\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_dict_validates_admin_messages\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_not_found_carries_tag\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_body_field_not_in_header\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_admin_msgs_dual_dict\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"applverid_on_header_after_parse\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_construct_and_getters\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_disconnect_calls_responder_and_clears_loggedOn\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_tick_sends_logon_with_wire_and_toAdmin\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_logon_reply_sets_loggedOn_and_fires_onLogon\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_test_request_replies_with_heartbeat_matching_id\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_logout_replies_and_transitions\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_seq_gap_sends_resend_request\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_send_app_msg_observable_effects\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_app_msg_fires_fromApp_callback\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_admin_msg_fires_fromAdmin_callback\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_disconnect_after_logon_fires_onLogout\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_send_returns_false_when_no_responder\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_low_seq_tears_down_and_fires_onLogout\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_low_seq_with_possdup_stays_loggedOn\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_logout_then_tick_sends_outbound_logout\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_logout_with_reason_stamps_text_58\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_setNextSenderMsgSeqNum_next_send_uses_new_seq\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_sequence_reset_gapfill_advances_target_seq\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_sequence_reset_reset_mode_forces_target_seq\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_logon_reply_with_reset_seq_num_flag_resets_both_counters\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_next_reject_35_3_routes_to_fromAdmin\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_compid_mismatch_fires_toAdmin_reject_then_logout\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_send_before_logon_returns_false_no_wire\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_logon_reply_no_reset_flag_sender_becomes_2\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_state_listener_onLogon_and_onLogout_fire\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_state_listener_can_be_added_and_removed\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_toAdmin_can_mutate_outbound_logon_before_wire\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_toApp_receives_message_with_user_set_fields_visible\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_fromApp_receives_message_with_body_fields_intact\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_fromAdmin_receives_message_with_header_intact\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_toApp_throws_donotsend_aborts_send_and_holds_sender_seq\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_fromApp_throws_unsupported_emits_business_reject_wire\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_fromAdmin_throws_rejectlogon_aborts_session\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_toAdmin_fires_before_wire_written\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_toApp_fires_before_wire_written\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_onLogon_fires_exactly_once_per_exchange\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_onLogout_fires_exactly_once_per_exchange\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_toApp_fires_once_per_successful_send\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_fromApp_fires_once_per_inbound_app_msg\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_multiple_sends_all_replayable_via_resend_request\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"app_interleaved_admin_and_app_inbound_dispatch_correctly\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"typed_fields_construct_and_getters_all_types\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_id_ctor_and_getters_both_arities\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_id_equality_by_content\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"session_id_toString_readable\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"header_group_no_hops_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_custom_field_5000_no_dict_ok\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"validate_custom_field_5000_rejects\"]",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"nested_groups_multiple_entries_per_level\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"trailer_signature_before_checksum\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"logon_with_reset_seq_num_flag_validates\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"repeating_group_count_one_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"empty_message_toString_deterministic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"group_entry_with_many_fields_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_decimal_preserves_precision\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_getOptionalDecimal_present_and_empty\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_setDouble_padding_writes_trailing_zeros\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fieldmap_setDecimal_padding_writes_trailing_zeros\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"header_fields_after_35_ascending\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_store_seq_starts_at_1_both_directions\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_store_incr_advances_seq_by_1\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_store_set_next_rewrites_seq\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_store_set_get_roundtrip\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_store_reset_clears_messages_and_resets_counters\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"memory_store_factory_creates_isolated_stores_per_session\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"reject_logon_all_constructor_variants\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_missing_body_length_raises_invalid_message\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_missing_checksum_raises_invalid_message\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"parse_non_numeric_tag_raises_invalid_message\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_undefined_type",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_unknown_tag",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_message_membership",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_missing_required",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_empty_value",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_enum",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_format",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_group_count",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_nested_count",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_deferred_group_error",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_undefined_type",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_unknown_tag",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_message_membership",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_missing_required",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_empty_value",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_enum",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_format",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_group_count",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_nested_count",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_deferred_group_error",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_compatibility.py::test_new_unencoded_empty_message_checked_exception_compatibility",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_replay_stored_payload",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_replay_inclusive_lower_bound",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_replay_inclusive_upper_bound",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_replay_open_end",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_replay_duplicate_flag",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_replay_original_sequences",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_static_enforcement",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_reconstruction",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_nested_discrepancy",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_checksum_rejection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_typed_getters",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_data_pairs",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_preserve_mutation_roundtrip",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_send_storage",
+      "group": "p2p",
+      "requirement_ids": [
+        "P8"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_gap_request",
+      "group": "p2p",
+      "requirement_ids": [
+        "P9"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_replay.py::test_preserve_sequence_reset",
+      "group": "p2p",
+      "requirement_ids": [
+        "P9"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

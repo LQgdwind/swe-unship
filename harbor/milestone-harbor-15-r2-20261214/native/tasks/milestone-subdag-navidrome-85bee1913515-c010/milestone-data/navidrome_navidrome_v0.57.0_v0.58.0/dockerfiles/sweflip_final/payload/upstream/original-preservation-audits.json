@@ -1,0 +1,152 @@
+{
+  "protocol": "original-preservation-audit-v1",
+  "files": [
+    {
+      "path": "persistence/scoped_original_artist_preservation_test.go",
+      "content": "package persistence\n\nimport (\n    \"github.com/Masterminds/squirrel\"\n    \"github.com/navidrome/navidrome/model\"\n    \"github.com/navidrome/navidrome/model/request\"\n    . \"github.com/onsi/ginkgo/v2\"\n    . \"github.com/onsi/gomega\"\n)\n\n// Retain original observable assertions under the scoped library-aware API.\n// This additive file never replaces or edits an official test file.\nvar _ = Describe(\"ScopedOriginalArtistPreservation\", func() {\n    var admin, regular model.ArtistRepository\n    var media model.MediaFileRepository\n    var library model.Library\n    BeforeEach(func() {\n        ctx := request.WithUser(GinkgoT().Context(), adminUser)\n        admin = NewArtistRepository(ctx, GetDBXBuilder())\n        lr := NewLibraryRepository(ctx, GetDBXBuilder())\n        library = model.Library{Name: \"Scoped original preservation\", Path: \"/scoped-original-preservation\"}\n        Expect(lr.Put(&library)).To(Succeed())\n        user := createUserWithLibraries(\"scoped-original-user\", []int{library.ID})\n        ur := NewUserRepository(ctx, GetDBXBuilder())\n        Expect(ur.Put(&user)).To(Succeed())\n        Expect(ur.SetUserLibraries(user.ID, []int{library.ID})).To(Succeed())\n        regular = NewArtistRepository(request.WithUser(GinkgoT().Context(), user), GetDBXBuilder())\n        media = NewMediaFileRepository(request.WithUser(GinkgoT().Context(), user), GetDBXBuilder())\n        raw := admin.(*artistRepository)\n        DeferCleanup(func() {\n            _, err := raw.executeSQL(squirrel.Delete(\"library_artist\").Where(squirrel.Eq{\"library_id\": library.ID}))\n            Expect(err).ToNot(HaveOccurred())\n            _, err = raw.executeSQL(squirrel.Delete(\"user_library\").Where(squirrel.Eq{\"user_id\": user.ID}))\n            Expect(err).ToNot(HaveOccurred())\n            _, err = raw.executeSQL(squirrel.Delete(\"artist\").Where(squirrel.Eq{\"id\": []string{\"test-mbid-artist\", \"scoped-second\", \"scoped-missing\"}}))\n            Expect(err).ToNot(HaveOccurred())\n            _, err = raw.executeSQL(squirrel.Delete(\"user\").Where(squirrel.Eq{\"id\": user.ID}))\n            Expect(err).ToNot(HaveOccurred())\n            _, err = raw.executeSQL(squirrel.Delete(\"library\").Where(squirrel.Eq{\"id\": library.ID}))\n            Expect(err).ToNot(HaveOccurred())\n        })\n        artists := []model.Artist{\n            {ID: \"test-mbid-artist\", Name: \"Test MBID Artist\", OrderArtistName: \"test mbid artist\", MbzArtistID: \"550e8400-e29b-41d4-a716-446655440010\"},\n            {ID: \"scoped-second\", Name: \"Second Artist\", OrderArtistName: \"second artist\"},\n            {ID: \"scoped-missing\", Name: \"Missing Artist\", OrderArtistName: \"missing artist\", MbzArtistID: \"550e8400-e29b-41d4-a716-446655440012\"},\n        }\n        for i := range artists {\n            Expect(admin.Put(&artists[i])).To(Succeed())\n            Expect(lr.AddArtist(library.ID, artists[i].ID)).To(Succeed())\n            _, err := raw.executeSQL(squirrel.Update(\"library_artist\").Set(\"stats\", `{\"total\":{\"m\":1,\"a\":1,\"s\":1},\"artist\":{\"m\":1,\"a\":1,\"s\":1}}`).Where(squirrel.Eq{\"library_id\": library.ID, \"artist_id\": artists[i].ID}))\n            Expect(err).ToNot(HaveOccurred())\n        }\n        _, err := raw.executeSQL(squirrel.Update(\"artist\").Set(\"missing\", true).Where(squirrel.Eq{\"id\": \"scoped-missing\"}))\n        Expect(err).ToNot(HaveOccurred())\n    })\n    It(\"retains MBID identity and name\", func() {\n        results, err := admin.Search(\"550e8400-e29b-41d4-a716-446655440010\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(HaveLen(1))\n        Expect(results[0].ID).To(Equal(\"test-mbid-artist\"))\n        Expect(results[0].Name).To(Equal(\"Test MBID Artist\"))\n    })\n    It(\"retains unknown MBID empty result\", func() {\n        results, err := admin.Search(\"550e8400-e29b-41d4-a716-446655440099\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(BeEmpty())\n    })\n    It(\"retains admin missing GetAll\", func() {\n        // Match the original unfiltered admin fixture: its two original artists plus our missing artist.\n        raw := admin.(*artistRepository)\n        _, err := raw.executeSQL(squirrel.Delete(\"library_artist\").Where(squirrel.Eq{\"library_id\": library.ID, \"artist_id\": []string{\"test-mbid-artist\", \"scoped-second\"}}))\n        Expect(err).ToNot(HaveOccurred())\n        _, err = raw.executeSQL(squirrel.Delete(\"artist\").Where(squirrel.Eq{\"id\": []string{\"test-mbid-artist\", \"scoped-second\"}}))\n        Expect(err).ToNot(HaveOccurred())\n        artists, err := admin.GetAll()\n        Expect(err).ToNot(HaveOccurred())\n        Expect(artists).To(HaveLen(3))\n    })\n    It(\"retains admin missing GetIndex\", func() {\n        idx, err := admin.GetIndex(true, []int{library.ID})\n        Expect(err).ToNot(HaveOccurred())\n        total := 0\n        for _, ix := range idx { total += len(ix.Artists) }\n        Expect(total).To(Equal(3))\n    })\n    It(\"retains regular missing GetAll exclusion\", func() {\n        artists, err := regular.GetAll(model.QueryOptions{Filters: squirrel.Eq{\"artist.missing\": false}})\n        Expect(err).ToNot(HaveOccurred())\n        Expect(artists).To(HaveLen(2))\n    })\n    It(\"retains regular missing Search exclusion\", func() {\n        res, err := regular.Search(\"missing\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(res).To(BeEmpty())\n    })\n    It(\"retains regular missing GetIndex exclusion\", func() {\n        idx, err := regular.GetIndex(false, []int{library.ID})\n        Expect(err).ToNot(HaveOccurred())\n        total := 0\n        for _, ix := range idx { total += len(ix.Artists) }\n        Expect(total).To(Equal(2))\n    })\n\n    makeMedia := func(missing bool) {\n        value := model.MediaFile{\n            ID: \"test-mbid-mediafile\", Title: \"Test MBID MediaFile\",\n            MbzRecordingID: \"550e8400-e29b-41d4-a716-446655440020\",\n            MbzReleaseTrackID: \"550e8400-e29b-41d4-a716-446655440021\",\n            LibraryID: library.ID, Path: \"/test/path/test.mp3\",\n        }\n        if missing {\n            value.ID = \"test-missing-mbid-mediafile\"\n            value.MbzRecordingID = \"550e8400-e29b-41d4-a716-446655440022\"\n            value.Missing = true\n        }\n        Expect(media.Put(&value)).To(Succeed())\n        // Exercise a real library accessible to the regular exercising user.\n        DeferCleanup(func() {\n            _, err := admin.(*artistRepository).executeSQL(squirrel.Delete(\"media_file\").Where(squirrel.Eq{\"id\": value.ID}))\n            Expect(err).ToNot(HaveOccurred())\n        })\n    }\n    It(\"retains artist missing MBID false-case exclusion\", func() {\n        results, err := admin.Search(\"550e8400-e29b-41d4-a716-446655440012\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(BeEmpty())\n    })\n    It(\"retains admin missing text Search false-case exclusion\", func() {\n        results, err := admin.Search(\"Missing Artist\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(BeEmpty())\n    })\n    It(\"retains media recording MBID identity\", func() {\n        makeMedia(false)\n        results, err := media.Search(\"550e8400-e29b-41d4-a716-446655440020\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(HaveLen(1))\n        Expect(results[0].ID).To(Equal(\"test-mbid-mediafile\"))\n        Expect(results[0].Title).To(Equal(\"Test MBID MediaFile\"))\n    })\n    It(\"retains media release-track MBID identity\", func() {\n        makeMedia(false)\n        results, err := media.Search(\"550e8400-e29b-41d4-a716-446655440021\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(HaveLen(1))\n        Expect(results[0].ID).To(Equal(\"test-mbid-mediafile\"))\n        Expect(results[0].Title).To(Equal(\"Test MBID MediaFile\"))\n    })\n    It(\"retains media unknown MBID empty result\", func() {\n        makeMedia(false)\n        results, err := media.Search(\"550e8400-e29b-41d4-a716-446655440099\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(BeEmpty())\n    })\n    It(\"retains media missing MBID false-case exclusion\", func() {\n        makeMedia(true)\n        results, err := media.Search(\"550e8400-e29b-41d4-a716-446655440022\", 0, 10)\n        Expect(err).ToNot(HaveOccurred())\n        Expect(results).To(BeEmpty())\n    })\n})\n",
+      "content_sha256": "7a1a1a0ab8a6446ad49001d8575ae8b1a27b211a3b38496ff7e1e98a299cbb2c",
+      "test_ids": [
+        "ScopedOriginalArtistPreservation / retains MBID identity and name",
+        "ScopedOriginalArtistPreservation / retains unknown MBID empty result",
+        "ScopedOriginalArtistPreservation / retains admin missing GetAll",
+        "ScopedOriginalArtistPreservation / retains admin missing GetIndex",
+        "ScopedOriginalArtistPreservation / retains regular missing GetAll exclusion",
+        "ScopedOriginalArtistPreservation / retains regular missing Search exclusion",
+        "ScopedOriginalArtistPreservation / retains regular missing GetIndex exclusion",
+        "ScopedOriginalArtistPreservation / retains artist missing MBID false-case exclusion",
+        "ScopedOriginalArtistPreservation / retains admin missing text Search false-case exclusion",
+        "ScopedOriginalArtistPreservation / retains media recording MBID identity",
+        "ScopedOriginalArtistPreservation / retains media release-track MBID identity",
+        "ScopedOriginalArtistPreservation / retains media unknown MBID empty result",
+        "ScopedOriginalArtistPreservation / retains media missing MBID false-case exclusion"
+      ],
+      "original_assertion_sources": [
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(results).To(HaveLen(1))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(results[0].ID).To(Equal(\"test-mbid-artist\"))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(results[0].Name).To(Equal(\"Test MBID Artist\"))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(results).To(BeEmpty())"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(artists).To(HaveLen(3))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(total).To(Equal(3))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(artists).To(HaveLen(2))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(res).To(BeEmpty())"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/artist_repository_test.go",
+          "sha256": "e8c3b42376a0420e49ef4675c654db9dd78415e0194262bda55cc592d7251d4c",
+          "assertion_literal": "Expect(total).To(Equal(2))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/mediafile_repository_test.go",
+          "sha256": "4e3307c1e78a31fe7eee166fadbc24ca1e851da12fa8244e5beee6ac9f73dd0a",
+          "assertion_literal": "Expect(results).To(HaveLen(1))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/mediafile_repository_test.go",
+          "sha256": "4e3307c1e78a31fe7eee166fadbc24ca1e851da12fa8244e5beee6ac9f73dd0a",
+          "assertion_literal": "Expect(results[0].ID).To(Equal(\"test-mbid-mediafile\"))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/mediafile_repository_test.go",
+          "sha256": "4e3307c1e78a31fe7eee166fadbc24ca1e851da12fa8244e5beee6ac9f73dd0a",
+          "assertion_literal": "Expect(results[0].Title).To(Equal(\"Test MBID MediaFile\"))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "persistence/mediafile_repository_test.go",
+          "sha256": "4e3307c1e78a31fe7eee166fadbc24ca1e851da12fa8244e5beee6ac9f73dd0a",
+          "assertion_literal": "Expect(results).To(BeEmpty())"
+        }
+      ]
+    },
+    {
+      "path": "scanner/scoped_original_missing_emission_test.go",
+      "content": "package scanner\n\nimport (\n\t\"context\"\n\t\"time\"\n\n\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/navidrome/navidrome/tests\"\n\t. \"github.com/onsi/ginkgo/v2\"\n\t. \"github.com/onsi/gomega\"\n)\n\nvar _ = Describe(\"ScopedOriginalMissingEmission\", func() {\n\tvar (\n\t\tphase *phaseMissingTracks\n\t\tctx   context.Context\n\t\tds    model.DataStore\n\t\tmr    *tests.MockMediaFileRepo\n\t\tlr    *tests.MockLibraryRepo\n\t\tstate *scanState\n\t)\n\n\tBeforeEach(func() {\n\t\tctx = context.Background()\n\t\tmr = tests.CreateMockMediaFileRepo()\n\t\tlr = &tests.MockLibraryRepo{}\n\t\tlr.SetData(model.Libraries{{ID: 1, LastScanStartedAt: time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)}})\n\t\tds = &tests.MockDataStore{MockedMediaFile: mr, MockedLibrary: lr}\n\t\tstate = &scanState{\n\t\t\tlibraries: model.Libraries{{ID: 1, LastScanStartedAt: time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)}},\n\t\t}\n\t\tphase = createPhaseMissingTracks(ctx, state, ds)\n\t})\n\n    It(\"retains matched group and emits missing-only group\", func() {\n        mr.SetData(model.MediaFiles{\n            {ID: \"1\", PID: \"A\", Missing: true, LibraryID: 1},\n            {ID: \"2\", PID: \"B\", Missing: true, LibraryID: 1},\n            {ID: \"3\", PID: \"A\", Missing: false, LibraryID: 1},\n        })\n        var emitted []*missingTracks\n        err := phase.produce(func(tracks *missingTracks) { emitted = append(emitted, tracks) })\n        Expect(err).ToNot(HaveOccurred())\n        Expect(emitted).To(HaveLen(2))\n        var pidA, pidB *missingTracks\n        for _, group := range emitted {\n            if group.pid == \"A\" { pidA = group }\n            if group.pid == \"B\" { pidB = group }\n        }\n        Expect(pidA).ToNot(BeNil())\n        // The old single matched group's observations remain literal. The\n        // full emitted result above separately enforces the evolved count.\n        produced := []*missingTracks{pidA}\n        Expect(produced[0].pid).To(Equal(\"A\"))\n        Expect(produced[0].missing).To(HaveLen(1))\n        Expect(produced[0].matched).To(HaveLen(1))\n        Expect(pidB).ToNot(BeNil())\n        Expect(pidB.missing).To(HaveLen(1))\n        Expect(pidB.matched).To(HaveLen(0))\n    })\n})\n",
+      "content_sha256": "ebbf1532251e513207a8fd3b736d32341ae3cd27c7c457bf4295fe8375c8358b",
+      "test_ids": [
+        "ScopedOriginalMissingEmission / retains matched group and emits missing-only group"
+      ],
+      "original_assertion_sources": [
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "scanner/phase_2_missing_tracks_test.go",
+          "sha256": "3f14a589b7d8fe84bd87a19753ece9dcab427222347022d94ce824fddeb2bcb9",
+          "assertion_literal": "Expect(produced[0].pid).To(Equal(\"A\"))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "scanner/phase_2_missing_tracks_test.go",
+          "sha256": "3f14a589b7d8fe84bd87a19753ece9dcab427222347022d94ce824fddeb2bcb9",
+          "assertion_literal": "Expect(produced[0].missing).To(HaveLen(1))"
+        },
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "scanner/phase_2_missing_tracks_test.go",
+          "sha256": "3f14a589b7d8fe84bd87a19753ece9dcab427222347022d94ce824fddeb2bcb9",
+          "assertion_literal": "Expect(produced[0].matched).To(HaveLen(1))"
+        }
+      ]
+    },
+    {
+      "path": "server/nativeapi/scoped_original_config_preservation_test.go",
+      "content": "package nativeapi\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\n\t\"github.com/navidrome/navidrome/conf\"\n\t\"github.com/navidrome/navidrome/conf/configtest\"\n\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/navidrome/navidrome/model/request\"\n\t. \"github.com/onsi/ginkgo/v2\"\n\t. \"github.com/onsi/gomega\"\n)\n\nvar _ = Describe(\"getConfig\", func() {\n\tBeforeEach(func() {\n\t\tDeferCleanup(configtest.SetupConfig())\n\t})\n\n\tContext(\"when user is not admin\", func() {\n\t\tIt(\"returns unauthorized\", func() {\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: false})\n\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusUnauthorized))\n\t\t})\n\t})\n\n\tContext(\"when user is admin\", func() {\n\t\tIt(\"returns config successfully\", func() {\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: true})\n\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusOK))\n\t\t\tvar resp configResponse\n\t\t\tExpect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())\n\t\t\tExpect(resp.ID).To(Equal(\"config\"))\n\t\t\tExpect(resp.ConfigFile).To(Equal(conf.Server.ConfigFile))\n\t\t\tExpect(resp.Config).ToNot(BeEmpty())\n\t\t})\n\n\t\tIt(\"redacts sensitive fields\", func() {\n\t\t\tconf.Server.LastFM.ApiKey = \"secretapikey123\"\n\t\t\tconf.Server.Spotify.Secret = \"spotifysecret456\"\n\t\t\tconf.Server.PasswordEncryptionKey = \"encryptionkey789\"\n\t\t\tconf.Server.DevAutoCreateAdminPassword = \"adminpassword123\"\n\t\t\tconf.Server.Prometheus.Password = \"prometheuspass\"\n\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: true})\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusOK))\n\t\t\tvar resp configResponse\n\t\t\tExpect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())\n\n\t\t\t// Check LastFM.ApiKey (partially masked)\n\t\t\tlastfm, ok := resp.Config[\"LastFM\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(lastfm[\"ApiKey\"]).To(Equal(\"s*************3\"))\n\n\t\t\t// Check Spotify.Secret (partially masked)\n\t\t\tspotify, ok := resp.Config[\"Spotify\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(spotify[\"Secret\"]).To(Equal(\"s**************6\"))\n\n\t\t\t// Check PasswordEncryptionKey (fully masked)\n\t\t\tExpect(resp.Config[\"PasswordEncryptionKey\"]).To(Equal(\"****\"))\n\n\t\t\t// Check DevAutoCreateAdminPassword (fully masked)\n\t\t\tExpect(resp.Config[\"DevAutoCreateAdminPassword\"]).To(Equal(\"****\"))\n\n\t\t\t// Check Prometheus.Password (fully masked)\n\t\t\tprometheus, ok := resp.Config[\"Prometheus\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(prometheus[\"Password\"]).To(Equal(\"****\"))\n\t\t})\n\n\t\tIt(\"handles empty sensitive values\", func() {\n\t\t\tconf.Server.LastFM.ApiKey = \"\"\n\t\t\tconf.Server.PasswordEncryptionKey = \"\"\n\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: true})\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusOK))\n\t\t\tvar resp configResponse\n\t\t\tExpect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())\n\n\t\t\t// Check LastFM.ApiKey - should be preserved because it's sensitive\n\t\t\tlastfm, ok := resp.Config[\"LastFM\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(lastfm[\"ApiKey\"]).To(Equal(\"\"))\n\n\t\t\t// Empty sensitive values should remain empty - should be preserved because it's sensitive\n\t\t\tExpect(resp.Config[\"PasswordEncryptionKey\"]).To(Equal(\"\"))\n\t\t})\n\t})\n})\n\n",
+      "content_sha256": "952f2b4d071442414964edab7e422371ca31139f0f356d51b894d9dbdba50df8",
+      "test_ids": [
+        "getConfig / when user is admin / redacts sensitive fields",
+        "getConfig / when user is admin / handles empty sensitive values",
+        "getConfig / when user is not admin / returns unauthorized",
+        "getConfig / when user is admin / returns config successfully"
+      ],
+      "original_assertion_sources": [
+        {
+          "ref": "4909232e8fc58411c0ce306eb78bb25b61bf1d29",
+          "path": "server/nativeapi/config_test.go",
+          "sha256": "6a9025ba157e04c1254e0d9cc836461797c37366140d926fd2977017ccf32582",
+          "assertion_literal": "package nativeapi\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\n\t\"github.com/navidrome/navidrome/conf\"\n\t\"github.com/navidrome/navidrome/conf/configtest\"\n\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/navidrome/navidrome/model/request\"\n\t. \"github.com/onsi/ginkgo/v2\"\n\t. \"github.com/onsi/gomega\"\n)\n\nvar _ = Describe(\"getConfig\", func() {\n\tBeforeEach(func() {\n\t\tDeferCleanup(configtest.SetupConfig())\n\t})\n\n\tContext(\"when user is not admin\", func() {\n\t\tIt(\"returns unauthorized\", func() {\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: false})\n\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusUnauthorized))\n\t\t})\n\t})\n\n\tContext(\"when user is admin\", func() {\n\t\tIt(\"returns config successfully\", func() {\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: true})\n\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusOK))\n\t\t\tvar resp configResponse\n\t\t\tExpect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())\n\t\t\tExpect(resp.ID).To(Equal(\"config\"))\n\t\t\tExpect(resp.ConfigFile).To(Equal(conf.Server.ConfigFile))\n\t\t\tExpect(resp.Config).ToNot(BeEmpty())\n\t\t})\n\n\t\tIt(\"redacts sensitive fields\", func() {\n\t\t\tconf.Server.LastFM.ApiKey = \"secretapikey123\"\n\t\t\tconf.Server.Spotify.Secret = \"spotifysecret456\"\n\t\t\tconf.Server.PasswordEncryptionKey = \"encryptionkey789\"\n\t\t\tconf.Server.DevAutoCreateAdminPassword = \"adminpassword123\"\n\t\t\tconf.Server.Prometheus.Password = \"prometheuspass\"\n\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: true})\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusOK))\n\t\t\tvar resp configResponse\n\t\t\tExpect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())\n\n\t\t\t// Check LastFM.ApiKey (partially masked)\n\t\t\tlastfm, ok := resp.Config[\"LastFM\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(lastfm[\"ApiKey\"]).To(Equal(\"s*************3\"))\n\n\t\t\t// Check Spotify.Secret (partially masked)\n\t\t\tspotify, ok := resp.Config[\"Spotify\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(spotify[\"Secret\"]).To(Equal(\"s**************6\"))\n\n\t\t\t// Check PasswordEncryptionKey (fully masked)\n\t\t\tExpect(resp.Config[\"PasswordEncryptionKey\"]).To(Equal(\"****\"))\n\n\t\t\t// Check DevAutoCreateAdminPassword (fully masked)\n\t\t\tExpect(resp.Config[\"DevAutoCreateAdminPassword\"]).To(Equal(\"****\"))\n\n\t\t\t// Check Prometheus.Password (fully masked)\n\t\t\tprometheus, ok := resp.Config[\"Prometheus\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(prometheus[\"Password\"]).To(Equal(\"****\"))\n\t\t})\n\n\t\tIt(\"handles empty sensitive values\", func() {\n\t\t\tconf.Server.LastFM.ApiKey = \"\"\n\t\t\tconf.Server.PasswordEncryptionKey = \"\"\n\n\t\t\treq := httptest.NewRequest(\"GET\", \"/config\", nil)\n\t\t\tw := httptest.NewRecorder()\n\t\t\tctx := request.WithUser(req.Context(), model.User{IsAdmin: true})\n\t\t\tgetConfig(w, req.WithContext(ctx))\n\n\t\t\tExpect(w.Code).To(Equal(http.StatusOK))\n\t\t\tvar resp configResponse\n\t\t\tExpect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())\n\n\t\t\t// Check LastFM.ApiKey - should be preserved because it's sensitive\n\t\t\tlastfm, ok := resp.Config[\"LastFM\"].(map[string]interface{})\n\t\t\tExpect(ok).To(BeTrue())\n\t\t\tExpect(lastfm[\"ApiKey\"]).To(Equal(\"\"))\n\n\t\t\t// Empty sensitive values should remain empty - should be preserved because it's sensitive\n\t\t\tExpect(resp.Config[\"PasswordEncryptionKey\"]).To(Equal(\"\"))\n\t\t})\n\t})\n})\n"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,235 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_sparse_legacy.py": "import os\nimport shlex\nimport subprocess\n\n\nPRELUDE = r'''\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <stdexcept>\n#include <string>\n#include <string_view>\n#include <vector>\n#include <yaff/serializer.h>\n#include <yaff/message.h>\nstruct FixedPair {\n    static constexpr size_t LIMIT = 16;\n    static constexpr std::array<yaff::FieldOffset, 3> FLAT_OFFSETS = {0, 8, 16};\n};\nstruct RecordV1 {\n    static constexpr std::array<yaff::FieldOffset, 6> FLAT_OFFSETS = {0, 8, 12, 20, 21, 29};\n    static constexpr std::array<yaff::FieldId, 0> DELETED_IDS = {};\n    static constexpr std::array<bool, 5> STATIC_FLAGS = {1, 1, 1, 1, 1};\n};\nusing Pair = yaff::FixedMessage<FixedPair>;\nvoid require(bool condition) {\n    if (!condition) throw std::logic_error(\"contract assertion failed\");\n}\nyaff::InternalOffset<Pair> child(yaff::Serializer& ys, uint64_t a, uint64_t b) {\n    ys.StartFixedMessage<FixedPair>();\n    ys.AddField<uint64_t>(2, b, 0);\n    ys.AddField<uint64_t>(1, a, 0);\n    return yaff::InternalOffset<Pair>(ys.FinishFixedMessage());\n}\n'''\n\n\ndef exercise(tmp_path, body):\n    # The trusted adapter stages probes outside the production repository.\n    # /app/include is the supplied public header root, independent of __file__.\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text(PRELUDE + '\\nint main() { try {\\n' + body + '\\nreturn 0;\\n} catch (const std::exception& e) { std::cerr << e.what(); return 2; } }\\n')\n    command = shlex.split(os.environ.get('CXX', 'c++')) + [\n        '-std=c++20', '-I', '/app/include', '-I', '/tests/compat',\n        str(source), '-o', str(executable),\n    ]\n    built = subprocess.run(command, capture_output=True, text=True, timeout=120)\n    assert built.returncode == 0, 'Probe compilation failed; not a behavioral transition:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_h1_raw_scalars(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    ys.StartSparseMessage(false);\n    ys.AddField<uint64_t>(40, 0xABCD, 0);\n    ys.AddField<uint32_t>(5, 55, 0);\n    ys.AddField<int32_t>(1, -7, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishSparseMessage()));\n    const auto& m = yaff::ReadMessage<yaff::SparseMessage>(ys.Data());\n    require(m.ReadValue<int32_t>(1, 123) == -7);\n    require(m.ReadValue<uint32_t>(5, 900) == 55);\n    require(m.ReadValue<uint64_t>(40, 99) == 0xABCD);\n    require(m.ReadPresence<int32_t>(1));\n    require(m.ReadPresence<uint32_t>(5));\n    require(m.ReadPresence<uint64_t>(40));\n    ''')\n\n\ndef test_h2_explicit_default(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    ys.StartSparseMessage(false);\n    ys.AddField<uint32_t>(2, 175, 175);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishSparseMessage()));\n    const auto& m = yaff::ReadMessage<yaff::SparseMessage>(ys.Data());\n    require(m.ReadPresence<uint32_t>(2));\n    require(m.ReadValue<uint32_t>(2, 999) == 175);\n    ''')\n\n\ndef test_h3_implicit_elision(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    ys.StartSparseMessage(true);\n    ys.AddField<uint64_t>(3, 0x3333, 0x6789);\n    ys.AddField<uint32_t>(2, 0xAF, 0xAF);\n    ys.AddField<int32_t>(1, -16, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishSparseMessage()));\n    const auto& m = yaff::ReadMessage<yaff::SparseMessage>(ys.Data());\n    require(!m.ReadPresence<uint32_t>(2));\n    require(m.ReadValue<uint32_t>(2, 444) == 444);\n    require(m.ReadPresence<uint64_t>(3));\n    require(m.ReadValue<uint64_t>(3, 0) == 0x3333);\n    require(m.ReadPresence<int32_t>(1));\n    require(m.ReadValue<int32_t>(1, 0) == -16);\n    ''')\n\n\ndef test_h4_nested_fixed(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    auto nested = child(ys, 0x11, 0x22);\n    ys.StartSparseMessage(false);\n    ys.AddField(2, nested);\n    ys.AddField<uint64_t>(1, 0x99, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishSparseMessage()));\n    const auto& m = yaff::ReadMessage<yaff::SparseMessage>(ys.Data());\n    require(m.ReadPresence<Pair>(2));\n    const auto& p = *m.ReadLayout<Pair>(2, &Pair::Default());\n    require(p.ReadValue<uint64_t>(1, 0) == 0x11);\n    require(p.ReadValue<uint64_t>(2, 0) == 0x22);\n    ''')\n\n\ndef test_h5_dynamic_dispatch(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    ys.StartSparseMessage(false);\n    ys.AddField<uint64_t>(5, 500, 0);\n    ys.AddField<uint64_t>(1, 100, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishSparseMessage()));\n    const auto& m = yaff::ReadMessage<yaff::DynamicMessage<RecordV1>>(ys.Data());\n    require(m.ReadValue<uint64_t>(1, 0) == 100);\n    require(m.ReadValue<uint64_t>(5, 0) == 500);\n    require(m.ReadPresence<uint64_t>(1));\n    require(!m.ReadPresence<uint64_t>(3));\n    ''')\n\n\ndef test_h6_empty_root(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    ys.StartSparseMessage(false);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishSparseMessage()));\n    const auto& m = yaff::ReadMessage<yaff::SparseMessage>(ys.Data());\n    require(m.ReadValue<uint64_t>(1, 321) == 321);\n    require(!m.ReadPresence<uint64_t>(1));\n    require(m.ReadLayout<Pair>(2, &Pair::Default()) == &Pair::Default());\n    ''')\n",
+    "tests/test_sweflip_sparse_new.py": "import os\nimport shlex\nimport subprocess\n\n\nPRELUDE = r'''\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <stdexcept>\n#include <string>\n#include <string_view>\n#include <vector>\n#include <yaff/serializer.h>\n#include <yaff/message.h>\nstruct FixedPair {\n    static constexpr size_t LIMIT = 16;\n    static constexpr std::array<yaff::FieldOffset, 3> FLAT_OFFSETS = {0, 8, 16};\n};\nstruct FlatBox {\n    static constexpr std::array<yaff::FieldOffset, 2> FLAT_OFFSETS = {0, 4};\n    static constexpr std::array<yaff::FieldId, 0> DELETED_IDS = {};\n    static constexpr std::array<bool, 1> STATIC_FLAGS = {true};\n};\nstruct RecordV1 {\n    static constexpr std::array<yaff::FieldOffset, 6> FLAT_OFFSETS = {0, 8, 12, 20, 21, 29};\n    static constexpr std::array<yaff::FieldId, 0> DELETED_IDS = {};\n    static constexpr std::array<bool, 5> STATIC_FLAGS = {1, 1, 1, 1, 1};\n};\nusing Pair = yaff::FixedMessage<FixedPair>;\nusing Box = yaff::DynamicMessage<FlatBox>;\nvoid require(bool condition) {\n    if (!condition) throw std::logic_error(\"contract assertion failed\");\n}\nyaff::InternalOffset<Pair> child(yaff::Serializer& ys, uint64_t a, uint64_t b) {\n    ys.StartFixedMessage<FixedPair>();\n    ys.AddField<uint64_t>(2, b, 0);\n    ys.AddField<uint64_t>(1, a, 0);\n    return yaff::InternalOffset<Pair>(ys.FinishFixedMessage());\n}\ntemplate<class O> void box(yaff::Serializer& ys, O offset) {\n    ys.StartFlatMessage<FlatBox>(false, false);\n    ys.AddField(1, offset);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishFlatMessage()));\n}\nconst Pair& readChild(const void* data) {\n    return *yaff::ReadMessage<Box>(data).ReadLayout<Pair>(1, &Pair::Default());\n}\nbool rejected(yaff::Serializer& ys, bool implicit) {\n    try { ys.StartSparseMessage(implicit); }\n    catch (const std::runtime_error&) { return true; }\n    return false;\n}\n'''\n\n\ndef exercise(tmp_path, body):\n    # Probes are externally staged; production headers remain under /app.\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text(PRELUDE + '\\nint main() { try {\\n' + body + '\\nreturn 0;\\n} catch (const std::exception& e) { std::cerr << e.what(); return 2; } }\\n')\n    command = shlex.split(os.environ.get('CXX', 'c++')) + [\n        '-std=c++20', '-I', '/app/include', '-I', '/tests/compat',\n        str(source), '-o', str(executable),\n    ]\n    built = subprocess.run(command, capture_output=True, text=True, timeout=120)\n    assert built.returncode == 0, 'Probe compilation failed; not a behavioral transition:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_n1_reject_explicit(tmp_path):\n    \"\"\"D1: the terminal callback contributes an element, even for a single-element array.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed;\n        size_t calls = 0;\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            require(i == 0 && calls++ == 0);\n            return std::pair{child(delayed, 71, 19), false};\n        });\n        delayed.Finish(out);\n        const auto& arr = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(delayed.Data());\n        require(calls == 1 && arr.Size() == 1);\n        require(arr.Get(0).ReadValue<uint64_t>(1, 0) == 71);\n        require(arr.Get(0).ReadValue<uint64_t>(2, 0) == 19);\n    }\nyaff::Serializer ys; require(rejected(ys, false));\n''')\n\n\ndef test_n2_reject_implicit(tmp_path):\n    \"\"\"D1: callback indices are consecutive and production stops immediately after false.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed;\n        std::vector<size_t> indices;\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            require(i < 4);\n            indices.push_back(i);\n            return std::pair{child(delayed, 90 + i, i * 9), i < 3};\n        });\n        require(indices == std::vector<size_t>({0, 1, 2, 3}));\n        delayed.Finish(out);\n        const auto& arr = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(delayed.Data());\n        require(arr.Size() == indices.size());\n        require(arr.Get(0).ReadValue<uint64_t>(1, 0) == 93);\n    }\nyaff::Serializer ys; require(rejected(ys, true));\n''')\n\n\ndef test_n3_reject_default(tmp_path):\n    \"\"\"D1: indexed reads see both fields in reverse production order.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed;\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            return std::pair{child(delayed, 40 + i * 3, 700 - i), i < 4};\n        });\n        delayed.Finish(out);\n        const auto& arr = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(delayed.Data());\n        require(arr.Size() == 5);\n        for (size_t j : {size_t(3), size_t(0), size_t(4), size_t(1), size_t(2)}) {\n            require(arr[j].ReadValue<uint64_t>(1, 0) == 40 + (4 - j) * 3);\n            require(arr[j].ReadValue<uint64_t>(2, 0) == 700 - (4 - j));\n        }\n    }\n\n    yaff::Serializer ys;\n    bool threw = false;\n    try { ys.StartSparseMessage(); }\n    catch (const std::runtime_error&) { threw = true; }\n    require(threw);\n    \n''')\n\n\ndef test_n4_keep_fixed_child(tmp_path):\n    \"\"\"D1: inline array iterators use the produced fixed-message stride.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed;\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            return std::pair{child(delayed, 12 + i, 120 + i * 11), i < 2};\n        });\n        delayed.Finish(out);\n        const auto& arr = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(delayed.Data());\n        size_t remaining = 3;\n        for (const auto& element : arr) {\n            --remaining;\n            require(element.ReadValue<uint64_t>(1, 0) == 12 + remaining);\n            require(element.ReadValue<uint64_t>(2, 0) == 120 + remaining * 11);\n        }\n        require(remaining == 0);\n        require((arr.end() - arr.begin()) == 3);\n        require((arr.begin() + 1)->ReadValue<uint64_t>(2, 0) == 131);\n    }\n\n    yaff::Serializer ys;\n    auto off = child(ys, 17, 34);\n    require(rejected(ys, false));\n    box(ys, off);\n    const auto& p = readChild(ys.Data());\n    require(p.ReadValue<uint64_t>(1, 0) == 17);\n    require(p.ReadValue<uint64_t>(2, 0) == 34);\n    \n''')\n\n\ndef test_n5_keep_reference_array(tmp_path):\n    \"\"\"D1: a deferred inline array can be referenced by a retained flat parent.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed;\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            return std::pair{child(delayed, 36 + i, 81 + i), i < 1};\n        });\n        delayed.StartFlatMessage<FlatBox>();\n        delayed.AddField(1, out);\n        delayed.Finish(yaff::InternalOffset<void>(delayed.FinishFlatMessage()));\n        using A = yaff::Array<yaff::InlineOffset<Pair>>;\n        const auto& box = yaff::ReadMessage<Box>(delayed.Data());\n        const auto& arr = *box.ReadLayout<A>(1, &A::Default());\n        require(arr.Size() == 2);\n        require(arr.Get(0).ReadValue<uint64_t>(1, 0) == 37);\n        require(arr.Get(1).ReadValue<uint64_t>(2, 0) == 81);\n    }\n\n    yaff::Serializer ys;\n    auto first = ys.SerializeString(std::string(\"shared-token\"));\n    auto second = ys.SerializeString(std::string(\"other-token\"));\n    auto a = ys.SerializeArray(std::vector<yaff::InternalOffset<yaff::String>>{first, second});\n    require(rejected(ys, true));\n    box(ys, a);\n    using A = yaff::Array<yaff::InternalOffset<yaff::String>>;\n    const auto& arr = *yaff::ReadMessage<Box>(ys.Data()).ReadLayout<A>(1, &A::Default());\n    require(arr.Size() == 2);\n    require(arr.Get(0).AsStringView() == \"shared-token\");\n    require(arr.Get(1).AsStringView() == \"other-token\");\n    \n''')\n\n\ndef test_n6_flat_after_rejection(tmp_path):\n    \"\"\"D1: the open-message guard precedes callback invocation and allows later production.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed;\n        size_t calls = 0;\n        auto produce = [&](size_t i) {\n            ++calls;\n            return std::pair{child(delayed, 63 + i, 24 + i), false};\n        };\n        delayed.StartFixedMessage<FixedPair>();\n        bool rejected = false;\n        try { (void)delayed.SerializeArray<yaff::InlineOffset<Pair>>(produce); }\n        catch (const std::runtime_error&) { rejected = true; }\n        require(rejected && calls == 0);\n        delayed.AddField<uint64_t>(2, 8, 0);\n        delayed.AddField<uint64_t>(1, 7, 0);\n        (void)delayed.FinishFixedMessage();\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>(produce);\n        delayed.Finish(out);\n        const auto& arr = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(delayed.Data());\n        require(calls == 1 && arr.Size() == 1);\n        require(arr.Get(0).ReadValue<uint64_t>(1, 0) == 63);\n    }\n\n    yaff::Serializer ys;\n    require(rejected(ys, false));\n    ys.StartFlatMessage<RecordV1>(false, true);\n    ys.AddField<uint64_t>(5, 10, 10);\n    ys.AddField<uint64_t>(1, 100, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishFlatMessage()));\n    const auto& m = yaff::ReadMessage<yaff::DynamicMessage<RecordV1>>(ys.Data());\n    require(m.ReadPresence<uint64_t>(5));\n    require(m.ReadValue<uint64_t>(5, 10) == 10);\n    require(m.ReadValue<uint64_t>(1, 0) == 100);\n    \n''')\n\n\ndef test_n7_release_reuse(tmp_path):\n    \"\"\"D1: growth and Release/reuse preserve the detached inline array.\"\"\"\n    exercise(tmp_path, r'''\n\n    {\n        yaff::Serializer delayed(1);\n        auto out = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            return std::pair{child(delayed, 300 + i, 900 + 2 * i), i < 255};\n        });\n        delayed.Finish(out);\n        auto saved = delayed.Release();\n        using A = yaff::Array<yaff::InlineOffset<Pair>>;\n        const auto& first = yaff::ReadMessage<A>(saved.Data());\n        require(first.Size() == 256);\n        for (size_t i = 0; i < first.Size(); ++i) {\n            require(first.Get(i).ReadValue<uint64_t>(1, 0) == 555 - i);\n            require(first.Get(i).ReadValue<uint64_t>(2, 0) == 1410 - 2 * i);\n        }\n        auto next = delayed.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t) {\n            return std::pair{child(delayed, 6, 17), false};\n        });\n        delayed.Finish(next);\n        const auto& second = yaff::ReadMessage<A>(delayed.Data());\n        require(second.Size() == 1 && second.Get(0).ReadValue<uint64_t>(2, 0) == 17);\n        require(first.Get(255).ReadValue<uint64_t>(1, 0) == 300);\n    }\n\n    yaff::Serializer ys;\n    ys.StartFlatMessage<RecordV1>(false, true);\n    ys.AddField<uint64_t>(5, 500, 0);\n    ys.AddField<uint64_t>(1, 100, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishFlatMessage()));\n    auto first = ys.Release();\n    require(rejected(ys, false));\n    auto off = child(ys, 10, 20);\n    box(ys, off);\n    const auto& p = readChild(ys.Data());\n    require(p.ReadValue<uint64_t>(1, 0) == 10);\n    require(p.ReadValue<uint64_t>(2, 0) == 20);\n    const auto& old = yaff::ReadMessage<yaff::DynamicMessage<RecordV1>>(first.Data());\n    require(old.ReadValue<uint64_t>(1, 0) == 100);\n    require(old.ReadValue<uint64_t>(5, 0) == 500);\n    \n''')\n\n\ndef test_n8_producer_scalar_array_deduplication(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys(1);\n    auto build = [&](size_t count) {\n        return ys.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n            auto value = child(ys, 31 + i, 71 + i);\n            return std::pair{value, i + 1 < count};\n        });\n    };\n    auto single = build(1);\n    auto singleAgain = build(1);\n    require(single.O == singleAgain.O);\n    auto several = build(4);\n    auto severalAgain = build(4);\n    require(several.O == severalAgain.O);\n    ys.Finish(severalAgain);\n    const auto& values = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(ys.Data());\n    require(values.Size() == 4);\n    for (size_t i = 0; i < values.Size(); ++i) {\n        require(values[i].ReadValue<uint64_t>(1, 0) == 34 - i);\n        require(values[i].ReadValue<uint64_t>(2, 0) == 74 - i);\n    }\n    ''')\n\n\ndef test_n9_producer_relative_references_survive(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys(1);\n    auto build = [&](std::string_view text) {\n        auto string = ys.SerializeString(text);\n        return ys.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t) {\n            ys.StartFixedMessage<FixedPair>();\n            ys.AddField<uint64_t>(2, 93, 0);\n            ys.AddField(1, string);\n            auto value = yaff::InternalOffset<Pair>(ys.FinishFixedMessage());\n            return std::pair{value, false};\n        });\n    };\n    auto first = build(\"alpha\");\n    auto second = build(\"bravo\");\n    ys.StartFixedMessage<FixedPair>();\n    ys.AddField(2, second);\n    ys.AddField(1, first);\n    ys.Finish(yaff::InternalOffset<Pair>(ys.FinishFixedMessage()));\n    const auto& root = yaff::ReadMessage<Pair>(ys.Data());\n    const auto& a = *root.ReadLayout<yaff::Array<yaff::InlineOffset<Pair>>>(1);\n    const auto& b = *root.ReadLayout<yaff::Array<yaff::InlineOffset<Pair>>>(2);\n    require(a.Size() == 1 && b.Size() == 1);\n    const auto& aText = *a[0].ReadLayout<yaff::String>(1);\n    const auto& bText = *b[0].ReadLayout<yaff::String>(1);\n    require(std::string_view(aText.Data(), aText.Size()) == \"alpha\");\n    require(std::string_view(bText.Data(), bText.Size()) == \"bravo\");\n    require(a[0].ReadValue<uint64_t>(2, 0) == 93);\n    require(b[0].ReadValue<uint64_t>(2, 0) == 93);\n    ''')\n\n\n\ndef test_n10_producer_original_field_order(tmp_path):\n    exercise(tmp_path, r'''\n    // The restored producer must use the original AddField error contract.\n    // Include scalar/reference additions and values skipped by implicit writers.\n    for (int firstKind = 0; firstKind != 4; ++firstKind) {\n        for (int secondKind = 0; secondKind != 4; ++secondKind) {\n            for (int order = 0; order != 4; ++order) {\n                yaff::Serializer ys;\n                auto text = ys.SerializeString(\"field order\");\n                auto add = [&](yaff::FieldId id, int kind) {\n                    switch (kind) {\n                        case 0: ys.AddField<uint32_t>(id, 13, 0); break;\n                        case 1: ys.AddField<uint32_t>(id, 0, 0); break;\n                        case 2: ys.AddField(id, text); break;\n                        case 3: ys.AddField(id, yaff::InternalOffset<yaff::String>(0)); break;\n                    }\n                };\n                size_t calls = 0;\n                bool threw = false;\n                try {\n                    auto array = ys.SerializeArray<yaff::InlineOffset<Pair>>([&](size_t i) {\n                        require(i == 0);\n                        ++calls;\n                        ys.StartFixedMessage<FixedPair>();\n                        add(order == 0 ? 2 : 1, firstKind);\n                        add(order == 1 ? 2 : (order == 3 ? 0 : 1), secondKind);\n                        auto value = yaff::InternalOffset<Pair>(ys.FinishFixedMessage());\n                        return std::pair{value, false};\n                    });\n                    ys.Finish(array);\n                    const auto& values = yaff::ReadMessage<yaff::Array<yaff::InlineOffset<Pair>>>(ys.Data());\n                    require(values.Size() == 1);\n                } catch (const std::runtime_error&) {\n                    threw = true;\n                }\n                require(calls == 1); // a missing producer must not count as the required error\n                require(threw == (order != 0));\n            }\n        }\n    }\n\n''')\n",
+    "tests/test_sweflip_sparse_preservation.py": "import os\nimport shlex\nimport subprocess\n\n\nPRELUDE = r'''\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <stdexcept>\n#include <string>\n#include <string_view>\n#include <vector>\n#include <yaff/serializer.h>\n#include <yaff/message.h>\nstruct FixedPair {\n    static constexpr size_t LIMIT = 16;\n    static constexpr std::array<yaff::FieldOffset, 3> FLAT_OFFSETS = {0, 8, 16};\n};\nstruct FlatBox {\n    static constexpr std::array<yaff::FieldOffset, 2> FLAT_OFFSETS = {0, 4};\n    static constexpr std::array<yaff::FieldId, 0> DELETED_IDS = {};\n    static constexpr std::array<bool, 1> STATIC_FLAGS = {true};\n};\nstruct OrderRecord {\n    static constexpr size_t LIMIT = 24;\n    static constexpr std::array<yaff::FieldOffset, 4> FLAT_OFFSETS = {0, 8, 16, 24};\n    static constexpr std::array<yaff::FieldId, 0> DELETED_IDS = {};\n    static constexpr std::array<bool, 3> STATIC_FLAGS = {true, true, true};\n};\nstruct RecordV1 {\n    static constexpr std::array<yaff::FieldOffset, 6> FLAT_OFFSETS = {0, 8, 12, 20, 21, 29};\n    static constexpr std::array<yaff::FieldId, 0> DELETED_IDS = {};\n    static constexpr std::array<bool, 5> STATIC_FLAGS = {1, 1, 1, 1, 1};\n};\nstruct RecordV2 {\n    static constexpr std::array<yaff::FieldOffset, 7> FLAT_OFFSETS = {0, 8, 8, 8, 9, 17, 21};\n    static constexpr std::array<yaff::FieldId, 2> DELETED_IDS = {2, 3};\n    static constexpr std::array<bool, 6> STATIC_FLAGS = {1, 1, 1, 0, 0, 0};\n};\nusing Pair = yaff::FixedMessage<FixedPair>;\nusing Box = yaff::DynamicMessage<FlatBox>;\nvoid require(bool condition) {\n    if (!condition) throw std::logic_error(\"contract assertion failed\");\n}\nyaff::InternalOffset<Pair> child(yaff::Serializer& ys, uint64_t a, uint64_t b) {\n    ys.StartFixedMessage<FixedPair>();\n    ys.AddField<uint64_t>(2, b, 0);\n    ys.AddField<uint64_t>(1, a, 0);\n    return yaff::InternalOffset<Pair>(ys.FinishFixedMessage());\n}\ntemplate<class O> void box(yaff::Serializer& ys, O offset) {\n    ys.StartFlatMessage<FlatBox>(false, false);\n    ys.AddField(1, offset);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishFlatMessage()));\n}\nconst Pair& readChild(const void* data) {\n    return *yaff::ReadMessage<Box>(data).ReadLayout<Pair>(1, &Pair::Default());\n}\n'''\n\n\ndef exercise(tmp_path, body):\n    # Probes are externally staged; production headers remain under /app.\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text(PRELUDE + '\\nint main() { try {\\n' + body + '\\nreturn 0;\\n} catch (const std::exception& e) { std::cerr << e.what(); return 2; } }\\n')\n    command = shlex.split(os.environ.get('CXX', 'c++')) + [\n        '-std=c++20', '-I', '/app/include', '-I', '/tests/compat',\n        str(source), '-o', str(executable),\n    ]\n    built = subprocess.run(command, capture_output=True, text=True, timeout=120)\n    assert built.returncode == 0, 'Probe compilation failed; not a behavioral transition:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_p1_fixed_in_flat(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    auto off = child(ys, 255, 0);\n    box(ys, off);\n    const auto& p = readChild(ys.Data());\n    require(p.ReadValue<uint64_t>(1, 0) == 255);\n    require(p.ReadValue<uint64_t>(2, 0) == 0);\n    require(p.ReadPresence<uint64_t>(1));\n    require(!p.ReadPresence<uint64_t>(2));\n    ''')\n\n\ndef test_p2_flat_evolution(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    ys.StartFlatMessage<RecordV1>(false, true);\n    ys.AddField<uint64_t>(5, 10, 10);\n    ys.AddField<bool>(4, true, false);\n    ys.AddField<uint64_t>(3, 15, 10);\n    ys.AddField<uint32_t>(2, 0, 0);\n    ys.AddField<uint64_t>(1, 20, 0);\n    ys.Finish(yaff::InternalOffset<void>(ys.FinishFlatMessage()));\n    const auto& m = yaff::ReadMessage<yaff::DynamicMessage<RecordV2>>(ys.Data());\n    require(m.ReadPresence<uint64_t>(1));\n    require(m.ReadValue<uint64_t>(1, 0) == 20);\n    require(m.ReadPresence<bool>(4));\n    require(m.ReadValue<bool>(4, false));\n    require(m.ReadPresence<uint64_t>(5));\n    require(m.ReadValue<uint64_t>(5, 10) == 10);\n    require(!m.ReadPresence<uint32_t>(6));\n    require(m.ReadValue<uint32_t>(6, 1337) == 1337);\n    ''')\n\n\ndef test_p3_array_order(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer scalar;\n    std::vector<uint64_t> values{10, 20, 30, 40, 50};\n    auto v = scalar.SerializeArray(values);\n    box(scalar, v);\n    using A = yaff::Array<uint64_t>;\n    const auto& a = *yaff::ReadMessage<Box>(scalar.Data()).ReadLayout<A>(1, &A::Default());\n    require(a.Size() == values.size());\n    for (uint32_t i = 0; i < a.Size(); ++i) require(a[i] == values[i]);\n    yaff::Serializer strings;\n    std::vector<std::string> expected{\"a\", \"bb\", \"ccc\"};\n    std::vector<yaff::InternalOffset<yaff::String>> offsets;\n    for (const auto& s : expected) offsets.push_back(strings.SerializeString(s));\n    auto refs = strings.SerializeArray(offsets);\n    box(strings, refs);\n    using R = yaff::Array<yaff::InternalOffset<yaff::String>>;\n    const auto& r = *yaff::ReadMessage<Box>(strings.Data()).ReadLayout<R>(1, &R::Default());\n    require(r.Size() == expected.size());\n    for (uint32_t i = 0; i < r.Size(); ++i) {\n        require(r[i].Size() == expected[i].size());\n        require(r[i].AsStringView() == expected[i]);\n    }\n    ''')\n\n\ndef test_p4_null_root(tmp_path):\n    exercise(tmp_path, r'''\n    yaff::Serializer ys;\n    bool threw = false;\n    try { ys.Finish(yaff::InternalOffset<void>(0)); }\n    catch (const std::runtime_error&) { threw = true; }\n    require(threw);\n    ''')\n\n\ndef test_p5_writer_field_order(tmp_path):\n    \"\"\"Preserved original ordering applies before value/default/null elision in both phases.\"\"\"\n    exercise(tmp_path, r'''\n    // Exact reported ordinary fixed-field regression, independent of D1.\n    {\n        yaff::Serializer ys;\n        ys.StartFixedMessage<OrderRecord>();\n        ys.AddField<uint64_t>(1, 11, 0);\n        bool threw = false;\n        try { ys.AddField<uint64_t>(2, 22, 0); }\n        catch (const std::runtime_error&) { threw = true; }\n        require(threw);\n    }\n    auto start = [](yaff::Serializer& ys, int mode) {\n        if (mode == 0) ys.StartFixedMessage<OrderRecord>();\n        else ys.StartFlatMessage<OrderRecord>((mode & 1) != 0, (mode & 2) != 0);\n    };\n    auto add = [](yaff::Serializer& ys, yaff::FieldId id, int valueKind,\n                  yaff::InternalOffset<yaff::String> text) {\n        if (valueKind == 0) ys.AddField<uint64_t>(id, 5, 0);\n        else if (valueKind == 1) ys.AddField<uint64_t>(id, 0, 0);\n        else if (valueKind == 2) ys.AddField(id, yaff::InternalOffset<yaff::String>(0));\n        else ys.AddField(id, text);\n    };\n    // Mode zero is fixed; 1..4 span all flat implicit/sized combinations.\n    for (int mode = 0; mode < 5; ++mode) {\n        for (int firstKind = 0; firstKind < 4; ++firstKind) {\n            for (int nextKind = 0; nextKind < 4; ++nextKind) {\n                for (yaff::FieldId id : {2, 3}) {\n                    yaff::Serializer ys;\n                    auto text = ys.SerializeString(\"order\");\n                    start(ys, mode);\n                    add(ys, 2, firstKind, text);\n                    bool threw = false;\n                    try { add(ys, id, nextKind, text); }\n                    catch (const std::runtime_error&) { threw = true; }\n                    require(threw);\n                }\n            }\n            yaff::Serializer ys;\n            auto text = ys.SerializeString(\"zero\");\n            start(ys, mode);\n            bool threw = false;\n            try { add(ys, 0, firstKind, text); }\n            catch (const std::runtime_error&) { threw = true; }\n            require(threw);\n        }\n        // Accepted descending writes, and start/reset on a subsequent message.\n        yaff::Serializer ys;\n        for (int message = 0; message < 2; ++message) {\n            start(ys, mode);\n            ys.AddField<uint64_t>(3, 0, 0);\n            ys.AddField(2, yaff::InternalOffset<yaff::String>(0));\n            ys.AddField<uint64_t>(1, 7, 0);\n            if (mode == 0) ys.FinishFixedMessage();\n            else ys.FinishFlatMessage();\n        }\n    }\n''')\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "ctrf::[null,null,\"sparse message - same wire is also readable through DynamicMessage\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: this test requires successful sparse construction before exercising DynamicMessage. Retiring that writer prevents the fixture from being produced; this does not authorize removing or breaking the retained reader interfaces.",
+      "assertion_evidence": "The canonical benchmark/tests/cpp/test_sparse.cpp calls StartSparseMessage(), writes fields 5=500 and 1=100, finishes the sparse root, then checks DynamicMessage values and presence. The supplied native statuses change from PASSED to FAILED. The reference implementation throws std::runtime_error directly from StartSparseMessage(), before those assertions."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"sparse message - scalar fields across tiny and wide id ranges round-trip\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: the test depends on the retired explicit sparse writer, including tiny and wide field-ID encoding. Its regression follows from rejecting sparse construction rather than from a demonstrated failure of retained fixed or flat serialization.",
+      "assertion_evidence": "The canonical test starts a sparse message without an exception guard, writes fields 40=0xABCD, 5=55 and 1=-7, finishes it, and checks scalar values, presence, and the default/absence of unwritten field 9. Native evidence records PASSED before and FAILED after. The reference StartSparseMessage() now throws before any field is written."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"sparse message - implicit mode drops default-valued fields\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: implicit sparse construction and its default-elision behavior require the sparse writer that R1 retires. This test does not independently exercise a preserved reader using an existing fixture.",
+      "assertion_evidence": "The canonical test calls StartSparseMessage(true), writes nondefault fields 3 and 1 plus field 2 equal to its default, and checks that field 2 reads its default but is absent. Supplied native statuses change from PASSED to FAILED. The reference implementation rejects StartSparseMessage(true) before sparse construction or reader assertions."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"sparse message - rejects id 0 and ascending fill order\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1 because the actual test requires a successful sparse start before checking invalid field additions. This mapping retires only that sparse-writer prerequisite; it does not retire field-ID validation for retained or restored construction paths.",
+      "assertion_evidence": "In the canonical test, ys1.StartSparseMessage() precedes CHECK_THROWS_AS for field ID 0, and ys2.StartSparseMessage() precedes the ascending-order checks. Neither start is guarded as an expected exception. Native evidence records PASSED before and FAILED after; the reference implementation throws at the first sparse start, before the AddField exception assertions."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"sparse message - nested fixed message resolves through an offset field\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to R1: the test builds a fixed child but requires a newly constructed sparse parent to reference it. Retirement of that parent writer explains the regression without retiring fixed construction, nested-reference support in retained layouts, or sparse reader interfaces.",
+      "assertion_evidence": "The canonical test first finishes a fixed child containing 0x11 and 0x22, then calls StartSparseMessage(), adds the child reference and scalar 0x99, and checks sparse-parent and nested-child reads. Native statuses change from PASSED to FAILED. The reference sparse start throws after child construction and before sparse-parent creation."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_sparse_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_sparse_legacy.py::test_h1_raw_scalars",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H1: frozen successful explicit sparse construction across tiny and wide IDs, with signed values, presence, and raw readback independent of supplied defaults."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_legacy.py::test_h2_explicit_default",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H2: frozen explicit retention and raw readback of a default-equal sparse scalar."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_legacy.py::test_h3_implicit_elision",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H3: frozen implicit sparse default elision, absent-field fallback, and non-default value retention."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_legacy.py::test_h4_nested_fixed",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H4: frozen sparse-parent reference presence and resolution of both fields of a previously serialized fixed child."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_legacy.py::test_h5_dynamic_dispatch",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H5: frozen DynamicMessage dispatch over serializer-produced sparse data, including values and written/unwritten presence."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_legacy.py::test_h6_empty_root",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H6: frozen empty sparse-root construction with scalar fallback, false presence, and explicit reference fallback."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_sparse_new.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n1_reject_explicit",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Delayed original producer: terminal inclusion. Also retains accepted assertion: N1: require std::runtime_error from explicit sparse start on a fresh serializer."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n2_reject_implicit",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Delayed original producer: callback indices and termination. Also retains accepted assertion: N2: require std::runtime_error from implicit sparse start on a fresh serializer."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n3_reject_default",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Delayed original producer: reverse production and indexed fields. Also retains accepted assertion: N3: directly require std::runtime_error from the retained no-argument sparse-start call."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n4_keep_fixed_child",
+          "requirement_ids": [
+            "D1",
+            "N1",
+            "N2"
+          ],
+          "description": "Delayed original producer: inline stride and iterator compatibility. Also retains accepted assertion: N4: require rejection before boxing an existing fixed child and verifying both scalar values."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n5_keep_reference_array",
+          "requirement_ids": [
+            "D1",
+            "N1",
+            "N2"
+          ],
+          "description": "Delayed original producer: inline array referenced by flat parent. Also retains accepted assertion: N5: require rejection before boxing an existing two-string reference array; verify length and distinguishable contents in input order."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n6_flat_after_rejection",
+          "requirement_ids": [
+            "D1",
+            "N1",
+            "N2"
+          ],
+          "description": "Delayed original producer: message-open guard followed by successful delayed production. Also retains accepted assertion: N6: require rejection before explicit sized flat construction; verify default-equal field presence/readback and a non-default value."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n7_release_reuse",
+          "requirement_ids": [
+            "D1",
+            "N1",
+            "N2"
+          ],
+          "description": "Delayed original producer: buffer growth, detached ownership and producer reuse. Also retains accepted assertion: N7: after Release, require rejection and verify subsequent fixed-in-flat values and detached-buffer integrity."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n8_producer_scalar_array_deduplication",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed original producer: repeated byte-identical scalar-only inline arrays reuse the same offset for single and multiple elements, retaining reverse-order field readback."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n9_producer_relative_references_survive",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed original producer: independently built inline arrays with relative string references preserve the distinct referenced contents and scalar fields after parent composition. No reference-array deduplication is required."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_new.py::test_n10_producer_original_field_order",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "N10: exercise delayed inline production and original descending-field errors for scalar/reference and default/null writes; ordinary writer siblings are independently P2P."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_sparse_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_sparse_preservation.py::test_p1_fixed_in_flat",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "P1: preserve fixed-child values and nonzero/zero scalar presence through a flat parent without a sparse request."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_preservation.py::test_p2_flat_evolution",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "P2: preserve the supplied explicit sized RecordV1-to-RecordV2 correction, surviving presence, and added-field fallback fixture."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_preservation.py::test_p3_array_order",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "P3: preserve scalar-array length/indexing and string-reference-array length, order, per-string lengths, and content."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_preservation.py::test_p4_null_root",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "P4: preserve std::runtime_error for Finish with a null root only; no idle FinishSparseMessage assertion or diagnostic requirement."
+        },
+        {
+          "id": "tests/test_sweflip_sparse_preservation.py::test_p5_writer_field_order",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "P5: original shared-dispatch field ordering before default/null elision and per-message reset, required in both phases."
+        }
+      ]
+    }
+  }
+}

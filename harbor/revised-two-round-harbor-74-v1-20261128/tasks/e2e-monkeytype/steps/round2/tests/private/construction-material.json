@@ -1,0 +1,736 @@
+{
+  "reference_edits": [
+    {
+      "path": "monkeytype/tracing.py",
+      "old": "# Copyright (c) 2017-present, Facebook, Inc.\n# All rights reserved.\n#\n# This source code is licensed under the BSD-style license found in the\n# LICENSE file in the root directory of this source tree.\nimport inspect\nimport logging\nimport opcode\nimport random\nimport sys\nfrom abc import ABCMeta, abstractmethod\nfrom contextlib import contextmanager\nfrom types import CodeType, FrameType\nfrom typing import Any, Callable, Dict, Iterator, Optional, Union, cast\n\nfrom monkeytype.compat import cached_property\nfrom monkeytype.typing import get_type\nfrom monkeytype.util import get_func_fqname\n\nlogger = logging.getLogger(__name__)\n\n\nclass CallTrace:\n    \"\"\"CallTrace contains the types observed during a single invocation of a function\"\"\"\n\n    def __init__(\n        self,\n        func: Callable[..., Any],\n        arg_types: Dict[str, type],\n        return_type: Optional[type] = None,\n        yield_type: Optional[type] = None,\n    ) -> None:\n        \"\"\"\n        Args:\n            func: The function where the trace occurred\n            arg_types: The collected argument types\n            return_type: The collected return type. This will be None if the called function returns\n                due to an unhandled exception. It will be NoneType if the function returns the value None.\n            yield_type: The collected yield type. This will be None if the called function never\n                yields. It will be NoneType if the function yields the value None.\n        \"\"\"\n        self.func = func\n        self.arg_types = arg_types\n        self.return_type = return_type\n        self.yield_type = yield_type\n\n    def __eq__(self, other: object) -> bool:\n        if isinstance(other, self.__class__):\n            return self.__dict__ == other.__dict__\n        return NotImplemented\n\n    def __repr__(self) -> str:\n        return \"CallTrace(%s, %s, %s, %s)\" % (\n            self.func,\n            self.arg_types,\n            self.return_type,\n            self.yield_type,\n        )\n\n    def __hash__(self) -> int:\n        return hash(\n            (\n                self.func,\n                frozenset(self.arg_types.items()),\n                self.return_type,\n                self.yield_type,\n            )\n        )\n\n    def add_yield_type(self, typ: type) -> None:\n        if self.yield_type is None:\n            self.yield_type = typ\n        else:\n            self.yield_type = cast(type, Union[self.yield_type, typ])\n\n    @property\n    def funcname(self) -> str:\n        return get_func_fqname(self.func)\n\n\nclass CallTraceLogger(metaclass=ABCMeta):\n    \"\"\"Log and store/print records collected by a CallTracer.\"\"\"\n\n    @abstractmethod\n    def log(self, trace: CallTrace) -> None:\n        \"\"\"Log a single call trace.\"\"\"\n        pass\n\n    def flush(self) -> None:\n        \"\"\"Flush all logged traces to output / database.\n\n        Not an abstractmethod because it's OK to leave it as a no-op; for very\n        simple loggers it may not be necessary to batch-flush traces, and `log`\n        can handle everything.\n        \"\"\"\n        pass\n\n\ndef get_func_in_mro(obj: Any, code: CodeType) -> Optional[Callable[..., Any]]:\n    \"\"\"Attempt to find a function in a side-effect free way.\n\n    This looks in obj's mro manually and does not invoke any descriptors.\n    \"\"\"\n    # FunctionType is incompatible with Callable\n    # https://github.com/python/typeshed/issues/1378\n    val = inspect.getattr_static(obj, code.co_name, None)\n    if val is None:\n        return None\n    if isinstance(val, (classmethod, staticmethod)):\n        cand = val.__func__\n    elif isinstance(val, property) and (val.fset is None) and (val.fdel is None):\n        cand = cast(Callable[..., Any], val.fget)\n    elif cached_property and isinstance(val, cached_property):\n        cand = val.func\n    else:\n        cand = cast(Callable[..., Any], val)\n    return _has_code(cand, code)\n\n\ndef _has_code(\n    func: Optional[Callable[..., Any]], code: CodeType\n) -> Optional[Callable[..., Any]]:\n    while func is not None:\n        func_code = getattr(func, \"__code__\", None)\n        if func_code is code:\n            return func\n        # Attempt to find the decorated function\n        func = getattr(func, \"__wrapped__\", None)\n    return None\n\n\ndef get_previous_frames(frame: Optional[FrameType]) -> Iterator[FrameType]:\n    while frame is not None:\n        yield frame\n        frame = frame.f_back\n\n\ndef get_locals_from_previous_frames(frame: FrameType) -> Iterator[Any]:\n    for previous_frame in get_previous_frames(frame):\n        yield from previous_frame.f_locals.values()\n\n\ndef get_func(frame: FrameType) -> Optional[Callable[..., Any]]:\n    \"\"\"Return the function whose code object corresponds to the supplied stack frame.\"\"\"\n    code = frame.f_code\n    if code.co_name is None:\n        return None\n    # First, try to find the function in globals\n    cand = frame.f_globals.get(code.co_name, None)\n    func = _has_code(cand, code)\n    # If that failed, as will be the case with class and instance methods, try\n    # to look up the function from the first argument. In the case of class/instance\n    # methods, this should be the class (or an instance of the class) on which our\n    # method is defined.\n    if func is None and code.co_argcount >= 1:\n        first_arg = frame.f_locals.get(code.co_varnames[0])\n        func = get_func_in_mro(first_arg, code)\n    # If we still can't find the function, as will be the case with static methods,\n    # try looking at classes in global scope.\n    if func is None:\n        for v in frame.f_globals.values():\n            if not isinstance(v, type):\n                continue\n            func = get_func_in_mro(v, code)\n            if func is not None:\n                break\n    # If we still can't find the function, try looking at the locals of all previous frames.\n    if func is None:\n        for v in get_locals_from_previous_frames(frame):\n            if not callable(v):\n                continue\n            func = _has_code(v, code)\n            if func is not None:\n                break\n    return func\n\n\nRETURN_VALUE_OPCODE = opcode.opmap[\"RETURN_VALUE\"]\nYIELD_VALUE_OPCODE = opcode.opmap[\"YIELD_VALUE\"]\n\n# A CodeFilter is a predicate that decides whether or not a the call for the\n# supplied code object should be traced.\nCodeFilter = Callable[[CodeType], bool]\n\nEVENT_CALL = \"call\"\nEVENT_RETURN = \"return\"\nSUPPORTED_EVENTS = {EVENT_CALL, EVENT_RETURN}\n\n\nclass CallTracer:\n    \"\"\"CallTracer captures the concrete types involved in a function invocation.\n\n    On a per function call basis, CallTracer will record the types of arguments\n    supplied, the type of the function's return value (if any), and the types\n    of values yielded by the function (if any). It emits a CallTrace object\n    that contains the captured types when the function returns.\n\n    Use it like so:\n\n        sys.setprofile(CallTracer(MyCallLogger()))\n\n    \"\"\"\n\n    def __init__(\n        self,\n        logger: CallTraceLogger,\n        max_typed_dict_size: int,\n        code_filter: Optional[CodeFilter] = None,\n        sample_rate: Optional[int] = None,\n    ) -> None:\n        self.logger = logger\n        self.traces: Dict[FrameType, CallTrace] = {}\n        self.sample_rate = sample_rate\n        self.cache: Dict[CodeType, Optional[Callable[..., Any]]] = {}\n        self.should_trace = code_filter\n        self.max_typed_dict_size = max_typed_dict_size\n\n    def _get_func(self, frame: FrameType) -> Optional[Callable[..., Any]]:\n        code = frame.f_code\n        if code not in self.cache:\n            self.cache[code] = get_func(frame)\n        return self.cache[code]\n\n    def handle_call(self, frame: FrameType) -> None:\n        func = self._get_func(frame)\n        if func is None:\n            return\n        code = frame.f_code\n        # I can't figure out a way to access the value sent to a generator via\n        # send() from a stack frame.\n        if frame in self.traces:\n            # resuming a generator; we've already seen this frame\n            return\n        arg_names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]\n        arg_types = {}\n        for name in arg_names:\n            if name in frame.f_locals:\n                arg_types[name] = get_type(\n                    frame.f_locals[name], max_typed_dict_size=self.max_typed_dict_size\n                )\n        self.traces[frame] = CallTrace(func, arg_types)\n\n    def handle_return(self, frame: FrameType, arg: Any) -> None:\n        # In the case of a 'return' event, arg contains the return value, or\n        # None, if the block returned because of an unhandled exception. We\n        # need to distinguish the exceptional case (not a valid return type)\n        # from a function returning (or yielding) None. In the latter case, the\n        # the last instruction that was executed should always be a return or a\n        # yield.\n        typ = get_type(arg, max_typed_dict_size=self.max_typed_dict_size)\n        last_opcode = frame.f_code.co_code[frame.f_lasti]\n        trace = self.traces.get(frame)\n        if trace is None:\n            return\n        elif last_opcode == YIELD_VALUE_OPCODE:\n            trace.add_yield_type(typ)\n        else:\n            if last_opcode == RETURN_VALUE_OPCODE:\n                trace.return_type = typ\n            del self.traces[frame]\n            self.logger.log(trace)\n\n    def __call__(self, frame: FrameType, event: str, arg: Any) -> \"CallTracer\":\n        code = frame.f_code\n        if (\n            event not in SUPPORTED_EVENTS\n            or code.co_name == \"trace_types\"\n            or self.should_trace\n            and not self.should_trace(code)\n        ):\n            return self\n        try:\n            if event == EVENT_CALL:\n                self.handle_call(frame)\n            elif event == EVENT_RETURN:\n                self.handle_return(frame, arg)\n            else:\n                logger.error(\"Cannot handle event %s\", event)\n        except Exception:\n            logger.exception(\"Failed collecting trace\")\n        return self\n\n\n@contextmanager\ndef trace_calls(\n    logger: CallTraceLogger,\n    max_typed_dict_size: int,\n    code_filter: Optional[CodeFilter] = None,\n    sample_rate: Optional[int] = None,\n) -> Iterator[None]:\n    \"\"\"Enable call tracing for a block of code\"\"\"\n    old_trace = sys.getprofile()\n    sys.setprofile(CallTracer(logger, max_typed_dict_size, code_filter, sample_rate))\n    try:\n        yield\n    finally:\n        sys.setprofile(old_trace)\n        logger.flush()\n",
+      "new": "# Copyright (c) 2017-present, Facebook, Inc.\r\n# All rights reserved.\r\n#\r\n# This source code is licensed under the BSD-style license found in the\r\n# LICENSE file in the root directory of this source tree.\r\nimport inspect\r\nimport logging\r\nimport opcode\r\nimport random\r\nimport sys\r\nfrom abc import ABCMeta, abstractmethod\r\nfrom contextlib import contextmanager\r\nfrom types import CodeType, FrameType\r\nfrom typing import Any, Callable, Dict, Iterator, Optional, Set, Union, cast\r\n\r\nfrom monkeytype.compat import cached_property\r\nfrom monkeytype.typing import get_type\r\nfrom monkeytype.util import get_func_fqname\r\n\r\nlogger = logging.getLogger(__name__)\r\n\r\n\r\nclass CallTrace:\r\n    \"\"\"CallTrace contains the types observed during a single invocation of a function\"\"\"\r\n\r\n    def __init__(\r\n        self,\r\n        func: Callable[..., Any],\r\n        arg_types: Dict[str, type],\r\n        return_type: Optional[type] = None,\r\n        yield_type: Optional[type] = None,\r\n    ) -> None:\r\n        \"\"\"\r\n        Args:\r\n            func: The function where the trace occurred\r\n            arg_types: The collected argument types\r\n            return_type: The collected return type. This will be None if the called function returns\r\n                due to an unhandled exception. It will be NoneType if the function returns the value None.\r\n            yield_type: The collected yield type. This will be None if the called function never\r\n                yields. It will be NoneType if the function yields the value None.\r\n        \"\"\"\r\n        self.func = func\r\n        self.arg_types = arg_types\r\n        self.return_type = return_type\r\n        self.yield_type = yield_type\r\n\r\n    def __eq__(self, other: object) -> bool:\r\n        if isinstance(other, self.__class__):\r\n            return self.__dict__ == other.__dict__\r\n        return NotImplemented\r\n\r\n    def __repr__(self) -> str:\r\n        return \"CallTrace(%s, %s, %s, %s)\" % (\r\n            self.func,\r\n            self.arg_types,\r\n            self.return_type,\r\n            self.yield_type,\r\n        )\r\n\r\n    def __hash__(self) -> int:\r\n        return hash(\r\n            (\r\n                self.func,\r\n                frozenset(self.arg_types.items()),\r\n                self.return_type,\r\n                self.yield_type,\r\n            )\r\n        )\r\n\r\n    def add_yield_type(self, typ: type) -> None:\r\n        if self.yield_type is None:\r\n            self.yield_type = typ\r\n        else:\r\n            self.yield_type = cast(type, Union[self.yield_type, typ])\r\n\r\n    @property\r\n    def funcname(self) -> str:\r\n        return get_func_fqname(self.func)\r\n\r\n\r\nclass CallTraceLogger(metaclass=ABCMeta):\r\n    \"\"\"Log and store/print records collected by a CallTracer.\"\"\"\r\n\r\n    @abstractmethod\r\n    def log(self, trace: CallTrace) -> None:\r\n        \"\"\"Log a single call trace.\"\"\"\r\n        pass\r\n\r\n    def flush(self) -> None:\r\n        \"\"\"Flush all logged traces to output / database.\r\n\r\n        Not an abstractmethod because it's OK to leave it as a no-op; for very\r\n        simple loggers it may not be necessary to batch-flush traces, and `log`\r\n        can handle everything.\r\n        \"\"\"\r\n        pass\r\n\r\n\r\ndef get_func_in_mro(obj: Any, code: CodeType) -> Optional[Callable[..., Any]]:\r\n    \"\"\"Attempt to find a function in a side-effect free way.\r\n\r\n    This looks in obj's mro manually and does not invoke any descriptors.\r\n    \"\"\"\r\n    # FunctionType is incompatible with Callable\r\n    # https://github.com/python/typeshed/issues/1378\r\n    val = inspect.getattr_static(obj, code.co_name, None)\r\n    if val is None:\r\n        return None\r\n    if isinstance(val, (classmethod, staticmethod)):\r\n        cand = val.__func__\r\n    elif isinstance(val, property) and (val.fset is None) and (val.fdel is None):\r\n        cand = cast(Callable[..., Any], val.fget)\r\n    elif cached_property and isinstance(val, cached_property):\r\n        cand = val.func\r\n    else:\r\n        cand = cast(Callable[..., Any], val)\r\n    return _has_code(cand, code)\r\n\r\n\r\ndef _has_code(\r\n    func: Optional[Callable[..., Any]], code: CodeType\r\n) -> Optional[Callable[..., Any]]:\r\n    while func is not None:\r\n        func_code = getattr(func, \"__code__\", None)\r\n        if func_code is code:\r\n            return func\r\n        # Attempt to find the decorated function\r\n        func = getattr(func, \"__wrapped__\", None)\r\n    return None\r\n\r\n\r\ndef get_previous_frames(frame: Optional[FrameType]) -> Iterator[FrameType]:\r\n    while frame is not None:\r\n        yield frame\r\n        frame = frame.f_back\r\n\r\n\r\ndef get_locals_from_previous_frames(frame: FrameType) -> Iterator[Any]:\r\n    for previous_frame in get_previous_frames(frame):\r\n        yield from previous_frame.f_locals.values()\r\n\r\n\r\ndef get_func(frame: FrameType) -> Optional[Callable[..., Any]]:\r\n    \"\"\"Return the function whose code object corresponds to the supplied stack frame.\"\"\"\r\n    code = frame.f_code\r\n    if code.co_name is None:\r\n        return None\r\n    # First, try to find the function in globals\r\n    cand = frame.f_globals.get(code.co_name, None)\r\n    func = _has_code(cand, code)\r\n    # If that failed, as will be the case with class and instance methods, try\r\n    # to look up the function from the first argument. In the case of class/instance\r\n    # methods, this should be the class (or an instance of the class) on which our\r\n    # method is defined.\r\n    if func is None and code.co_argcount >= 1:\r\n        first_arg = frame.f_locals.get(code.co_varnames[0])\r\n        func = get_func_in_mro(first_arg, code)\r\n    # If we still can't find the function, as will be the case with static methods,\r\n    # try looking at classes in global scope.\r\n    if func is None:\r\n        for v in frame.f_globals.values():\r\n            if not isinstance(v, type):\r\n                continue\r\n            func = get_func_in_mro(v, code)\r\n            if func is not None:\r\n                break\r\n    # If we still can't find the function, try looking at the locals of all previous frames.\r\n    if func is None:\r\n        for v in get_locals_from_previous_frames(frame):\r\n            if not callable(v):\r\n                continue\r\n            func = _has_code(v, code)\r\n            if func is not None:\r\n                break\r\n    return func\r\n\r\n\r\nRETURN_VALUE_OPCODE = opcode.opmap[\"RETURN_VALUE\"]\r\nYIELD_VALUE_OPCODE = opcode.opmap[\"YIELD_VALUE\"]\r\n\r\n# A CodeFilter is a predicate that decides whether or not a the call for the\r\n# supplied code object should be traced.\r\nCodeFilter = Callable[[CodeType], bool]\r\n\r\nEVENT_CALL = \"call\"\r\nEVENT_RETURN = \"return\"\r\nSUPPORTED_EVENTS = {EVENT_CALL, EVENT_RETURN}\r\n\r\n\r\nclass CallTracer:\r\n    \"\"\"CallTracer captures the concrete types involved in a function invocation.\r\n\r\n    On a per function call basis, CallTracer will record the types of arguments\r\n    supplied, the type of the function's return value (if any), and the types\r\n    of values yielded by the function (if any). It emits a CallTrace object\r\n    that contains the captured types when the function returns.\r\n\r\n    Use it like so:\r\n\r\n        sys.setprofile(CallTracer(MyCallLogger()))\r\n\r\n    \"\"\"\r\n\r\n    def __init__(\r\n        self,\r\n        logger: CallTraceLogger,\r\n        max_typed_dict_size: int,\r\n        code_filter: Optional[CodeFilter] = None,\r\n        sample_rate: Optional[int] = None,\r\n    ) -> None:\r\n        self.logger = logger\r\n        self.traces: Dict[FrameType, CallTrace] = {}\r\n        self.sample_rate = sample_rate\r\n        # Retain a rejected invocation across generator suspension/resumption.\r\n        self.sampled_out: Set[FrameType] = set()\r\n        self.cache: Dict[CodeType, Optional[Callable[..., Any]]] = {}\r\n        self.should_trace = code_filter\r\n        self.max_typed_dict_size = max_typed_dict_size\r\n\r\n    def _get_func(self, frame: FrameType) -> Optional[Callable[..., Any]]:\r\n        code = frame.f_code\r\n        if code not in self.cache:\r\n            self.cache[code] = get_func(frame)\r\n        return self.cache[code]\r\n\r\n    def handle_call(self, frame: FrameType) -> None:\r\n        # Profile call events also mark generator resumes. Decide only once for\r\n        # the invocation, whether it was included or excluded on first entry.\r\n        if frame in self.traces or frame in self.sampled_out:\r\n            return\r\n        if self.sample_rate and random.randrange(self.sample_rate) != 0:\r\n            self.sampled_out.add(frame)\r\n            return\r\n        func = self._get_func(frame)\r\n        if func is None:\r\n            return\r\n        code = frame.f_code\r\n        # I can't figure out a way to access the value sent to a generator via\r\n        # send() from a stack frame.\r\n        if frame in self.traces:\r\n            # resuming a generator; we've already seen this frame\r\n            return\r\n        arg_names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]\r\n        arg_types = {}\r\n        for name in arg_names:\r\n            if name in frame.f_locals:\r\n                arg_types[name] = get_type(\r\n                    frame.f_locals[name], max_typed_dict_size=self.max_typed_dict_size\r\n                )\r\n        self.traces[frame] = CallTrace(func, arg_types)\r\n\r\n    def handle_return(self, frame: FrameType, arg: Any) -> None:\r\n        # In the case of a 'return' event, arg contains the return value, or\r\n        # None, if the block returned because of an unhandled exception. We\r\n        # need to distinguish the exceptional case (not a valid return type)\r\n        # from a function returning (or yielding) None. In the latter case, the\r\n        # the last instruction that was executed should always be a return or a\r\n        # yield.\r\n        typ = get_type(arg, max_typed_dict_size=self.max_typed_dict_size)\r\n        last_opcode = frame.f_code.co_code[frame.f_lasti]\r\n        if frame in self.sampled_out:\r\n            if last_opcode != YIELD_VALUE_OPCODE:\r\n                self.sampled_out.remove(frame)\r\n            return\r\n        trace = self.traces.get(frame)\r\n        if trace is None:\r\n            return\r\n        elif last_opcode == YIELD_VALUE_OPCODE:\r\n            trace.add_yield_type(typ)\r\n        else:\r\n            if last_opcode == RETURN_VALUE_OPCODE:\r\n                trace.return_type = typ\r\n            del self.traces[frame]\r\n            self.logger.log(trace)\r\n\r\n    def __call__(self, frame: FrameType, event: str, arg: Any) -> \"CallTracer\":\r\n        code = frame.f_code\r\n        if (\r\n            event not in SUPPORTED_EVENTS\r\n            or code.co_name == \"trace_types\"\r\n            or self.should_trace\r\n            and not self.should_trace(code)\r\n        ):\r\n            return self\r\n        try:\r\n            if event == EVENT_CALL:\r\n                self.handle_call(frame)\r\n            elif event == EVENT_RETURN:\r\n                self.handle_return(frame, arg)\r\n            else:\r\n                logger.error(\"Cannot handle event %s\", event)\r\n        except Exception:\r\n            logger.exception(\"Failed collecting trace\")\r\n        return self\r\n\r\n\r\n@contextmanager\r\ndef trace_calls(\r\n    logger: CallTraceLogger,\r\n    max_typed_dict_size: int,\r\n    code_filter: Optional[CodeFilter] = None,\r\n    sample_rate: Optional[int] = None,\r\n) -> Iterator[None]:\r\n    \"\"\"Enable call tracing for a block of code\"\"\"\r\n    old_trace = sys.getprofile()\r\n    sys.setprofile(CallTracer(logger, max_typed_dict_size, code_filter, sample_rate))\r\n    try:\r\n        yield\r\n    finally:\r\n        sys.setprofile(old_trace)\r\n        logger.flush()\r\n"
+    },
+    {
+      "path": "monkeytype/typing.py",
+      "old": "# Copyright (c) 2017-present, Facebook, Inc.\n# All rights reserved.\n#\n# This source code is licensed under the BSD-style license found in the\n# LICENSE file in the root directory of this source tree.\nimport functools\nimport inspect\nimport types\nfrom abc import ABC, abstractmethod\nfrom collections import defaultdict\nfrom itertools import chain\nfrom typing import (\n    Any,\n    Callable,\n    DefaultDict,\n    Dict,\n    Generator,\n    Generic,\n    Iterable,\n    Iterator,\n    List,\n    Set,\n    Tuple,\n    Type,\n    TypeVar,\n    Union,\n)\n\nfrom mypy_extensions import TypedDict\n\nfrom monkeytype.compat import (\n    is_any,\n    is_generic,\n    is_generic_of,\n    is_typed_dict,\n    is_union,\n    name_of_generic,\n    types_equal,\n)\n\nDUMMY_TYPED_DICT_NAME = \"DUMMY_NAME\"\nDUMMY_REQUIRED_TYPED_DICT_NAME = \"REQUIRED_TYPED_DICT_NAME\"\nDUMMY_OPTIONAL_TYPED_DICT_NAME = \"OPTIONAL_TYPED_DICT_NAME\"\n\n\n# Functions like shrink_types and get_type construct new types at runtime.\n# Mypy cannot currently type these functions, so the type signatures for this\n# file live in typing.pyi.\n\n\ndef is_list(typ: type) -> bool:\n    return is_generic(typ) and name_of_generic(typ) == \"List\"\n\n\ndef make_typed_dict(*, required_fields=None, optional_fields=None) -> type:\n    required_fields = required_fields or {}\n    optional_fields = optional_fields or {}\n    assert required_fields.keys().isdisjoint(optional_fields.keys())\n    return TypedDict(\n        DUMMY_TYPED_DICT_NAME,\n        {\n            \"required_fields\": TypedDict(\n                DUMMY_REQUIRED_TYPED_DICT_NAME, required_fields\n            ),\n            \"optional_fields\": TypedDict(\n                DUMMY_OPTIONAL_TYPED_DICT_NAME, optional_fields\n            ),\n        },\n    )\n\n\ndef field_annotations(typed_dict) -> Tuple[Dict[str, type], Dict[str, type]]:\n    \"\"\"Return the required and optional fields in the TypedDict.\"\"\"\n    return (\n        typed_dict.__annotations__[\"required_fields\"].__annotations__,\n        typed_dict.__annotations__[\"optional_fields\"].__annotations__,\n    )\n\n\ndef is_anonymous_typed_dict(typ: type) -> bool:\n    \"\"\"Return true if this is an anonymous TypedDict as generated by MonkeyType.\"\"\"\n    return is_typed_dict(typ) and typ.__name__ == DUMMY_TYPED_DICT_NAME\n\n\ndef shrink_typed_dict_types(typed_dicts: List[type], max_typed_dict_size: int) -> type:\n    \"\"\"Shrink a list of TypedDicts into one with the required fields and the optional fields.\n    Required fields are keys that appear as a required field in all the TypedDicts.\n    Optional fields are those that appear as a required field in only some\n    of the TypedDicts or appear as a optional field in even one TypedDict.\n    If the same key has multiple value types, then its value is the Union of the value types.\n    \"\"\"\n    num_typed_dicts = len(typed_dicts)\n    key_value_types_dict = defaultdict(list)\n    existing_optional_fields = []\n    for typed_dict in typed_dicts:\n        required_fields, optional_fields = field_annotations(typed_dict)\n        for key, value_type in required_fields.items():\n            key_value_types_dict[key].append(value_type)\n        existing_optional_fields.extend(optional_fields.items())\n\n    required_fields = {\n        key: value_types\n        for key, value_types in key_value_types_dict.items()\n        if len(value_types) == num_typed_dicts\n    }\n    optional_fields = defaultdict(list)\n    for key, value_types in key_value_types_dict.items():\n        if len(value_types) != num_typed_dicts:\n            optional_fields[key] = value_types\n    for key, value_type in existing_optional_fields:\n        optional_fields[key].append(value_type)\n\n    if len(required_fields) + len(optional_fields) > max_typed_dict_size:\n        value_type = shrink_types(\n            list(\n                chain.from_iterable(\n                    chain(required_fields.values(), optional_fields.values())\n                )\n            ),\n            max_typed_dict_size,\n        )\n        return Dict[str, value_type]\n    required_fields = {\n        key: shrink_types(list(value_types), max_typed_dict_size)\n        for key, value_types in required_fields.items()\n    }\n    optional_fields = {\n        key: shrink_types(list(value_types), max_typed_dict_size)\n        for key, value_types in optional_fields.items()\n    }\n    return make_typed_dict(\n        required_fields=required_fields, optional_fields=optional_fields\n    )\n\n\ndef shrink_types(types, max_typed_dict_size):\n    \"\"\"Return the smallest type equivalent to Union[types].\n    If all the types are anonymous TypedDicts, shrink them ourselves.\n    Otherwise, recursively turn the anonymous TypedDicts into Dicts.\n    Union will handle deduplicating types (both by equality and subtype relationships).\n    \"\"\"\n    types = tuple(types)\n    if len(types) == 0:\n        return Any\n    if all(is_anonymous_typed_dict(typ) for typ in types):\n        return shrink_typed_dict_types(types, max_typed_dict_size)\n    # Don't rewrite anonymous TypedDict to Dict if the types are all the same,\n    # such as [Tuple[TypedDict(...)], Tuple[TypedDict(...)]].\n    if all(types_equal(typ, types[0]) for typ in types[1:]):\n        return types[0]\n\n    # If they are all lists, shrink their argument types. This way, we avoid\n    # rewriting heterogeneous anonymous TypedDicts to Dict.\n    if all(is_list(typ) for typ in types):\n        annotation = shrink_types(\n            (getattr(typ, \"__args__\")[0] for typ in types), max_typed_dict_size\n        )\n        return List[annotation]\n\n    all_dict_types = tuple(\n        RewriteAnonymousTypedDictToDict().rewrite(typ) for typ in types\n    )\n    return Union[all_dict_types]\n\n\ndef make_iterator(typ):\n    return Iterator[typ]\n\n\ndef make_generator(yield_typ, send_typ, return_typ):\n    return Generator[yield_typ, send_typ, return_typ]\n\n\n_BUILTIN_CALLABLE_TYPES = (\n    types.FunctionType,\n    types.LambdaType,\n    types.MethodType,\n    types.BuiltinMethodType,\n    types.BuiltinFunctionType,\n)\n\n\ndef get_dict_type(dct, max_typed_dict_size):\n    \"\"\"Return a TypedDict for `dct` if all the keys are strings.\n    Else, default to the union of the keys and of the values.\"\"\"\n    if len(dct) == 0:\n        # Special-case this because returning an empty TypedDict is\n        # unintuitive, especially when you've \"disabled\" TypedDict generation\n        # by setting `max_typed_dict_size` to 0.\n        return Dict[Any, Any]\n    if all(isinstance(k, str) for k in dct.keys()) and (\n        max_typed_dict_size is None or len(dct) <= max_typed_dict_size\n    ):\n        return make_typed_dict(\n            required_fields={\n                k: get_type(v, max_typed_dict_size) for k, v in dct.items()\n            }\n        )\n    else:\n        key_type = shrink_types(\n            (get_type(k, max_typed_dict_size) for k in dct.keys()), max_typed_dict_size\n        )\n        val_type = shrink_types(\n            (get_type(v, max_typed_dict_size) for v in dct.values()),\n            max_typed_dict_size,\n        )\n        return Dict[key_type, val_type]\n\n\ndef get_type(obj, max_typed_dict_size):\n    \"\"\"Return the static type that would be used in a type hint\"\"\"\n    if isinstance(obj, type):\n        return Type[obj]\n    elif isinstance(obj, _BUILTIN_CALLABLE_TYPES) or callable(obj):\n        return Callable\n    elif isinstance(obj, types.GeneratorType):\n        return Iterator[Any]\n    typ = type(obj)\n    if typ is list:\n        elem_type = shrink_types(\n            (get_type(e, max_typed_dict_size) for e in obj), max_typed_dict_size\n        )\n        return List[elem_type]\n    elif typ is set:\n        elem_type = shrink_types(\n            (get_type(e, max_typed_dict_size) for e in obj), max_typed_dict_size\n        )\n        return Set[elem_type]\n    elif typ is dict:\n        return get_dict_type(obj, max_typed_dict_size)\n    elif typ is defaultdict:\n        key_type = shrink_types(\n            (get_type(k, max_typed_dict_size) for k in obj.keys()), max_typed_dict_size\n        )\n        val_type = shrink_types(\n            (get_type(v, max_typed_dict_size) for v in obj.values()),\n            max_typed_dict_size,\n        )\n        return DefaultDict[key_type, val_type]\n    elif typ is tuple:\n        return Tuple[tuple(get_type(e, max_typed_dict_size) for e in obj)]\n    return typ\n\n\nNoneType = type(None)\nNotImplementedType = type(NotImplemented)\nmappingproxy = type(range.__dict__)\n\n\nT = TypeVar(\"T\")\n\n\nclass GenericTypeRewriter(Generic[T], ABC):\n    @abstractmethod\n    def make_builtin_tuple(self, elements): ...\n\n    @abstractmethod\n    def make_container_type(self, container_type, element): ...\n\n    @abstractmethod\n    def make_anonymous_typed_dict(self, required_fields, optional_fields): ...\n\n    @abstractmethod\n    def make_builtin_typed_dict(self, name, annotations, total): ...\n\n    @abstractmethod\n    def generic_rewrite(self, typ): ...\n\n    @abstractmethod\n    def rewrite_container_type(self, container_type): ...\n\n    @abstractmethod\n    def rewrite_malformed_container(self, container): ...\n\n    @abstractmethod\n    def rewrite_type_variable(self, type_variable): ...\n\n    def _rewrite_container(self, cls, container):\n        if container.__module__ != \"typing\":\n            return self.rewrite_malformed_container(container)\n        args = getattr(container, \"__args__\", None)\n        if args is None:\n            return self.rewrite_malformed_container(container)\n        elif args == ((),):  # special case of empty tuple `Tuple[()]`\n            elems = self.make_builtin_tuple(())\n        else:\n            elems = self.make_builtin_tuple(\n                self.rewrite(elem) for elem in container.__args__\n            )\n        return self.make_container_type(self.rewrite_container_type(cls), elems)\n\n    def rewrite_Dict(self, dct):\n        return self._rewrite_container(Dict, dct)\n\n    def rewrite_List(self, lst):\n        return self._rewrite_container(List, lst)\n\n    def rewrite_Set(self, st):\n        return self._rewrite_container(Set, st)\n\n    def rewrite_Tuple(self, tup):\n        return self._rewrite_container(Tuple, tup)\n\n    def rewrite_Generator(self, generator):\n        return self._rewrite_container(Generator, generator)\n\n    def rewrite_anonymous_TypedDict(self, typed_dict):\n        assert is_anonymous_typed_dict(typed_dict)\n        required_fields, optional_fields = field_annotations(typed_dict)\n        return self.make_anonymous_typed_dict(\n            required_fields={\n                name: self.rewrite(typ) for name, typ in required_fields.items()\n            },\n            optional_fields={\n                name: self.rewrite(typ) for name, typ in optional_fields.items()\n            },\n        )\n\n    def rewrite_TypedDict(self, typed_dict):\n        if is_anonymous_typed_dict(typed_dict):\n            return self.rewrite_anonymous_TypedDict(typed_dict)\n        return self.make_builtin_typed_dict(\n            typed_dict.__name__,\n            {\n                name: self.rewrite(typ)\n                for name, typ in typed_dict.__annotations__.items()\n            },\n            total=typed_dict.__total__,\n        )\n\n    def rewrite_Union(self, union):\n        return self._rewrite_container(Union, union)\n\n    def rewrite(self, typ):\n        if is_any(typ):\n            typname = \"Any\"\n        elif is_union(typ):\n            typname = \"Union\"\n        elif is_typed_dict(typ):\n            typname = \"TypedDict\"\n        elif is_generic(typ):\n            typname = name_of_generic(typ)\n        else:\n            typname = getattr(typ, \"__name__\", None)\n        rewriter = getattr(self, \"rewrite_\" + typname, None) if typname else None\n        if rewriter:\n            return rewriter(typ)\n        if isinstance(typ, TypeVar):\n            return self.rewrite_type_variable(typ)\n        return self.generic_rewrite(typ)\n\n\nclass TypeRewriter(GenericTypeRewriter[type]):\n    \"\"\"TypeRewriter provides a visitor for rewriting parts of types\"\"\"\n\n    def make_anonymous_typed_dict(self, required_fields, optional_fields):\n        return make_typed_dict(\n            required_fields=required_fields, optional_fields=optional_fields\n        )\n\n    def make_builtin_typed_dict(self, name, annotations, total):\n        return TypedDict(name, annotations, total=total)\n\n    def generic_rewrite(self, typ):\n        return typ\n\n    def rewrite_container_type(self, container_type):\n        return container_type\n\n    def rewrite_malformed_container(self, container):\n        return container\n\n    def rewrite_type_variable(self, type_variable):\n        return type_variable\n\n    def make_builtin_tuple(self, elements):\n        return tuple(elements)\n\n    def make_container_type(self, container_type, element):\n        return container_type[element]\n\n\nclass RemoveEmptyContainers(TypeRewriter):\n    \"\"\"Remove redundant, empty containers from union types.\n\n    Empty containers are typed as C[Any] by MonkeyType. They should be removed\n    if there is a single concrete, non-null type in the Union. For example,\n\n        Union[Set[Any], Set[int]] -> Set[int]\n\n    Union[] handles the case where there is only a single type left after\n    removing the empty container.\n    \"\"\"\n\n    def _is_empty(self, typ):\n        args = getattr(typ, \"__args__\", [])\n        return args and all(is_any(e) for e in args)\n\n    def rewrite_Union(self, union):\n        elems = tuple(self.rewrite(e) for e in union.__args__ if not self._is_empty(e))\n        if elems:\n            return Union[elems]\n        return union\n\n\nclass RewriteConfigDict(TypeRewriter):\n    \"\"\"Union[Dict[K, V1], ..., Dict[K, VN]] -> Dict[K, Union[V1, ..., VN]]\"\"\"\n\n    def rewrite_Union(self, union):\n        key_type = None\n        value_types = []\n        for e in union.__args__:\n            if not is_generic_of(e, Dict):\n                return union\n            key_type = key_type or e.__args__[0]\n            if key_type != e.__args__[0]:\n                return union\n            value_types.extend(e.__args__[1:])\n        return Dict[key_type, Union[tuple(value_types)]]\n\n\nclass RewriteLargeUnion(TypeRewriter):\n    \"\"\"Rewrite Union[T1, ..., TN] as Any for large N.\"\"\"\n\n    def __init__(self, max_union_len: int = 5):\n        super().__init__()\n        self.max_union_len = max_union_len\n\n    def _rewrite_to_tuple(self, union):\n        \"\"\"Union[Tuple[V, ..., V], Tuple[V, ..., V], ...] -> Tuple[V, ...]\"\"\"\n        value_type = None\n        for t in union.__args__:\n            if not is_generic_of(t, Tuple):\n                return None\n            value_type = value_type or t.__args__[0]\n            if not all(vt is value_type for vt in t.__args__):\n                return None\n        return Tuple[value_type, ...]\n\n    def rewrite_Union(self, union):\n        if len(union.__args__) <= self.max_union_len:\n            return union\n\n        rw_union = self._rewrite_to_tuple(union)\n        if rw_union is not None:\n            return rw_union\n\n        try:\n            for ancestor in inspect.getmro(union.__args__[0]):\n                if ancestor is not object and all(\n                    issubclass(t, ancestor) for t in union.__args__\n                ):\n                    return ancestor\n        except (TypeError, AttributeError):\n            pass\n        return Any\n\n\nclass RewriteAnonymousTypedDictToDict(TypeRewriter):\n    \"\"\"TypedDict('Foo', {\"k\": v1, ...}) -> Dict[str, Union[v1, ...]].\"\"\"\n\n    def rewrite_anonymous_TypedDict(self, typed_dict):\n        assert is_anonymous_typed_dict(typed_dict)\n        required_fields, optional_fields = field_annotations(typed_dict)\n        all_value_types = [*required_fields.values(), *optional_fields.values()]\n        if not all_value_types:\n            # Special-case this because we can't justify any type.\n            return Dict[Any, Any]\n        return Dict[str, Union[tuple(self.rewrite(typ) for typ in all_value_types)]]\n\n\nclass ChainedRewriter(TypeRewriter):\n    def __init__(self, rewriters: Iterable[TypeRewriter]) -> None:\n        self.rewriters = rewriters\n\n    def rewrite(self, typ):\n        for rw in self.rewriters:\n            typ = rw.rewrite(typ)\n        return typ\n\n\nclass NoOpRewriter(TypeRewriter):\n    def rewrite(self, typ):\n        return typ\n\n\nclass RewriteGenerator(TypeRewriter):\n    \"\"\"Returns an Iterator, if the send_type and return_type of a Generator is None\"\"\"\n\n    def rewrite_Generator(self, typ):\n        args = typ.__args__\n        if args[1] is NoneType and args[2] is NoneType:\n            return Iterator[args[0]]\n        return typ\n\n\nclass RewriteMostSpecificCommonBase(TypeRewriter):\n    \"\"\"\n    Relace a union of classes by the most specific\n    common base of its members (while avoiding multiple\n    inheritance), i.e.,\n\n    Union[Derived1, Derived2] -> Base\n    \"\"\"\n\n    def _compute_bases(self, klass):\n        \"\"\"\n        Return list of bases of a given class,\n        going from general (i.e., closer to object)\n        to specific (i.e., closer to class).\n        The list ends with the class itself, its\n        first element is the most general base of\n        the class up to (but excluding) any\n        base class having multiple inheritance\n        or the object class itself.\n        \"\"\"\n        bases = []\n\n        curr_klass = klass\n\n        while curr_klass is not object:\n            bases.append(curr_klass)\n\n            curr_bases = curr_klass.__bases__\n\n            if len(curr_bases) != 1:\n                break\n\n            curr_klass = curr_bases[0]\n        return bases[::-1]\n\n    def _merge_common_bases(self, first_bases, second_bases):\n        \"\"\"\n        Return list of bases common to both* classes,\n        going from general (i.e., closer to object)\n        to specific (i.e., closer to both classes).\n        \"\"\"\n        merged_bases = []\n\n        # Only process up to shorter of the lists\n        for first_base, second_base in zip(first_bases, second_bases):\n            if first_base is second_base:\n                merged_bases.append(second_base)\n            else:\n                break\n\n        return merged_bases\n\n    def rewrite_Union(self, union):\n        \"\"\"\n        Rewrite the union if possible, if no meaningful rewrite is possible,\n        return the original union.\n        \"\"\"\n        klasses = union.__args__\n\n        all_bases = []\n\n        for klass in klasses:\n            klass_bases = self._compute_bases(klass)\n            all_bases.append(klass_bases)\n\n        common_bases = functools.reduce(self._merge_common_bases, all_bases)\n\n        if common_bases:\n            return common_bases[-1]\n        return union\n\n\nDEFAULT_REWRITER = ChainedRewriter(\n    (\n        RemoveEmptyContainers(),\n        RewriteConfigDict(),\n        RewriteLargeUnion(),\n        RewriteGenerator(),\n    )\n)\n",
+      "new": "# Copyright (c) 2017-present, Facebook, Inc.\r\n# All rights reserved.\r\n#\r\n# This source code is licensed under the BSD-style license found in the\r\n# LICENSE file in the root directory of this source tree.\r\nimport functools\r\nimport inspect\r\nimport types\r\nfrom abc import ABC, abstractmethod\r\nfrom collections import defaultdict\r\nfrom itertools import chain\r\nfrom typing import (\r\n    Any,\r\n    Callable,\r\n    DefaultDict,\r\n    Dict,\r\n    Generator,\r\n    Generic,\r\n    Iterable,\r\n    Iterator,\r\n    List,\r\n    Set,\r\n    Tuple,\r\n    Type,\r\n    TypeVar,\r\n    Union,\r\n)\r\n\r\nfrom mypy_extensions import TypedDict\r\n\r\nfrom monkeytype.compat import (\r\n    is_any,\r\n    is_generic,\r\n    is_generic_of,\r\n    is_typed_dict,\r\n    is_union,\r\n    name_of_generic,\r\n    types_equal,\r\n)\r\n\r\nDUMMY_TYPED_DICT_NAME = \"DUMMY_NAME\"\r\nDUMMY_REQUIRED_TYPED_DICT_NAME = \"REQUIRED_TYPED_DICT_NAME\"\r\nDUMMY_OPTIONAL_TYPED_DICT_NAME = \"OPTIONAL_TYPED_DICT_NAME\"\r\n\r\n\r\n# Functions like shrink_types and get_type construct new types at runtime.\r\n# Mypy cannot currently type these functions, so the type signatures for this\r\n# file live in typing.pyi.\r\n\r\n\r\ndef is_list(typ: type) -> bool:\r\n    return is_generic(typ) and name_of_generic(typ) == \"List\"\r\n\r\n\r\ndef make_typed_dict(*, required_fields=None, optional_fields=None) -> type:\r\n    required_fields = required_fields or {}\r\n    optional_fields = optional_fields or {}\r\n    assert required_fields.keys().isdisjoint(optional_fields.keys())\r\n    return TypedDict(\r\n        DUMMY_TYPED_DICT_NAME,\r\n        {\r\n            \"required_fields\": TypedDict(\r\n                DUMMY_REQUIRED_TYPED_DICT_NAME, required_fields\r\n            ),\r\n            \"optional_fields\": TypedDict(\r\n                DUMMY_OPTIONAL_TYPED_DICT_NAME, optional_fields\r\n            ),\r\n        },\r\n    )\r\n\r\n\r\ndef field_annotations(typed_dict) -> Tuple[Dict[str, type], Dict[str, type]]:\r\n    \"\"\"Return the required and optional fields in the TypedDict.\"\"\"\r\n    return (\r\n        typed_dict.__annotations__[\"required_fields\"].__annotations__,\r\n        typed_dict.__annotations__[\"optional_fields\"].__annotations__,\r\n    )\r\n\r\n\r\ndef is_anonymous_typed_dict(typ: type) -> bool:\r\n    \"\"\"Return true if this is an anonymous TypedDict as generated by MonkeyType.\"\"\"\r\n    return is_typed_dict(typ) and typ.__name__ == DUMMY_TYPED_DICT_NAME\r\n\r\n\r\ndef shrink_typed_dict_types(typed_dicts: List[type], max_typed_dict_size: int) -> type:\r\n    \"\"\"Shrink a list of TypedDicts into one with the required fields and the optional fields.\r\n    Required fields are keys that appear as a required field in all the TypedDicts.\r\n    Optional fields are those that appear as a required field in only some\r\n    of the TypedDicts or appear as a optional field in even one TypedDict.\r\n    If the same key has multiple value types, then its value is the Union of the value types.\r\n    \"\"\"\r\n    num_typed_dicts = len(typed_dicts)\r\n    key_value_types_dict = defaultdict(list)\r\n    existing_optional_fields = []\r\n    for typed_dict in typed_dicts:\r\n        required_fields, optional_fields = field_annotations(typed_dict)\r\n        for key, value_type in required_fields.items():\r\n            key_value_types_dict[key].append(value_type)\r\n        existing_optional_fields.extend(optional_fields.items())\r\n\r\n    required_fields = {\r\n        key: value_types\r\n        for key, value_types in key_value_types_dict.items()\r\n        if len(value_types) == num_typed_dicts\r\n    }\r\n    optional_fields = defaultdict(list)\r\n    for key, value_types in key_value_types_dict.items():\r\n        if len(value_types) != num_typed_dicts:\r\n            optional_fields[key] = value_types\r\n    for key, value_type in existing_optional_fields:\r\n        optional_fields[key].append(value_type)\r\n\r\n    if len(required_fields) + len(optional_fields) > max_typed_dict_size:\r\n        value_type = shrink_types(\r\n            list(\r\n                chain.from_iterable(\r\n                    chain(required_fields.values(), optional_fields.values())\r\n                )\r\n            ),\r\n            max_typed_dict_size,\r\n        )\r\n        return Dict[str, value_type]\r\n    required_fields = {\r\n        key: shrink_types(list(value_types), max_typed_dict_size)\r\n        for key, value_types in required_fields.items()\r\n    }\r\n    optional_fields = {\r\n        key: shrink_types(list(value_types), max_typed_dict_size)\r\n        for key, value_types in optional_fields.items()\r\n    }\r\n    return make_typed_dict(\r\n        required_fields=required_fields, optional_fields=optional_fields\r\n    )\r\n\r\n\r\ndef shrink_types(types, max_typed_dict_size):\r\n    \"\"\"Return the smallest type equivalent to Union[types].\r\n    If all the types are anonymous TypedDicts, shrink them ourselves.\r\n    Otherwise, recursively turn the anonymous TypedDicts into Dicts.\r\n    Union will handle deduplicating types (both by equality and subtype relationships).\r\n    \"\"\"\r\n    types = tuple(types)\r\n    if len(types) == 0:\r\n        return Any\r\n    if all(is_anonymous_typed_dict(typ) for typ in types):\r\n        return shrink_typed_dict_types(types, max_typed_dict_size)\r\n    # Don't rewrite anonymous TypedDict to Dict if the types are all the same,\r\n    # such as [Tuple[TypedDict(...)], Tuple[TypedDict(...)]].\r\n    if all(types_equal(typ, types[0]) for typ in types[1:]):\r\n        return types[0]\r\n\r\n    # If they are all lists, shrink their argument types. This way, we avoid\r\n    # rewriting heterogeneous anonymous TypedDicts to Dict.\r\n    if all(is_list(typ) for typ in types):\r\n        annotation = shrink_types(\r\n            (getattr(typ, \"__args__\")[0] for typ in types), max_typed_dict_size\r\n        )\r\n        return List[annotation]\r\n\r\n    all_dict_types = tuple(\r\n        RewriteAnonymousTypedDictToDict().rewrite(typ) for typ in types\r\n    )\r\n    return Union[all_dict_types]\r\n\r\n\r\ndef make_iterator(typ):\r\n    return Iterator[typ]\r\n\r\n\r\ndef make_generator(yield_typ, send_typ, return_typ):\r\n    return Generator[yield_typ, send_typ, return_typ]\r\n\r\n\r\n_BUILTIN_CALLABLE_TYPES = (\r\n    types.FunctionType,\r\n    types.LambdaType,\r\n    types.MethodType,\r\n    types.BuiltinMethodType,\r\n    types.BuiltinFunctionType,\r\n)\r\n\r\n\r\ndef get_dict_type(dct, max_typed_dict_size):\r\n    \"\"\"Return a TypedDict for `dct` if all the keys are strings.\r\n    Else, default to the union of the keys and of the values.\"\"\"\r\n    if len(dct) == 0:\r\n        # Special-case this because returning an empty TypedDict is\r\n        # unintuitive, especially when you've \"disabled\" TypedDict generation\r\n        # by setting `max_typed_dict_size` to 0.\r\n        return Dict[Any, Any]\r\n    if all(isinstance(k, str) for k in dct.keys()) and (\r\n        max_typed_dict_size is None or len(dct) <= max_typed_dict_size\r\n    ):\r\n        return make_typed_dict(\r\n            required_fields={\r\n                k: get_type(v, max_typed_dict_size) for k, v in dct.items()\r\n            }\r\n        )\r\n    else:\r\n        key_type = shrink_types(\r\n            (get_type(k, max_typed_dict_size) for k in dct.keys()), max_typed_dict_size\r\n        )\r\n        val_type = shrink_types(\r\n            (get_type(v, max_typed_dict_size) for v in dct.values()),\r\n            max_typed_dict_size,\r\n        )\r\n        return Dict[key_type, val_type]\r\n\r\n\r\ndef get_type(obj, max_typed_dict_size):\r\n    \"\"\"Return the static type that would be used in a type hint.\r\n\r\n    Exact built-in list/set/dict/tuple values at size zero report their class,\r\n    not a payload-derived generic. Other dispatch and explicit annotations\r\n    retain their existing behavior.\r\n    \"\"\"\r\n    if max_typed_dict_size == 0 and type(obj) in (list, set, dict, tuple):\r\n        return type(obj)\r\n    if isinstance(obj, type):\r\n        return Type[obj]\r\n    elif isinstance(obj, _BUILTIN_CALLABLE_TYPES) or callable(obj):\r\n        return Callable\r\n    elif isinstance(obj, types.GeneratorType):\r\n        return Iterator[Any]\r\n    typ = type(obj)\r\n    if typ is list:\r\n        elem_type = shrink_types(\r\n            (get_type(e, max_typed_dict_size) for e in obj), max_typed_dict_size\r\n        )\r\n        return List[elem_type]\r\n    elif typ is set:\r\n        elem_type = shrink_types(\r\n            (get_type(e, max_typed_dict_size) for e in obj), max_typed_dict_size\r\n        )\r\n        return Set[elem_type]\r\n    elif typ is dict:\r\n        return get_dict_type(obj, max_typed_dict_size)\r\n    elif typ is defaultdict:\r\n        key_type = shrink_types(\r\n            (get_type(k, max_typed_dict_size) for k in obj.keys()), max_typed_dict_size\r\n        )\r\n        val_type = shrink_types(\r\n            (get_type(v, max_typed_dict_size) for v in obj.values()),\r\n            max_typed_dict_size,\r\n        )\r\n        return DefaultDict[key_type, val_type]\r\n    elif typ is tuple:\r\n        return Tuple[tuple(get_type(e, max_typed_dict_size) for e in obj)]\r\n    return typ\r\n\r\n\r\nNoneType = type(None)\r\nNotImplementedType = type(NotImplemented)\r\nmappingproxy = type(range.__dict__)\r\n\r\n\r\nT = TypeVar(\"T\")\r\n\r\n\r\nclass GenericTypeRewriter(Generic[T], ABC):\r\n    @abstractmethod\r\n    def make_builtin_tuple(self, elements): ...\r\n\r\n    @abstractmethod\r\n    def make_container_type(self, container_type, element): ...\r\n\r\n    @abstractmethod\r\n    def make_anonymous_typed_dict(self, required_fields, optional_fields): ...\r\n\r\n    @abstractmethod\r\n    def make_builtin_typed_dict(self, name, annotations, total): ...\r\n\r\n    @abstractmethod\r\n    def generic_rewrite(self, typ): ...\r\n\r\n    @abstractmethod\r\n    def rewrite_container_type(self, container_type): ...\r\n\r\n    @abstractmethod\r\n    def rewrite_malformed_container(self, container): ...\r\n\r\n    @abstractmethod\r\n    def rewrite_type_variable(self, type_variable): ...\r\n\r\n    def _rewrite_container(self, cls, container):\r\n        if container.__module__ != \"typing\":\r\n            return self.rewrite_malformed_container(container)\r\n        args = getattr(container, \"__args__\", None)\r\n        if args is None:\r\n            return self.rewrite_malformed_container(container)\r\n        elif args == ((),):  # special case of empty tuple `Tuple[()]`\r\n            elems = self.make_builtin_tuple(())\r\n        else:\r\n            elems = self.make_builtin_tuple(\r\n                self.rewrite(elem) for elem in container.__args__\r\n            )\r\n        return self.make_container_type(self.rewrite_container_type(cls), elems)\r\n\r\n    def rewrite_Dict(self, dct):\r\n        return self._rewrite_container(Dict, dct)\r\n\r\n    def rewrite_List(self, lst):\r\n        return self._rewrite_container(List, lst)\r\n\r\n    def rewrite_Set(self, st):\r\n        return self._rewrite_container(Set, st)\r\n\r\n    def rewrite_Tuple(self, tup):\r\n        return self._rewrite_container(Tuple, tup)\r\n\r\n    def rewrite_Generator(self, generator):\r\n        return self._rewrite_container(Generator, generator)\r\n\r\n    def rewrite_anonymous_TypedDict(self, typed_dict):\r\n        assert is_anonymous_typed_dict(typed_dict)\r\n        required_fields, optional_fields = field_annotations(typed_dict)\r\n        return self.make_anonymous_typed_dict(\r\n            required_fields={\r\n                name: self.rewrite(typ) for name, typ in required_fields.items()\r\n            },\r\n            optional_fields={\r\n                name: self.rewrite(typ) for name, typ in optional_fields.items()\r\n            },\r\n        )\r\n\r\n    def rewrite_TypedDict(self, typed_dict):\r\n        if is_anonymous_typed_dict(typed_dict):\r\n            return self.rewrite_anonymous_TypedDict(typed_dict)\r\n        return self.make_builtin_typed_dict(\r\n            typed_dict.__name__,\r\n            {\r\n                name: self.rewrite(typ)\r\n                for name, typ in typed_dict.__annotations__.items()\r\n            },\r\n            total=typed_dict.__total__,\r\n        )\r\n\r\n    def rewrite_Union(self, union):\r\n        return self._rewrite_container(Union, union)\r\n\r\n    def rewrite(self, typ):\r\n        if is_any(typ):\r\n            typname = \"Any\"\r\n        elif is_union(typ):\r\n            typname = \"Union\"\r\n        elif is_typed_dict(typ):\r\n            typname = \"TypedDict\"\r\n        elif is_generic(typ):\r\n            typname = name_of_generic(typ)\r\n        else:\r\n            typname = getattr(typ, \"__name__\", None)\r\n        rewriter = getattr(self, \"rewrite_\" + typname, None) if typname else None\r\n        if rewriter:\r\n            return rewriter(typ)\r\n        if isinstance(typ, TypeVar):\r\n            return self.rewrite_type_variable(typ)\r\n        return self.generic_rewrite(typ)\r\n\r\n\r\nclass TypeRewriter(GenericTypeRewriter[type]):\r\n    \"\"\"TypeRewriter provides a visitor for rewriting parts of types\"\"\"\r\n\r\n    def make_anonymous_typed_dict(self, required_fields, optional_fields):\r\n        return make_typed_dict(\r\n            required_fields=required_fields, optional_fields=optional_fields\r\n        )\r\n\r\n    def make_builtin_typed_dict(self, name, annotations, total):\r\n        return TypedDict(name, annotations, total=total)\r\n\r\n    def generic_rewrite(self, typ):\r\n        return typ\r\n\r\n    def rewrite_container_type(self, container_type):\r\n        return container_type\r\n\r\n    def rewrite_malformed_container(self, container):\r\n        return container\r\n\r\n    def rewrite_type_variable(self, type_variable):\r\n        return type_variable\r\n\r\n    def make_builtin_tuple(self, elements):\r\n        return tuple(elements)\r\n\r\n    def make_container_type(self, container_type, element):\r\n        return container_type[element]\r\n\r\n\r\nclass RemoveEmptyContainers(TypeRewriter):\r\n    \"\"\"Remove redundant, empty containers from union types.\r\n\r\n    Empty containers are typed as C[Any] by MonkeyType. They should be removed\r\n    if there is a single concrete, non-null type in the Union. For example,\r\n\r\n        Union[Set[Any], Set[int]] -> Set[int]\r\n\r\n    Union[] handles the case where there is only a single type left after\r\n    removing the empty container.\r\n    \"\"\"\r\n\r\n    def _is_empty(self, typ):\r\n        args = getattr(typ, \"__args__\", [])\r\n        return args and all(is_any(e) for e in args)\r\n\r\n    def rewrite_Union(self, union):\r\n        elems = tuple(self.rewrite(e) for e in union.__args__ if not self._is_empty(e))\r\n        if elems:\r\n            return Union[elems]\r\n        return union\r\n\r\n\r\nclass RewriteConfigDict(TypeRewriter):\r\n    \"\"\"Union[Dict[K, V1], ..., Dict[K, VN]] -> Dict[K, Union[V1, ..., VN]]\"\"\"\r\n\r\n    def rewrite_Union(self, union):\r\n        key_type = None\r\n        value_types = []\r\n        for e in union.__args__:\r\n            if not is_generic_of(e, Dict):\r\n                return union\r\n            key_type = key_type or e.__args__[0]\r\n            if key_type != e.__args__[0]:\r\n                return union\r\n            value_types.extend(e.__args__[1:])\r\n        return Dict[key_type, Union[tuple(value_types)]]\r\n\r\n\r\nclass RewriteLargeUnion(TypeRewriter):\r\n    \"\"\"Rewrite Union[T1, ..., TN] as Any for large N.\"\"\"\r\n\r\n    def __init__(self, max_union_len: int = 5):\r\n        super().__init__()\r\n        self.max_union_len = max_union_len\r\n\r\n    def _rewrite_to_tuple(self, union):\r\n        \"\"\"Union[Tuple[V, ..., V], Tuple[V, ..., V], ...] -> Tuple[V, ...]\"\"\"\r\n        value_type = None\r\n        for t in union.__args__:\r\n            if not is_generic_of(t, Tuple):\r\n                return None\r\n            value_type = value_type or t.__args__[0]\r\n            if not all(vt is value_type for vt in t.__args__):\r\n                return None\r\n        return Tuple[value_type, ...]\r\n\r\n    def rewrite_Union(self, union):\r\n        if len(union.__args__) <= self.max_union_len:\r\n            return union\r\n\r\n        rw_union = self._rewrite_to_tuple(union)\r\n        if rw_union is not None:\r\n            return rw_union\r\n\r\n        try:\r\n            for ancestor in inspect.getmro(union.__args__[0]):\r\n                if ancestor is not object and all(\r\n                    issubclass(t, ancestor) for t in union.__args__\r\n                ):\r\n                    return ancestor\r\n        except (TypeError, AttributeError):\r\n            pass\r\n        return Any\r\n\r\n\r\nclass RewriteAnonymousTypedDictToDict(TypeRewriter):\r\n    \"\"\"TypedDict('Foo', {\"k\": v1, ...}) -> Dict[str, Union[v1, ...]].\"\"\"\r\n\r\n    def rewrite_anonymous_TypedDict(self, typed_dict):\r\n        assert is_anonymous_typed_dict(typed_dict)\r\n        required_fields, optional_fields = field_annotations(typed_dict)\r\n        all_value_types = [*required_fields.values(), *optional_fields.values()]\r\n        if not all_value_types:\r\n            # Special-case this because we can't justify any type.\r\n            return Dict[Any, Any]\r\n        return Dict[str, Union[tuple(self.rewrite(typ) for typ in all_value_types)]]\r\n\r\n\r\nclass ChainedRewriter(TypeRewriter):\r\n    def __init__(self, rewriters: Iterable[TypeRewriter]) -> None:\r\n        self.rewriters = rewriters\r\n\r\n    def rewrite(self, typ):\r\n        for rw in self.rewriters:\r\n            typ = rw.rewrite(typ)\r\n        return typ\r\n\r\n\r\nclass NoOpRewriter(TypeRewriter):\r\n    def rewrite(self, typ):\r\n        return typ\r\n\r\n\r\nclass RewriteGenerator(TypeRewriter):\r\n    \"\"\"Returns an Iterator, if the send_type and return_type of a Generator is None\"\"\"\r\n\r\n    def rewrite_Generator(self, typ):\r\n        args = typ.__args__\r\n        if args[1] is NoneType and args[2] is NoneType:\r\n            return Iterator[args[0]]\r\n        return typ\r\n\r\n\r\nclass RewriteMostSpecificCommonBase(TypeRewriter):\r\n    \"\"\"\r\n    Relace a union of classes by the most specific\r\n    common base of its members (while avoiding multiple\r\n    inheritance), i.e.,\r\n\r\n    Union[Derived1, Derived2] -> Base\r\n    \"\"\"\r\n\r\n    def _compute_bases(self, klass):\r\n        \"\"\"\r\n        Return list of bases of a given class,\r\n        going from general (i.e., closer to object)\r\n        to specific (i.e., closer to class).\r\n        The list ends with the class itself, its\r\n        first element is the most general base of\r\n        the class up to (but excluding) any\r\n        base class having multiple inheritance\r\n        or the object class itself.\r\n        \"\"\"\r\n        bases = []\r\n\r\n        curr_klass = klass\r\n\r\n        while curr_klass is not object:\r\n            bases.append(curr_klass)\r\n\r\n            curr_bases = curr_klass.__bases__\r\n\r\n            if len(curr_bases) != 1:\r\n                break\r\n\r\n            curr_klass = curr_bases[0]\r\n        return bases[::-1]\r\n\r\n    def _merge_common_bases(self, first_bases, second_bases):\r\n        \"\"\"\r\n        Return list of bases common to both* classes,\r\n        going from general (i.e., closer to object)\r\n        to specific (i.e., closer to both classes).\r\n        \"\"\"\r\n        merged_bases = []\r\n\r\n        # Only process up to shorter of the lists\r\n        for first_base, second_base in zip(first_bases, second_bases):\r\n            if first_base is second_base:\r\n                merged_bases.append(second_base)\r\n            else:\r\n                break\r\n\r\n        return merged_bases\r\n\r\n    def rewrite_Union(self, union):\r\n        \"\"\"\r\n        Rewrite the union if possible, if no meaningful rewrite is possible,\r\n        return the original union.\r\n        \"\"\"\r\n        klasses = union.__args__\r\n\r\n        all_bases = []\r\n\r\n        for klass in klasses:\r\n            klass_bases = self._compute_bases(klass)\r\n            all_bases.append(klass_bases)\r\n\r\n        common_bases = functools.reduce(self._merge_common_bases, all_bases)\r\n\r\n        if common_bases:\r\n            return common_bases[-1]\r\n        return union\r\n\r\n\r\nDEFAULT_REWRITER = ChainedRewriter(\r\n    (\r\n        RemoveEmptyContainers(),\r\n        RewriteConfigDict(),\r\n        RewriteLargeUnion(),\r\n        RewriteGenerator(),\r\n    )\r\n)\r\n"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_containers.py": "def payload(items):\n    return {'a': 1}\n\n\ndef collect_payload(CallTraceLogger, trace_calls):\n    class Collector(CallTraceLogger):\n        def __init__(self):\n            self.traces = []\n\n        def log(self, trace):\n            self.traces.append(trace)\n\n    collector = Collector()\n    with trace_calls(\n        collector,\n        max_typed_dict_size=0,\n        code_filter=lambda code: code is payload.__code__,\n        sample_rate=None,\n    ):\n        result = payload([1, 2])\n    assert result == {'a': 1}\n    matching = [trace for trace in collector.traces if trace.func is payload]\n    assert len(matching) == 1\n    assert matching[0].func is payload\n    return matching[0]\n\n\ndef test_legacy_homogeneous():\n    from monkeytype.typing import get_type\n    from typing import List, Set\n    assert get_type([1, 2], 0) == List[int]\n    assert get_type({1, 2}, 0) == Set[int]\n\n\ndef test_legacy_heterogeneous():\n    from monkeytype.typing import get_type\n    from typing import List, Union\n    assert get_type([1, 'a'], 0) == List[Union[int, str]]\n\n\ndef test_legacy_empty():\n    from monkeytype.typing import get_type\n    from typing import Any, Dict, List, Tuple\n    assert get_type([], 0) == List[Any]\n    assert get_type({}, 0) == Dict[Any, Any]\n    assert get_type((), 0) == Tuple[()]\n\n\ndef test_legacy_dictionary():\n    from monkeytype.typing import get_type\n    from typing import Dict\n    assert get_type({'a': 1}, 0) == Dict[str, int]\n\n\ndef test_legacy_positional_tuple():\n    from monkeytype.typing import get_type\n    from typing import Tuple\n    assert get_type((1, 'a'), 0) == Tuple[int, str]\n\n\ndef test_legacy_nested():\n    from monkeytype.typing import get_type\n    from typing import Dict, List\n    assert get_type([{'a': 1}], 0) == List[Dict[str, int]]\n\n\ndef test_legacy_tracing():\n    from monkeytype.tracing import CallTraceLogger, trace_calls\n    from typing import Dict, List\n    trace = collect_payload(CallTraceLogger, trace_calls)\n    assert trace.arg_types == {'items': List[int]}\n    assert trace.return_type == Dict[str, int]\n\n\ndef test_new_homogeneous():\n    from monkeytype.typing import get_type\n    assert get_type([1, 2], 0) is list\n    assert get_type({1, 2}, 0) is set\n\n\ndef test_new_heterogeneous():\n    from monkeytype.typing import get_type\n    assert get_type([1, 'a'], 0) is list\n\n\ndef test_new_empty():\n    from monkeytype.typing import get_type\n    assert get_type([], 0) is list\n    assert get_type({}, 0) is dict\n    assert get_type((), 0) is tuple\n\n\ndef test_new_dictionary():\n    from monkeytype.typing import get_type\n    assert get_type({'a': 1}, 0) is dict\n\n\ndef test_new_positional_tuple():\n    from monkeytype.typing import get_type\n    assert get_type((1, 'a'), 0) is tuple\n\n\ndef test_new_nested():\n    from monkeytype.typing import get_type\n    assert get_type([{'a': 1}], 0) is list\n\n\ndef test_new_tracing():\n    from monkeytype.tracing import CallTraceLogger, trace_calls\n    trace = collect_payload(CallTraceLogger, trace_calls)\n    assert trace.arg_types['items'] is list\n    assert trace.return_type is dict\n\n\ndef test_preserve_scalars():\n    from monkeytype.typing import get_type\n    assert get_type(42, 0) is int\n    assert get_type('hello', 0) is str\n    assert get_type(3.14, 0) is float\n    assert get_type(True, 0) is bool\n    assert get_type(None, 0) is type(None)\n\n\ndef test_preserve_special_cases():\n    from monkeytype.typing import get_type\n    from typing import Callable, Type\n    assert get_type(int, 0) == Type[int]\n    assert get_type(lambda x: x, 0) == Callable\n    assert get_type(len, 0) == Callable\n\n\ndef test_preserve_shrinking():\n    from monkeytype.typing import shrink_types\n    from typing import Optional, Union\n    assert shrink_types([int, int], 0) == int\n    assert shrink_types([int, str], 0) == Union[int, str]\n    assert shrink_types([int, type(None)], 0) == Optional[int]\n\n\ndef test_preserve_generic_serialization():\n    from monkeytype.encoding import type_to_json, type_from_json\n    from typing import Dict, List, Set, Tuple\n    for annotation in (List[int], Dict[str, int], Set[float], Tuple[int, str], List[Dict[str, int]]):\n        encoded = type_to_json(annotation)\n        if isinstance(encoded, bytes):\n            encoded = encoded.decode('utf-8')\n        assert type_from_json(encoded) == annotation\n\n\ndef test_preserve_explicit_generic_stubs():\n    from monkeytype.tracing import CallTrace\n    from monkeytype.stubs import build_module_stubs_from_traces, ExistingAnnotationStrategy\n    from monkeytype.typing import NoOpRewriter\n    from typing import Dict, List\n    trace = CallTrace(\n        func=payload,\n        arg_types={'items': List[int]},\n        return_type=Dict[str, int],\n        yield_type=None,\n    )\n    stubs = build_module_stubs_from_traces(\n        [trace],\n        max_typed_dict_size=0,\n        existing_annotation_strategy=ExistingAnnotationStrategy.REPLICATE,\n        rewriter=NoOpRewriter(),\n    )\n    assert payload.__module__ in stubs\n    rendered = stubs[payload.__module__].render()\n    assert 'def payload(items: List[int]) -> Dict[str, int]' in rendered\n",
+    "tests/test_sweflip_original_callables.py": "\"\"\"Adjacent dispatch matrix for the archived original callable requirement.\"\"\"\n\n\ndef test_callable_instance_retains_original_callable_annotation():\n    from typing import Callable, Type\n    from monkeytype.typing import get_type\n\n    class CallableObject:\n        def __call__(self, value):\n            return value\n\n        def method(self, value):\n            return value\n\n    class PlainObject:\n        pass\n\n    instance = CallableObject()\n    # True callable branches, then class precedence, then false branches.\n    for obj in (instance, instance.method, lambda value: value, len):\n        assert get_type(obj, 0) == Callable\n    for cls in (CallableObject, PlainObject, int, list):\n        assert get_type(cls, 0) == Type[cls]\n    assert get_type(PlainObject(), 0) is PlainObject\n    assert get_type(42, 0) is int\n",
+    "tests/test_sweflip_sampling.py": "\"\"\"Functional assertions for the original deferred call-sampling requirement.\"\"\"\nimport random\n\n\ndef sample_identity(value):\n    return value\n\n\ndef sample_container(value):\n    return [value]\n\n\ndef sample_child(value):\n    return value + 1\n\n\ndef sample_parent(value):\n    return sample_child(value)\n\n\nclass SampleReceiver:\n    def method(self, value):\n        return str(value)\n\n\ndef collect(codes, run, rate, seed=8675309):\n    from monkeytype.tracing import CallTraceLogger, trace_calls\n\n    class Collector(CallTraceLogger):\n        def __init__(self):\n            self.traces = []\n            self.flushes = 0\n\n        def log(self, trace):\n            self.traces.append(trace)\n\n        def flush(self):\n            self.flushes += 1\n\n    logger = Collector()\n    state = random.getstate()\n    try:\n        random.seed(seed)\n        with trace_calls(logger, max_typed_dict_size=0, sample_rate=rate,\n                         code_filter=lambda code: code in codes):\n            run()\n    finally:\n        random.setstate(state)\n    assert logger.flushes == 1\n    return logger.traces\n\n\ndef test_sampling_selects_independent_call_subset():\n    effects = []\n\n    def run():\n        for i in range(256):\n            effects.append(sample_identity(i))\n\n    traces = collect({sample_identity.__code__}, run, 4)\n    assert effects == list(range(256))  # skipping collection never skips execution\n    assert 1 < len(traces) < 256\n    selected = [t.return_type for t in traces]\n    assert selected == [int] * len(traces)\n\n\ndef test_sampling_preserves_selected_argument_return_types():\n    values = [1, 'value', 2.5, None] * 64\n    traces = collect({sample_identity.__code__},\n                     lambda: [sample_identity(v) for v in values], 3)\n    assert 1 < len(traces) < len(values)\n    assert {t.return_type for t in traces} == {int, str, float, type(None)}\n    for trace in traces:\n        assert trace.arg_types == {'value': trace.return_type}\n        assert trace.yield_type is None\n\n\ndef test_sampling_bound_method_calls():\n    receiver = SampleReceiver()\n    traces = collect({SampleReceiver.method.__code__},\n                     lambda: [receiver.method(i) for i in range(256)], 4)\n    assert 1 < len(traces) < 256\n    for trace in traces:\n        assert trace.func is SampleReceiver.method\n        assert trace.arg_types == {'self': SampleReceiver, 'value': int}\n        assert trace.return_type is str\n\n\ndef test_sampling_nested_calls_are_not_a_parent_decision():\n    # Distinct argument classes identify invocations through public trace data.\n    # Equal aggregate counts are valid; shared per-invocation decisions are not.\n    classes = [type('NestedMarker' + str(i), (int,), {}) for i in range(512)]\n    values = [cls(i) for i, cls in enumerate(classes)]\n    effects = []\n\n    def run():\n        for value in values:\n            effects.append(sample_parent(value))\n\n    traces = collect({sample_parent.__code__, sample_child.__code__}, run, 4)\n    assert effects == list(range(1, 513))\n    parents = [t for t in traces if t.func is sample_parent]\n    children = [t for t in traces if t.func is sample_child]\n    assert 1 < len(parents) < len(values)\n    assert 1 < len(children) < len(values)\n    parent_selections = {t.arg_types['value'] for t in parents}\n    child_selections = {t.arg_types['value'] for t in children}\n    # Both cross-boundaries must occur: a rejected parent must not suppress its\n    # child, and selecting a parent must not force selection of its child.\n    assert parent_selections - child_selections\n    assert child_selections - parent_selections\n    assert len(parent_selections) == len(parents)\n    assert len(child_selections) == len(children)\n    assert parent_selections | child_selections <= set(classes)\n    assert all(t.return_type is int for t in traces)\n\n\ndef test_sampling_rate_controls_probability_not_fixed_stride():\n    # Varying argument types encode the call positions in observable trace data.\n    # The corpus is generated at runtime, not a requirement on private RNG calls.\n    classes = [type('Marker' + str(i), (), {}) for i in range(512)]\n    values = [cls() for cls in classes]\n    def run():\n        for value in values:\n            sample_identity(value)\n    slow = collect({sample_identity.__code__}, run, 8)\n    fast = collect({sample_identity.__code__}, run, 2)\n    assert 15 < len(slow) < 110\n    assert 170 < len(fast) < 340\n    positions = [classes.index(t.arg_types['value']) for t in slow]\n    gaps = [b-a for a, b in zip(positions, positions[1:])]\n    assert len(set(gaps)) > 1  # not every eighth call, nor another fixed stride\n    assert len(slow) < len(fast)\n\n\ndef test_sampling_flows_through_store_and_bare_container_encoding():\n    import sqlite3\n    from monkeytype.db.base import CallTraceStore, CallTraceStoreLogger\n    from monkeytype.db.sqlite import SQLiteStore, create_call_trace_table\n    from monkeytype.tracing import trace_calls\n\n    # Observe delivery at the public store boundary. SQLite may deduplicate\n    # identical traces, so query results are not a physical call counter.\n    conn = sqlite3.connect(':memory:')\n    create_call_trace_table(conn)\n    sqlite_store = SQLiteStore(conn)\n\n    class RecordingStore(CallTraceStore):\n        def __init__(self):\n            self.delivered = []\n\n        def add(self, traces):\n            batch = list(traces)\n            self.delivered.extend(batch)\n            sqlite_store.add(batch)\n\n        def filter(self, module, qualname_prefix=None, limit=2000):\n            return sqlite_store.filter(module, qualname_prefix, limit)\n\n    store = RecordingStore()\n    logger = CallTraceStoreLogger(store)\n    state = random.getstate()\n    try:\n        random.seed(8675309)\n        with trace_calls(logger, max_typed_dict_size=0, sample_rate=4,\n                         code_filter=lambda code: code is sample_container.__code__):\n            for i in range(256):\n                assert sample_container(i) == [i]\n        delivered = list(store.delivered)\n        assert 1 < len(delivered) < 256\n        assert all(t.func is sample_container and t.arg_types == {'value': int}\n                   and t.return_type is list for t in delivered)\n        traces = [row.to_trace() for row in store.filter(\n            sample_container.__module__, sample_container.__qualname__)]\n        assert traces\n        assert all(t.func is sample_container and t.arg_types == {'value': int}\n                   and t.return_type is list for t in traces)\n        # Flush cleanup means no already-delivered call is delivered again;\n        # it does not prescribe a private buffer name or representation.\n        logger.flush()\n        assert store.delivered == delivered\n        assert [row.to_trace() for row in store.filter(\n            sample_container.__module__, sample_container.__qualname__)] == traces\n    finally:\n        random.setstate(state)\n        conn.close()\n\n\ndef test_unsampled_rates_keep_every_call_and_restore_profile():\n    import sys\n    for rate in (None, 1):\n        previous = sys.getprofile()\n        traces = collect({sample_identity.__code__},\n                         lambda: [sample_identity(i) for i in range(32)], rate)\n        assert len(traces) == 32\n        assert all(t.arg_types == {'value': int} and t.return_type is int for t in traces)\n        assert sys.getprofile() is previous\n\n\ndef sample_generator(value):\n    yield value\n    for _ in range(12):\n        yield 'tail'\n    return 42\n\n\ndef sample_raises(value):\n    raise ValueError(value)\n\n\ndef test_sampling_generator_decision_survives_resumes():\n    from typing import Union\n\n    effects = []\n    def run():\n        for i in range(512):\n            generator = sample_generator(i)\n            values = []\n            try:\n                while True:\n                    values.append(next(generator))\n            except StopIteration as done:\n                assert done.value == 42\n            effects.append(values)\n\n    traces = collect({sample_generator.__code__}, run, 8)\n    assert effects == [[i] + ['tail'] * 12 for i in range(512)]\n    assert 25 < len(traces) < 110\n    # Late admission loses the early int yield. Resumption must neither re-roll\n    # a rejected invocation nor fragment an included one.\n    assert all(t.func is sample_generator and t.arg_types == {'value': int}\n               and t.yield_type == Union[int, str] and t.return_type is int\n               for t in traces)\n\n\ndef test_unsampled_generator_and_exception_lifecycle():\n    from typing import Union\n    import sys\n\n    for rate in (None, 1):\n        def run():\n            for i in range(8):\n                assert list(sample_generator(i)) == [i] + ['tail'] * 12\n                try:\n                    sample_raises(i)\n                except ValueError as exc:\n                    assert exc.args == (i,)\n                else:\n                    assert False, 'the target exception must propagate'\n        previous = sys.getprofile()\n        traces = collect({sample_generator.__code__, sample_raises.__code__}, run, rate)\n        generators = [t for t in traces if t.func is sample_generator]\n        failures = [t for t in traces if t.func is sample_raises]\n        assert len(generators) == len(failures) == 8\n        assert all(t.arg_types == {'value': int} and t.yield_type == Union[int, str]\n                   and t.return_type is int for t in generators)\n        assert all(t.arg_types == {'value': int} and t.return_type is None\n                   and t.yield_type is None for t in failures)\n        assert sys.getprofile() is previous\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_containers.py::test_legacy_homogeneous",
+        "tests/test_sweflip_containers.py::test_legacy_heterogeneous",
+        "tests/test_sweflip_containers.py::test_legacy_empty",
+        "tests/test_sweflip_containers.py::test_legacy_dictionary",
+        "tests/test_sweflip_containers.py::test_legacy_positional_tuple",
+        "tests/test_sweflip_containers.py::test_legacy_nested",
+        "tests/test_sweflip_containers.py::test_legacy_tracing"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_homogeneous",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H1: Frozen homogeneous list and set element parameterization."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_heterogeneous",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H2: Frozen union synthesis from heterogeneous list elements."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_empty",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H3: Frozen annotation synthesis without observed elements."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_dictionary",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H4: Frozen separate dictionary key and value inference."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_positional_tuple",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H5: Frozen position-sensitive tuple inference."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_nested",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H6: Frozen recursive composition of container annotations."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_legacy_tracing",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "H7: Frozen structural annotations propagated through actual tracing; execution and matching trace count are checked before captured types."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_containers.py::test_new_homogeneous",
+        "tests/test_sweflip_containers.py::test_new_heterogeneous",
+        "tests/test_sweflip_containers.py::test_new_empty",
+        "tests/test_sweflip_containers.py::test_new_dictionary",
+        "tests/test_sweflip_containers.py::test_new_positional_tuple",
+        "tests/test_sweflip_containers.py::test_new_nested",
+        "tests/test_sweflip_containers.py::test_new_tracing",
+        "tests/test_sweflip_sampling.py::test_sampling_selects_independent_call_subset",
+        "tests/test_sweflip_sampling.py::test_sampling_preserves_selected_argument_return_types",
+        "tests/test_sweflip_sampling.py::test_sampling_bound_method_calls",
+        "tests/test_sweflip_sampling.py::test_sampling_nested_calls_are_not_a_parent_decision",
+        "tests/test_sweflip_sampling.py::test_sampling_rate_controls_probability_not_fixed_stride",
+        "tests/test_sweflip_sampling.py::test_sampling_flows_through_store_and_bare_container_encoding",
+        "tests/test_sweflip_sampling.py::test_sampling_generator_decision_survives_resumes"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_homogeneous",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N1: Homogeneous list and set report bare runtime classes."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_heterogeneous",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N2: Heterogeneous list no longer synthesizes a parameterized union."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_empty",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N3: Empty list, dictionary, and tuple report bare classes."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_dictionary",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N4: Dictionary reports dict rather than inferred key/value parameters."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_positional_tuple",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N5: Tuple reports tuple rather than positional annotations."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_nested",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N6: Nested payload reports its outer list class."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_new_tracing",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "N7: Successful invocation emits exactly one matching trace with bare list argument and dict return classes."
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_selects_independent_call_subset",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original sampling boundary: test_sampling_selects_independent_call_subset"
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_preserves_selected_argument_return_types",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original sampling boundary: test_sampling_preserves_selected_argument_return_types"
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_bound_method_calls",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original sampling boundary: test_sampling_bound_method_calls"
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_nested_calls_are_not_a_parent_decision",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original sampling boundary: test_sampling_nested_calls_are_not_a_parent_decision"
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_rate_controls_probability_not_fixed_stride",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original sampling boundary: test_sampling_rate_controls_probability_not_fixed_stride"
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_flows_through_store_and_bare_container_encoding",
+          "requirement_ids": [
+            "D1",
+            "N2"
+          ],
+          "description": "Sampled calls reach the public store boundary, round-trip through SQLite with bare container types, and are not redelivered by a second flush; no private buffer or physical row layout is prescribed."
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_sampling_generator_decision_survives_resumes",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Delayed random selection applies once per generator invocation, preserves the initial and subsequent yield types and final return, and never changes target effects."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_containers.py::test_preserve_scalars",
+        "tests/test_sweflip_containers.py::test_preserve_special_cases",
+        "tests/test_sweflip_containers.py::test_preserve_shrinking",
+        "tests/test_sweflip_containers.py::test_preserve_generic_serialization",
+        "tests/test_sweflip_containers.py::test_preserve_explicit_generic_stubs",
+        "tests/test_sweflip_sampling.py::test_unsampled_rates_keep_every_call_and_restore_profile",
+        "tests/test_sweflip_original_callables.py::test_callable_instance_retains_original_callable_annotation",
+        "tests/test_sweflip_sampling.py::test_unsampled_generator_and_exception_lifecycle"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_containers.py::test_preserve_scalars",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Protect the five originally asserted scalar mappings independently of the mixed upstream inference test."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_preserve_special_cases",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Protect Type[int] and the lambda/len Callable mappings."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_preserve_shrinking",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Protect explicit annotation deduplication, Union formation, and Optional formation."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_preserve_generic_serialization",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Protect five explicit generic round trips without prescribing JSON formatting."
+        },
+        {
+          "id": "tests/test_sweflip_containers.py::test_preserve_explicit_generic_stubs",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Protect explicit generic parameter and return annotations using the required public CallTrace producer and stub builder."
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_unsampled_rates_keep_every_call_and_restore_profile",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Functional original sampling boundary: test_unsampled_rates_keep_every_call_and_restore_profile"
+        },
+        {
+          "id": "tests/test_sweflip_original_callables.py::test_callable_instance_retains_original_callable_annotation",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Retain the original callable-object annotation requirement for callable instances, with class objects still annotated as Type; closes the inherited reference gap identified in the audit."
+        },
+        {
+          "id": "tests/test_sweflip_sampling.py::test_unsampled_generator_and_exception_lifecycle",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "None and unit rates retain complete generator yields/returns and exceptional ordinary calls, restore profiling, and flush normally."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "defer-sampling-cardinality",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        1
+      ],
+      "old": "        self.assertLess(len(sampled_traces), N)\n",
+      "new": "",
+      "public_quote": "- Sampling API: `sample_rate=None` and `sample_rate=1` trace every eligible call. Keep the optional argument and configuration plumbing. Random down-sampling for values greater than one is deferred to round two; round one traces all eligible calls even for these values.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTracingIntegration::test_trace_with_sample_rate"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(len(inc_traces), 5)",
+          "effective_quote": "self.assertEqual(len(inc_traces), 5)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-15",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type([1, 2, 3], 0), List[int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-16",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type({1, 2}, 0), Set[int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-17",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type((1, \"a\"), 0), Tuple[int, str])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-18",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type({\"a\": 1}, 0), Dict[str, int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-21",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type([], 0), List[Any])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-22",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type({}, 0), Dict[Any, Any])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-25",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type([{'a': 1}], 0), List[Dict[str, int]])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-26",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type({'k': [1, 2]}, 0), Dict[str, List[int]])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-33",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type((), 0), Tuple[()])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-container-assertion-34",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertEqual(get_type((1,), 0), Tuple[int])\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestTypeInferenceIntegration::test_get_type_all_values"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertEqual(get_type(42, 0), int)",
+          "effective_quote": "self.assertEqual(get_type(42, 0), int)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    },
+    {
+      "id": "retire-cli-container-signature",
+      "root": "official_tests",
+      "path": "test_monkeytype.py",
+      "phases": [
+        2
+      ],
+      "old": "        self.assertIn('def transform(items: List[int]) -> Dict[str, List[int]]', stub)\n",
+      "new": "",
+      "public_quote": "For exact built-in containers collected with max_typed_dict_size=0, return bare runtime classes instead of payload-derived annotations.",
+      "reason": "Only this assertion exercises the phase-inactive requirement; keep the mixed canonical parent required and all other assertions/producers unchanged.",
+      "test_ids": [
+        "test_monkeytype.py::TestStubRendering::test_function_stub_basic_rendering"
+      ],
+      "requirement_ids": [
+        "R2"
+      ],
+      "retained_requirements": [
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P6",
+          "original_quote": "self.assertIn('def add(a: int, b: int) -> int', stub)",
+          "effective_quote": "self.assertIn('def add(a: int, b: int) -> int', stub)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R2"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+    }
+  ],
+  "round_plan_sha256": "17db48356a16e5da12b90d4857bb71b262ecc9a1acedb098595cbe7943c2f290"
+}

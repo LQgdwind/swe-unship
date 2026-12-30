@@ -1,0 +1,1319 @@
+{
+  "format": "sweflip.two_round.revision.v1",
+  "source_instance_id": "yaff",
+  "sections": {
+    "01_task": {
+      "eligible": true,
+      "title": "Restore callback-driven inline arrays and retire sparse writer construction",
+      "task_description": "Two-round change: round one implements the original YaFF runtime except callback-controlled inline fixed-message array production. Round two restores that original producer functionality and independently applies exactly the accepted sparse-writer retirement below. The inline reader, fixed producer, offset wrappers, buffer, flat parent and lifecycle dependencies are retained in both phases.\n\nProduct change: consolidate newly written YaFF messages onto the fixed and flat layouts and retire supported sparse-message construction through yaff::Serializer. This is a deliberate capability removal, not a repair of the completed implementation. The full-completion snapshot is archival evidence. Apply the plan completion_reduction to derive the aligned round-one completion; round two restores D1 and applies only the accepted sparse retirement. Keep historical snapshots immutable.\n\nPrecise API boundary: retain the public declarations and callable signatures `Serializer::StartSparseMessage(bool implicit = false)` and `Serializer::FinishSparseMessage()`, so existing callers still compile. Remove successful sparse construction at the serializer boundary. For a fresh, idle, unfinalized serializer, calls to `StartSparseMessage(false)` and `StartSparseMessage(true)` must throw `std::runtime_error`; a no-argument `StartSparseMessage()` call must also throw because the original signature's default is `false`. No exact diagnostic text is required. Do not silently substitute fixed or flat construction, add a replacement switch, or remove the `SparseMessage`/`DynamicMessage` reader interfaces. Do not add any new guarantee about an idle `FinishSparseMessage()` call; keep that entry point callable but leave that uncontracted. The intended production edit is limited to the sparse-start implementation in `include/yaff/serializer.h`, replacing the successful `CheckNotNested(); StartMessageDispatch<SparseMessageSerializer>(Buf_, implicit);` path with a runtime rejection while preserving the public signature.\n\nOriginal requirement evidence: `original_requirement_quote`: \"Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.\" Additional literal evidence used below comes from the original task: \"Field ids below a small threshold (32) use a 1-byte offset slot; larger ids use a 2-byte slot.\"; \"Scalars are stored **raw**, not XOR-encoded\"; \"*explicit* keeps every written field.\"; \"*implicit* construction drops a field whose written value equals its `def` (compared at serialization time)\"; \"Sub-objects are serialized **innermost-first**\"; \"`DynamicMessage<M>` reads a buffer regardless of whether it was written *flat* or *sparse*\"; and \"it stores only the fields actually written\".\n\nFrozen historical P2F behavior: provide six independently named historical tests, each with its own fixture built only from originally required public C++ APIs and the supplied meta-trait shape. Freeze the old successful assertions; they are expected to pass on the completed baseline and fail as named tests after the sparse-start removal because the production start call rejects the construction. A production exception from the retired call is a valid behavioral failure; compilation, setup, collection, serialization, or missing-result failures are not.\n\nH1 — raw sparse scalars across tiny and wide IDs: start explicit sparse construction, write descending IDs 40, 5, and 1 including a signed scalar, finish the root, and read it through `SparseMessage`. Assert the written values, true presence, and that present raw values are unaffected by different supplied `ReadValue` defaults. This is one cross-threshold scenario grounded by the original task's raw-scalar and tiny/wide-slot requirements.\n\nH2 — explicit retention of a default-valued scalar: start explicit sparse construction, write a scalar equal to its serialization default, finish, and assert that the field remains present and returns the raw written value even when the reader receives a different default. Evidence: \"*explicit* keeps every written field.\" This is distinct from H1 because it observes explicit retention of a default-equal field.\n\nH3 — implicit default elision: start implicit sparse construction, write both a default-equal scalar and a non-default scalar, finish, and assert that the equal field is absent and returns the supplied read fallback while the non-default field remains present with its raw value. Evidence: \"*implicit* construction drops a field whose written value equals its `def` (compared at serialization time)\".\n\nH4 — fixed child referenced by a sparse parent: serialize a fixed child first, reference it from a sparse parent, finalize the parent, and assert parent reference presence, nested `ReadLayout` resolution, and both child values. Evidence: \"Sub-objects are serialized **innermost-first**\" and the original supplied nested-sparse assertion body.\n\nH5 — dynamic dispatch of serializer-produced sparse data: serialize a sparse record and read the same root through `DynamicMessage<RecordV1>`. Assert written scalar values, presence for a written field, and false presence for an unwritten field. Evidence: \"`DynamicMessage<M>` reads a buffer regardless of whether it was written *flat* or *sparse*\". This historical fixture must be produced through the retired serializer, not through invented wire bytes.\n\nH6 — empty sparse root and absent-field fallbacks: start and finish an empty sparse message, finalize it as the root, and read it through `SparseMessage`. Assert an explicitly supplied scalar fallback, false scalar presence, and `ReadLayout` fallback to an explicitly supplied `FixedMessage<FixedPair>::Default()` pointer. Do not assert exact metadata bytes or buffer size. Evidence: \"it stores only the fields actually written\" together with the original reader requirements for absent-value and absent-pointer fallbacks.\n\nAccepted retirement portion of F2P coverage: retain the seven independently named rejection/recovery tests. Each of those seven must assert the rejection itself; recovery tests must require the expected exception before continuing, so baseline acceptance fails at the rejection assertion rather than producing a misleading downstream result. These tests must fail on the completed baseline and pass after the removal.\n\nN1: a fresh serializer rejects `StartSparseMessage(false)` with `std::runtime_error`.\n\nN2: a fresh serializer rejects `StartSparseMessage(true)` with `std::runtime_error`.\n\nN3: a fresh serializer rejects the no-argument `StartSparseMessage()` call with `std::runtime_error`, directly covering the original default argument.\n\nN4: serialize a fixed child containing two scalar values, require rejection of sparse start, then reference the already-created child from a flat box and read both values back. This preserves the originally required innermost-first fixed/flat workflow after the rejected request.\n\nN5: serialize a string and a reference array containing its offset, require rejection of sparse start, then box the existing array offset in a flat message and assert array length, element order, and string content. Use only the required `SerializeString`, reference-array, flat-message, and reader APIs.\n\nN6: require sparse-start rejection on a fresh serializer, then construct an explicit, sized flat `RecordV1`; assert presence for a written default-valued field and the value of a non-default field. Supply the flat mode arguments explicitly.\n\nN7: finish and release one flat buffer, require sparse-start rejection on the reusable serializer, then construct a second fixed child inside a flat box. Assert both second-buffer child values and that the first detached buffer still reads its original values. This is grounded by the original release/reuse behavior and must not assert internal allocation details, exact offsets, or byte lengths.\n\nAdjacent P2P preservation: retain every original assertion unchanged. Reclassify only the five supplied sparse tests whose successful construction directly depends on the removed requirement: `sparse message - scalar fields across tiny and wide id ranges round-trip`, `sparse message - implicit mode drops default-valued fields`, `sparse message - nested fixed message resolves through an offset field`, `sparse message - same wire is also readable through DynamicMessage`, and `sparse message - rejects id 0 and ascending fill order`. Under the user-approved upstream reclassification policy, each proposed mapping must be measured as baseline PASS to post-removal named FAIL and independently critically approved; no approval is claimed here. The last test's unguarded sparse start is only a prerequisite explanation; its failure must not be described as successful validation of later invalid-field assertions. All other 29 supplied original cases remain P2P and must continue passing on both states.\n\nAdd at least four independently named generated preservation checks, each executable on both states and grounded in explicit supplied behavior:\n\nP1 — fixed child through a flat parent: use the supplied `FixedPair`/`FlatBox` pattern, assert both child values, true presence for a nonzero stored scalar, and false presence for a zero scalar. Evidence: \"Every field always occupies its slot (implicit presence)\" and the supplied fixed-message test.\n\nP2 — explicit sized flat schema evolution: write the supplied `RecordV1` fixture in descending order with explicit and sized flat mode, read it through `DynamicMessage<RecordV2>`, and assert surviving values and presence, including the written default-valued field, plus false presence and an explicitly supplied fallback for added field 6. Evidence: \"must still read fields that existed in the writer's schema by applying the size-correction for deleted ids\".\n\nP3 — scalar and string-reference arrays: construct a nonempty scalar vector and, independently, an ordered vector of serialized string references through the required public serializer APIs; box them in flat messages and assert lengths, indexed values, order, string lengths, and content. Evidence: \"elements stored in input order\" and \"array of references (e.g. messages / strings), in input order.\" This adjacent span/range preservation check does not add reference-array deduplication guarantees. The restored producer separately retains the original deduplication rule for byte-identical scalar-only inline arrays and correct readback of relative references.\n\nP4 — null root: on a fresh serializer, assert that `Finish(InternalOffset<void>(0))` throws `std::runtime_error`, matching the unchanged supplied test and the original requirement \"`root` must be non-null\". Do not add an idle `FinishSparseMessage()` assertion or any related guarantee.\n\nEvery normative promise above must have an explicit mapped assertion. Do not require exact diagnostics, exact metadata encodings, exact sizes, allocation counts, internal aliases, reflection signatures, private helpers, or externally manufactured sparse fixtures. Supply optional mode arguments explicitly except in N3, whose purpose is specifically to test the original default argument. Use standalone, non-parameterized Python pytest probes under the native adapter's conventions, compiling and running normal public C++20 probes against the carved headers. Do not inspect production source text from tests, use a custom parser or runner, depend on repository pytest configuration, or mock away the behavior.\n\nValidate legacy P2F, new-contract F2P, and generated P2P independently. Run the unchanged original suite through the supplied official wrapper and retain the official parser output unchanged. The recorded process exit code is the official native wrapper's code; do not promise the underlying component-program exit code. Missing events, MISSING results, setup/import/collection/build errors, and timeouts never establish a transition. Native material determines the concrete generated filenames and exact selectors. No test outcome or upstream approval is claimed until the corresponding native execution and independent critical review have actually occurred.\n\nRestored producer deduplication: byte-identical serialized scalar-only inline arrays within one buffer return the same offset, as required by the archived original task. Relative-reference elements must remain readable; do not require deduplication that would break relative offsets.\n\nRetained original field-order contract on the restored producer and adjacent writers: The restored path retains the original descending AddField requirement: increasing or repeated field IDs throw std::runtime_error, for both scalar and reference additions, including default-valued scalars and null references. The same original rule applies to adjacent fixed and flat writes; no new sparse retirement boundary is introduced.",
+      "ineligibility_reason": null
+    },
+    "02_changes": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire successful sparse-message construction through yaff::Serializer so newly written messages use the retained fixed and flat layouts, reducing the number of writer formats maintained. This is a capability removal, not a repair. Use the immutable GOLD-COMPLETED baseline identified by the supplied source hashes; do not repair or broaden it or attribute its uncommitted completion to an ancestry commit. Retain StartSparseMessage(bool implicit = false) and FinishSparseMessage() as callable public entry points so historical callers compile. Keep the SparseMessage and DynamicMessage reader interfaces; this writer retirement does not authorize deleting them or introduce an additional contract for externally manufactured sparse bytes. original_requirement_quote: \"Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.\" Historical coverage must distinguish the original raw-scalar, explicit-presence, implicit-elision, nested-reference, dynamic-dispatch, and empty-root behaviors. Supporting original_requirement_quote evidence: \"Scalars are stored **raw**, not XOR-encoded\"; \"*explicit* keeps every written field.\"; \"*implicit* construction drops a field whose written value equals its `def`\"; \"Sub-objects are serialized **innermost-first**\"; \"`DynamicMessage<M>` reads a buffer regardless of whether it was written *flat* or *sparse*\"; \"it stores only the fields actually written\".",
+          "legacy_behavior": "An idle, unfinalized serializer can successfully start sparse construction in explicit mode, implicit mode, or through the documented false default argument. The resulting records support the six independently constructed historical scenarios H1–H6. These fixtures use originally required public construction and reading APIs, with supplied meta-traits or equivalent traits containing only the originally specified members.",
+          "new_behavior": "For an idle, unfinalized serializer, StartSparseMessage(false), StartSparseMessage(true), and StartSparseMessage() must each throw std::runtime_error instead of opening a message. Do not silently substitute another layout or introduce a replacement switch. No exact diagnostic text is required. Provide three separately named F2P checks, one for each call form, which assert the exception and fail behaviorally when the baseline accepts the request. Preserve the existing sparse-start public signature and limit the retirement to its successful construction path. FinishSparseMessage remains callable, but this task adds no guarantee or test concerning an idle FinishSparseMessage call. Historical tests retain their old successful assertions and are expected to fail after removal because the production sparse-start call rejects inside the named test, not because of compilation, setup, or fixture errors."
+        },
+        {
+          "id": "R2",
+          "description": "Sparse-start rejection must preserve the four explicitly tested neighboring construction workflows below. These recovery obligations concern observable values and reuse, not internal state representation, allocation counts, exact offsets, metadata bytes, or buffer sizes. original_requirement_quote: \"Sub-objects are serialized **innermost-first**\"; \"array of references (e.g. messages / strings), in input order.\"; \"the serializer can be reused afterwards\". The supplied fixed nesting, string-array, explicit flat presence, and Release/reuse assertion bodies establish the retained fixture prerequisites.",
+          "legacy_behavior": "The baseline supports fixed children referenced by flat parents, serialized strings and reference arrays, explicit sized flat records, and Release followed by serializer reuse. It accepts the intervening sparse-start requests, so a new-contract test requiring rejection must fail at that assertion before attempting recovery.",
+          "new_behavior": "Provide four additional, separately named F2P checks. First, serialize a fixed child containing two scalar values, require std::runtime_error from StartSparseMessage(false), then reference the existing child offset from a flat box and verify both values. Second, serialize an ordered reference array containing at least two distinguishable serialized strings, require std::runtime_error from StartSparseMessage(true), then box that existing array offset in a flat message and verify its length, element order, and string content. Third, on a fresh serializer require std::runtime_error from StartSparseMessage(false), then write and finalize an explicit, sized RecordV1; verify presence and readback for a written default-valued field and the value of a non-default field. Fourth, finish and Release a flat scalar record, require std::runtime_error from StartSparseMessage(false) on the reusable serializer, then construct a fixed child in a second flat box; verify both second-buffer child values and the first detached buffer's original scalar values. Require rejection before recovery proceeds. Supply flat mode arguments and reader defaults explicitly. Together with R1's three rejection checks, these are seven independently selectable new-contract tests."
+        },
+        {
+          "id": "D1",
+          "description": "Restore callback-controlled inline fixed-message array construction: each callback contributes, including the terminal false call; no calls after false; correct count, reverse production order, compatibility with retained readers, flat parents, growth, message-open restriction and Release reuse. The original deduplication rule applies on the restored path: byte-identical scalar-only inline arrays in one buffer return the same offset; relative-reference elements must remain readable without unsafe deduplication. This adds no reference-array deduplication guarantee. The restored path retains the original descending AddField requirement: increasing or repeated field IDs throw std::runtime_error, for both scalar and reference additions, including default-valued scalars and null references. The same original rule applies to adjacent fixed and flat writes; no new sparse retirement boundary is introduced.",
+          "original_quote": "  - `template<class E, class F> InternalOffset<Array<E>> SerializeArray(F produce)` — producer\n    `produce(i) -> std::pair<E,bool>`, where the bool answers \"call `produce` again?\": every call\n    contributes its element to the array, including the final call — the one returning `false`,\n    after which `produce` is not invoked again. Used to build arrays of inline fixed\n    messages where each element is serialized on demand. (Producer/deferred arrays are stored in the\n    reverse of production order — see the array readers.)\n",
+          "legacy_behavior": "Absent in the aligned round-one task and completion; retained inline readers and fixed producers remain available.",
+          "new_behavior": "Restore the original producer semantics, not a new array variant. Invoke indices from zero in sequence, include each value including the terminal false value, stop immediately after false, and produce an inline array in reverse production order. All retained message-open, buffer growth, flat-parent references and Release/reuse rules apply. The original deduplication rule applies on the restored path: byte-identical scalar-only inline arrays in one buffer return the same offset; relative-reference elements must remain readable without unsafe deduplication. This adds no reference-array deduplication guarantee."
+        }
+      ],
+      "p2f_scenarios": [
+        {
+          "id": "H1",
+          "description": "Self-describing raw sparse scalars across tiny and wide field IDs. Independently start explicit sparse construction, write descending IDs spanning below and above 32, including a signed scalar, then finish and finalize the root. Read through SparseMessage and assert written values and true presence; supply read defaults different from the written values to demonstrate raw readback independent of those defaults. Treat the ID-width threshold and scalar values as one scenario, not multiple literal variants. Evidence: the original raw-scalar requirement, the original requirement \"Field ids below a small threshold (32) use a 1-byte offset slot; larger ids use a 2-byte slot.\", and the supplied tiny/wide sparse round-trip test. Freeze successful historical assertions; sparse-start rejection is the intended post-removal failure.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H2",
+          "description": "Explicit retention of a default-valued scalar. Independently construct an explicit sparse root containing a scalar equal to its serialization default. Assert true presence and the raw written value when ReadValue receives a different default. This observes retention of a default-equal field, rather than another ordinary scalar value from H1. Evidence: the original requirement \"*explicit* keeps every written field.\" Freeze these old assertions after retirement.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H3",
+          "description": "Implicit default elision. Independently start sparse construction with true, write a default-equal scalar and a non-default scalar in descending order, and finalize the root. Through SparseMessage, assert false presence and explicitly supplied fallback for the elided field, plus true presence and raw readback for the retained field. Evidence: the original implicit-construction requirement and supplied implicit sparse test. The intended post-removal failure is rejection of the sparse start, not failure of a setup helper.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H4",
+          "description": "A fixed child referenced by a sparse parent. Independently serialize a FixedPair first, then start a sparse parent and add the child's offset as a reference field. Finalize the parent and assert reference presence, resolution through SparseMessage::ReadLayout, and both child scalar values, following the supplied nested-sparse test. Evidence: the original innermost-first and relative-offset reference requirements. Preserve the historical sparse-parent success assertions; do not reinterpret them as recovery tests.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H5",
+          "description": "Dynamic reader dispatch for serializer-produced sparse data. Independently construct a sparse record and read its finalized root through DynamicMessage<RecordV1>, following the supplied original dynamic-dispatch fixture. Assert written scalar values, true presence for a written field, and false presence for an unwritten field. Evidence: the original requirement that DynamicMessage reads flat or sparse buffers. Produce this historical fixture through the required public serializer rather than reference-specific wire bytes.",
+          "requirement_id": "R1"
+        },
+        {
+          "id": "H6",
+          "description": "An empty sparse root with absent-field fallbacks. Independently start and finish a sparse message without adding fields, finalize it as the root, and read through SparseMessage. Assert an explicitly supplied scalar fallback, false scalar presence, and ReadLayout fallback to an explicitly supplied FixedMessage<FixedPair>::Default() pointer. Evidence: the original sparse construction surface and shared reader requirements \"value of field `id`, or `defaultVal` if absent\" and \"pointer to a referenced sub-object (nested message / array / string), or `defaultPtr` if absent.\" Assert neither exact metadata bytes nor exact size. Keep these historical successful assertions frozen after removal.",
+          "requirement_id": "R1"
+        }
+      ],
+      "preserved_boundaries": [
+        {
+          "id": "P1",
+          "description": "Generated P2P: fixed-child values and presence through a flat parent. Without requesting sparse construction, follow the supplied FixedPair/FlatBox nesting pattern using explicit flat mode arguments. Write one nonzero scalar and one zero scalar with zero defaults; verify both child values, true presence for the nonzero stored scalar, and false presence for the zero scalar. Grounding: the supplied test \"fixed message - scalars presence defaults and nesting in a flat box\" and original requirement \"a scalar's presence is \\\"stored bits are non-zero\\\"\". Evaluate this independently named preservation test on both states."
+        },
+        {
+          "id": "P2",
+          "description": "Generated P2P: explicit, sized flat schema evolution. Reproduce the supplied RecordV1-to-RecordV2 fixture with StartFlatMessage<RecordV1>(false, true), descending writes, and DynamicMessage<RecordV2> readback. Verify surviving values and presence, including explicit presence of the written default-valued field, and false presence plus an explicitly supplied fallback for added field 6. Grounding: the supplied explicit+sized schema-evolution test and original requirement \"by applying the size-correction for deleted ids\". Do not extend this fixture's guarantees to another public reader API or every schema shape."
+        },
+        {
+          "id": "P3",
+          "description": "Generated P2P: scalar arrays and string-reference arrays in flat boxes. Construct a nonempty uint64 vector and, independently, an ordered vector of references to serialized strings using the originally required SerializeArray and SerializeString APIs. Verify scalar-array length and every indexed value, then reference-array length, element order, per-string lengths, and content. Supply flat modes and fallback pointers explicitly. Grounding: the supplied scalar-array and string-array assertion bodies and original requirements \"elements stored in input order\" and \"array of references (e.g. messages / strings), in input order.\" Add no deferred-overload or reference-array deduplication obligation."
+        },
+        {
+          "id": "P4",
+          "description": "Generated P2P: null-root rejection only. On a fresh serializer, assert that Finish(InternalOffset<void>(0)) throws std::runtime_error, without requiring diagnostic text. Grounding: the unchanged supplied test \"serializer - Finish rejects a null root offset\" and original requirement \"`root` must be non-null\". Do not assert idle FinishSparseMessage rejection or infer its exception contract from null-root rejection."
+        },
+        {
+          "id": "P5",
+          "description": "Keep all original assertion bodies unchanged. The phase assignments are specified exhaustively in plan.upstream_tests: two original producer-success cases are delayed, five original sparse cases retire with R1, and 27 other cases remain required in both phases. The mixed serializer-errors case remains active in both phases. Reclassification does not claim that assertions after a failing sparse-start prerequisite executed. Validate six independent historical P2F probes, ten independent delayed-functionality F2P probes and five adjacent P2P probes. The additional P2P writer-order matrix observes the original descending-field requirement in both phases without invoking the deferred producer. Use the official native wrapper and retain its unmodified parser output; missing events, setup/collection failures and timeouts do not establish behavioral transitions. The alignment recipe corrects preserved shared validation independently of the producer omission; historical snapshots remain immutable. Native evidence is not semantic, critical or release approval."
+        }
+      ],
+      "measured_upstream_reclassifications": [
+        {
+          "test_id": "ctrf::[null,null,\"sparse message - same wire is also readable through DynamicMessage\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Proposed mapping to R1: this test requires successful sparse construction before exercising DynamicMessage. Retiring that writer prevents the fixture from being produced; this does not authorize removing or breaking the retained reader interfaces.",
+          "assertion_evidence": "The canonical benchmark/tests/cpp/test_sparse.cpp calls StartSparseMessage(), writes fields 5=500 and 1=100, finishes the sparse root, then checks DynamicMessage values and presence. The supplied native statuses change from PASSED to FAILED. The reference implementation throws std::runtime_error directly from StartSparseMessage(), before those assertions."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"sparse message - scalar fields across tiny and wide id ranges round-trip\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Proposed mapping to R1: the test depends on the retired explicit sparse writer, including tiny and wide field-ID encoding. Its regression follows from rejecting sparse construction rather than from a demonstrated failure of retained fixed or flat serialization.",
+          "assertion_evidence": "The canonical test starts a sparse message without an exception guard, writes fields 40=0xABCD, 5=55 and 1=-7, finishes it, and checks scalar values, presence, and the default/absence of unwritten field 9. Native evidence records PASSED before and FAILED after. The reference StartSparseMessage() now throws before any field is written."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"sparse message - implicit mode drops default-valued fields\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Proposed mapping to R1: implicit sparse construction and its default-elision behavior require the sparse writer that R1 retires. This test does not independently exercise a preserved reader using an existing fixture.",
+          "assertion_evidence": "The canonical test calls StartSparseMessage(true), writes nondefault fields 3 and 1 plus field 2 equal to its default, and checks that field 2 reads its default but is absent. Supplied native statuses change from PASSED to FAILED. The reference implementation rejects StartSparseMessage(true) before sparse construction or reader assertions."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"sparse message - rejects id 0 and ascending fill order\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Proposed mapping to R1 because the actual test requires a successful sparse start before checking invalid field additions. This mapping retires only that sparse-writer prerequisite; it does not retire field-ID validation for retained or restored construction paths.",
+          "assertion_evidence": "In the canonical test, ys1.StartSparseMessage() precedes CHECK_THROWS_AS for field ID 0, and ys2.StartSparseMessage() precedes the ascending-order checks. Neither start is guarded as an expected exception. Native evidence records PASSED before and FAILED after; the reference implementation throws at the first sparse start, before the AddField exception assertions."
+        },
+        {
+          "test_id": "ctrf::[null,null,\"sparse message - nested fixed message resolves through an offset field\"]",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "Proposed mapping to R1: the test builds a fixed child but requires a newly constructed sparse parent to reference it. Retirement of that parent writer explains the regression without retiring fixed construction, nested-reference support in retained layouts, or sparse reader interfaces.",
+          "assertion_evidence": "The canonical test first finishes a fixed child containing 0x11 and 0x22, then calls StartSparseMessage(), adds the child reference and scalar 0x99, and checks sparse-parent and nested-child reads. Native statuses change from PASSED to FAILED. The reference sparse start throws after child construction and before sparse-parent creation."
+        }
+      ]
+    },
+    "03_preserved": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire sparse-message construction through yaff::Serializer to consolidate newly written messages onto the retained fixed and flat layouts. Preserve the public StartSparseMessage(bool implicit = false) and FinishSparseMessage() entry points so existing callers compile. On an idle, unfinalized serializer, StartSparseMessage(false), StartSparseMessage(true), and StartSparseMessage() must throw std::runtime_error instead of opening a message or substituting another layout. No exact diagnostic text or replacement switch is required. This is a writer retirement, not authorization to delete SparseMessage or DynamicMessage reader interfaces. FinishSparseMessage remains callable, but no idle-finish exception guarantee is introduced. original_requirement_quote: \"Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.\"",
+          "test_plan": {
+            "executable_assertions": [
+              {
+                "id": "tests/test_sweflip_sparse_legacy.py::test_h1_raw_scalars",
+                "group": "legacy_p2f",
+                "assertions": "H1: frozen successful explicit sparse construction across tiny and wide IDs, with signed values, presence, and raw readback independent of supplied defaults."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_legacy.py::test_h2_explicit_default",
+                "group": "legacy_p2f",
+                "assertions": "H2: frozen explicit retention and raw readback of a default-equal sparse scalar."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_legacy.py::test_h3_implicit_elision",
+                "group": "legacy_p2f",
+                "assertions": "H3: frozen implicit sparse default elision, absent-field fallback, and non-default value retention."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_legacy.py::test_h4_nested_fixed",
+                "group": "legacy_p2f",
+                "assertions": "H4: frozen sparse-parent reference presence and resolution of both fields of a previously serialized fixed child."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_legacy.py::test_h5_dynamic_dispatch",
+                "group": "legacy_p2f",
+                "assertions": "H5: frozen DynamicMessage dispatch over serializer-produced sparse data, including values and written/unwritten presence."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_legacy.py::test_h6_empty_root",
+                "group": "legacy_p2f",
+                "assertions": "H6: frozen empty sparse-root construction with scalar fallback, false presence, and explicit reference fallback."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n1_reject_explicit",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: terminal inclusion. Also retains accepted assertion: N1: require std::runtime_error from explicit sparse start on a fresh serializer."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n2_reject_implicit",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: callback indices and termination. Also retains accepted assertion: N2: require std::runtime_error from implicit sparse start on a fresh serializer."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n3_reject_default",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: reverse production and indexed fields. Also retains accepted assertion: N3: directly require std::runtime_error from the retained no-argument sparse-start call."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n4_keep_fixed_child",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: inline stride and iterator compatibility. Also retains accepted assertion: N4: require rejection before boxing an existing fixed child and verifying both scalar values."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n5_keep_reference_array",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: inline array referenced by flat parent. Also retains accepted assertion: N5: require rejection before boxing an existing two-string reference array; verify length and distinguishable contents in input order."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n6_flat_after_rejection",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: message-open guard followed by successful delayed production. Also retains accepted assertion: N6: require rejection before explicit sized flat construction; verify default-equal field presence/readback and a non-default value."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n7_release_reuse",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: buffer growth, detached ownership and producer reuse. Also retains accepted assertion: N7: after Release, require rejection and verify subsequent fixed-in-flat values and detached-buffer integrity."
+              }
+            ],
+            "phase_policy": "Keep original canonical assertion bodies unchanged. Use plan.upstream_tests for current phase assignments, not earlier completion observations. R1/R2 remain the accepted retirement IDs; D1 is an independent restoration.",
+            "upstream_preservation": "All canonical tests not explicitly deferred or retired by the plan remain required. The mixed serializer-errors case is unchanged and required in both phases."
+          }
+        },
+        {
+          "id": "R2",
+          "description": "A rejected sparse start must preserve the existing objects and permit subsequent construction in the four recovery workflows below. These are observable recovery guarantees, not requirements on internal state, allocation counts, exact offsets, metadata encodings, or buffer sizes. original_requirement_quote: \"Sub-objects are serialized **innermost-first**\"; \"array of references (e.g. messages / strings), in input order.\"; \"the serializer can be reused afterwards\".",
+          "test_plan": {
+            "executable_assertions": [
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n4_keep_fixed_child",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: inline stride and iterator compatibility. Also retains accepted assertion: N4: require rejection before boxing an existing fixed child and verifying both scalar values."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n5_keep_reference_array",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: inline array referenced by flat parent. Also retains accepted assertion: N5: require rejection before boxing an existing two-string reference array; verify length and distinguishable contents in input order."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n6_flat_after_rejection",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: message-open guard followed by successful delayed production. Also retains accepted assertion: N6: require rejection before explicit sized flat construction; verify default-equal field presence/readback and a non-default value."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_new.py::test_n7_release_reuse",
+                "group": "new_f2p",
+                "assertions": "Delayed original producer: buffer growth, detached ownership and producer reuse. Also retains accepted assertion: N7: after Release, require rejection and verify subsequent fixed-in-flat values and detached-buffer integrity."
+              }
+            ],
+            "phase_policy": "Keep original canonical assertion bodies unchanged. Use plan.upstream_tests for current phase assignments, not earlier completion observations. R1/R2 remain the accepted retirement IDs; D1 is an independent restoration.",
+            "upstream_preservation": "All canonical tests not explicitly deferred or retired by the plan remain required. The mixed serializer-errors case is unchanged and required in both phases."
+          }
+        },
+        {
+          "id": "R3",
+          "description": "Retain fixed-child serialization and readback through a flat parent, including the established zero-default scalar presence behavior. This preservation boundary is exercised without requesting sparse construction. original_requirement_quote: \"Every field always occupies its slot (implicit presence)\"; \"a scalar's presence is \\\"stored bits are non-zero\\\"\".",
+          "test_plan": {
+            "executable_assertions": [
+              {
+                "id": "tests/test_sweflip_sparse_preservation.py::test_p1_fixed_in_flat",
+                "group": "p2p",
+                "assertions": "P1: preserve fixed-child values and nonzero/zero scalar presence through a flat parent without a sparse request."
+              }
+            ],
+            "phase_policy": "Keep original canonical assertion bodies unchanged. Use plan.upstream_tests for current phase assignments, not earlier completion observations. R1/R2 remain the accepted retirement IDs; D1 is an independent restoration.",
+            "upstream_preservation": "All canonical tests not explicitly deferred or retired by the plan remain required. The mixed serializer-errors case is unchanged and required in both phases."
+          }
+        },
+        {
+          "id": "R4",
+          "description": "Retain the supplied explicit, sized flat schema-evolution behavior: surviving fields remain readable after deleted-field correction, a written default-valued field retains explicit presence, and the added field remains absent with supplied-default fallback. This is the concrete RecordV1-to-RecordV2 boundary, not an extension to every reader API or schema shape. original_requirement_quote: \"by applying the size-correction for deleted ids\".",
+          "test_plan": {
+            "executable_assertions": [
+              {
+                "id": "tests/test_sweflip_sparse_preservation.py::test_p2_flat_evolution",
+                "group": "p2p",
+                "assertions": "P2: preserve the supplied explicit sized RecordV1-to-RecordV2 correction, surviving presence, and added-field fallback fixture."
+              }
+            ],
+            "phase_policy": "Keep original canonical assertion bodies unchanged. Use plan.upstream_tests for current phase assignments, not earlier completion observations. R1/R2 remain the accepted retirement IDs; D1 is an independent restoration.",
+            "upstream_preservation": "All canonical tests not explicitly deferred or retired by the plan remain required. The mixed serializer-errors case is unchanged and required in both phases."
+          }
+        },
+        {
+          "id": "R5",
+          "description": "Retain length, input order, indexed values, and content for scalar arrays and arrays of string references constructed through the required serializer APIs and boxed in flat messages. Do not add deferred-overload or reference-array deduplication guarantees. original_requirement_quote: \"elements stored in input order\"; \"array of references (e.g. messages / strings), in input order.\".",
+          "test_plan": {
+            "executable_assertions": [
+              {
+                "id": "tests/test_sweflip_sparse_preservation.py::test_p3_array_order",
+                "group": "p2p",
+                "assertions": "P3: preserve scalar-array length/indexing and string-reference-array length, order, per-string lengths, and content."
+              }
+            ],
+            "phase_policy": "Keep original canonical assertion bodies unchanged. Use plan.upstream_tests for current phase assignments, not earlier completion observations. R1/R2 remain the accepted retirement IDs; D1 is an independent restoration.",
+            "upstream_preservation": "All canonical tests not explicitly deferred or retired by the plan remain required. The mixed serializer-errors case is unchanged and required in both phases."
+          }
+        },
+        {
+          "id": "R6",
+          "description": "Retain null-root Finish rejection and every canonical original assertion not explicitly deferred (two producer cases) or retired (five sparse cases) in plan.upstream_tests. Preserve the original positive, strictly descending field-ID contract in ordinary fixed and flat writers, including default-equal and null-reference writes, in both phases. No idle-FinishSparseMessage exception promise is added. original_requirement_quote: \"`root` must be non-null\"; \"strictly descending field-id order\".",
+          "test_plan": {
+            "executable_assertions": [
+              {
+                "id": "tests/test_sweflip_sparse_preservation.py::test_p4_null_root",
+                "group": "p2p",
+                "assertions": "P4: preserve std::runtime_error for Finish with a null root only; no idle FinishSparseMessage assertion or diagnostic requirement."
+              },
+              {
+                "id": "tests/test_sweflip_sparse_preservation.py::test_p5_writer_field_order",
+                "group": "p2p",
+                "assertions": "P5: in both phases, fixed and all implicit/sized flat modes reject zero, duplicate and increasing IDs before scalar/default/null/non-null reference elision; valid descending writes and subsequent message starts remain usable."
+              }
+            ],
+            "phase_policy": "Keep original canonical assertion bodies unchanged. Use plan.upstream_tests for current phase assignments, not earlier completion observations. R1/R2 remain the accepted retirement IDs; D1 is an independent restoration.",
+            "upstream_preservation": "All canonical tests not explicitly deferred or retired by the plan remain required. The mixed serializer-errors case is unchanged and required in both phases."
+          }
+        }
+      ]
+    },
+    "04_contract": {
+      "api_contract": [
+        {
+          "id": "R1",
+          "interface": "yaff::Serializer::StartSparseMessage(bool implicit = false); yaff::Offset yaff::Serializer::FinishSparseMessage()",
+          "inputs": {
+            "scope": "Retire successful sparse-message construction through Serializer. Retain both public entry points and the false default argument so historical callers continue to compile.",
+            "rejection_cases": "On an idle, unfinalized serializer, StartSparseMessage(false), StartSparseMessage(true), and StartSparseMessage() reject construction.",
+            "original_requirement_quote": "Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`."
+          },
+          "outputs": {
+            "product_motivation": "Consolidate newly written messages onto fixed and flat layouts, reducing the number of writer formats maintained.",
+            "new_behavior": "Sparse start does not open a message or silently substitute another layout. There is no replacement switch or supported sparse-writing fallback.",
+            "retained_surface": "Keep FinishSparseMessage, SparseMessage, and DynamicMessage publicly available. The historical probes continue to compile their originally supported calls to these interfaces after removal.",
+            "scope_limits": "This writer retirement does not authorize removing reader interfaces. It introduces no additional preservation fixture or guarantee for externally manufactured sparse bytes and no guarantee about calling FinishSparseMessage on an idle serializer.",
+            "test_mapping": [
+              "H1",
+              "H2",
+              "H3",
+              "H4",
+              "H5",
+              "H6",
+              "N1",
+              "N2",
+              "N3"
+            ]
+          },
+          "errors": {
+            "rejection": "Each of the three specified sparse-start call forms throws std::runtime_error.",
+            "diagnostics": "No exact exception message is required.",
+            "idle_finish": "No idle-FinishSparseMessage exception assertion is part of this task."
+          }
+        },
+        {
+          "id": "R2",
+          "interface": "Sparse-start rejection followed by required fixed/flat construction, SerializeString, SerializeArray, Finish, and Release workflows",
+          "inputs": {
+            "recovery_workflows": [
+              "A fixed child containing two scalar values, constructed before StartSparseMessage(false), then referenced from a flat box after rejection.",
+              "At least two distinguishable serialized strings and their ordered reference array, constructed before StartSparseMessage(true), then referenced from a flat box after rejection.",
+              "StartSparseMessage(false) on a fresh serializer, followed after rejection by StartFlatMessage<RecordV1>(false, true) and explicit scalar writes.",
+              "A finished and released flat scalar record, followed by StartSparseMessage(false) on the reusable serializer and construction of a second fixed-in-flat buffer after rejection."
+            ],
+            "fixture_rules": "Use the supplied FixedPair, FlatBox, and RecordV1 patterns or equivalent traits containing only originally specified members. Supply flat mode arguments and reader defaults explicitly.",
+            "original_requirement_quote": "Sub-objects are serialized **innermost-first**",
+            "reference_array_original_requirement_quote": "array of references (e.g. messages / strings), in input order.",
+            "lifecycle_original_requirement_quote": "the serializer can be reused afterwards"
+          },
+          "outputs": {
+            "new_behavior": "Rejection leaves the existing objects usable and permits subsequent construction in the four listed workflows.",
+            "observations": [
+              "Both prebuilt fixed-child scalar values remain readable through the subsequent flat parent.",
+              "The prebuilt reference array retains its length and each referenced string's content in input order.",
+              "The subsequent explicit, sized flat record retains presence and readback for a written default-valued field and the value of a non-default field.",
+              "Both second-buffer child values read correctly, and the first detached buffer retains its original scalar values."
+            ],
+            "limits": "Do not prescribe internal state, allocation counts, exact offsets, metadata bytes, or byte lengths.",
+            "test_mapping": [
+              "N4",
+              "N5",
+              "N6",
+              "N7"
+            ]
+          },
+          "errors": {
+            "assertion_order": "Each recovery test must require std::runtime_error from the sparse-start request before continuing. Baseline acceptance must fail the rejection assertion, not produce a misleading downstream recovery failure."
+          }
+        },
+        {
+          "id": "R3",
+          "interface": "Serializer fixed-child construction and FixedMessage<FixedPair> readback through a flat parent",
+          "inputs": {
+            "fixture": "Without requesting sparse construction, follow the supplied FixedPair/FlatBox pattern. Write one nonzero scalar and one zero scalar with zero defaults, then reference the child from a flat parent using explicit flat mode arguments.",
+            "original_requirement_quote": "Every field always occupies its slot (implicit presence)",
+            "presence_original_requirement_quote": "a scalar's presence is \"stored bits are non-zero\""
+          },
+          "outputs": {
+            "preserved_behavior": "Both child values read correctly. The nonzero stored scalar has true presence, and the zero stored scalar has false presence.",
+            "test_mapping": "P1 and the unchanged supplied test named \"fixed message - scalars presence defaults and nesting in a flat box\"."
+          },
+          "errors": {
+            "scope": "No additional error behavior is specified by this preservation boundary."
+          }
+        },
+        {
+          "id": "R4",
+          "interface": "Serializer::StartFlatMessage<RecordV1>(false, true) with DynamicMessage<RecordV2> readback",
+          "inputs": {
+            "fixture": "Reproduce the supplied explicit+sized schema-evolution fixture: descending writes in RecordV1, deleted IDs 2 and 3 in RecordV2, a written default-valued surviving field, and added field 6.",
+            "original_requirement_quote": "by applying the size-correction for deleted ids"
+          },
+          "outputs": {
+            "preserved_behavior": "Surviving fields retain the values and presence asserted by the supplied original fixture. The written default-valued field remains explicitly present. Added field 6 has false presence and returns its explicitly supplied fallback.",
+            "test_mapping": "P2 and the unchanged supplied test named \"flat message - schema evolution: V1 wire read through V2 meta with deleted ids\".",
+            "limits": "Do not extend this fixture into a new guarantee for another reader API, every schema shape, or an exact metadata encoding."
+          },
+          "errors": {
+            "scope": "No additional error behavior is specified by this preservation boundary."
+          }
+        },
+        {
+          "id": "R5",
+          "interface": "Serializer::SerializeArray for scalar vectors and vectors of InternalOffset<String>, Serializer::SerializeString, and readback through flat boxes",
+          "inputs": {
+            "fixtures": "A nonempty uint64 vector and, independently, an ordered vector of references to several distinguishable serialized strings. Construct all objects through originally required public APIs.",
+            "original_requirement_quote": "elements stored in input order",
+            "reference_array_original_requirement_quote": "array of references (e.g. messages / strings), in input order."
+          },
+          "outputs": {
+            "preserved_behavior": "The scalar array retains its length and every indexed value in input order. The string-reference array retains its length, element order, per-string lengths, and content.",
+            "test_mapping": "P3 and the corresponding unchanged supplied scalar-array and string-array tests.",
+            "limits": "No deferred-overload or reference-array deduplication guarantee is added."
+          },
+          "errors": {
+            "scope": "No additional error behavior is specified by this preservation boundary."
+          }
+        },
+        {
+          "id": "R6",
+          "interface": "Serializer::Finish(InternalOffset<void>(0)) and the concrete supplied upstream preservation set",
+          "inputs": {
+            "null_root_fixture": "A fresh serializer and an explicitly zero root offset.",
+            "original_requirement_quote": "`root` must be non-null",
+            "upstream_scope": "Retain every original assertion body unchanged. Canonical phase assignments in plan.upstream_tests defer only two producer cases and retire only five sparse cases; the mixed serializer-errors case remains required in both phases."
+          },
+          "outputs": {
+            "preserved_behavior": "P4 observes null-root rejection. P5 observes the original field-ID order rule across retained writer modes and message-start reset. The 27 common canonical cases satisfy their unchanged assertions in both states; the other seven have explicit phase assignments.",
+            "limits": "These concrete fixtures do not add module-wide preservation promises. Null-root rejection does not establish an idle-FinishSparseMessage error contract."
+          },
+          "errors": {
+            "null_root": "Finish(InternalOffset<void>(0)) throws std::runtime_error, without an exact diagnostic requirement.",
+            "grounding": "The unchanged supplied test \"serializer - Finish rejects a null root offset\" explicitly asserts this exception type."
+          }
+        },
+        {
+          "id": "D1",
+          "interface": "template<class E, class F> InternalOffset<Array<E>> SerializeArray(F produce)",
+          "inputs": "Callback-controlled inline fixed-message producer: successive indices beginning at zero; each call serializes an inline element and returns an element/continuation pair.",
+          "outputs": "A usable inline array offset, with every call contributing including the terminal false call; produced count and reverse production order. Retained inline readers, iterators, flat composition, buffer growth and Release reuse remain compatible. The original deduplication rule applies on the restored path: byte-identical scalar-only inline arrays in one buffer return the same offset; relative-reference elements must remain readable without unsafe deduplication. This adds no reference-array deduplication guarantee.",
+          "errors": "The retained message-open restriction applies before invoking the callback. This is restored original behavior, not another retirement boundary."
+        }
+      ],
+      "test_protocol": {
+        "comparison": {
+          "baseline": "Use the immutable aligned round-one completion derived by the helper from the full completion, producer-body omission and preserved shared field-order correction. Old snapshots remain historical evidence.",
+          "measurement_status": "This is a revised executable specification, not a fresh execution report. Prior rejected artifacts and historical observations do not certify current outcomes or approve upstream mappings.",
+          "expected_transitions": {
+            "legacy_p2f": "All six original successful sparse probes pass in round one and fail at rejected sparse start in round two.",
+            "new_f2p": "All ten final probes fail behaviorally at the missing producer functionality in round one and pass in round two. Each executes an independent D1 functional path; the first seven retain their accepted sparse rejection/recovery assertions, and the additional three cover retained original scalar-only array deduplication, relative-reference safety, and the original field-order contract on the delayed path; ordinary sibling boundaries are independently P2P.",
+            "p2p": "All five deletion/deferral-adjacent probes pass in both phases. P5 checks ordinary shared-dispatch boundaries independently of restored producer assertions. Canonical assignments are complete in plan.upstream_tests: two producer-success cases deferred, five sparse cases retired, all others required."
+          },
+          "execution": "Use the frozen native_runner and native_adapter_contract for executable conventions only. Generated probes are standalone, non-parameterized Python pytest tests under tests/ with the required test_sweflip_ prefix. Exercise public C++20 headers using subprocess and the normal offline compiler/toolchain. Native material determines actual filenames and exact individually selectable IDs. Do not inspect production source text, depend on repository pytest configuration, mock away behavior, or introduce a custom result parser or executable runner.",
+          "independence": "Validate legacy P2F, new-contract F2P, and generated P2P independently. Run the unchanged original tests separately through the supplied official wrapper.",
+          "observability": "Record the official parser output unchanged. The recorded official-suite exit code is the native wrapper's code, not a promised underlying component-program exit code. Missing events, MISSING results, setup/import/collection/build errors, and timeouts never establish transitions. A production exception from the retired sparse-start call inside an executing historical test is a valid observable failure.",
+          "fixture_constraints": "Evaluate on the solver's own compliant completed implementation. Every historical prerequisite and retained fixture must follow from the original task or supplied original assertion bodies. Use complete originally specified meta-traits, explicit mode arguments and fallbacks, and no reference-only helpers, reflection, invented constructors, exact sparse wire bytes, or source-only conveniences.",
+          "acceptance_gate": "Require fresh native measurements and individual independent critical approval for every proposed upstream reclassification. Reject rather than pad scenarios, modify original assertions, or repair the baseline if the required transitions and preservation cannot be established."
+        },
+        "legacy_p2f": {
+          "assertion_policy": "Freeze OLD successful assertions. Historical tests are not required to pass under the new contract. Each scenario constructs its own fixture; different literal values or IDs alone do not count as distinct scenarios.",
+          "tests": [
+            {
+              "id": "H1",
+              "requirement_ids": [
+                "R1"
+              ],
+              "scenario": "Self-describing raw scalars across tiny and wide IDs.",
+              "fixture_and_old_assertions": "StartSparseMessage(false), write descending IDs 40, 5, and 1 including a signed scalar, finish the sparse message, and finalize the root. Through SparseMessage, assert every written value and true presence, supplying read defaults different from the written values.",
+              "original_requirement_quote": "Scalars are stored **raw**, not XOR-encoded",
+              "additional_original_requirement_quote": "Field ids below a small threshold (32) use a 1-byte offset slot; larger ids use a 2-byte slot.",
+              "intended_failure": "The sparse-start call rejects inside the named historical test."
+            },
+            {
+              "id": "H2",
+              "requirement_ids": [
+                "R1"
+              ],
+              "scenario": "Explicit retention of a default-valued scalar.",
+              "fixture_and_old_assertions": "Independently construct an explicit sparse root containing a scalar equal to its serialization default. Assert true presence and raw readback when ReadValue receives a different default.",
+              "original_requirement_quote": "*explicit* keeps every written field.",
+              "intended_failure": "The explicit sparse-start call rejects inside the named historical test."
+            },
+            {
+              "id": "H3",
+              "requirement_ids": [
+                "R1"
+              ],
+              "scenario": "Implicit default elision.",
+              "fixture_and_old_assertions": "Independently construct an implicit sparse root with a default-equal scalar and a non-default scalar in descending order. Assert false presence and an explicitly supplied fallback for the elided field, and true presence plus raw readback for the retained field.",
+              "original_requirement_quote": "*implicit* construction drops a field whose written value equals its `def` (compared at serialization time)",
+              "intended_failure": "The implicit sparse-start call rejects inside the named historical test."
+            },
+            {
+              "id": "H4",
+              "requirement_ids": [
+                "R1"
+              ],
+              "scenario": "A fixed child referenced by a sparse parent.",
+              "fixture_and_old_assertions": "Serialize a FixedPair first, reference its offset from a sparse parent, and finalize the parent. Assert parent reference presence, child resolution through SparseMessage::ReadLayout with an explicit fallback pointer, and both child scalar values, following the supplied nested-sparse fixture.",
+              "original_requirement_quote": "Sub-objects are serialized **innermost-first**",
+              "intended_failure": "Starting the sparse parent rejects inside the named historical test."
+            },
+            {
+              "id": "H5",
+              "requirement_ids": [
+                "R1"
+              ],
+              "scenario": "Dynamic dispatch over serializer-produced sparse data.",
+              "fixture_and_old_assertions": "Independently serialize a sparse record and read its finalized root through DynamicMessage<RecordV1>, following the supplied original dynamic-dispatch test. Assert written scalar values, true presence for a written field, and false presence for an unwritten field.",
+              "original_requirement_quote": "`DynamicMessage<M>` reads a buffer regardless of whether it was written *flat* or *sparse*",
+              "intended_failure": "The sparse fixture's start call rejects inside the named historical test."
+            },
+            {
+              "id": "H6",
+              "requirement_ids": [
+                "R1"
+              ],
+              "scenario": "An empty sparse root with absent-field fallbacks.",
+              "fixture_and_old_assertions": "Start and finish a sparse message without adding fields, then finalize it as the root. Through SparseMessage, assert an explicitly supplied scalar fallback, false scalar presence, and ReadLayout fallback to an explicitly supplied FixedMessage<FixedPair>::Default() pointer. Assert no exact size or metadata bytes.",
+              "original_requirement_quote": "it stores only the fields actually written",
+              "fallback_original_requirement_quote": "value of field `id`, or `defaultVal` if absent.",
+              "intended_failure": "The sparse-start call rejects even though the intended root is empty."
+            }
+          ],
+          "proposed_upstream_reclassifications": [
+            {
+              "test_id": "ctrf::[null,null,\"sparse message - scalar fields across tiny and wide id ranges round-trip\"]",
+              "requirement_ids": [
+                "R1"
+              ],
+              "justification": "Its unchanged scalar readback and presence assertions require successful sparse construction."
+            },
+            {
+              "test_id": "ctrf::[null,null,\"sparse message - implicit mode drops default-valued fields\"]",
+              "requirement_ids": [
+                "R1"
+              ],
+              "justification": "Its unchanged elision and readback assertions require successful implicit sparse construction."
+            },
+            {
+              "test_id": "ctrf::[null,null,\"sparse message - nested fixed message resolves through an offset field\"]",
+              "requirement_ids": [
+                "R1"
+              ],
+              "justification": "Its unchanged nested-reference assertions require successful sparse-parent construction."
+            },
+            {
+              "test_id": "ctrf::[null,null,\"sparse message - same wire is also readable through DynamicMessage\"]",
+              "requirement_ids": [
+                "R1"
+              ],
+              "justification": "Its unchanged reader assertions depend directly on a sparse fixture produced through the retired writer."
+            },
+            {
+              "test_id": "ctrf::[null,null,\"sparse message - rejects id 0 and ascending fill order\"]",
+              "requirement_ids": [
+                "R1"
+              ],
+              "justification": "Successful unguarded sparse starts are prerequisites to its unchanged invalid-AddField assertions. Rejection at the first start must appear as this named test failing; it does not establish that the later field-validation assertions ran."
+            }
+          ],
+          "reclassification_gate": "These are proposals only. Keep all original assertions unchanged. Measure each exact case as baseline PASS and post-removal named FAIL, then obtain individual independent critical approval under the user-approved policy."
+        },
+        "new_f2p": {
+          "assertion_policy": "Retain all seven accepted rejection/recovery assertions with functional delayed-original coverage in each. Add functional producer deduplication and relative-reference readback cases without broadening the accepted retirement scope or reference-array deduplication guarantees. Compilation or infrastructure failures do not establish a behavioral transition.",
+          "tests": [
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n1_reject_explicit",
+              "requirement_ids": [
+                "D1",
+                "N1"
+              ],
+              "assertions": "Delayed original producer: terminal inclusion. Also retains accepted assertion: N1: require std::runtime_error from explicit sparse start on a fresh serializer."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n2_reject_implicit",
+              "requirement_ids": [
+                "D1",
+                "N1"
+              ],
+              "assertions": "Delayed original producer: callback indices and termination. Also retains accepted assertion: N2: require std::runtime_error from implicit sparse start on a fresh serializer."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n3_reject_default",
+              "requirement_ids": [
+                "D1",
+                "N1"
+              ],
+              "assertions": "Delayed original producer: reverse production and indexed fields. Also retains accepted assertion: N3: directly require std::runtime_error from the retained no-argument sparse-start call."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n4_keep_fixed_child",
+              "requirement_ids": [
+                "D1",
+                "N1",
+                "N2"
+              ],
+              "assertions": "Delayed original producer: inline stride and iterator compatibility. Also retains accepted assertion: N4: require rejection before boxing an existing fixed child and verifying both scalar values."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n5_keep_reference_array",
+              "requirement_ids": [
+                "D1",
+                "N1",
+                "N2"
+              ],
+              "assertions": "Delayed original producer: inline array referenced by flat parent. Also retains accepted assertion: N5: require rejection before boxing an existing two-string reference array; verify length and distinguishable contents in input order."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n6_flat_after_rejection",
+              "requirement_ids": [
+                "D1",
+                "N1",
+                "N2"
+              ],
+              "assertions": "Delayed original producer: message-open guard followed by successful delayed production. Also retains accepted assertion: N6: require rejection before explicit sized flat construction; verify default-equal field presence/readback and a non-default value."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n7_release_reuse",
+              "requirement_ids": [
+                "D1",
+                "N1",
+                "N2"
+              ],
+              "assertions": "Delayed original producer: buffer growth, detached ownership and producer reuse. Also retains accepted assertion: N7: after Release, require rejection and verify subsequent fixed-in-flat values and detached-buffer integrity."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n8_producer_scalar_array_deduplication",
+              "requirement_ids": [
+                "D1"
+              ],
+              "assertions": "Delayed original producer: repeated byte-identical scalar-only inline arrays reuse the same offset for single and multiple elements, retaining reverse-order field readback."
+            },
+            {
+              "id": "tests/test_sweflip_sparse_new.py::test_n9_producer_relative_references_survive",
+              "requirement_ids": [
+                "D1"
+              ],
+              "assertions": "Delayed original producer: independently built inline arrays with relative string references preserve the distinct referenced contents and scalar fields after parent composition. No reference-array deduplication is required."
+            }
+          ]
+        },
+        "p2p": {
+          "generated_tests": [
+            {
+              "id": "P1",
+              "requirement_ids": [
+                "R3"
+              ],
+              "assertions": "Without a sparse request, serialize a FixedPair with one nonzero and one zero scalar using zero defaults, then box it in a flat parent. Assert both values, true presence for the nonzero scalar, and false presence for the zero scalar."
+            },
+            {
+              "id": "P2",
+              "requirement_ids": [
+                "R4"
+              ],
+              "assertions": "Reproduce the supplied explicit+sized RecordV1-to-RecordV2 schema-evolution fixture. Assert surviving values and presence, including explicit presence of the default-valued field, and false presence plus supplied-default fallback for added field 6."
+            },
+            {
+              "id": "P3",
+              "requirement_ids": [
+                "R5"
+              ],
+              "assertions": "Box a serialized uint64 vector and assert length and every indexed value. Independently serialize strings and their reference vector, box that array, and assert array length, element order, per-string lengths, and content."
+            },
+            {
+              "id": "P4",
+              "requirement_ids": [
+                "R6"
+              ],
+              "assertions": "On a fresh serializer, Finish(InternalOffset<void>(0)) throws std::runtime_error. Check no diagnostic text and make no idle FinishSparseMessage call."
+            }
+          ],
+          "original_tests": {
+            "manifest_sha256": "9d75095bb03d5e4b16c470c34abc3e052c965c5f860c3145ff508eeffebd8c59",
+            "selection": "All 29 exact cases in the supplied original_tests.p2p manifest other than the five exact IDs listed in legacy_p2f.proposed_upstream_reclassifications.",
+            "assertion_policy": "Retain their original assertion bodies unchanged and require all selected cases to pass on both states.",
+            "coverage_boundary": "Preservation is the concrete supplied test set, not an untested universal claim about the module."
+          }
+        }
+      },
+      "deferral_contract": {
+        "round1": "Only the producer bullet is removed verbatim. Its overload is a non-successful placeholder in the aligned round-one completion; the callback loop, count accumulation and append implementation are absent. Reader and fixed producer remain.",
+        "round2": "Restore the original producer semantics, not a new array variant. Invoke indices from zero in sequence, include each value including the terminal false value, stop immediately after false, and produce an inline array in reverse production order. All retained message-open, buffer growth, flat-parent references and Release/reuse rules apply. The original deduplication rule applies on the restored path: byte-identical scalar-only inline arrays in one buffer return the same offset; relative-reference elements must remain readable without unsafe deduplication. This adds no reference-array deduplication guarantee.",
+        "dependency_review": "No deferred public producer is needed for any remaining round-one obligation. The original vector, bool, reference and length/generator overloads, fixed messages and inline readers remain implemented. The gold-only deferrer convenience delegates to this delayed overload but is not a separate original obligation. Two canonical success cases depend wholly on D1 and are deferred in round one; the mixed serializer-errors parent remains required unchanged because its producer assertion checks only the retained message-open rejection.",
+        "assertion_policy": "No canonical assertion bodies are edited. Only the two producer-success parents are deferred in phase one; all canonical non-sparse obligations remain required in phase two. The five entirely sparse canonical parents are retired only in phase two.",
+        "independence": "Nine final tests exercise delayed production: the original seven cover terminal contribution, callback index/stop protocol, reverse indexed fields, iterator stride, flat parent composition, guard/recovery and growth/detach/reuse while retaining accepted retirement assertions. Two additional producer cases cover scalar-only array deduplication and correct relative-reference readback. Six legacy sparse probes and all four adjacent P2P probes are unchanged.",
+        "original_field_order": "The restored path retains the original descending AddField requirement: increasing or repeated field IDs throw std::runtime_error, for both scalar and reference additions, including default-valued scalars and null references. The same original rule applies to adjacent fixed and flat writes; no new sparse retirement boundary is introduced.",
+        "original_field_order_test": "N10"
+      }
+    }
+  },
+  "user_approved_upstream_policy": {
+    "version": "2026-11-14-upstream-reclassification",
+    "user_authorization": "允许按被删需求重新归类（推荐）",
+    "allow_upstream_p2p_to_p2f": true,
+    "constraints": [
+      "Original test assertions remain unchanged",
+      "Each reclassified test directly requires an explicitly removed requirement",
+      "Each test passes on the completed baseline and fails as a named test after removal",
+      "All other original tests and all required generated preservation tests remain passing",
+      "The independent critical model approves every mapping"
+    ]
+  },
+  "round_revision": {
+    "schema": "sweflip.round-plan.v1",
+    "mode": "defer_and_delete",
+    "round1_instruction": "# YaFF — a zero-copy flat serialization runtime (C++)\n\nImplement the runtime library of **YaFF** (\"Yet another Flat Format\"): a high-performance,\nzero-copy binary serialization format in the spirit of FlatBuffers. A message is written once\ninto a contiguous byte buffer and then read back **without any parsing step** — readers are thin\nviews that compute field locations directly from the bytes. The same wire bytes can be produced\nand consumed across three physical layouts (*fixed*, *flat*, *sparse*) plus arrays and strings,\nall sharing one relative-offset addressing scheme.\n\nYou are implementing the header-only runtime only. There is no `.proto` compiler, no protobuf\ndependency, and no code generation in scope — the schema of each message is supplied at compile\ntime as a small **meta-trait** struct (described below), exactly as generated code would supply it.\n\n## Environment & deliverable\n\n- **Language:** C++20. The project is **header-only**.\n- **Layout (required — the grader compiles tests against these paths):**\n  - Put the project at the **root of your working directory** — do not nest it in a sub-folder.\n    Public headers go under `include/yaff/` (i.e. `./include/yaff/…`), namespace `yaff`.\n  - The umbrella header `include/yaff/yaff.h` must be includable, and each of the headers below\n    must be includable directly by its own path (e.g. `#include <yaff/serializer.h>`), where the\n    compiler is given `./include` as an include directory.\n- `include/yaff/base.h` may `#include <yaff/version.h>`; **the build provides `yaff/version.h`**, so\n  you do not need to create it.\n- The environment is **offline**: do not fetch anything; the project builds from your sources alone.\n- Recommended header set (you may split further, but keep these include paths working):\n  `base.h`, `buffer.h`, `array.h`, `message.h`, `serializer.h`, `util.h`, `yaff.h`.\n\n## Core addressing model\n\n- All cross-object references are stored as **32-bit relative offsets** (`using Offset = uint32_t`),\n  i.e. the byte distance between the referencing location and the target. This makes a buffer\n  position-independent (memcpy/mmap friendly). An `Offset` of `0` denotes *null / absent*.\n- Reads and writes are **unaligned** (use `memcpy`-style access); do not assume natural alignment.\n- The buffer is built with a **dual-ended buffer**: one cursor grows up from the start (scratch /\n  bookkeeping), the other grows down from the end (the message payload). **The finished message is\n  the right/down segment**, and `Serializer::Data()` points at its start.\n- `Serializer::Finish(root_offset)` writes a leading 4-byte start `Offset` so the buffer begins with\n  a pointer to the root object. `yaff::ReadMessage<T>(buf)` reads that start offset and returns a\n  reference to the root `T` (and returns `T::Default()` when `buf == nullptr`).\n\n## `base.h` — wire primitives (namespace `yaff`)\n\nProvide at least:\n\n- Types: `Offset` (`uint32_t`), `SignedOffset` (`int32_t`), `FieldId` (`uint16_t`),\n  `FieldOffset` (`uint16_t`), and the byte aliases used by the buffer.\n- `template<class T> T ReadValue(const void* p)` — unaligned load of a `T`.\n- `template<class T> T ReadValue(const void* p, const void** next)` — same, and sets `*next` to\n  `p + sizeof(T)`.\n- `template<class T> void WriteValue(void* p, T v)` — unaligned store.\n- `template<class T> T XorDef(T v, T d)` — returns `v ^ d`, with float/double specializations that\n  xor the bit patterns (so `XorDef` is its own inverse for every supported `T`). This is the\n  **default encoding**: a scalar is stored as `value XOR default`, so a value equal to its default\n  stores as all-zero bits.\n- `template<class T> bool IsEqual(T a, T b)` — equality, with float/double specializations using an\n  epsilon tolerance.\n- `Offset ToCheckedOffset(uint64_t v)` — narrow to `Offset`, throwing `std::runtime_error` if `v`\n  does not fit in a non-negative 31-bit value (`v > 2^31 - 1`).\n- `SignedOffset ToCheckedSignedOffset(int64_t v)` — narrow to `SignedOffset`, throwing\n  `std::runtime_error` if `v` is outside `int32_t` range.\n- `template<class T> const T* ResolveOffset(const void* obj, Offset off)` — `obj + off` as `const T*`.\n- `template<class T> const T* ResolveNullableOffset(const void* obj, Offset off, const T* def)` —\n  as above, but returns `def` when `off == 0`.\n- `template<class T> const T& ReadMessage(const void* buf)` — resolve the root object (see above).\n- Offset wrapper templates used to type references while building:\n  - `template<class T=void> struct InternalOffset { Offset O; InternalOffset(); InternalOffset(Offset);\n    bool IsNull() const; };` — an offset still relative to the buffer's right cursor (used while\n    building / as `AddField`/`Finish` arguments and as array element storage).\n  - `template<class T=void> struct InlineOffset { Offset O; ... };` — an offset to an *inline* object\n    (used for arrays of fixed messages); `InternalOffset` is convertible to `InlineOffset`.\n  - Both expose `.O` and `.IsNull()`; a default-constructed / zero offset is null.\n\n## `buffer.h` — `DualBuffer` (namespace `yaff`)\n\nA growable dual-ended byte buffer. Required surface (used directly by tests):\n\n- `explicit DualBuffer(size_t initialSize = 0)`; move-only.\n- Left side (grows up from offset 0): `LeftAllocate`, `template<class T> void LeftPushSmall(const T&)`,\n  `void LeftFill(size_t)` (zero-fills), `void LeftPop(size_t)`, `size_t LeftSize() const`,\n  `std::byte* LeftData() const`, `std::byte* LeftDataAt(size_t) const`,\n  `size_t LeftOffsetAt(const std::byte*) const`, `LeftClear`.\n- Right side (grows down from the end): `RightAllocate`, `template<class T> void RightPushSmall(const T&)`,\n  `RightFill`, `RightPop`, `size_t RightSize() const`, `std::byte* RightData() const`,\n  `std::byte* RightDataAt(size_t) const`, `RightClear`.\n- Reallocation must **preserve both sides' contents and their relative positions**.\n- `DetachedSegment RightDetach()` / `LeftDetach()` — hand the underlying allocation to an owning\n  `DetachedSegment { const std::byte* Data() const; size_t Size() const; }` and reset the buffer.\n  For the right side, `Data()` points at the start of the right region and is readable forward for\n  `Size()` bytes.\n\n## Message layouts (`message.h`) and their meta-traits\n\nEvery message reader is a zero-size view (`reinterpret_cast<const Reader*>(bytes)`). All readers\nshare this interface (templated on the C++ field type `T`):\n\n- `T ReadValue<T>(FieldId id, T defaultVal) const` — value of field `id`, or `defaultVal` if absent.\n- `const T* ReadLayout<T>(FieldId id, const T* defaultPtr = nullptr) const` — pointer to a referenced\n  sub-object (nested message / array / string), or `defaultPtr` if absent.\n- `bool ReadPresence<T>(FieldId id) const` — whether field `id` is explicitly present.\n- `static const Reader& Default()` — a shared all-defaults instance.\n\nField ids are 1-based. In the **fixed** and **flat** layouts a scalar is stored XOR-encoded against\nthe field default (so reading applies `XorDef` again). The **sparse** layout instead stores scalars\nraw (see its section below). A referenced sub-object field stores a relative `Offset` (0 ⇒ absent).\n\n### Schema meta-traits — exact interface (the tests supply these)\n\nEach message type is parameterized by a schema struct `M` passed as the template argument. The\ntests construct these structs and pass them in, so **your readers and serializer must consume\nexactly the members below and must not require any additional member** (e.g. there is no separate\nfield-count member — derive counts from the array sizes). All members are `static constexpr`, field\nids are 1-based, and the arrays are `std::array` (access with `operator[]` / `.data()`, *not* as raw\npointers):\n\n```cpp\n// For FixedMessage<M>: N fields, inline record of LIMIT bytes.\nstruct M {\n    static constexpr size_t LIMIT;                                  // inline byte size\n    static constexpr std::array<yaff::FieldOffset, N + 1> FLAT_OFFSETS; // [id-1]=offset; [N]=LIMIT (sentinel)\n};\n\n// For FlatMessage<M> / DynamicMessage<M>: N fields.\nstruct M {\n    static constexpr std::array<yaff::FieldOffset, N + 1> FLAT_OFFSETS; // [id-1]=inline offset; [N]=inline size\n    static constexpr std::array<yaff::FieldId,    D>      DELETED_IDS;  // sorted; ids removed by a later schema (may be empty)\n    static constexpr std::array<bool,             N>      STATIC_FLAGS; // [id-1]=true if this field's offset never shifts\n};\n\n// SparseMessage takes no meta-trait (it is self-describing on the wire).\n```\n\nEach message reader must also publish `using MetaType = M;`. Do not assume any other meta members,\ntypes, or naming — code that references, say, an `M::FIELD_COUNT` or treats `FLAT_OFFSETS` as a\n`const FieldOffset*` will fail to compile against the supplied traits.\n\n### Fixed layout — `FixedMessage<M>`\nA flat, fixed-size inline record of exactly `M::LIMIT` bytes. `M::FLAT_OFFSETS[id-1]` is the byte\noffset of field `id` within the record; there is one trailing sentinel entry equal to `M::LIMIT`.\nEvery field always occupies its slot (implicit presence): a scalar's presence is \"stored bits are\nnon-zero\"; an embedded-message field's presence is \"stored offset is non-zero\". No per-message\nmetadata is written.\n\n### Flat layout — `FlatMessage<M>` and `DynamicMessage<M>`\nA compact record preceded by a small metadata header, sized to the highest set field. `M` provides:\n`FLAT_OFFSETS` (inline byte offset per field, plus trailing sentinel = inline size),\n`STATIC_FLAGS[id-1]` (`true` ⇒ the field's offset never shifts under schema evolution), and\n`DELETED_IDS` (sorted ids removed by a later schema version). Behaviors to honor:\n\n- **Presence modes:** *explicit* (default) records which fields were written, so a field set to its\n  default value is still present; *implicit* drops any field whose value equals its default.\n- **Sized metadata** records each field's inline width so a reader using an evolved schema can skip\n  over fields it no longer knows (deleted-id **offset correction**).\n- **Tail/skip optimization:** trailing default fields are not stored; the stored region only spans up\n  to the highest present field.\n- A reader with an **evolved** meta (`DELETED_IDS` non-empty, some `STATIC_FLAGS` false) must still\n  read fields that existed in the writer's schema by applying the size-correction for deleted ids,\n  and must report added (never-written) fields as absent.\n- `DynamicMessage<M>` reads a buffer regardless of whether it was written *flat* or *sparse* (it\n  inspects the on-wire tag and dispatches), returning defaults for fields not present.\n\n### Sparse layout — `SparseMessage`\nA self-describing record for sparse field sets: it stores only the fields actually written plus a\ncompact id→offset metadata table, and needs **no meta-trait to read**. Honor:\n\n- Field ids below a small threshold (32) use a 1-byte offset slot; larger ids use a 2-byte slot.\n- Scalars are stored **raw**, not XOR-encoded: with no meta-trait the reader has no per-field default\n  to un-XOR, so a present scalar reads back as exactly the value written — **independent of the\n  `defaultVal` passed to `ReadValue`** (that default is only returned when the field is absent).\n- *implicit* construction drops a field whose written value equals its `def` (compared at\n  serialization time); *explicit* keeps every written field.\n- Identical metadata tables produced within one buffer are **deduplicated** (shared on the wire).\n\n## Serializer (`serializer.h`) — `yaff::Serializer`\n\nBuilds a buffer. Move-disabled; `explicit Serializer(size_t initialSize = 0)`. Sub-objects are\nserialized **innermost-first** (a nested object is finished before the field that references it is\nadded). Field-adding calls must occur between a `Start…`/`Finish…` pair, and **fields are added in\nstrictly descending id order**. Required surface:\n\n- Fixed: `template<class M> void StartFixedMessage()`, `Offset FinishFixedMessage()`.\n- Flat: `template<class M> void StartFlatMessage(bool implicit = false, bool sized = false)`,\n  `Offset FinishFlatMessage()`.\n- Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.\n- Fields:\n  - `template<class T> void AddField(FieldId id, T value, T def)` — scalar (XOR-encoded against\n    `def` in the fixed/flat layouts, stored raw in sparse; in implicit / sparse-implicit mode a value\n    equal to `def` may be dropped).\n  - `template<class T> void AddField(FieldId id, InternalOffset<T> offset)` — reference field\n    (a null offset is a no-op / absent).\n  - Adding `id == 0`, or adding ids out of descending order, must throw `std::runtime_error`.\n- Arrays (each returns `InternalOffset<Array<…>>`; an empty input yields the **null** offset):\n  - `template<class T> InternalOffset<Array<T>> SerializeArray(const std::vector<T>&)` — scalar array,\n    elements stored in input order.\n  - `InternalOffset<Array<bool>> SerializeArray(const std::vector<bool>&)`.\n  - `template<class T> InternalOffset<Array<InternalOffset<T>>> SerializeArray(const std::vector<InternalOffset<T>>&)`\n    — array of references (e.g. messages / strings), in input order.\n  - `template<class T, class F> InternalOffset<Array<T>> SerializeArray(size_t len, F gen)` — generator\n    `gen(i) -> T`, elements in index order.\n- Strings: `template<class S> InternalOffset<String> SerializeString(const S&)` (anything convertible\n  to `std::string_view`); an explicitly serialized empty string is still present (non-null offset).\n- **Deduplication:** identical serialized arrays/strings within one buffer return the **same offset**\n  (compared bytewise). Do **not** dedup reference arrays where it would break relative offsets.\n- `template<class T> void Finish(InternalOffset<T> root)` — finalize with the root object; `root`\n  must be non-null. `const std::byte* Data() const`, `size_t Size() const` (valid after `Finish`),\n  `DetachedSegment Release()` (detach the finished buffer; the serializer can be reused afterwards).\n- `Serializer` may not call `SerializeArray`/`SerializeString` while a message is open.\n\nYou must restrict layout sizes so produced buffers are minimal/canonical. `Serializer::Size()`\nreturns the finished buffer's byte length, but the exact byte-level encoding of the metadata\nheaders (flat/sparse on-wire tag, presence bitmap, sized-width table, array element-count prefix)\nis an implementation detail this spec does not pin down — so no exact `Size()` value is fixed by\nthe contract. The size *relations* the rules above imply do hold, though: a message that leaves a\nfield out of the stored region must produce a strictly smaller buffer than the otherwise-identical\nmessage that stores it.\n\n## Arrays & strings (`array.h`)\n\nThe `Array` specializations below document only how each one *differs* from the base `Array`\nsurface; every member not mentioned carries over unchanged.\n\n- `template<class T> class Array` (scalar elements): `size_type Size() const` / `size()`,\n  `bool Empty()`/`empty()`, `T Get(size_type) const`, `T operator[](size_type) const`,\n  `const T* Data() const`, random-access `begin()`/`end()` iterators, and (for sorted arrays)\n  `find(key)`, `contains(key)`, `count(key)`, `equal_range(key)`, where `key` may be of any type\n  the array's elements are comparable to. `static const Array& Default()` is an empty array. The\n  element count is stored with the data so a view knows its `Size()`.\n- `template<class T> class Array<InternalOffset<T>>` — element `Get(i)` resolves the stored relative\n  offset and returns `const T&`; iterator is a struct iterator with `operator->`.\n- `template<class T> class Array<InlineOffset<T>>` — elements are fixed-size inline objects laid out\n  back-to-back (`Get(i)` resolves at `T::MetaType::LIMIT * i`).\n- `class String : Array`-like: `Size()`, `Empty()`, `char Get(i)`/`operator[]`, `const char* Data()`,\n  `std::string_view AsStringView()` and implicit conversion to `std::string_view`, `operator==` and\n  `operator<=>` against anything convertible to `std::string_view`, range iteration, `Default()`.\n\n## What is out of scope\n\nDo **not** implement: the `.proto`/protoc plugin or any code generation, protobuf interop\n(`ParseTo`/`ParseMessage`), reflection / visitors / `AnyMessage` / `AnyArray`, or the experimental\nserializer. Only the runtime described above is required.\n",
+    "round1_deliverable": "Implement the complete original header-only runtime except callback-controlled inline-array production. Keep all its dependencies and inline readers. Successful sparse writing is still required in this phase. Preserve the original descending-field-ID obligation in both phases: apply the shared dispatch check and per-message reset in round one, independently of D1. The producer stub alone is the deliberate functionality omission.",
+    "requirements": [
+      {
+        "id": "R1",
+        "description": "Original successful sparse construction (explicit and implicit), retired at the accepted writer boundary in round two.",
+        "origin": "original",
+        "original_quote": "Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": false,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R2",
+        "description": "Original sparse writer composition with previously serialized subobjects; round two replaces sparse success with only the accepted rejection/recovery workflows.",
+        "origin": "original",
+        "original_quote": "serialized **innermost-first** (a nested object is finished before the field that references it is\nadded).",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": false,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R3",
+        "description": "Retain fixed-child serialization and readback through a flat parent, including the established zero-default scalar presence behavior. This preservation boundary is exercised without requesting sparse construction. original_requirement_quote: \"Every field always occupies its slot (implicit presence)\"; \"a scalar's presence is \\\"stored bits are non-zero\\\"\".",
+        "origin": "original",
+        "original_quote": "Fixed: `template<class M> void StartFixedMessage()`, `Offset FinishFixedMessage()`.",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R4",
+        "description": "Retain the supplied explicit, sized flat schema-evolution behavior: surviving fields remain readable after deleted-field correction, a written default-valued field retains explicit presence, and the added field remains absent with supplied-default fallback. This is the concrete RecordV1-to-RecordV2 boundary, not an extension to every reader API or schema shape. original_requirement_quote: \"by applying the size-correction for deleted ids\".",
+        "origin": "original",
+        "original_quote": "Flat: `template<class M> void StartFlatMessage(bool implicit = false, bool sized = false)`,\n  `Offset FinishFlatMessage()`.",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R5",
+        "description": "Retain length, input order, indexed values, and content for scalar arrays and arrays of string references constructed through the required serializer APIs and boxed in flat messages. Do not add deferred-overload or reference-array deduplication guarantees. original_requirement_quote: \"elements stored in input order\"; \"array of references (e.g. messages / strings), in input order.\".",
+        "origin": "original",
+        "original_quote": "elements stored in input order.",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "R6",
+        "description": "Retain null-root Finish rejection and the concrete supplied upstream preservation set, subject only to the five proposed sparse-construction reclassifications below. No idle-FinishSparseMessage exception promise is added. original_requirement_quote: \"`root` must be non-null\". Includes original descending-field-ID validation before default/null elision in ordinary retained writers, required in both phases. The focused P5 assertion also exercises the reported ascending fixed-field sequence without using the delayed producer.",
+        "origin": "original",
+        "original_quote": "`Serializer` may not call `SerializeArray`/`SerializeString` while a message is open.",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "P0",
+        "description": "Every other original duty remains active in both rounds: header-only C++20 surface, primitives, buffer, offset wrappers, all readers (including inline and sparse), fixed and flat producers, array vector/generator/reference variants, strings and deduplication, validation and lifecycle. Only the exact producer bullet is omitted in round one and only the accepted sparse writer capability is retired in round two.",
+        "origin": "original",
+        "original_quote": "Implement the runtime library of **YaFF**",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": true,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "D1",
+        "description": "Restore callback-controlled inline fixed-message array construction: each callback contributes, including the terminal false call; no calls after false; correct count, reverse production order, compatibility with retained readers, flat parents, growth, message-open restriction and Release reuse. The original deduplication rule applies on the restored path: byte-identical scalar-only inline arrays in one buffer return the same offset; relative-reference elements must remain readable without unsafe deduplication. This adds no reference-array deduplication guarantee. The restored path retains the original descending AddField requirement: increasing or repeated field IDs throw std::runtime_error, for both scalar and reference additions, including default-valued scalars and null references. The same original rule applies to adjacent fixed and flat writes; no new sparse retirement boundary is introduced.",
+        "origin": "original",
+        "original_quote": "  - `template<class E, class F> InternalOffset<Array<E>> SerializeArray(F produce)` — producer\n    `produce(i) -> std::pair<E,bool>`, where the bool answers \"call `produce` again?\": every call\n    contributes its element to the array, including the final call — the one returning `false`,\n    after which `produce` is not invoked again. Used to build arrays of inline fixed\n    messages where each element is serialized on demand. (Producer/deferred arrays are stored in the\n    reverse of production order — see the array readers.)\n",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": [
+          "R3",
+          "R4",
+          "R5",
+          "R6",
+          "P0"
+        ]
+      },
+      {
+        "id": "N1",
+        "description": "Accepted retirement contract R1: sparse start throws runtime_error on idle unfinalized serializers for explicit, implicit and default calls, without substituting layouts; signatures and reader interfaces remain.",
+        "origin": "new",
+        "original_quote": "",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": []
+      },
+      {
+        "id": "N2",
+        "description": "Accepted retirement contract R2: preserve the four existing observable rejection/recovery workflows, with no additional state, idle-finish, active-message or exact-layout guarantees.",
+        "origin": "new",
+        "original_quote": "",
+        "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+        "round1": false,
+        "round2": true,
+        "round1_dependencies": [],
+        "round2_dependencies": [
+          "N1",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ],
+    "round1_omissions": [
+      {
+        "requirement_id": "D1",
+        "old": "  - `template<class E, class F> InternalOffset<Array<E>> SerializeArray(F produce)` — producer\n    `produce(i) -> std::pair<E,bool>`, where the bool answers \"call `produce` again?\": every call\n    contributes its element to the array, including the final call — the one returning `false`,\n    after which `produce` is not invoked again. Used to build arrays of inline fixed\n    messages where each element is serialized on demand. (Producer/deferred arrays are stored in the\n    reverse of production order — see the array readers.)\n",
+        "new": ""
+      }
+    ],
+    "deletion_scope": {
+      "previous_scope": "Frozen accepted-flip R1 and R2: successful sparse writer construction, replaced only by the accepted rejection/recovery contract.",
+      "expanded_scope": "Identical to accepted-flip. No additional deletion, internal-call, idle-finish or unrelated transition guarantees.",
+      "capabilities": [
+        {
+          "id": "accepted-sparse-writer",
+          "description": "Retire successful Serializer sparse construction only; public signatures and sparse/dynamic readers remain.",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ]
+        }
+      ]
+    },
+    "completion_reduction": {
+      "reference_edits": [
+        {
+          "path": "include/yaff/serializer.h",
+          "old": "    template <typename T, typename F>\n        requires CElementProducer<T, F>\n    InternalOffset<Array<T>> SerializeArray(F&& produce) {\n        // N.B.: This function cannot produce empty vectors, so the length must be checked on caller side.\n        CheckNotFinished();\n        CheckNotNested();\n        bool next = true;\n        size_t len = 0;\n        size_t elementSize = 0;\n        const size_t start = StartArray();\n        while (next) {\n            size_t before = Buf_.RightSize();\n            std::tie(std::ignore, next) = produce(len++);\n            size_t after = Buf_.RightSize();\n\n            YAFF_REQUIRE(after >= before);\n            const size_t delta = after - before;\n            if (len == 1) {\n                // N.B.: Since there is no way to check for emptiness in this function,\n                // produce must generate at least one element.\n                YAFF_REQUIRE(delta > 0);\n                elementSize = delta;\n                continue;\n            }\n            YAFF_REQUIRE(elementSize == delta);\n            YAFF_REQUIRE(len <= std::numeric_limits<uint32_t>::max());\n        }\n        Buf_.RightPushSmall<uint32_t>(len);\n        // TODO: support better interface to enable deduplication where it possible.\n        return InternalOffset<Array<T>>(FinishArray(start, /* noDedup */ true));\n    }\n\n",
+          "new": "    // Callback-controlled inline-array construction is deferred to round two.\n    // Keep the overload callable, but provide no successful producer implementation.\n    template <typename T, typename F>\n        requires CElementProducer<T, F>\n    InternalOffset<Array<T>> SerializeArray(F&&) {\n        throw std::runtime_error(\"producer arrays are not implemented in this phase\");\n    }\n\n"
+        },
+        {
+          "path": "include/yaff/serializer.h",
+          "old": "        CheckNested();\n        std::visit([&](auto& b) { b.template AddField<T>(fieldId, std::forward<Ps>(params)...); }, MessageSerializer_);",
+          "new": "        CheckNested();\n        // Check before layout-specific elision of defaults and null references.\n        // All writer layouts share the original descending-field contract.\n        YAFF_REQUIRE(fieldId > 0 && fieldId < PreviousFieldId_);\n        std::visit([&](auto& b) { b.template AddField<T>(fieldId, std::forward<Ps>(params)...); }, MessageSerializer_);\n        PreviousFieldId_ = fieldId;"
+        },
+        {
+          "path": "include/yaff/serializer.h",
+          "old": "        MessageSerializer_.emplace<T>(std::forward<Ps>(params)...);",
+          "new": "        MessageSerializer_.emplace<T>(std::forward<Ps>(params)...);\n        PreviousFieldId_ = uint32_t(std::numeric_limits<FieldId>::max()) + 1;"
+        },
+        {
+          "path": "include/yaff/serializer.h",
+          "old": "    size_t Depth_;",
+          "new": "    size_t Depth_;\n    uint32_t PreviousFieldId_ = 0;"
+        }
+      ],
+      "reference_create_files": {},
+      "reference_delete_files": []
+    },
+    "upstream_tests": [
+      {
+        "id": "ctrf::[null,null,\"array - scalar uint64 vector order iteration random access and find\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"array - bool and double vectors round-trip element-wise\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"array - of nested flat messages preserve order support iteration and lower_bound\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"array - sorted scalar vector supports find / contains / equal_range\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"array - empty vector produces a null offset and reads as the empty Default array\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"array - identical arrays are deduplicated to the same offset\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"array - generator overload builds elements in index order\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"wire primitives - a hand-built record reads back through base.h accessors\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"wire primitives - checked offsets enforce 31-bit and signed 32-bit bounds\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"dual buffer - interleaved left/right lifecycle survives reallocation\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"dual buffer - RightDetach hands off the serialized right segment\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"fixed message - scalars presence defaults and nesting in a flat box\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"fixed message - array of inline fixed messages preserves order and values\"]",
+        "requirement_ids": [
+          "D1"
+        ],
+        "round1": "deferred",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"fixed message - Default() is an all-zero instance\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - full record round-trips every field with presence (explicit+sized)\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - default skipped and tail-trimmed fields read back as defaults\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - empty message reads all defaults and has no present fields\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - schema evolution: V1 wire read through V2 meta with deleted ids\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - implicit presence with sized correction across schema evolution\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - fields added out of order are rejected\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"flat message - default reader instance returns defaults\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"serializer - Finish rejects a null root offset\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"serializer - early-terminating producer builds a shorter array of inline fixed messages\"]",
+        "requirement_ids": [
+          "D1"
+        ],
+        "round1": "deferred",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"serializer - identical strings are deduplicated but distinct content is not\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"serializer - Release detaches the buffer and Reset enables reuse\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"sparse message - scalar fields across tiny and wide id ranges round-trip\"]",
+        "requirement_ids": [
+          "R1"
+        ],
+        "round1": "required",
+        "round2": "retired"
+      },
+      {
+        "id": "ctrf::[null,null,\"sparse message - implicit mode drops default-valued fields\"]",
+        "requirement_ids": [
+          "R1"
+        ],
+        "round1": "required",
+        "round2": "retired"
+      },
+      {
+        "id": "ctrf::[null,null,\"sparse message - nested fixed message resolves through an offset field\"]",
+        "requirement_ids": [
+          "R1"
+        ],
+        "round1": "required",
+        "round2": "retired"
+      },
+      {
+        "id": "ctrf::[null,null,\"sparse message - same wire is also readable through DynamicMessage\"]",
+        "requirement_ids": [
+          "R1"
+        ],
+        "round1": "required",
+        "round2": "retired"
+      },
+      {
+        "id": "ctrf::[null,null,\"sparse message - rejects id 0 and ascending fill order\"]",
+        "requirement_ids": [
+          "R1"
+        ],
+        "round1": "required",
+        "round2": "retired"
+      },
+      {
+        "id": "ctrf::[null,null,\"string - content view equality ordering indexing and iteration\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"string - empty string round-trips as a zero-length String\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"string - array of strings preserves order and content per element\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      },
+      {
+        "id": "ctrf::[null,null,\"string - sorted string array supports find and contains\"]",
+        "requirement_ids": [
+          "P0"
+        ],
+        "round1": "required",
+        "round2": "required"
+      }
+    ],
+    "generated_tests": [
+      {
+        "id": "tests/test_sweflip_sparse_legacy.py::test_h1_raw_scalars",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_legacy.py::test_h2_explicit_default",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_legacy.py::test_h3_implicit_elision",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_legacy.py::test_h4_nested_fixed",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_legacy.py::test_h5_dynamic_dispatch",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_legacy.py::test_h6_empty_root",
+        "group": "legacy_p2f",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n1_reject_explicit",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n2_reject_implicit",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n3_reject_default",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n4_keep_fixed_child",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1",
+          "N2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n5_keep_reference_array",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1",
+          "N2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n6_flat_after_rejection",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1",
+          "N2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n7_release_reuse",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1",
+          "N1",
+          "N2"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n8_producer_scalar_array_deduplication",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n9_producer_relative_references_survive",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_new.py::test_n10_producer_original_field_order",
+        "group": "new_f2p",
+        "requirement_ids": [
+          "D1"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_preservation.py::test_p1_fixed_in_flat",
+        "group": "p2p",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_preservation.py::test_p2_flat_evolution",
+        "group": "p2p",
+        "requirement_ids": [
+          "R4"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_preservation.py::test_p3_array_order",
+        "group": "p2p",
+        "requirement_ids": [
+          "R5"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_preservation.py::test_p4_null_root",
+        "group": "p2p",
+        "requirement_ids": [
+          "R6"
+        ]
+      },
+      {
+        "id": "tests/test_sweflip_sparse_preservation.py::test_p5_writer_field_order",
+        "group": "p2p",
+        "requirement_ids": [
+          "R6"
+        ]
+      }
+    ],
+    "phase_assertion_edits": []
+  }
+}

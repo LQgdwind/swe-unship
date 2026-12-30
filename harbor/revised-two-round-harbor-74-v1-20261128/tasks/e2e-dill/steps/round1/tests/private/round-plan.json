@@ -1,0 +1,633 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# dill — Extended Pickle Serialization\n\n## Overview\n\nImplement **dill**, a drop-in replacement for Python's `pickle` module that extends serialization to types pickle cannot handle: lambdas, closures, nested functions, dynamically-created classes, code objects, and more. The API mirrors pickle (`dumps`, `loads`, `dump`, `load`, `copy`) but registers custom reducer functions for ~50+ additional types.\n\ndill works by subclassing Python's `Pickler` and `Unpickler`, overriding the type dispatch to handle types that the standard pickle protocol doesn't support natively. Each type gets a custom reducer that decomposes it into pickleable components.\n\n## Dependencies\n\n- No external runtime dependencies — dill is pure Python (standard library only).\n- **The environment is offline and all build tooling is already installed — do not install anything.** The project is built and installed for you by a `setup.sh` that runs entirely offline (no network access). Implement the package from scratch using only the Python standard library.\n\n---\n\n## 1. Core API (`dill`)\n\nDrop-in pickle replacement:\n- `dill.dumps(obj, protocol=None, byref=False, recurse=False)` → `bytes`\n- `dill.loads(data)` → object\n- `dill.dump(obj, file, protocol=None)` / `dill.load(file)`\n- `dill.copy(obj)` — deep copy via serialize/deserialize round-trip\n- `dill.DEFAULT_PROTOCOL` — default pickle protocol version\n\nKey difference from pickle: `recurse=True` pickles functions by value (capturing source code) rather than by reference (module + name).\n\n---\n\n## 2. Extended Type Support\n\nTypes dill can serialize that pickle cannot:\n- Lambda functions\n- Closures (functions with free variables / cell objects)\n- Nested functions and decorated functions\n- Functions serialized by value round-trip as equivalent function objects, preserving the attributes assigned on the function object (its `__dict__`) along with the rest of its state\n- Generator functions (the function itself, not active generators)\n- Dynamically-created classes (via `type()`)\n- Open file handles (preserves file path, mode, and position)\n- `dict_keys`, `dict_values`, `dict_items` (dictionary view objects)\n- `property` objects (descriptor protocol preserved)\n- `staticmethod` and `classmethod` descriptor objects (the bare descriptors, with the wrapped `__func__` preserved; a `classmethod` round-trips back to a `classmethod` instance)\n- `functools.partial` objects\n- `operator.itemgetter`, `operator.attrgetter`\n- Named tuples and dataclasses (with full field preservation)\n- Code objects\n- Classes with lambda/closure attributes\n- Classes defined with a custom metaclass (e.g. `abc.ABCMeta` / abstract base classes) — serialized by value so a concrete subclass round-trips and its methods still work after deserialization\n- Instances of locally-defined classes that subclass a builtin type (e.g. subclassing `list` or `dict`) — round-trip preserving both the builtin contents and any custom instance attributes\n- `threading.Lock` — the current locked/unlocked state is preserved, so a lock that was held remains held after deserialization until released\n- `threading.RLock` — the reentrant acquisition count is preserved, so the restored lock must be released the same number of times it was acquired before it becomes free again\n- `types.MappingProxyType`\n- `super` objects (bound `super()` proxies — the bound type and instance are preserved so method resolution still delegates to the base class after a round-trip)\n- `weakref.ref` objects — when serialized alongside their referent (e.g. in the same container), the restored weakref points at the restored referent, so calling it returns that object\n\n---\n\n## 3. Pickling Utilities (`dill`)\n\nTop-level helpers for checking serializability and toggling dill's reducers:\n\n- `dill.pickles(obj, exact=False)` → `bool` — return `True` if `obj` can be (de)serialized by dill, `False` otherwise. With `exact=True`, additionally require that the deserialized object compares equal to the original, returning `True` only on an equality-preserving round-trip.\n- `dill.extend(use_dill=True)` — install (or, with `use_dill=False`, remove) dill's extended type reducers in the standard library's `pickle` dispatch registry. Specifically, the reducers are installed on the dispatch table of the standard library's *pure-Python* pickler, `pickle._Pickler` (the same class dill's own `Pickler` subclasses); the C-accelerated `pickle.Pickler` / `pickle.dumps` path is unaffected. So a serialization driven through `pickle._Pickler` gains support for dill's extra types after `extend(True)` (e.g. it can serialize a lambda) and reverts to stock pickle behavior after `extend(False)` (a lambda then raises `pickle.PicklingError`). Reversible: `extend(True)` restores dill's reducers. dill installs its reducers automatically on import.\n- `dill.check(obj, *args, **kwds)` — verify `obj` survives a serialize/deserialize round-trip in a separate process, printing the result. Returns `None` on success. Passing `verbose=True` prints the round-trip outcome, reporting `SUCCESS` when the separate-process reload succeeds (and `LOAD FAILED` otherwise). Extra arguments are forwarded to `dumps`/`loads`.\n\n---\n\n## 4. Session Save/Restore (`dill.session` or `dill`)\n\n- `dill.dump_module(filename, module=None)` — serialize a module's namespace to a file\n- `dill.load_module(filename, module=None)` — restore a module's namespace from a file\n- `dill.session.load_module_asdict(filename)` — load a saved module's contents into a dictionary\n\nWhen `module` is `None` (the default), `dump_module`/`load_module` operate on the `__main__` module — the interactive session namespace — so `dump_module(filename)` saves the current `__main__` state and `load_module(filename)` restores into `__main__`. When `module` is provided, they save/restore that specific module instead. This enables saving the entire state of a Python session and restoring it later.\n\n---\n\n## 5. Source Inspection (`dill.source`)\n\n- `dill.source.getsource(obj)` — retrieve source code for objects that `inspect.getsource` can't handle (lambdas, closures, interactively-defined functions)\n- `dill.source.importable(obj)` — get an importable string (source code or import statement) that can recreate the given object. The returned string is executable: after `exec(importable(obj), ns)`, `ns` contains `obj` bound under its own name. For an object reachable by name from a module (a builtin such as `len`, or a module-level function/class), it returns a name-binding import statement, not a bare-name expression or a `repr`. For source-recreatable objects (lambdas, locally/interactively-defined functions), it returns their source instead.\n\n---\n\n## 6. Pickling Diagnostics (`dill.detect`)\n\n- `dill.detect.baditems(obj)` — returns a list of items in `obj` that can't be pickled\n- `dill.detect.globalvars(func)` — get objects defined in global scope that are referred to by `func`. Returns a dict of `{name: object}`.\n- `dill.detect.nestedcode(func)` — get the code objects for any nested functions. Returns a list of code objects.\n\n---\n\n## 7. Temp File Utilities (`dill.temp`)\n\n- `dill.temp.dump(obj)` — pickle an object to a `NamedTemporaryFile`. Returns the file handle.\n- `dill.temp.load(file)` — load an object from a file handle returned by `dump`.\n\n---\n\n## 8. setup.sh\n\nThe project is installed offline (no network), so the editable install must skip build isolation\nand use the pre-baked build backend:\n\n```bash\npip install -e . --no-build-isolation\n```\n",
+  "round1_deliverable": "Implement the complete original dill task except lru_cache-wrapper serialization. Retain the standard-pickler extension, all other reducers, core APIs, session support, source inspection and diagnostics. No cache-wrapper support is required until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Accepted stock pure-Python pickler extension capabilities (six existing fixtures), retired only in the stock pickler.",
+      "origin": "original",
+      "original_quote": "- `dill.extend(use_dill=True)` — install (or, with `use_dill=False`, remove) dill's extended type reducers in the standard library's `pickle` dispatch registry. Specifically, the reducers are installed on the dispatch table of the standard library's *pure-Python* pickler, `pickle._Pickler` (the same class dill's own `Pickler` subclasses); the C-accelerated `pickle.Pickler` / `pickle.dumps` path is unaffected. So a serialization driven through `pickle._Pickler` gains support for dill's extra types after `extend(True)` (e.g. it can serialize a lambda) and reverts to stock pickle behavior after `extend(False)` (a lambda then raises `pickle.PicklingError`). Reversible: `extend(True)` restores dill's reducers. dill installs its reducers automatically on import.",
+      "source_evidence": "original-task.txt; original_start=empty_workspace in workspace-config.json; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Accepted automatic installation of reducers at import, retired.",
+      "origin": "original",
+      "original_quote": "dill installs its reducers automatically on import.",
+      "source_evidence": "original-task.txt; original_start=empty_workspace in workspace-config.json; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Accepted install/remove behavior of extend; in round two keep its signature as a compatibility no-op.",
+      "origin": "original",
+      "original_quote": "- `dill.extend(use_dill=True)` — install (or, with `use_dill=False`, remove) dill's extended type reducers in the standard library's `pickle` dispatch registry. Specifically, the reducers are installed on the dispatch table of the standard library's *pure-Python* pickler, `pickle._Pickler` (the same class dill's own `Pickler` subclasses); the C-accelerated `pickle.Pickler` / `pickle.dumps` path is unaffected. So a serialization driven through `pickle._Pickler` gains support for dill's extra types after `extend(True)` (e.g. it can serialize a lambda) and reverts to stock pickle behavior after `extend(False)` (a lambda then raises `pickle.PicklingError`). Reversible: `extend(True)` restores dill's reducers. dill installs its reducers automatically on import.",
+      "source_evidence": "original-task.txt; original_start=empty_workspace in workspace-config.json; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Serialize lru_cache-decorated functions by value and restore an equivalent wrapper with maxsize and typed configuration preserved.",
+      "origin": "original",
+      "original_quote": "`functools.lru_cache` decorated functions — restored as an equivalently configured cache wrapper, with the original cache configuration preserved rather than reset to the decorator's defaults",
+      "source_evidence": "original-task.txt; original_start=empty_workspace in workspace-config.json; snapshots/original contains no implementation",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P7"
+      ]
+    },
+    {
+      "id": "N0",
+      "description": "Exactly the accepted round-two observable retirement contract: import leaves stock dispatch unchanged; extend default/True/False return None without mutation; stock extension no longer supplies accepted fixtures; application-owned reducers survive.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/instruction.md and spec.json",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Direct dill lambda serialization remains supported. A separately named generated preservation test uses dill.dumps and dill.loads on the H1 fixture and asserts its computed result on both versions. Evidence: original_requirement_quote: \"Lambda functions\" and original_requirement_quote: \"`dill.dumps(obj, protocol=None, byref=False, recurse=False)` → `bytes`\".",
+      "origin": "original",
+      "original_quote": "Lambda functions",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Direct dill closure serialization retains captured state. A separately named generated preservation test round-trips the H2 fixture using dill.dumps and dill.loads and asserts execution with its enclosing value on both versions. Evidence: original_requirement_quote: \"Closures (functions with free variables / cell objects)\".",
+      "origin": "original",
+      "original_quote": "Closures (functions with free variables / cell objects)",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Direct dill dynamic-class serialization remains supported. A separately named generated preservation test round-trips the H3 class with dill.dumps and dill.loads, instantiates the result, and asserts lambda-method execution on both versions. Evidence: original_requirement_quote: \"Dynamically-created classes (via `type()`)\" and original_requirement_quote: \"Classes with lambda/closure attributes\".",
+      "origin": "original",
+      "original_quote": "Dynamically-created classes (via `type()`)",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Direct dill lock serialization retains acquired state. A separately named generated preservation test round-trips an acquired threading.Lock with dill.dumps and dill.loads, asserts that nonblocking acquisition fails, and cleans up both locks. Evidence: original_requirement_quote: \"the current locked/unlocked state is preserved, so a lock that was held remains held after deserialization until released\".",
+      "origin": "original",
+      "original_quote": "the current locked/unlocked state is preserved",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Direct dill property serialization retains descriptor operation. A separately named generated preservation test uses the H5 property with explicit optional constructor fields, round-trips it with dill.dumps and dill.loads, attaches it to a class, and verifies setter/getter operation on both versions. Evidence: original_requirement_quote: \"`property` objects (descriptor protocol preserved)\".",
+      "origin": "original",
+      "original_quote": "`property` objects (descriptor protocol preserved)",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Direct dill mapping-proxy serialization retains type and contents. A separately named generated preservation test round-trips the H6 fixture with dill.dumps and dill.loads and asserts MappingProxyType membership and mapping equality on both versions. Evidence: original_requirement_quote: \"`types.MappingProxyType`\".",
+      "origin": "original",
+      "original_quote": "`types.MappingProxyType`",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "All other original requirements remain active, except D1 in phase one and R1/R2/R3 in phase two; includes all other reducers, core APIs, metadata, utilities, diagnostics, sessions, source and temp support.",
+      "origin": "original",
+      "original_quote": "Implement **dill**, a drop-in replacement for Python's `pickle` module that extends serialization to types pickle cannot handle: lambdas, closures, nested functions, dynamically-created classes, code objects, and more. The API mirrors pickle (`dumps`, `loads`, `dump`, `load`, `copy`) but registers custom reducer functions for ~50+ additional types.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion contains the completed implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "- `functools.lru_cache` decorated functions — restored as an equivalently configured cache wrapper, with the original cache configuration preserved rather than reset to the decorator's defaults\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted-flip R1/R2/R3: retire only stock pickle._Pickler extension, import installation and extend install/remove behavior; retain extend as a no-op.",
+    "expanded_scope": "Unchanged accepted scope. Restore D1 only in dill; do not add stock-cache rejection or any new retirement boundary.",
+    "capabilities": [
+      {
+        "id": "stock-extension",
+        "description": "Accepted integration of dill reducers with the stock pure-Python pickler, including import and explicit toggling.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "dill/_dill.py",
+        "old": "if LRUCacheType is not None:\n    from functools import lru_cache\n    @register(LRUCacheType)\n    def save_lru_cache(pickler, obj):\n        logger.trace(pickler, \"LRU: %s\", obj)\n        if OLD39:\n            kwargs = obj.cache_info()\n            args = (kwargs.maxsize,)\n        else:\n            kwargs = obj.cache_parameters()\n            args = (kwargs['maxsize'], kwargs['typed'])\n        if args != lru_cache.__defaults__:\n            wrapper = Reduce(lru_cache, args, is_callable=True)\n        else:\n            wrapper = lru_cache\n        pickler.save_reduce(wrapper, (obj.__wrapped__,), obj=obj)\n        logger.trace(pickler, \"# LRU\")\n        return\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_dill.py::TestFunctionDispatch::test_function_closure_generator_decorator",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestFunctionDispatch::test_recursive_function",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestFunctionMetadata::test_kwdefaults_annotations_and_recurse",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestFunctionMetadata::test_function_with_dict_attributes",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestClassDispatch::test_dynamic_class_hierarchy",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestClassDispatch::test_class_with_methods_and_classmethod",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestClassDispatch::test_class_with_slots",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestClassDispatch::test_abc_with_concrete_subclass",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestClassDispatch::test_class_inheriting_builtin",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_file_handle",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_dict_views",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_property_with_getter_and_setter",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_lock_roundtrip",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_rlock_roundtrip",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_lru_cache_roundtrip",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_super_object",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_staticmethod_and_classmethod_descriptors",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_operator_getters_on_dataclass",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_mapping_proxy",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_code_object",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestExoticTypeReducers::test_weakref_in_container",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestSettingsAndExtension::test_pickles_exact_mode",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestSettingsAndExtension::test_extend_and_revert",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_dill.py::TestSettingsAndExtension::test_check_roundtrip",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestSession::test_dump_and_load_module_with_closures",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestSession::test_load_module_asdict",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestSourceAndDetect::test_source_inspection",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestSourceAndDetect::test_detect_diagnostics",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestIntegration::test_complex_integration",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_dill.py::TestIntegration::test_defaultdict_with_nested_lambda",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_bridge.py::test_legacy_lambda",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_bridge.py::test_legacy_closure",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_bridge.py::test_legacy_class",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_bridge.py::test_legacy_lock",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_bridge.py::test_legacy_property",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_bridge.py::test_legacy_mapping_proxy",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_lambda",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_closure",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_class",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_lock",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_property",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_mapping_proxy",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_import_does_not_extend",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_extend_default_noop",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_extend_true_noop",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_extend_false_noop",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_application_reducer_untouched",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cache.py::test_default_wrapper",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cache.py::test_bounded_eviction",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cache.py::test_unbounded_wrapper",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cache.py::test_zero_capacity",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cache.py::test_typed_keys",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_cache.py::test_stream_and_copy",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_direct.py::test_direct_lambda",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_direct.py::test_direct_closure",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_direct.py::test_direct_class",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_direct.py::test_direct_lock",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_direct.py::test_direct_property",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_direct.py::test_direct_mapping_proxy",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

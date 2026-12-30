@@ -1,0 +1,730 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# isobar\n\nBuild `isobar`, a Python library for **algorithmic musical composition**. Its core\nidea is the **Pattern**: a lazy, iterable generator of values (notes, durations,\narbitrary data) that can be combined, transformed, and scheduled onto a musical\n**Timeline**. The library also provides music-theory helpers (keys, scales,\nchords) and note/frequency conversions.\n\n## Dependencies\n\nThe environment is **offline**: every dependency is already installed and you\n**must not install anything** (no `pip install`, no network access). The project\nis installed for you by a `setup.sh` that runs offline. Available libraries:\n\n- `numpy` — used by the numeric/utility helpers (e.g. the seeded stochastic\n  patterns and array operations).\n- `mido`, `python-osc`, `python-rtmidi`, `LinkPython-extern` — installed and\n  importable, but only needed for live MIDI / OSC / Ableton Link I/O. The tested\n  surface uses the in-memory output device (below) and does not require any\n  audio/MIDI hardware, so you do not need these for the graded behavior.\n\nThe package must import cleanly with no audio/MIDI hardware present.\n\n## Import paths\n\nEverything is re-exported at the top level, e.g. `import isobar as iso` then\n`iso.PSequence(...)`, `iso.Key(...)`, etc. The dummy output device is imported as\n`from isobar.io import DummyOutputDevice`. Organise internal modules however you\nlike; only these public names are part of the contract.\n\n## Patterns\n\nA `Pattern` is an iterator. Iterating it (`list(p)`, `next(p)`, or `p.nextn(k)`\nto collect the next `k` values) yields its sequence; a finite pattern raises\n`StopIteration` when exhausted. `p.nextn(k)` collects **up to** `k` values: if\nthe pattern is exhausted before `k` values are produced, it returns the values\ncollected so far (a list of length `<= k`) and does **not** raise\n`StopIteration` — unlike bare `next(p)`, which surfaces `StopIteration` at\nexhaustion. **`None` is a valid value** meaning a musical rest, and propagates\nthrough transformations.\n\nA crucial property: **any numeric argument to a pattern may itself be a Pattern.**\nWhen it is, that embedded pattern is advanced by one step on each output step, and\nthe combined pattern ends when any required input is exhausted. Scalars are\ntreated as infinite constants.\n\nPatterns to implement (constructor describes behavior; `PConstant(v)` yields `v`\nforever):\n\n- `PSequence(list, repeats=None)` — cycle through `list`, `repeats` times (forever\n  if `repeats` is None).\n- `PSeries(start=0, step=1, length=None)` — arithmetic series `start, start+step, …`.\n  `length` bounds the number of values emitted (unbounded when `None`). Unlike a\n  per-step value input, `length` is a **count**: when it is given as a Pattern its\n  value is resolved to the scalar item-count, so a constant pattern caps the series\n  at that many items.\n- `PRange(start=0, end=None, step=1)` — like `range`, but `start`/`end`/`step` may\n  be patterns; stops before crossing `end`.\n- `PGeom(start=1, multiply=2, length=None)` — geometric series.\n- `PImpulse(period)` — emit `1` when the step index is a multiple of `period` (so\n  it fires on step 0, then `period`, `2*period`, …) and `0` otherwise.\n- `PLoop(pattern, count)` — buffer a finite `pattern` and replay it `count` times.\n- `PPingPong(pattern, count)` — buffer a finite `pattern`, then play it forward\n  and back, bouncing off the endpoints without repeating the turning-point value,\n  for `count` bounces. E.g. `PPingPong(PSequence([1,2,3],1), 2)` yields\n  `[1, 2, 3, 2, 1, 2, 3, 2, 1]`.\n- `PCreep(pattern, length, creep, repeats)` — read a sliding window of exactly\n  `length` items, repeat the window `repeats` times, then advance the window by\n  `creep` and repeat.\n- `PStutter(pattern, count)` — repeat each value of `pattern` `count` times\n  (`count` may itself be a pattern).\n- `PSubsequence(pattern, offset, length)` — skip `offset` items then yield the\n  next `length`.\n- `PInterpolate(pattern, steps, mode=INTERPOLATION_LINEAR)` — walk from each value\n  of `pattern` to the next over `steps` increments (the `steps` count itself may be\n  a pattern, read once per target). It emits the starting value and then the\n  interpolated values up to and including each successive target.\n  `INTERPOLATION_LINEAR` ramps linearly; `INTERPOLATION_NONE` holds the previous\n  value; an unknown mode raises `ValueError`. E.g. with `INTERPOLATION_LINEAR`,\n  `PInterpolate(PSequence([0,1,2],1), PSequence([4,2],1))` yields\n  `[0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0]`. Constants `INTERPOLATION_NONE`,\n  `INTERPOLATION_LINEAR` are public.\n- `PRef(pattern)` — proxy another pattern via a settable `.pattern` attribute, so\n  the target can be swapped while iterating.\n- `PArrayIndex(arrays, index)` — `arrays` is a fixed sequence (it is **not** a\n  pattern advanced each step); on each step, index it with the current `index`\n  value (which may be a pattern). If the selected element is itself a Pattern, it\n  is resolved to its current value before being emitted. A `None` index yields a\n  rest (`None`).\n- `PDict(mapping)` — given a dict whose values are patterns/scalars, yield a dict\n  per step with each value advanced; ends when any contained pattern ends. Also\n  accepts a list of dicts.\n- `PLSystem(rule, generations=1)` — expand a Lindenmayer system and emit a\n  deterministic sequence of integer pitch offsets. The axiom/rule is a string over\n  the alphabet `N` (emit current value), `-`/`+` (decrement/increment the current\n  value), and `[`/`]` (push/pop the current value). Each generation rewrites every\n  `N` with the rule. E.g. `list(PLSystem(\"N[-N++N]-N\", 1))` → `[0, -1, 1, -1]`.\n\n### Pattern arithmetic\n\nPatterns support elementwise operators with a scalar or another pattern (which is\nadvanced per step): `+ - * / // % **` (and reflected forms like `2 / p`). The\nresult ends when either operand ends.\n\n### Stochastic patterns\n\nThese draw from a seeded RNG. Each exposes `.seed(n)` (make the stream\ndeterministic) and `.reset()` (replay from the start). Identical seed ⇒ identical\nsequence.\n\n- `PWhite(min, max)` — uniform random values in `[min, max]` (integer output when\n  the bounds are integers).\n- `PBrown(start, step, min, max)` — a random walk starting at `start`, moving by up\n  to ±`step`, clamped to `[min, max]`.\n- `PChoice(values)` — pick a random element from `values` each step.\n- `PMarkov(sequence_or_table)` — a first-order Markov chain. Given a training\n  `sequence` (a list), learn the transition table (for each value, the multiset of\n  values that followed it); given a `dict` mapping each value to its list of\n  possible successors, use it directly. Each step picks the next value at random\n  from the current value's successors. Seedable and `reset()`-able like the others.\n\n## Tonal transformations\n\nThese interpret integers as **scale degrees** relative to a `Key` (defaulting to C\nmajor). `None` passes through unchanged; negative degrees map below the tonic.\n\n- `PDegree(pattern, key=Key(\"C\", \"major\"))` — map scale degrees to semitone\n  offsets (major: degree 0,1,2,…,7 → 0,2,4,5,7,9,11,12). Array values map elementwise.\n- `PFilterByKey(pattern, key)` — pass semitone values that belong to `key`,\n  replace others with `None`.\n- `PNearestNoteInKey(pattern, key)` — snap each semitone value to the nearest\n  in-key semitone, measured by absolute numeric distance `|value - candidate|`.\n  Inputs need not be integers: a fractional (float) semitone value is snapped to\n  the closest in-key semitone by that distance too. When a value is exactly\n  halfway between two in-key semitones, snap to the lower one.\n\n## Music theory objects\n\n- `Scale(semitones=[0,2,4,5,7,9,11], name=..., octave_size=12)` — `get(n)` (and\n  `[n]`) returns the semitone for degree `n`, wrapping across octaves\n  (`get(7)` → an octave above `get(0)`).\n- `Key(tonic, scale)` — `tonic` is a note name (`\"C\"`) or pitch number; `scale` is\n  a scale name (`\"major\"`, `\"minor\"`) or a `Scale`. `get(n)`/`[n]` returns the\n  semitone for scale degree `n` (relative to the tonic, octave-wrapping);\n  `.semitones` lists one octave; `n in key` tests membership (with `None` always a\n  member). An unknown note name raises `UnknownNoteName`; an unknown scale name\n  raises `UnknownScaleName`.\n- `Chord(intervals, root=0)` — `.intervals`, `.root`, and `.semitones` (the\n  absolute semitones obtained by accumulating `intervals` from `root`, e.g.\n  `Chord([3,4,3])` → `[0,3,7,10]`).\n\n`UnknownNoteName` and `UnknownScaleName` are public exception types.\n\n## Note / frequency utilities\n\nOctave numbering places middle C (MIDI 60) at `\"C4\"`; A4 (MIDI 69) = 440 Hz.\n\n- `midi_note_to_note_name(n)` / `note_name_to_midi_note(name)` — e.g. `60`↔`\"C4\"`,\n  `61`↔`\"C#4\"`, and `\"Db4\"` → `61`.\n- `midi_note_to_frequency(n)` / `frequency_to_midi_note(f)` — equal-tempered\n  conversion; `None` inputs yield `None`.\n\n## Timeline and scheduling\n\nA `Timeline` plays scheduled patterns by emitting events to an output device.\n\n- `Timeline(tempo=120, output_device=None)` — `clock_source.tempo` reports the\n  tempo; `DEFAULT_TICKS_PER_BEAT` (public constant) is the tick resolution. The\n  device passed as `output_device` is re-exposed as a public readable attribute of\n  the same name: `timeline.output_device` returns that device, so its recorded\n  events can be reached via `timeline.output_device.events`.\n- `timeline.tick()` advances time by one tick (`current_time` increases by\n  `1 / DEFAULT_TICKS_PER_BEAT` beats). The `stop_when_done` attribute defaults to\n  `False` on a freshly-constructed `Timeline`, so a plain `tick()` keeps advancing\n  time and never raises on an empty or finished timeline. Only once\n  `stop_when_done` has been set `True` and there is nothing left to play does\n  `tick()` raise `StopIteration`.\n- `timeline.schedule(events, quantize=None)` registers a dict of event patterns\n  and returns a `Track`. The note-event key is the public constant `EVENT_NOTE`;\n  its value is a pattern of MIDI note numbers.\n- `timeline.run()` ticks until all tracks are done (requires `stop_when_done`).\n\nScheduling `{EVENT_NOTE: PSequence([n], 1)}` plays note `n` for one beat: it emits\na `note_on` at the note's start time and a `note_off` one beat later (default\nvelocity 64, channel 0).\n\n### Event fields\n\nThe dict passed to `schedule` maps event-field constants to patterns (or scalars).\nEach step advances every field by one and produces one note. Supported fields\n(all public constants):\n\n- `EVENT_NOTE` — an absolute MIDI note number.\n- `EVENT_DEGREE` — a scale degree, resolved to a MIDI note via the event's key\n  (default C major) before other modifiers are applied. A `None` degree is a rest\n  (no note that step).\n- `EVENT_DURATION` — the note's length in beats (default 1); it sets the gap until\n  the next step and the `note_off` time.\n- `EVENT_TRANSPOSE` — a semitone offset added to the resolved note.\n- `EVENT_OCTAVE` — a whole-octave (12-semitone) offset added to the resolved note.\n\nFor example, scheduling `{EVENT_DEGREE: PSequence([0,1,2,3,None,7,-1],1),\nEVENT_DURATION: 1.0, EVENT_TRANSPOSE: 12}` in C major produces notes\n`12, 14, 16, 17, (rest), 24, 11` at successive beats.\n\n### Output devices\n\n`from isobar.io import DummyOutputDevice` provides an in-memory device for use\nwithout hardware. It records every event into a list attribute `events`, where\neach entry is:\n\n- `[time, \"note_on\", note, velocity, channel]`\n- `[time, \"note_off\", note, channel]`\n\nwith `time` measured in beats. This is the device used to observe what a Timeline\nproduces — reachable either via the device object you constructed or via\n`timeline.output_device.events` on the Timeline it was given to.\n",
+  "round1_deliverable": "Build the complete original isobar task except PMidiNoteToFrequency. Retain scalar frequency conversion, all other tonal transforms, all producers, arithmetic, seeded stochastic patterns, music theory and offline scheduling. Only the original top-level PMidiNoteToFrequency API is deferred. No wrapper implementation is supplied in the reduced reference; removal of its reference-only shorthand import is dependency cleanup, not an additional solver obligation. The reference alignment also corrects the missing original frequency_to_midi_note(None) behavior; scalar utilities remain implemented and required in both phases. Alignment additionally corrects the archived note-name octave convention, Pattern-valued generator starts and geometric lengths, and nonzero-tonic nearest-note snapping, all retained original obligations in both phases. Historical snapshots are immutable; these corrections belong only to the newly derived aligned witness. PSequence also retains the originally explicit repeats=None convention rather than comparing None to its repetition counter. PBrown alignment likewise resolves its numeric start once per output, with numeric walk state, preserving bounds and seeded reset/replay without constructing arithmetic streams. PBrown clamps each emitted value to the current resolved bounds even when a changing start combines with a nonzero walk offset.",
+  "requirements": [
+    {
+      "id": "P-CORE",
+      "description": "Preserve iterator/nextn exhaustion, rests, scalar inputs and per-output-step embedded Pattern resolution.",
+      "origin": "original",
+      "original_quote": "A `Pattern` is an iterator.",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P-SEQUENCE",
+      "description": "Preserve all original basic patterns, including PLSystem, numeric generators, references, array/dict composition.",
+      "origin": "original",
+      "original_quote": "`PSequence(list, repeats=None)`",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-CORE"
+      ],
+      "round2_dependencies": [
+        "P-CORE"
+      ]
+    },
+    {
+      "id": "P-STOCHASTIC",
+      "description": "Preserve original seeded stochastic patterns and their reset semantics.",
+      "origin": "original",
+      "original_quote": "Identical seed ⇒ identical\nsequence.",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-CORE"
+      ],
+      "round2_dependencies": [
+        "P-CORE"
+      ]
+    },
+    {
+      "id": "P-THEORY",
+      "description": "Preserve keys, scales and chords, including their original lookup and error rules.",
+      "origin": "original",
+      "original_quote": "## Music theory objects",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P-UTILITIES",
+      "description": "Preserve the original note/frequency utilities, including equal-tempered midi_note_to_frequency and frequency_to_midi_note conversion and None inputs returning None; these utilities are not part of the wrapper deferral.",
+      "origin": "original",
+      "original_quote": "## Note / frequency utilities",
+      "source_evidence": "Original task Note / frequency utilities requires equal-tempered conversion and None inputs returning None. The phase-alignment edit corrects the missing inverse None guard without deferring scalar conversion. The base is empty_workspace (workspace-config.json), so the wrapper deferral removes no preexisting base implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P-TONAL",
+      "description": "Preserve PDegree, PFilterByKey and PNearestNoteInKey, including rests and fractional lower-tie snapping. Only the MIDI-to-Hz wrapper is deferred.",
+      "origin": "original",
+      "original_quote": "## Tonal transformations",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-CORE",
+        "P-THEORY"
+      ],
+      "round2_dependencies": [
+        "P-CORE",
+        "P-THEORY"
+      ]
+    },
+    {
+      "id": "P-TIMELINE",
+      "description": "Preserve the complete original offline scheduling, dummy output and event-field behavior.",
+      "origin": "original",
+      "original_quote": "## Timeline",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P-CORE",
+        "P-SEQUENCE",
+        "P-THEORY"
+      ],
+      "round2_dependencies": [
+        "P-CORE",
+        "P-SEQUENCE",
+        "P-THEORY"
+      ]
+    },
+    {
+      "id": "P-PACKAGE",
+      "description": "Preserve clean hardware-free imports and the original top-level exports for every active capability.",
+      "origin": "original",
+      "original_quote": "The package must import cleanly with no audio/MIDI hardware present.",
+      "source_evidence": "Original task; full completion provides this implementation. Original base is empty_workspace (workspace-config.json); no preexisting implementation is deferred.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R-ARITHMETIC-RETIREMENT",
+      "description": "Exactly the accepted removal: retire the seven binary arithmetic operators and reflected forms on Patterns with numeric scalars and paired Patterns. No wider removal.",
+      "origin": "original",
+      "original_quote": "Patterns support elementwise operators with a scalar or another pattern (which is\nadvanced per step): `+ - * / // % **` (and reflected forms like `2 / p`). The\nresult ends when either operand ends.",
+      "source_evidence": "benchmark/accepted-flip/spec.json sections.02_changes.requirements[0]; snapshots/full-completion/isobar/pattern/core.py arithmetic overloads.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P-CORE"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D-MIDI-WRAPPER",
+      "description": "Defer PMidiNoteToFrequency alone: lazily convert scalar or Pattern-produced MIDI notes to Hz, preserve rests and iterator termination. Its original producers and scalar utility stay active in both phases.",
+      "origin": "original",
+      "original_quote": "`PMidiNoteToFrequency(pattern)` — convert MIDI note numbers to frequencies (Hz).",
+      "source_evidence": "Original task Tonal patterns bullet. Original base is empty (workspace-config.json row.source_row.original_start=empty_workspace). Full completion isobar/pattern/tonal.py PMidiNoteToFrequency resolves Pattern.value, propagates None, calls midi_note_to_frequency. Canonical test_pmidinote_to_frequency tests the wrapper and rests. No remaining original requirement uses this wrapper; standalone scalar utility and tonal transforms are retained.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P-CORE",
+        "P-SEQUENCE",
+        "P-UTILITIES"
+      ]
+    },
+    {
+      "id": "N-ACCEPTED-REJECTION",
+      "description": "Replacement contract already fixed by the accepted Flip: the seven arithmetic expressions reject with built-in TypeError at expression evaluation. This records accepted retirement semantics only, not an added deletion boundary or the deferred functionality. Internal helpers, unary, comparisons and bitwise are not newly retired.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/spec.json arithmetic replacement boundary and benchmark/accepted-flip/material.json new_f2p.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P-CORE"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D-MIDI-WRAPPER",
+      "old": "- `PMidiNoteToFrequency(pattern)` — convert MIDI note numbers to frequencies (Hz).\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json: R-ARITHMETIC-RETIREMENT.",
+    "expanded_scope": "Unchanged accepted scope, not expanded: seven binary arithmetic operators and reflected forms with numeric scalars or Patterns; TypeError at expression evaluation. Helpers/unary/comparison/bitwise outside removal scope.",
+    "capabilities": [
+      {
+        "id": "ACCEPTED-PATTERN-ARITHMETIC",
+        "description": "Keep accepted operator retirement and its exact replacement semantics. Restoration of the MIDI wrapper is independent and uses explicit Pattern.value rather than retired operators.",
+        "requirement_ids": [
+          "R-ARITHMETIC-RETIREMENT"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "isobar/pattern/tonal.py",
+        "old": "class PMidiNoteToFrequency(Pattern):\n    \"\"\" PMidiNoteToFrequency: Map MIDI note to frequency value.\n        \"\"\"\n    \n    abbreviation = \"pnotetofreq\"\n\n    def __init__(self, input):\n        self.input = input\n\n    def __repr__(self):\n        return (\"PMidiNoteToFrequency(%s)\" % repr(self.input))\n\n    def __next__(self):\n        note = Pattern.value(self.input)\n        if note is None:\n            return None\n        return midi_note_to_frequency(note)\n\n",
+        "new": ""
+      },
+      {
+        "path": "isobar/shorthand/abbreviations.py",
+        "old": "from ..pattern import PMidiNoteToFrequency as pnotetofreq\n",
+        "new": ""
+      },
+      {
+        "path": "isobar/util.py",
+        "old": "    if isinstance(frequency, Iterable):\n",
+        "new": "    if frequency is None:\n        return None\n    if isinstance(frequency, Iterable):\n"
+      },
+      {
+        "path": "isobar/util.py",
+        "old": "    Maps a frequency or list of frequencies to a MIDI note index.\n",
+        "new": "    Maps a frequency or list of frequencies to a MIDI note index.\n    None input yields None.\n"
+      },
+      {
+        "path": "isobar/pattern/sequence.py",
+        "old": "class PSeries(Pattern):\n    \"\"\" PSeries: Arithmetic series, beginning at `start`, increment by `step`.\n\n        >>> p = PSeries(3, 9)\n        >>> p.nextn(16)\n        [3, 12, 21, 30, 39, 48, 57, 66, 75, 84, 93, 102, 111, 120, 129, 138]\n        \"\"\"\n\n    def __init__(self, start: float = 0, step: float = 1, length: int = sys.maxsize):\n        self.start = start\n        self.value = start\n        self.step = step\n        self.length = length\n        self.count = 0\n\n    def __repr__(self):\n        return (\"PSeries(%s, %s, %s)\" % (self.start, self.step, self.length))\n\n    def reset(self):\n        super().reset()\n\n        self.value = self.start\n        self.count = 0\n\n    def __next__(self):\n        length = Pattern.value(self.length)\n        if self.count >= length:\n            # return None\n            raise StopIteration\n        step = Pattern.value(self.step)\n        n = self.value\n        self.value += step\n        self.count += 1\n        return n\n\n",
+        "new": "class PSeries(Pattern):\n    \"\"\" PSeries: Arithmetic series, beginning at `start`, increment by `step`.\n\n        >>> p = PSeries(3, 9)\n        >>> p.nextn(16)\n        [3, 12, 21, 30, 39, 48, 57, 66, 75, 84, 93, 102, 111, 120, 129, 138]\n        \"\"\"\n\n    def __init__(self, start: float = 0, step: float = 1, length: int = sys.maxsize):\n        self.start = start\n        self.offset = 0\n        self.step = step\n        self.length = length\n        self.count = 0\n\n    def __repr__(self):\n        return (\"PSeries(%s, %s, %s)\" % (self.start, self.step, self.length))\n\n    def reset(self):\n        super().reset()\n\n        self.offset = 0\n        self.count = 0\n\n    def __next__(self):\n        length = Pattern.value(self.length)\n        if length is not None and self.count >= length:\n            # return None\n            raise StopIteration\n        step = Pattern.value(self.step)\n        # Resolve numeric inputs before doing scalar arithmetic.\n        n = Pattern.value(self.start) + self.offset\n        self.offset += step\n        self.count += 1\n        return n\n\n",
+        "reason": "Preserve the archived Pattern-valued numeric argument contract: resolve start and length to scalars before internal numeric progression, independently of operator retirement."
+      },
+      {
+        "path": "isobar/pattern/sequence.py",
+        "old": "class PRange(Pattern):\n    \"\"\" PRange: Similar to PSeries, but specify a max/step value.\n\n        >>> p = PRange(0, 20, 2)\n        >>> p.nextn(16)\n        [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]\n        \"\"\"\n\n    def __init__(self, start: float = 0, end: float = 128, step=1):\n        \"\"\"\n        Args:\n            start (int or float): Start value\n            end (int, float or Pattern): End value\n            step (int, float or Pattern): Step value\n        \"\"\"\n        self.start = start\n        self.end = end\n        self.step = step\n        self.reset()\n\n    def __repr__(self):\n        return (\"PRange(%s, %s, %s)\" % (self.start, self.end, repr(self.step)))\n\n    def reset(self):\n        super().reset()\n        self.value = self.start\n\n    def __next__(self):\n        end = Pattern.value(self.end)\n        step = Pattern.value(self.step)\n        if step > 0 and self.value >= end:\n            raise StopIteration\n        elif step < 0 and self.value <= end:\n            raise StopIteration\n        rv = self.value\n        self.value += step\n        return rv\n\n",
+        "new": "class PRange(Pattern):\n    \"\"\" PRange: Similar to PSeries, but specify a max/step value.\n\n        >>> p = PRange(0, 20, 2)\n        >>> p.nextn(16)\n        [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]\n        \"\"\"\n\n    def __init__(self, start: float = 0, end: float = 128, step=1):\n        \"\"\"\n        Args:\n            start (int or float): Start value\n            end (int, float or Pattern): End value\n            step (int, float or Pattern): Step value\n        \"\"\"\n        self.start = start\n        self.end = end\n        self.step = step\n        self.reset()\n\n    def __repr__(self):\n        return (\"PRange(%s, %s, %s)\" % (self.start, self.end, repr(self.step)))\n\n    def reset(self):\n        super().reset()\n        self.offset = 0\n\n    def __next__(self):\n        end = Pattern.value(self.end)\n        step = Pattern.value(self.step)\n        value = Pattern.value(self.start) + self.offset\n        if step > 0 and value >= end:\n            raise StopIteration\n        elif step < 0 and value <= end:\n            raise StopIteration\n        rv = value\n        self.offset += step\n        return rv\n\n",
+        "reason": "Preserve the archived Pattern-valued numeric argument contract: resolve start and length to scalars before internal numeric progression, independently of operator retirement."
+      },
+      {
+        "path": "isobar/pattern/sequence.py",
+        "old": "class PGeom(Pattern):\n    \"\"\" PGeom: Geometric series, beginning at `start`, multiplied by `step`\n\n        >>> p = PGeom(1, 2)\n        >>> p.nextn(16)\n        [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]\n        \"\"\"\n\n    def __init__(self, start: float = 1, multiply: float = 2, length: int = sys.maxsize):\n        self.start = start\n        self.value = start\n        self.multiply = multiply\n        self.length = length\n        self.count = 0\n\n    def __repr__(self):\n        return (\"PGeom(%s, %s, %s)\" % (self.start, self.multiply, self.length))\n\n    def reset(self):\n        super().reset()\n        self.value = self.start\n        self.count = 0\n\n    def __next__(self):\n        if self.count >= self.length:\n            raise StopIteration\n\n        multiply = Pattern.value(self.multiply)\n\n        rv = self.value\n        self.value *= multiply\n        self.count += 1\n        return rv\n\n",
+        "new": "class PGeom(Pattern):\n    \"\"\" PGeom: Geometric series, beginning at `start`, multiplied by `step`\n\n        >>> p = PGeom(1, 2)\n        >>> p.nextn(16)\n        [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]\n        \"\"\"\n\n    def __init__(self, start: float = 1, multiply: float = 2, length: int = sys.maxsize):\n        self.start = start\n        self.factor = 1\n        self.multiply = multiply\n        self.length = length\n        self.count = 0\n\n    def __repr__(self):\n        return (\"PGeom(%s, %s, %s)\" % (self.start, self.multiply, self.length))\n\n    def reset(self):\n        super().reset()\n        self.factor = 1\n        self.count = 0\n\n    def __next__(self):\n        length = Pattern.value(self.length)\n        if length is not None and self.count >= length:\n            raise StopIteration\n\n        multiply = Pattern.value(self.multiply)\n\n        rv = Pattern.value(self.start) * self.factor\n        self.factor *= multiply\n        self.count += 1\n        return rv\n\n",
+        "reason": "Preserve the archived Pattern-valued numeric argument contract: resolve start and length to scalars before internal numeric progression, independently of operator retirement."
+      },
+      {
+        "path": "isobar/key.py",
+        "old": "    def nearest_note(self, note):\n        if note in self:\n            return note\n        else:\n            octave, pitch = divmod(note, self.scale.octave_size)\n            nearest_semitone = None\n            nearest_distance = None\n            for semitone in self.semitones + [self.scale.octave_size]:\n                distance = abs(semitone - pitch)\n                if nearest_distance is None or distance < nearest_distance:\n                    nearest_semitone = semitone\n                    nearest_distance = distance\n            return (octave * self.scale.octave_size) + nearest_semitone\n\n",
+        "new": "    def nearest_note(self, note):\n        if note in self:\n            return note\n        octave = note // self.scale.octave_size\n        # All pitch classes in the neighbouring octaves are candidates. A bare\n        # octave boundary is not necessarily in a nonzero-tonic key.\n        candidates = [\n            register * self.scale.octave_size + semitone\n            for register in (octave - 1, octave, octave + 1)\n            for semitone in self.semitones\n        ]\n        return min(candidates, key=lambda candidate: (abs(candidate - note), candidate))\n\n",
+        "reason": "Preserve original nearest-note membership and lower-tie rule for nonzero tonic keys across octave boundaries."
+      },
+      {
+        "path": "isobar/pattern/sequence.py",
+        "old": "        if len(sequence) == 0 or self.rcount >= repeats:\n",
+        "new": "        if len(sequence) == 0 or (repeats is not None and self.rcount >= repeats):\n",
+        "reason": "Retain the explicitly original PSequence repeats=None infinite repetition contract in both phases."
+      },
+      {
+        "path": "isobar/pattern/chance.py",
+        "old": "class PBrown(PStochasticPattern):\n    \"\"\" PBrown: Brownian noise.\n                Output begins at `initial_value`, and steps up/down\n                by uniform random values from [-`step`, `step`]\n                inclusive.\n\n                If step is a float, the output is a float pattern.\n                If step is an int, the output is an int pattern,\n                with min <= values <= max.\n        \"\"\"\n\n    def __init__(self, initial_value: float = 0, step: float = 0.1, min: float = -sys.maxsize, max: float = sys.maxsize):\n        \"\"\"\n        Args:\n            initial_value (float or int): Initial value\n            step (float or int): Maximum value to increase or decrease by each step\n            min (float or int): Minimum permitted value\n            min (float or int): Maximum permitted value\n        \"\"\"\n        super().__init__()\n        self.initial_value = initial_value\n        self.value = initial_value\n        self.step = step\n        self.min = min\n        self.max = max\n\n    def __repr__(self):\n        return (\"PBrown(%s, %s, %s, %s)\" % (self.initial_value, self.step, self.min, self.max))\n\n    def reset(self):\n        super().reset()\n        self.value = self.initial_value\n\n    def __next__(self):\n        vstep = Pattern.value(self.step)\n        vmin = Pattern.value(self.min)\n        vmax = Pattern.value(self.max)\n\n        rv = self.value\n        if type(vstep) == float:\n            self.value += self.rng.uniform(-vstep, vstep)\n        else:\n            # select new offset\n            steps = list(range(-vstep, vstep + 1))\n            self.value += self.rng.choice(steps)\n        self.value = min(max(self.value, vmin), vmax)\n\n        return rv\n\n",
+        "new": "class PBrown(PStochasticPattern):\n    \"\"\" PBrown: Brownian noise.\n                Output begins at `initial_value`, and steps up/down\n                by uniform random values from [-`step`, `step`]\n                inclusive.\n\n                If step is a float, the output is a float pattern.\n                If step is an int, the output is an int pattern,\n                with min <= values <= max.\n        \"\"\"\n\n    def __init__(self, initial_value: float = 0, step: float = 0.1, min: float = -sys.maxsize, max: float = sys.maxsize):\n        \"\"\"\n        Args:\n            initial_value (float or int): Initial value\n            step (float or int): Maximum value to increase or decrease by each step\n            min (float or int): Minimum permitted value\n            min (float or int): Maximum permitted value\n        \"\"\"\n        super().__init__()\n        self.initial_value = initial_value\n        self.offset = 0\n        self.step = step\n        self.min = min\n        self.max = max\n\n    def __repr__(self):\n        return (\"PBrown(%s, %s, %s, %s)\" % (self.initial_value, self.step, self.min, self.max))\n\n    def reset(self):\n        super().reset()\n        self.offset = 0\n\n    def __next__(self):\n        start = Pattern.value(self.initial_value)\n        vstep = Pattern.value(self.step)\n        vmin = Pattern.value(self.min)\n        vmax = Pattern.value(self.max)\n\n        # Keep walk state numeric; resolve a Pattern-valued start once per output.\n        # A changed start can move the previous offset outside the current bounds.\n        rv = min(max(start + self.offset, vmin), vmax)\n        if type(vstep) == float:\n            next_value = rv + self.rng.uniform(-vstep, vstep)\n        else:\n            # select new offset\n            steps = list(range(-vstep, vstep + 1))\n            next_value = rv + self.rng.choice(steps)\n        self.offset = min(max(next_value, vmin), vmax) - start\n\n        return rv\n\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_isobar.py::test_psequence",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pseries_prange_pgeom",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_ploop_pingpong",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pcreep_pstutter",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_psubsequence_pinterpolate",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pimpulse",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pref",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_parrayindex_pdict",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pattern_arithmetic_operators",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_isobar.py::test_pwhite_seeded",
+      "requirement_ids": [
+        "P-STOCHASTIC"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pbrown_seeded",
+      "requirement_ids": [
+        "P-STOCHASTIC"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pchoice_seeded",
+      "requirement_ids": [
+        "P-STOCHASTIC"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pdegree",
+      "requirement_ids": [
+        "P-TONAL"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pfilterbykey_and_nearest",
+      "requirement_ids": [
+        "P-TONAL"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pmidinote_to_frequency",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_key_get_and_contains",
+      "requirement_ids": [
+        "P-THEORY"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_key_invalid_raises",
+      "requirement_ids": [
+        "P-THEORY"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_scale",
+      "requirement_ids": [
+        "P-THEORY"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_chord",
+      "requirement_ids": [
+        "P-THEORY"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_note_name_roundtrip",
+      "requirement_ids": [
+        "P-UTILITIES"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_frequency_midi_conversion",
+      "requirement_ids": [
+        "P-UTILITIES"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_timeline_schedule_note_events",
+      "requirement_ids": [
+        "P-TIMELINE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_timeline_tempo_and_stop_when_done",
+      "requirement_ids": [
+        "P-TIMELINE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_timeline_event_degree_transpose",
+      "requirement_ids": [
+        "P-TIMELINE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_timeline_event_octave",
+      "requirement_ids": [
+        "P-TIMELINE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_plsystem",
+      "requirement_ids": [
+        "P-SEQUENCE",
+        "P-CORE"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_isobar.py::test_pmarkov_deterministic",
+      "requirement_ids": [
+        "P-STOCHASTIC"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_addition",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_subtraction",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_multiplication",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_true_division",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_floor_division",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_remainder",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_exponentiation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R-ARITHMETIC-RETIREMENT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_addition",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_subtraction",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_multiplication",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_true_division",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_floor_division",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_remainder",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_exponentiation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N-ACCEPTED-REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_midi_wrapper_scalar_stream",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_midi_wrapper_fractional_pitch",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_midi_wrapper_finite_exhaustion",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_midi_wrapper_rest_continuation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_midi_wrapper_stepwise_input",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_midi_wrapper_explicit_composition",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D-MIDI-WRAPPER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_iteration",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_embedded_inputs",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_nonarithmetic_composition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_degree_mapping",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-TONAL"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_filtering_and_snapping",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-TONAL"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_inverse_frequency_none_input",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-UTILITIES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_pattern_valued_series_start",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_pattern_valued_range_start",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_pattern_valued_geometric_start_and_length",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_numeric_argument_laziness",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-SEQUENCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_nonzero_tonic_nearest_note",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-TONAL"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_brown_pattern_start_numeric_values",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-STOCHASTIC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_brown_numeric_input_consumption",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-STOCHASTIC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_brown_pattern_start_seeded_replay",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-STOCHASTIC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_brown_changing_start_upper_bound",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-STOCHASTIC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_brown_changing_start_lower_bound",
+      "group": "p2p",
+      "requirement_ids": [
+        "P-CORE",
+        "P-STOCHASTIC"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

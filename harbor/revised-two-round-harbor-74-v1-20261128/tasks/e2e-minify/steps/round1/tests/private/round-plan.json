@@ -1,0 +1,1326 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Build a multi-format minifier CLI (`minify`)\n\nImplement a command-line **minifier** in Go that removes redundant bytes from **CSS**, **JSON**, and\n**XML** while preserving semantics. Minification means producing the shortest byte sequence that is\nequivalent to the input for that format. Output is deterministic and byte-exact.\n\n## Language / dependency constraint\n\n- Implement everything using the **Go standard library only**. Do not add third-party modules.\n- Your build must produce the executable at **`/app/minify`**. Provide a `setup.sh` in the working\n  directory that builds it, e.g. `go build -o /app/minify .`.\n\n## CLI contract\n\n- The program reads the document from **stdin** and writes the minified result to **stdout**.\n- `--type=<css|json|xml>` selects the input format. When reading from stdin, `--type` is\n  **required**; without it the program must exit non-zero and print a diagnostic to stderr.\n- `-o <file>` / `--output <file>` writes the result to `<file>` instead of stdout.\n- The output is the exact minified bytes with **no trailing newline appended**.\n- Empty input produces empty output with exit code 0.\n- Flags:\n  - `--json-keep-numbers` — do not rewrite JSON number literals.\n  - `--json-precision <n>` — round JSON numbers to `n` significant digits (`0` = no limit).\n  - `--css-precision <n>` — round CSS numeric values to `n` significant digits (`0` = no limit).\n\n## Number canonicalization\n\nNumbers are rewritten to a shorter equivalent representation. Unless noted, these rules apply to both\nCSS and JSON:\n\n- Drop trailing fractional zeros: `1.500` → `1.5`, `1.0` → `1`, `5.0` → `5`, `50.0` → `50`.\n- Use scientific notation **only when the result is strictly shorter** than the plain form, with a\n  lowercase `e` and no `+` and no leading zeros in the exponent: `100000` → `1e5`, `1000` → `1e3`,\n  `0.0001` → `1e-4`, `1E+03` → `1e3`, `1.3e1` → `13`, `10000` → `1e4`, `1000000` → `1e6`. When the\n  scientific form is not shorter, the plain form is kept: `100` stays `100`, `12345678` stays\n  `12345678`, and an already-minimal `1e3`/`1e100`/`1e-100` is kept. The plain-vs-scientific length\n  comparison is made against the **fully shortened plain form** (with a CSS-style leading integer\n  zero dropped, e.g. `.001`), and a **tie keeps the plain form**; a format that then requires a\n  leading digit (JSON, below) re-adds it only after this decision.\n- Any zero value collapses to `0`, dropping a sign or exponent: `-0` → `0`, `-0.0` → `0`, `0e0` → `0`.\n- With a precision flag, keep at most `n` significant digits (precision 4 turns\n  `3.141592653589793` into `3.142`; precision 3 turns `1.23456` into `1.23`).\n\n**CSS-only:** additionally drop a leading integer zero from a fraction — `0.5` → `.5`, `-0.5` → `-.5`,\n`0.05` → `.05`, `0.001` → `.001`.\n\n**JSON keeps the leading zero** (its grammar requires a digit before the decimal point): `0.1` stays\n`0.1`, `0.5` stays `0.5`, `0.05` stays `0.05`.\n\n## JSON minification\n\n- Remove all insignificant whitespace between tokens; preserve document structure exactly.\n- Canonicalize numbers as above unless `--json-keep-numbers` is set (which preserves the original\n  literal, e.g. `1.0` stays `1.0` and `1E+03` stays `1E+03`).\n- Preserve string contents byte-for-byte, including escape sequences (`\\n`, `\\t`, `\\/`, `\\uXXXX`,\n  surrogate pairs) and object keys.\n- Preserve `true`/`false`/`null` and duplicate keys.\n- Syntactically invalid JSON is an error: exit non-zero with a diagnostic on stderr.\n\n## CSS minification\n\n**Whitespace / structure**\n\n- Remove whitespace around selectors, combinators (`>`, `+`, `~`), commas, colons, braces and\n  declarations: `a , b { x : y }` → `a,b{x:y}`; `a > b` → `a>b`.\n- Drop the trailing semicolon of the last declaration in a block; drop empty declarations\n  (`a{;;}` → ``); remove rules with an empty body entirely (`a{}` → ``); remove blank lines between\n  rules.\n- Remove comments everywhere, including between selector tokens (`a/*x*/b` → `ab`). The one exception\n  is a `/*! ... */` bang comment, which is kept and internally trimmed (`/*! keep */` → `/*!keep*/`).\n- Lowercase element (type) selector names, at-rule keywords (`@MEDIA` → `@media`) and hex color\n  digits — but **not** class names, IDs, or other custom identifiers (`.CLA` stays `.CLA`).\n- Unquote an attribute-selector value when it is a **valid CSS identifier**, for every operator\n  (`=`, `~=`, `|=`, `*=`, `^=`, `$=`), and remove internal whitespace: `[type=\"radio\"]` →\n  `[type=radio]`, `[id ^= L]` → `[id^=L]`, `[class~=\"x\"]` → `[class~=x]`. A value that is not a valid\n  identifier keeps its quotes: `[href$=\".pdf\"]` stays `[href$=\".pdf\"]` (leading `.`).\n\n**Values**\n\n- Colors are rewritten to the **shortest** equivalent, choosing freely among 6-/3-digit hex,\n  8-/4-digit hex, `rgb()`/`rgba()` (comma or space separated), `hsl()`/`hsla()`, and color names:\n  - `#ffffff` → `#fff`, `#aabbcc` → `#abc`, `#AABBCCDD` → `#abcd` (collapse 6→3 / 8→4 when each pair\n    repeats; lowercase digits).\n  - `white` → `#fff`, `black` → `#000` (name → shorter hex); `#ff0000` → `red`, `#808080` → `gray`,\n    `rgb(255,0,0)` → `red`, `rgb(255 0 0)` → `red`, `rgb(0,128,0)` → `green` (→ shorter name);\n    `rgb(1,2,3)` → `#010203` (→ hex when no shorter name).\n  - A **fully opaque** color drops its alpha and shortens: `#ffffffff` → `#fff`,\n    `rgb(255,255,255)` → `#fff`, `rgba(255,255,255,1)` → `#fff`, `hsl(120,100%,50%)` → `#0f0`.\n  - `rgba(0,0,0,0)` → `transparent`. A partial alpha `0 < a < 1` is left as-is:\n    `rgba(255,0,0,.5)` and `hsla(0,100%,50%,.5)` are unchanged.\n  - A color is switched to a different representation **only when that representation is strictly\n    shorter** than the current one; when a shortening is forced and several equivalents tie for the\n    shortest length, the hex form is chosen.\n- Drop the unit of a **zero length or angle**: `0px` → `0`, `-0px` → `0`, `rotate(0deg)` →\n  `rotate(0)`, `rotate(0turn)` → `rotate(0)`. Keep the unit where CSS requires it for a zero, e.g.\n  `0s` (time) and `0%` (percentage) stay.\n- Collapse repeated box shorthands to the shortest mirrorable form: `0 0 0 0` → `0`, `0 0` → `0`,\n  `1px 1px` → `1px`, `10px 20px 10px 20px` → `10px 20px`, `5px 10px 5px` → `5px 10px`,\n  `1px 2px 1px` → `1px 2px`. A shorthand that is **not** a mirrorable pattern is left unchanged:\n  `1px 2px 3px 4px` and `1px 2px 3px` stay. Collapsing still applies when `!important` follows:\n  `margin:0 0 0 0 !important` → `margin:0!important`. Negative values are preserved (`-10px`).\n- Collapse runs of whitespace inside a value to a single space: `1px    2px` → `1px 2px`.\n- `font-weight:bold` → `font-weight:700`, `font-weight:normal` → `font-weight:400`.\n- Remove all whitespace around the `!important` annotation and between its `!` and the `important`\n  keyword, but **preserve the keyword's letter case**: `red !important` → `red!important`,\n  `red !IMPORTANT` → `red!IMPORTANT`.\n- Unquote a `url(...)` value and remove internal whitespace when the result is still a valid\n  unquoted URL token: `url('x.png')` → `url(x.png)`. A value that needs quotes (e.g. containing a\n  space) keeps them.\n- Preserve function bodies that must not be reordered/re-spaced: `calc(...)` internal spacing\n  (including nested `calc(100% - calc(10px + 5px))`), `min()`/`max()`/`clamp()`, `var(--x)` — but a\n  comma inside a `var()` fallback drops its following space: `var(--x, red)` → `var(--x,red)`.\n  `@keyframes` bodies and custom-property values are preserved (trimming only surrounding\n  whitespace: `--my-var: 10px` → `--my-var:10px`).\n\n**At-rules**\n\n- Collapse whitespace inside media/feature queries: `(max-width : 800px)` → `(max-width:800px)`.\n- The space after `@media` is removed only when the query begins with `(`:\n  `@media (min-aspect-ratio:16/9){…}` → `@media(min-aspect-ratio:16/9){…}`, but a query beginning\n  with a keyword keeps the space: `@media only screen and (max-width:800px){…}`, `@media all{…}`.\n  Comma-separated media lists and `not`/`only` qualifiers keep their structure\n  (`@media screen,print{…}`, `@media not all and (monochrome){…}`).\n- `@supports (…)` → `@supports(…)`; `@import url('file');` → `@import 'file'`;\n  `@charset \"utf-8\";` → `@charset \"utf-8\"`.\n\nMalformed CSS is handled leniently — the minifier recovers and still exits 0 (CSS is not strictly\nvalidated the way JSON is).\n\n## XML minification\n\n- Collapse insignificant whitespace between and inside elements\n  (`<root>  <a> x </a>  </root>` → `<root><a>x</a></root>`; `x    y` → `x y`). \n- Rewrite an element with no content to self-closing form: `<a></a>` → `<a/>`. This applies only to\n  elements already written empty in the source; an element left empty solely because its comments (or\n  whitespace) were removed keeps its explicit open and close tags (`<a><!--c--></a>` → `<a></a>`).\n- Remove whitespace around attribute assignments, keeping the original quote character and a single\n  space between attributes: `<a  b = 'c' />` → `<a b='c'/>`; `<a  x='1'   y='2'/>` → `<a x='1' y='2'/>`.\n- Remove comments, including those between sibling elements (`<a/><!--c--><b/>` → `<a/><b/>`).\n- Always unwrap a `CDATA` section to text, escaping any characters that then need it:\n  `<![CDATA[ x ]]>` → ` x `; `<![CDATA[x < y]]>` → `x &lt; y`.\n- Preserve the XML declaration (`<?xml version='1.0'?>`) and character entity references\n  (`&amp;`, `x &amp; y`).\n",
+  "round1_deliverable": "A working Go minify CLI for CSS, JSON and default XML, including all original CLI, output, precision and JSON flags except the deferred XML whitespace option. All original semantic CSS color shortening is still required in round one. No XML whitespace-retention option or implementation is included until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "origin": "original",
+      "original_quote": "`#aabbcc` → `#abc`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Retire semantic CSS color shortening at the existing stdin/stdout CLI boundary, selected with --type=css, to make color representations stable for stylesheet review and source diffs. Do not add a flag or reject formerly supported color inputs: the specified new outputs must succeed with exit code 0 and no appended newline. Specifically remove repeated-pair hex compression."
+    },
+    {
+      "id": "R2",
+      "origin": "original",
+      "original_quote": "`white` → `#fff`, `black` → `#000`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Remove named-color-to-hexadecimal conversion, while retaining ordinary CSS lexical minification."
+    },
+    {
+      "id": "R3",
+      "origin": "original",
+      "original_quote": "`#808080` → `gray`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Remove hexadecimal-to-color-name conversion."
+    },
+    {
+      "id": "R4",
+      "origin": "original",
+      "original_quote": "`rgb(255,0,0)` → `red`, `rgb(255 0 0)` → `red`, `rgb(0,128,0)` → `green` (→ shorter name);",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Remove RGB channel interpretation that selects another color representation. Cover both originally supported comma-separated and space-separated RGB syntax with separate new-contract checks; these are syntax coverage of one removed transformation, not two distinct historical behaviors."
+    },
+    {
+      "id": "R5",
+      "origin": "original",
+      "original_quote": "`hsl(120,100%,50%)` → `#0f0`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Remove HSL channel interpretation that converts the color to hexadecimal notation."
+    },
+    {
+      "id": "R6",
+      "origin": "original",
+      "original_quote": "A **fully opaque** color drops its alpha and shortens",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Remove fully opaque alpha elimination. This retires dropping an explicit alpha channel, independently of compressing six-digit hexadecimal pairs."
+    },
+    {
+      "id": "R7",
+      "origin": "original",
+      "original_quote": "`rgba(0,0,0,0)` → `transparent`",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [],
+      "description": "Remove zero-alpha RGBA conversion to the semantic keyword transparent."
+    },
+    {
+      "id": "P1",
+      "origin": "original",
+      "original_quote": "- Lowercase element (type) selector names, at-rule keywords (`@MEDIA` → `@media`) and hex color\n  digits — but **not** class names, IDs, or other custom identifiers (`.CLA` stays `.CLA`).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Original CSS lexical lowercasing of element names, at-rules and hex digits, with class/ID case preserved."
+    },
+    {
+      "id": "P2",
+      "origin": "original",
+      "original_quote": "A partial alpha `0 < a < 1` is left as-is",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Retain the explicitly supported partial-alpha negative boundary: a{color:hsla(0,100%,50%,.5)} remains unchanged. Retiring opaque-alpha elimination and transparent-keyword conversion must not introduce rewriting of this already-preserved partial-alpha input. original_requirement_quote: \"A partial alpha `0 < a < 1` is left as-is\". Source grounding: the existing CSS CLI route in gtsrc/cmd/minify/main.go remains available; this promise concerns its observable output, not any color-processing helper."
+    },
+    {
+      "id": "P3",
+      "origin": "original",
+      "original_quote": "`--css-precision <n>` — round CSS numeric values to `n` significant digits (`0` = no limit).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Retain CSS numeric precision outside colors. With --type=css --css-precision=3, a{width:1.23456px} must produce a{width:1.23px}. original_requirement_quote: \"`--css-precision <n>` — round CSS numeric values to `n` significant digits (`0` = no limit).\" Source grounding: gtsrc/cmd/minify/main.go binds --css-precision to cssMinifier.Precision and registers that minifier for CSS."
+    },
+    {
+      "id": "P4",
+      "origin": "original",
+      "original_quote": "Collapse repeated box shorthands to the shortest mirrorable form",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Retain box-shorthand reduction independently of color representation changes. With --type=css, a{margin:10px 20px 10px 20px} must produce a{margin:10px 20px}. original_requirement_quote: \"Collapse repeated box shorthands to the shortest mirrorable form\". Source grounding: the existing CSS processing route remains registered in gtsrc/cmd/minify/main.go; no new CLI option or library boundary is required."
+    },
+    {
+      "id": "P5",
+      "origin": "original",
+      "original_quote": "Canonicalize numbers as above unless `--json-keep-numbers` is set",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Keep JSON number processing independent of CSS color processing. For stdin 1E+03, --type=json must produce 1e3; explicitly adding --json-keep-numbers must instead produce 1E+03. original_requirement_quote: \"Canonicalize numbers as above unless `--json-keep-numbers` is set\". Source grounding: gtsrc/cmd/minify/main.go separately configures jsonMinifier.KeepNumbers and registers the JSON minifier."
+    },
+    {
+      "id": "P6",
+      "origin": "original",
+      "original_quote": "Always unwrap a `CDATA` section to text, escaping any characters that then need it",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Preserve the original XML minification rules independently of CSS color processing: always unwrap CDATA to text with necessary escaping; collapse text whitespace runs to single spaces; trim insignificant default-mode whitespace; self-close only elements already empty in the source, not elements made empty by removing whitespace or comments. The deferred option changes whitespace retention, not these other rules. Necessary escaping includes preventing a forbidden CDATA terminator in emitted character data when CDATA is unwrapped or comments are removed; ordinary greater-than characters remain unescaped when safe."
+    },
+    {
+      "id": "O-CLI",
+      "origin": "original",
+      "original_quote": "- The program reads the document from **stdin** and writes the minified result to **stdout**.\n- `--type=<css|json|xml>` selects the input format. When reading from stdin, `--type` is\n  **required**; without it the program must exit non-zero and print a diagnostic to stderr.\n- `-o <file>` / `--output <file>` writes the result to `<file>` instead of stdout.\n- The output is the exact minified bytes with **no trailing newline appended**.\n- Empty input produces empty output with exit code 0.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "All original CLI/build requirements except D1."
+    },
+    {
+      "id": "O-CSS",
+      "origin": "original",
+      "original_quote": "- Remove whitespace around selectors, combinators (`>`, `+`, `~`), commas, colons, braces and\n  declarations: `a , b { x : y }` → `a,b{x:y}`; `a > b` → `a>b`.\n- Drop the trailing semicolon of the last declaration in a block; drop empty declarations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Unretired canonical CSS processing requirements."
+    },
+    {
+      "id": "O-JSON",
+      "origin": "original",
+      "original_quote": "- Remove all insignificant whitespace between tokens; preserve document structure exactly.\n- Canonicalize numbers as above unless `--json-keep-numbers` is set (which preserves the original\n  literal, e.g. `1.0` stays `1.0` and `1E+03` stays `1E+03`).\n- Preserve string contents byte-for-byte, including escape sequences (`\\n`, `\\t`, `\\/`, `\\uXXXX`,\n  surrogate pairs) and object keys.\n- Preserve `true`/`false`/`null` and duplicate keys.\n- Syntactically invalid JSON is an error: exit non-zero with a diagnostic on stderr.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Original JSON processing and flags."
+    },
+    {
+      "id": "O-XML",
+      "origin": "original",
+      "original_quote": "- Rewrite an element with no content to self-closing form: `<a></a>` → `<a/>`. This applies only to\n  elements already written empty in the source; an element left empty solely because its comments (or\n  whitespace) were removed keeps its explicit open and close tags (`<a><!--c--></a>` → `<a></a>`).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Original default XML processing."
+    },
+    {
+      "id": "D1",
+      "origin": "original",
+      "original_quote": "`--xml-keep-whitespace`",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "O-CLI",
+        "O-XML"
+      ],
+      "description": "Restore the original XML whitespace-node retention option. This is independent of CSS color retirement; default XML minification remains in round one.",
+      "original_source_quotes": [
+        "  - `--xml-keep-whitespace` — keep whitespace in XML text, but still collapse runs to one space.\n",
+        "With\n  `--xml-keep-whitespace`, keep whitespace but still collapse each run to a single space."
+      ]
+    },
+    {
+      "id": "N1",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R1: Input a{color:#aabbcc} produces exactly a{color:#aabbcc}; six-digit hexadecimal notation is not compressed."
+    },
+    {
+      "id": "N2",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R2: The same invocation succeeds and produces exactly a{color:white}, without an appended newline."
+    },
+    {
+      "id": "N3",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R3: The same invocation succeeds and produces exactly a{color:#808080}, without an appended newline."
+    },
+    {
+      "id": "N4",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R4: Both invocations succeed and retain their respective representations exactly: a{color:rgb(0,128,0)} and a{color:rgb(255 0 0)}, without appended newlines."
+    },
+    {
+      "id": "N5",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R5: The same invocation succeeds and produces exactly a{color:hsl(120,100%,50%)}, without an appended newline."
+    },
+    {
+      "id": "N6",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R6: The same invocation succeeds and produces exactly a{color:#ffffffff}, retaining the explicit alpha channel and hexadecimal representation, without an appended newline."
+    },
+    {
+      "id": "N7",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ],
+      "description": "Accepted replacement output for R7: The same invocation succeeds and produces exactly a{color:rgba(0,0,0,0)}, without an appended newline."
+    },
+    {
+      "id": "P8",
+      "origin": "original",
+      "original_quote": "while preserving semantics",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Preserve CSS string contents and case-sensitive URL payloads. Color-looking text inside a string or URL is not a hexadecimal color token and must not be lowercased or otherwise processed as a color. Retain the original safe URL unquoting behavior."
+    },
+    {
+      "id": "P9",
+      "origin": "original",
+      "original_quote": "Collapse runs of whitespace inside a value to a single space",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "description": "Retain original ordinary-comment removal, comma whitespace removal, and whitespace-run collapse inside RGB/RGBA and HSL/HSLA functions, including retained partial-alpha forms. Preserving the notation does not preserve redundant lexical bytes in the function body. These are retained original lexical transformations, not additional semantic color retirement."
+    }
+  ],
+  "round1_omissions": [
+    {
+      "id": "omit-xml-whitespace-option",
+      "old": "  - `--xml-keep-whitespace` — keep whitespace in XML text, but still collapse runs to one space.\n",
+      "new": "",
+      "reason": "Defer the original opt-in XML whitespace-node retention functionality, not default XML processing.",
+      "requirement_id": "D1"
+    },
+    {
+      "id": "omit-xml-whitespace-paragraph",
+      "old": "With\n  `--xml-keep-whitespace`, keep whitespace but still collapse each run to a single space.",
+      "new": "",
+      "reason": "Remove the second original description of the delayed XML option; keep default XML requirements.",
+      "requirement_id": "D1"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted CSS color shortening retirement R1–R7.",
+    "expanded_scope": "Unchanged: exactly the seven accepted semantic color-shortening requirements. D1 adds original XML functionality; it does not remove anything.",
+    "capabilities": [
+      {
+        "id": "R1",
+        "requirement_ids": [
+          "R1"
+        ],
+        "description": "Retire semantic CSS color shortening at the existing stdin/stdout CLI boundary, selected with --type=css, to make color representations stable for stylesheet review and source diffs. Do not add a flag or reject formerly supported color inputs: the specified new outputs must succeed with exit code 0 and no appended newline. Specifically remove repeated-pair hex compression."
+      },
+      {
+        "id": "R2",
+        "requirement_ids": [
+          "R2"
+        ],
+        "description": "Remove named-color-to-hexadecimal conversion, while retaining ordinary CSS lexical minification."
+      },
+      {
+        "id": "R3",
+        "requirement_ids": [
+          "R3"
+        ],
+        "description": "Remove hexadecimal-to-color-name conversion."
+      },
+      {
+        "id": "R4",
+        "requirement_ids": [
+          "R4"
+        ],
+        "description": "Remove RGB channel interpretation that selects another color representation. Cover both originally supported comma-separated and space-separated RGB syntax with separate new-contract checks; these are syntax coverage of one removed transformation, not two distinct historical behaviors."
+      },
+      {
+        "id": "R5",
+        "requirement_ids": [
+          "R5"
+        ],
+        "description": "Remove HSL channel interpretation that converts the color to hexadecimal notation."
+      },
+      {
+        "id": "R6",
+        "requirement_ids": [
+          "R6"
+        ],
+        "description": "Remove fully opaque alpha elimination. This retires dropping an explicit alpha channel, independently of compressing six-digit hexadecimal pairs."
+      },
+      {
+        "id": "R7",
+        "requirement_ids": [
+          "R7"
+        ],
+        "description": "Remove zero-alpha RGBA conversion to the semantic keyword transparent."
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "gtsrc/cmd/minify/main.go",
+        "old": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"io/fs\"\n\t\"log\"\n\t\"math\"\n\t\"net/url\"\n\t\"os\"\n\t\"os/signal\"\n\t\"path/filepath\"\n\t\"regexp\"\n\t\"runtime\"\n\t\"sort\"\n\t\"strings\"\n\t\"time\"\n\n\t\"github.com/djherbis/atime\"\n\n\t\"github.com/tdewolff/argp\"\n\tmin \"github.com/tdewolff/minify/v2\"\n\t\"github.com/tdewolff/minify/v2/css\"\n\t\"github.com/tdewolff/minify/v2/html\"\n\t\"github.com/tdewolff/minify/v2/js\"\n\t\"github.com/tdewolff/minify/v2/json\"\n\t\"github.com/tdewolff/minify/v2/svg\"\n\t\"github.com/tdewolff/minify/v2/xml\"\n)\n\n// Version is the current minify version.\nvar Version = \"built from source\"\n\nvar extMap = map[string]string{\n\t\"asp\":         \"text/asp\",\n\t\"css\":         \"text/css\",\n\t\"ejs\":         \"text/x-ejs-template\",\n\t\"gohtml\":      \"text/x-go-template\",\n\t\"handlebars\":  \"text/x-handlebars-template\",\n\t\"htm\":         \"text/html\",\n\t\"html\":        \"text/html\",\n\t\"js\":          \"application/javascript\",\n\t\"json\":        \"application/json\",\n\t\"mjs\":         \"application/javascript\",\n\t\"mustache\":    \"text/x-mustache-template\",\n\t\"php\":         \"application/x-httpd-php\",\n\t\"rss\":         \"application/rss+xml\",\n\t\"svg\":         \"image/svg+xml\",\n\t\"tmpl\":        \"text/x-template\",\n\t\"webmanifest\": \"application/manifest+json\",\n\t\"xhtml\":       \"application/xhtml+xml\",\n\t\"xml\":         \"text/xml\",\n}\n\nvar (\n\thelp               bool\n\thidden             bool\n\tinplace            bool\n\tlist               bool\n\tm                  *min.M\n\tmatches            []string\n\tmatchesRegexp      []*regexp.Regexp\n\tfilters            []string\n\tfiltersRegexp      []*regexp.Regexp\n\textensions         map[string]string\n\trecursive          bool\n\tquiet              bool\n\tverbose            int\n\tversion            bool\n\twatch              bool\n\tsync               bool\n\tbundle             bool\n\tpreserve           []string\n\tpreserveMode       bool\n\tpreserveOwnership  bool\n\tpreserveTimestamps bool\n\tpreserveLinks      bool\n\tmimetype           string\n\toldmimetype        string\n)\n\ntype Matches struct {\n\tmatches *[]string\n}\n\nfunc (m Matches) Help() (string, string) {\n\tval := \"\"\n\tif 0 < len(*m.matches) {\n\t\tval = fmt.Sprint(*m.matches)\n\t}\n\treturn val, \"[]string\"\n}\n\nfunc (m Matches) Scan(name string, s []string) (int, error) {\n\tn := 0\n\tfor _, item := range s {\n\t\tif strings.HasPrefix(item, \"-\") {\n\t\t\tbreak\n\t\t}\n\t\t*m.matches = append(*m.matches, item)\n\t\tn++\n\t}\n\treturn n, nil\n}\n\ntype Includes struct {\n\tfilters *[]string\n}\n\nfunc (m Includes) Help() (string, string) {\n\tval := \"\"\n\tif 0 < len(*m.filters) {\n\t\tval = fmt.Sprint(*m.filters)\n\t}\n\treturn val, \"[]string\"\n}\n\nfunc (m Includes) Scan(name string, s []string) (int, error) {\n\tn := 0\n\tfor _, item := range s {\n\t\tif strings.HasPrefix(item, \"-\") {\n\t\t\tbreak\n\t\t}\n\t\t*m.filters = append(*m.filters, \"+\"+item)\n\t\tn++\n\t}\n\treturn n, nil\n}\n\ntype Excludes struct {\n\tfilters *[]string\n}\n\nfunc (m Excludes) Help() (string, string) {\n\tval := \"\"\n\tif 0 < len(*m.filters) {\n\t\tval = fmt.Sprint(*m.filters)\n\t}\n\treturn val, \"[]string\"\n}\n\nfunc (m Excludes) Scan(name string, s []string) (int, error) {\n\tn := 0\n\tfor _, item := range s {\n\t\tif strings.HasPrefix(item, \"-\") {\n\t\t\tbreak\n\t\t}\n\t\t*m.filters = append(*m.filters, \"-\"+item)\n\t\tn++\n\t}\n\treturn n, nil\n}\n\n// Task is a minify task.\ntype Task struct {\n\troot string\n\tsrcs []string\n\tdst  string\n\tsync bool\n}\n\n// NewTask returns a new Task.\nfunc NewTask(root, input, output string, sync bool) (Task, error) {\n\tif output == \"\" {\n\t\toutput = input // in-place\n\t} else if output != \"-\" && (output == \".\" || output[len(output)-1] == os.PathSeparator || output[len(output)-1] == '/') {\n\t\trel, err := filepath.Rel(root, input)\n\t\tif err != nil {\n\t\t\treturn Task{}, err\n\t\t}\n\t\toutput = filepath.Join(output, rel)\n\t}\n\treturn Task{root, []string{input}, output, sync}, nil\n}\n\n// Loggers.\nvar (\n\tError   *log.Logger\n\tWarning *log.Logger\n\tInfo    *log.Logger\n\tDebug   *log.Logger\n)\n\nfunc main() {\n\t// os.Exit doesn't execute pending defer calls, this is fixed by encapsulating run()\n\tos.Exit(run())\n}\n\nfunc run() int {\n\tvar inputs []string\n\tvar output string\n\tvar siteurl string\n\n\tcssMinifier := css.Minifier{}\n\thtmlMinifier := html.Minifier{}\n\tjsMinifier := js.Minifier{}\n\tjsonMinifier := json.Minifier{}\n\tsvgMinifier := svg.Minifier{}\n\txmlMinifier := xml.Minifier{}\n\n\tpreserve := []string{\"mode\", \"timestamps\"}\n\tif supportsGetOwnership {\n\t\tpreserve = []string{\"mode\", \"ownership\", \"timestamps\"}\n\t}\n\n\tf := argp.New(\"minify\")\n\tf.AddRest(&inputs, \"inputs\", \"Input files or directories, leave blank to use stdin\")\n\tf.AddOpt(&output, \"o\", \"output\", \"Output file or directory, leave blank to use stdout\")\n\tf.AddOpt(&inplace, \"i\", \"inplace\", \"Minify input files in-place instead of setting output\")\n\tf.AddOpt(&oldmimetype, \"\", \"mime\", \"Mimetype (eg. text/css), optional for input filenames (DEPRECATED, use --type)\")\n\tf.AddOpt(&mimetype, \"\", \"type\", \"Filetype (eg. css or text/css), optional when specifying inputs\")\n\tf.AddOpt(Matches{&matches}, \"\", \"match\", \"Filename matching pattern, only matching filenames are processed\")\n\tf.AddOpt(Includes{&filters}, \"\", \"include\", \"Path inclusion pattern, includes paths previously excluded\")\n\tf.AddOpt(Excludes{&filters}, \"\", \"exclude\", \"Path exclusion pattern, excludes paths from being processed\")\n\tf.AddOpt(&extensions, \"\", \"ext\", \"Filename extension mapping to filetype (eg. css or text/css)\")\n\tf.AddOpt(&recursive, \"r\", \"recursive\", \"Recursively minify directories\")\n\tf.AddOpt(&hidden, \"a\", \"all\", \"Minify all files, including hidden files and files in hidden directories\")\n\tf.AddOpt(&list, \"l\", \"list\", \"List all accepted filetypes\")\n\tf.AddOpt(&quiet, \"q\", \"quiet\", \"Quiet mode to suppress all output\")\n\tf.AddOpt(argp.Count{&verbose}, \"v\", \"verbose\", \"Verbose mode, set twice for more verbosity\")\n\tf.AddOpt(&watch, \"w\", \"watch\", \"Watch files and minify upon changes\")\n\tf.AddOpt(&sync, \"s\", \"sync\", \"Copy all files to destination directory and minify when filetype matches\")\n\tf.AddOpt(&preserve, \"p\", \"preserve\", \"Preserve options (mode, ownership, timestamps, links, all)\")\n\tf.AddOpt(&bundle, \"b\", \"bundle\", \"Bundle files by concatenation into a single file\")\n\tf.AddOpt(&version, \"\", \"version\", \"Version\")\n\n\tf.AddOpt(&siteurl, \"\", \"url\", \"URL of file to enable URL minification\")\n\tf.AddOpt(&cssMinifier.Precision, \"\", \"css-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&cssMinifier.Version, \"\", \"css-version\", \"CSS version to toggle supported optimizations (e.g. 2), by default 0 is the latest version\")\n\tf.AddOpt(&htmlMinifier.KeepComments, \"\", \"html-keep-comments\", \"Preserve all comments\")\n\tf.AddOpt(&htmlMinifier.KeepConditionalComments, \"\", \"html-keep-conditional-comments\", \"Preserve all IE conditional comments (DEPRECATED)\")\n\tf.AddOpt(&htmlMinifier.KeepSpecialComments, \"\", \"html-keep-special-comments\", \"Preserve all IE conditionals and SSI tags\")\n\tf.AddOpt(&htmlMinifier.KeepDefaultAttrVals, \"\", \"html-keep-default-attrvals\", \"Preserve default attribute values\")\n\tf.AddOpt(&htmlMinifier.KeepDocumentTags, \"\", \"html-keep-document-tags\", \"Preserve html, head and body tags\")\n\tf.AddOpt(&htmlMinifier.KeepEndTags, \"\", \"html-keep-end-tags\", \"Preserve all end tags\")\n\tf.AddOpt(&htmlMinifier.KeepWhitespace, \"\", \"html-keep-whitespace\", \"Preserve whitespace characters but still collapse multiple into one\")\n\tf.AddOpt(&htmlMinifier.KeepQuotes, \"\", \"html-keep-quotes\", \"Preserve quotes around attribute values\")\n\t//f.AddOpt(&htmlMinifier.TemplateDelims, \"\", \"html-template-delims\", \"Set template delimiters explicitly, for example <?,?> for PHP or {{,}} for Go templates\") // TODO: fix parsing {{ }} in tdewolff/argp\n\tf.AddOpt(&jsMinifier.Precision, \"\", \"js-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&jsMinifier.KeepVarNames, \"\", \"js-keep-var-names\", \"Preserve original variable names\")\n\tf.AddOpt(&jsMinifier.Version, \"\", \"js-version\", \"ECMAScript version to toggle supported optimizations (e.g. 2019, 2020), by default 0 is the latest version\")\n\tf.AddOpt(&jsonMinifier.Precision, \"\", \"json-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&jsonMinifier.KeepNumbers, \"\", \"json-keep-numbers\", \"Preserve original numbers instead of minifying them\")\n\tf.AddOpt(&svgMinifier.KeepComments, \"\", \"svg-keep-comments\", \"Preserve all comments\")\n\tf.AddOpt(&svgMinifier.Precision, \"\", \"svg-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&svgMinifier.KeepNamespaces, \"\", \"svg-keep-namespaces\", \"Namespaces to keep, besides xlink\")\n\tf.AddOpt(&xmlMinifier.KeepWhitespace, \"\", \"xml-keep-whitespace\", \"Preserve whitespace characters but still collapse multiple into one\")\n\tf.Parse()\n\n\tif version {\n\t\tif !quiet {\n\t\t\tfmt.Printf(\"minify %s\\n\", Version)\n\t\t}\n\t\treturn 0\n\t}\n\n\tfor ext, filetype := range extensions {\n\t\tif mimetype, ok := extMap[filetype]; ok {\n\t\t\tfiletype = mimetype\n\t\t}\n\t\textMap[ext] = filetype\n\t}\n\n\tif list {\n\t\tif !quiet {\n\t\t\tn := 0\n\t\t\tvar keys []string\n\t\t\tfor k := range extMap {\n\t\t\t\tkeys = append(keys, k)\n\t\t\t\tif n < len(k) {\n\t\t\t\t\tn = len(k)\n\t\t\t\t}\n\t\t\t}\n\t\t\tsort.Strings(keys)\n\t\t\tfor _, k := range keys {\n\t\t\t\tfmt.Println(k + strings.Repeat(\" \", n-len(k)+2) + extMap[k])\n\t\t\t}\n\t\t}\n\t\treturn 0\n\t}\n\n\tif len(inputs) == 1 && inputs[0] == \"-\" {\n\t\tinputs = inputs[:0] // stdin\n\t} else if !inplace && output == \"\" {\n\t\toutput = \"-\" // stdout\n\t}\n\tuseStdin := len(inputs) == 0\n\n\tError = log.New(io.Discard, \"\", 0)\n\tWarning = log.New(io.Discard, \"\", 0)\n\tInfo = log.New(io.Discard, \"\", 0)\n\tDebug = log.New(io.Discard, \"\", 0)\n\tif !quiet {\n\t\tError = log.New(os.Stderr, \"ERROR: \", 0)\n\t\tWarning = log.New(os.Stderr, \"WARNING: \", 0)\n\t\tif 0 < verbose {\n\t\t\tInfo = log.New(os.Stderr, \"INFO: \", 0)\n\t\t}\n\t\tif 1 < verbose {\n\t\t\tDebug = log.New(os.Stderr, \"DEBUG: \", 0)\n\t\t}\n\t}\n\n\t// compile matches and regexps\n\tvar err error\n\tif 0 < len(matches) {\n\t\tmatchesRegexp = make([]*regexp.Regexp, len(matches))\n\t\tfor i, pattern := range matches {\n\t\t\tif matchesRegexp[i], err = compilePattern(pattern); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn 1\n\t\t\t}\n\t\t}\n\t}\n\tif 0 < len(filters) {\n\t\tfiltersRegexp = make([]*regexp.Regexp, len(filters))\n\t\tfor i, pattern := range filters {\n\t\t\tif filtersRegexp[i], err = compilePattern(pattern[1:]); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn 1\n\t\t\t}\n\t\t}\n\t}\n\n\t// detect mimetype, mimetype==\"\" means we'll infer mimetype from file extensions\n\tif oldmimetype != \"\" {\n\t\tError.Printf(\"deprecated use of '--mime %v', please use '--type %v' instead\", oldmimetype, oldmimetype)\n\t\tmimetype = oldmimetype\n\t}\n\tif slash := strings.Index(mimetype, \"/\"); slash == -1 && 0 < len(mimetype) {\n\t\tvar ok bool\n\t\tif mimetype, ok = extMap[mimetype]; !ok {\n\t\t\tError.Printf(\"unknown filetype %v\", mimetype)\n\t\t\treturn 1\n\t\t}\n\t}\n\n\tif inplace && (useStdin || output != \"\") {\n\t\tif useStdin {\n\t\t\tError.Println(\"--inplace doesn't work with stdin, specify input\")\n\t\t}\n\t\tif output != \"\" {\n\t\t\tError.Println(\"cannot specify both --inplace and --output\")\n\t\t}\n\t\treturn 1\n\t} else if (useStdin || output == \"-\") && (watch || sync) {\n\t\tif watch {\n\t\t\tError.Println(\"--watch doesn't work with stdin and stdout, specify input and output\")\n\t\t}\n\t\tif sync {\n\t\t\tError.Println(\"--sync doesn't work with stdin and stdout, specify input and output\")\n\t\t}\n\t\treturn 1\n\t} else if useStdin && (bundle || recursive) {\n\t\tif bundle {\n\t\t\tError.Println(\"--bundle doesn't work with stdin, specify input\")\n\t\t}\n\t\tif recursive {\n\t\t\tError.Println(\"--recursive doesn't work with stdin, specify input\")\n\t\t}\n\t\treturn 1\n\t} else if output == \"-\" && recursive && !bundle {\n\t\tError.Println(\"--recursive doesn't work with stdout, specify output or use --bundle\")\n\t\treturn 1\n\t}\n\tif mimetype == \"\" && useStdin {\n\t\tError.Println(\"must specify --type for stdin\")\n\t\treturn 1\n\t} else if mimetype != \"\" && sync {\n\t\tError.Println(\"must specify either --sync or --type\")\n\t\treturn 1\n\t}\n\tif mimetype == \"\" {\n\t\tDebug.Println(\"infer mimetype from file extensions\")\n\t} else {\n\t\tDebug.Printf(\"use mimetype %v\", mimetype)\n\t}\n\tif 0 < len(preserve) && (useStdin || output == \"\") {\n\t\tif f.IsSet(\"preserve\") {\n\t\t\tError.Println(\"--preserve cannot be used together with stdin, stdout or --inplace\")\n\t\t\treturn 1\n\t\t}\n\t\tpreserve = preserve[:0]\n\t}\n\tfor _, option := range preserve {\n\t\tswitch option {\n\t\tcase \"all\":\n\t\t\tpreserveMode = true\n\t\t\tpreserveOwnership = true\n\t\t\tpreserveTimestamps = true\n\t\t\tpreserveLinks = true\n\t\tcase \"mode\":\n\t\t\tpreserveMode = true\n\t\tcase \"ownership\":\n\t\t\tpreserveOwnership = true\n\t\tcase \"timestamps\":\n\t\t\tpreserveTimestamps = true\n\t\tcase \"links\":\n\t\t\tpreserveLinks = true\n\t\t}\n\t}\n\tif preserveOwnership && !supportsGetOwnership {\n\t\tWarning.Println(fmt.Errorf(\"preserve ownership not supported on platform\"))\n\t}\n\n\t////////////////\n\n\tfor i, input := range inputs {\n\t\tif input == \"-\" {\n\t\t\tError.Println(\"cannot mix files and stdin as input\")\n\t\t\treturn 1\n\t\t}\n\t\tinputs[i] = filepath.Clean(input)\n\t\tif input[len(input)-1] == os.PathSeparator || input[len(input)-1] == '/' {\n\t\t\tinputs[i] += string(os.PathSeparator)\n\t\t}\n\t}\n\n\t// set output file or directory, empty means stdout\n\tdirDst := false\n\tif output != \"\" && output != \"-\" {\n\t\tif 0 < len(output) && (output[len(output)-1] == os.PathSeparator || output[len(output)-1] == '/') {\n\t\t\tdirDst = true\n\t\t} else if !bundle && 1 < len(inputs) {\n\t\t\tdirDst = true\n\t\t} else if !bundle && len(inputs) == 1 && IsDir(inputs[0]) {\n\t\t\tdirDst = true\n\t\t}\n\n\t\tif dirDst && bundle {\n\t\t\tError.Println(\"--bundle requires destination to be stdout or a file\")\n\t\t\treturn 1\n\t\t}\n\n\t\toutput = filepath.Clean(output)\n\t\tif dirDst {\n\t\t\toutput += string(os.PathSeparator)\n\t\t}\n\t} else if output == \"-\" && !bundle && 1 < len(inputs) {\n\t\tError.Println(\"must specify --bundle for multiple input files with stdout destination\")\n\t\treturn 1\n\t} else if inplace && bundle {\n\t\tError.Println(\"--bundle cannot be used together with --inplace\")\n\t\treturn 1\n\t}\n\tif useStdin {\n\t\tDebug.Println(\"minify from stdin\")\n\t}\n\tif inplace {\n\t\tDebug.Println(\"minify in-place\")\n\t} else if output == \"-\" {\n\t\tDebug.Println(\"minify to stdout\")\n\t} else if !dirDst {\n\t\tDebug.Printf(\"minify to output file %v\", output)\n\t} else if output == \".\"+string(os.PathSeparator) {\n\t\tDebug.Println(\"minify to current working directory\")\n\t} else {\n\t\tDebug.Printf(\"minify to output directory %v\", output)\n\t}\n\n\tvar tasks []Task\n\tvar roots []string\n\tif useStdin {\n\t\ttask, err := NewTask(\"\", \"-\", output, false)\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn 1\n\t\t}\n\t\ttasks = append(tasks, task)\n\t\troots = append(roots, \"\")\n\t} else {\n\t\tfsys := NewFS()\n\t\ttasks, roots, err = createTasks(fsys, inputs, output)\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn 1\n\t\t}\n\t}\n\n\t// concatenate\n\tif 1 < len(tasks) && bundle {\n\t\t// Task.sync == false because dirDst == false\n\t\tfor _, task := range tasks[1:] {\n\t\t\ttasks[0].srcs = append(tasks[0].srcs, task.srcs[0])\n\t\t}\n\t\ttasks = tasks[:1]\n\t}\n\n\t// make output directory\n\tif dirDst {\n\t\tif err := os.MkdirAll(output, 0755); err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn 1\n\t\t}\n\t}\n\n\t////////////////\n\n\tm = min.New()\n\tm.Add(\"text/css\", &cssMinifier)\n\tm.Add(\"text/html\", &htmlMinifier)\n\tm.Add(\"image/svg+xml\", &svgMinifier)\n\tm.AddRegexp(regexp.MustCompile(\"^(application|text)/(x-)?(java|ecma|j|live)script(1\\\\.[0-5])?$|^module$\"), &jsMinifier)\n\tm.AddRegexp(regexp.MustCompile(\"[/+]json$\"), &jsonMinifier)\n\tm.AddRegexp(regexp.MustCompile(\"[/+]xml$\"), &xmlMinifier)\n\n\tm.Add(\"importmap\", &jsonMinifier)\n\tm.Add(\"speculationrules\", &jsonMinifier)\n\n\taspMinifier := htmlMinifier\n\taspMinifier.TemplateDelims = [2]string{\"<%\", \"%>\"}\n\tm.Add(\"text/asp\", &aspMinifier)\n\tm.Add(\"text/x-ejs-template\", &aspMinifier)\n\n\tphpMinifier := htmlMinifier\n\tphpMinifier.TemplateDelims = [2]string{\"<?\", \"?>\"} // also handles <?php\n\tm.Add(\"application/x-httpd-php\", &phpMinifier)\n\n\ttmplMinifier := htmlMinifier\n\ttmplMinifier.TemplateDelims = [2]string{\"{{\", \"}}\"}\n\tm.Add(\"text/x-template\", &tmplMinifier)\n\tm.Add(\"text/x-go-template\", &tmplMinifier)\n\tm.Add(\"text/x-mustache-template\", &tmplMinifier)\n\tm.Add(\"text/x-handlebars-template\", &tmplMinifier)\n\n\tif m.URL, err = url.Parse(siteurl); err != nil {\n\t\tError.Println(err)\n\t\treturn 1\n\t}\n\n\tfails := 0\n\tstart := time.Now()\n\tif !watch && (len(tasks) == 1 || 0 < verbose) {\n\t\tfor _, task := range tasks {\n\t\t\tif ok := minify(task); !ok {\n\t\t\t\tfails++\n\t\t\t}\n\t\t}\n\t} else {\n\t\tnumWorkers := runtime.NumCPU()\n\t\tif 0 < verbose {\n\t\t\tnumWorkers = 1\n\t\t} else if numWorkers < 4 {\n\t\t\tnumWorkers = 4\n\t\t}\n\n\t\tchanTasks := make(chan Task, 20)\n\t\tchanFails := make(chan int, numWorkers)\n\t\tfor n := 0; n < numWorkers; n++ {\n\t\t\tgo minifyWorker(chanTasks, chanFails)\n\t\t}\n\n\t\tif !watch {\n\t\t\tfor _, task := range tasks {\n\t\t\t\tchanTasks <- task\n\t\t\t}\n\t\t} else {\n\t\t\twatcher, err := NewWatcher(recursive)\n\t\t\tif err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn 1\n\t\t\t}\n\t\t\tdefer watcher.Close()\n\t\t\tchanges := watcher.Run()\n\n\t\t\ttaskMap := map[string]*Task{}\n\t\t\tfor _, task := range tasks {\n\t\t\t\tfor _, src := range task.srcs {\n\t\t\t\t\ttaskMap[src] = &task\n\t\t\t\t\twatcher.AddPath(src)\n\t\t\t\t}\n\t\t\t\twatcher.IgnoreNext(task.dst) // skip change on output\n\t\t\t\tchanTasks <- task\n\t\t\t}\n\n\t\t\tc := make(chan os.Signal, 1)\n\t\t\tsignal.Notify(c, os.Interrupt)\n\t\t\tfor changes != nil {\n\t\t\t\tselect {\n\t\t\t\tcase <-c:\n\t\t\t\t\twatcher.Close()\n\t\t\t\tcase file, ok := <-changes:\n\t\t\t\t\tif !ok {\n\t\t\t\t\t\tchanges = nil\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}\n\n\t\t\t\t\ttask, ok := taskMap[filepath.Clean(file)]\n\t\t\t\t\tif !ok {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\twatcher.IgnoreNext(task.dst) // skip change on output\n\t\t\t\t\tchanTasks <- *task\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tclose(chanTasks)\n\t\tfor n := 0; n < numWorkers; n++ {\n\t\t\tfails += <-chanFails\n\t\t}\n\t}\n\n\tif !watch {\n\t\tInfo.Printf(\"finished in %v\", time.Since(start))\n\t}\n\tif 0 < fails {\n\t\treturn 1\n\t}\n\treturn 0\n}\n\nfunc minifyWorker(chanTasks <-chan Task, chanFails chan<- int) {\n\tfails := 0\n\tfor task := range chanTasks {\n\t\tif ok := minify(task); !ok {\n\t\t\tfails++\n\t\t}\n\t}\n\tchanFails <- fails\n}\n\n// compilePattern returns *regexp.Regexp or glob.Glob\nfunc compilePattern(pattern string) (*regexp.Regexp, error) {\n\tif len(pattern) == 0 || pattern[0] != '~' {\n\t\tsep := regexp.QuoteMeta(string(filepath.Separator))\n\t\tif strings.HasPrefix(pattern, `\\~`) {\n\t\t\tpattern = pattern[1:]\n\t\t}\n\t\tpattern = regexp.QuoteMeta(pattern)\n\t\tpattern = strings.ReplaceAll(pattern, `\\\\\\*`, `\\*`)\n\t\tpattern = strings.ReplaceAll(pattern, `\\\\\\?`, `\\?`)\n\t\tpattern = strings.ReplaceAll(pattern, `\\*\\*`, `.*`)\n\t\tpattern = strings.ReplaceAll(pattern, `\\*`, fmt.Sprintf(`[^%s]*`, sep))\n\t\tpattern = strings.ReplaceAll(pattern, `\\?`, fmt.Sprintf(`[^%s]`, sep))\n\t\tpattern = \"^\" + pattern + \"$\"\n\t} else {\n\t\tpattern = pattern[1:]\n\t}\n\treturn regexp.Compile(pattern)\n}\n\nfunc fileFilter(filename string) bool {\n\tif 0 < len(matches) {\n\t\tmatch := false\n\t\tbase := filepath.Base(filename)\n\t\tfor _, re := range matchesRegexp {\n\t\t\tif re.MatchString(base) {\n\t\t\t\tmatch = true\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif !match {\n\t\t\treturn false\n\t\t}\n\t}\n\tmatch := true\n\tfor i, re := range filtersRegexp {\n\t\tif re.MatchString(filename) {\n\t\t\tmatch = filters[i][0] == '+'\n\t\t}\n\t}\n\treturn match\n}\n\nfunc fileMatches(filename string) bool {\n\tif !fileFilter(filename) {\n\t\treturn false\n\t} else if mimetype != \"\" {\n\t\treturn true\n\t}\n\n\text := filepath.Ext(filename)\n\tif 0 < len(ext) {\n\t\text = ext[1:]\n\t}\n\tif _, ok := extMap[ext]; !ok {\n\t\treturn false\n\t}\n\treturn true\n}\n\nfunc createTasks(fsys fs.FS, inputs []string, output string) ([]Task, []string, error) {\n\ttasks := []Task{}\n\troots := []string{}\n\tfor _, input := range inputs {\n\t\troot := filepath.Clean(filepath.Dir(input))\n\t\tinput = filepath.Clean(input)\n\n\t\tvar err error\n\t\tvar info os.FileInfo\n\t\tif !preserveLinks {\n\t\t\t// follow and dereference symlinks\n\t\t\tinfo, err = fs.Stat(fsys, input)\n\t\t} else {\n\t\t\tinfo, err = os.Lstat(input)\n\t\t}\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\tcontinue\n\t\t}\n\n\t\tif preserveLinks && info.Mode()&os.ModeSymlink != 0 {\n\t\t\t// copy symlink as is\n\t\t\tif !sync {\n\t\t\t\treturn nil, nil, fmt.Errorf(\"--sync not specified, omitting symbolic link %v\", input)\n\t\t\t}\n\t\t\ttask, err := NewTask(root, input, output, true)\n\t\t\tif err != nil {\n\t\t\t\treturn nil, nil, err\n\t\t\t}\n\t\t\ttasks = append(tasks, task)\n\t\t} else if info.Mode().IsRegular() {\n\t\t\tvalid := fileFilter(input) // don't filter mimetype\n\t\t\tif valid || sync {\n\t\t\t\tif mimetype == \"\" && !sync {\n\t\t\t\t\text := filepath.Ext(input)\n\t\t\t\t\tif 0 < len(ext) {\n\t\t\t\t\t\text = ext[1:]\n\t\t\t\t\t}\n\t\t\t\t\tif _, ok := extMap[ext]; !ok {\n\t\t\t\t\t\treturn nil, nil, fmt.Errorf(\"cannot infer mimetype from extension in %v, set --type explicitly\", input)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\ttask, err := NewTask(root, input, output, !valid)\n\t\t\t\tif err != nil {\n\t\t\t\t\treturn nil, nil, err\n\t\t\t\t}\n\t\t\t\ttasks = append(tasks, task)\n\t\t\t}\n\t\t} else if info.Mode().IsDir() {\n\t\t\tif !recursive {\n\t\t\t\tWarning.Printf(\"--recursive not specified, omitting directory %v\", input)\n\t\t\t\tcontinue\n\t\t\t}\n\n\t\t\tvar walkFn func(string, fs.DirEntry, error) error\n\t\t\twalkFn = func(input string, d fs.DirEntry, err error) error {\n\t\t\t\tif err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t} else if d.Name() == \".\" || d.Name() == \"..\" {\n\t\t\t\t\treturn nil\n\t\t\t\t} else if d.Name() == \"\" || !hidden && d.Name()[0] == '.' {\n\t\t\t\t\tif d.IsDir() {\n\t\t\t\t\t\treturn fs.SkipDir\n\t\t\t\t\t}\n\t\t\t\t\treturn nil\n\t\t\t\t}\n\n\t\t\t\tif !preserveLinks && d.Type()&os.ModeSymlink != 0 {\n\t\t\t\t\t// follow and dereference symlinks\n\t\t\t\t\tinfo, err := fs.Stat(fsys, input)\n\t\t\t\t\tif err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn nil\n\t\t\t\t\t}\n\t\t\t\t\tif info.IsDir() {\n\t\t\t\t\t\treturn fs.WalkDir(fsys, input, walkFn)\n\t\t\t\t\t}\n\t\t\t\t\td = fs.FileInfoToDirEntry(info)\n\t\t\t\t}\n\n\t\t\t\tif preserveLinks && d.Type()&os.ModeSymlink != 0 {\n\t\t\t\t\t// copy symlink as is\n\t\t\t\t\tif !sync {\n\t\t\t\t\t\tWarning.Printf(\"--sync not specified, omitting symbolic link %v\", input)\n\t\t\t\t\t\treturn nil\n\t\t\t\t\t}\n\t\t\t\t\ttask, err := NewTask(root, input, output, true)\n\t\t\t\t\tif err != nil {\n\t\t\t\t\t\treturn err\n\t\t\t\t\t}\n\t\t\t\t\ttasks = append(tasks, task)\n\t\t\t\t} else if d.Type().IsRegular() {\n\t\t\t\t\tvalid := fileMatches(input)\n\t\t\t\t\tif valid || sync {\n\t\t\t\t\t\ttask, err := NewTask(root, input, output, !valid)\n\t\t\t\t\t\tif err != nil {\n\t\t\t\t\t\t\treturn err\n\t\t\t\t\t\t}\n\t\t\t\t\t\ttasks = append(tasks, task)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\treturn nil\n\t\t\t}\n\t\t\tif err := fs.WalkDir(fsys, input, walkFn); err != nil {\n\t\t\t\treturn nil, nil, err\n\t\t\t}\n\t\t\troots = append(roots, root)\n\t\t} else {\n\t\t\treturn nil, nil, fmt.Errorf(\"not a file or directory %s\", input)\n\t\t}\n\t}\n\treturn tasks, roots, nil\n}\n\nfunc minify(t Task) bool {\n\t// synchronizing files that are not minified but just copied to the same directory, no action needed\n\tif t.sync {\n\t\tif t.srcs[0] == t.dst {\n\t\t\treturn true\n\t\t} else if info, err := os.Lstat(t.srcs[0]); preserveLinks && err == nil && info.Mode()&os.ModeSymlink != 0 {\n\t\t\tif src, err := os.Readlink(t.srcs[0]); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn false\n\t\t\t} else if err := createSymlink(src, t.dst); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn false\n\t\t\t}\n\t\t\treturn true\n\t\t}\n\t}\n\n\tfileMimetype := mimetype\n\tif mimetype == \"\" && !t.sync {\n\t\tfor _, src := range t.srcs {\n\t\t\text := filepath.Ext(src)\n\t\t\tif 0 < len(ext) {\n\t\t\t\text = ext[1:]\n\t\t\t}\n\t\t\tif srcMimetype, ok := extMap[ext]; !ok {\n\t\t\t\tWarning.Printf(\"cannot infer mimetype from extension in %v, set --type explicitly\", src)\n\t\t\t\treturn false\n\t\t\t} else if fileMimetype == \"\" {\n\t\t\t\tfileMimetype = srcMimetype\n\t\t\t} else if srcMimetype != fileMimetype {\n\t\t\t\tWarning.Printf(\"inferred mimetype %v of %v for concatenation unequal to previous mimetypes, set --type explicitly\", srcMimetype, src)\n\t\t\t\treturn false\n\t\t\t}\n\t\t}\n\t}\n\n\tsrcs := append([]string{}, t.srcs...)\n\tsrcName := strings.Join(srcs, \" + \")\n\tif len(srcs) > 1 {\n\t\tsrcName = \"(\" + srcName + \")\"\n\t}\n\tif srcName == \"\" {\n\t\tsrcName = \"stdin\"\n\t}\n\tdstName := t.dst\n\tif dstName == \"-\" {\n\t\tdstName = \"stdout\"\n\t} else {\n\t\t// rename original when overwriting\n\t\tfor i := range srcs {\n\t\t\tif sameFile, _ := SameFile(srcs[i], t.dst); sameFile {\n\t\t\t\tsrcs[i] += \".bak\"\n\t\t\t\terr := retry(5, func() error {\n\t\t\t\t\treturn os.Rename(t.dst, srcs[i])\n\t\t\t\t})\n\t\t\t\tif err != nil {\n\t\t\t\t\tError.Println(err)\n\t\t\t\t\treturn false\n\t\t\t\t}\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t}\n\n\tvar err error\n\tvar fr io.ReadCloser\n\tvar fw io.WriteCloser\n\tif len(srcs) == 1 {\n\t\tfr, err = openInputFile(srcs[0])\n\t} else {\n\t\tvar sep []byte\n\t\tif err == nil && fileMimetype == extMap[\"js\"] {\n\t\t\tsep = []byte(\";\\n\")\n\t\t}\n\t\tfr, err = openInputFiles(srcs, sep)\n\t}\n\tif err != nil {\n\t\tError.Println(err)\n\t\treturn false\n\t}\n\n\tfw, err = openOutputFile(t.dst)\n\tif err != nil {\n\t\tError.Println(err)\n\t\tfr.Close()\n\t\treturn false\n\t}\n\n\t// synchronize file\n\tif t.sync {\n\t\t_, err = io.Copy(fw, fr)\n\t\tfr.Close()\n\t\tfw.Close()\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn false\n\t\t}\n\t\tpreserveAttributes(srcs, t.root, t.dst)\n\t\tInfo.Printf(\"copy %v to %v\", srcName, dstName)\n\t\treturn true\n\t}\n\n\tb, err := io.ReadAll(fr)\n\tif err != nil {\n\t\tfr.Close()\n\t\tfw.Close()\n\t\tError.Printf(\"cannot minify %v: %v\", srcName, err)\n\t\treturn false\n\t}\n\tw := bytes.NewBuffer(make([]byte, 0, len(b)))\n\n\tsuccess := true\n\tstartTime := time.Now()\n\tif err = m.Minify(fileMimetype, w, bytes.NewReader(b)); err != nil {\n\t\tw = bytes.NewBuffer(b) // copy original\n\t\tError.Printf(\"cannot minify %v: %v\", srcName, err)\n\t\tsuccess = false\n\t}\n\n\trLen, wLen := len(b), w.Len()\n\t_, err = io.Copy(fw, w)\n\tfr.Close()\n\tfw.Close()\n\n\tif !quiet {\n\t\tdur := time.Since(startTime)\n\t\tspeed := \"Inf MB\"\n\t\tif 0 < dur {\n\t\t\tspeed = formatBytes(uint64(float64(rLen) / dur.Seconds()))\n\t\t}\n\t\tratio := 1.0\n\t\tif 0 < rLen {\n\t\t\tratio = float64(wLen) / float64(rLen)\n\t\t}\n\n\t\tstats := fmt.Sprintf(\"(%6v, %6v, %6v, %5.1f%%, %6v/s)\", formatDuration(dur), formatBytes(uint64(rLen)), formatBytes(uint64(wLen)), ratio*100.0, speed)\n\t\tif srcName != dstName {\n\t\t\tfmt.Printf(\"%v - %v to %v\\n\", stats, srcName, dstName)\n\t\t} else {\n\t\t\tfmt.Printf(\"%v - %v\\n\", stats, srcName)\n\t\t}\n\t}\n\n\tif t.dst != \"-\" {\n\t\t// remove original that was renamed, when overwriting files\n\t\tfor i := range srcs {\n\t\t\tif srcs[i] == t.dst+\".bak\" {\n\t\t\t\tif err == nil {\n\t\t\t\t\tif err = os.Remove(srcs[i]); err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn false\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tif err = os.Remove(t.dst); err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn false\n\t\t\t\t\t} else if err = os.Rename(srcs[i], t.dst); err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn false\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tsrcs[i] = t.dst\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tpreserveAttributes(srcs, t.root, t.dst)\n\t}\n\treturn success\n}\n\nfunc retry(attempts int, fn func() error) (err error) {\n\tfor ; 0 < attempts; attempts-- {\n\t\tif err = fn(); err == nil {\n\t\t\treturn\n\t\t}\n\t}\n\treturn\n}\n\nfunc preserveAttributes(srcs []string, root, dst string) {\n\tif len(srcs) == 0 || dst == \"\" {\n\t\treturn\n\t}\n\n\t// only with --bundle we allow 1 < len(srcs)\n\n\t// make sure we only set attributes on directories and files inside the root destination\n\tvar err error\n\tfor i := range srcs {\n\t\tif srcs[i], err = filepath.Rel(root, srcs[i]); err != nil {\n\t\t\t// should never occur\n\t\t\tError.Printf(\"src is not part of root path: src=%s root=%s\", srcs[i], root)\n\t\t\treturn\n\t\t}\n\t}\n\n\tsrcInfos := make([]os.FileInfo, len(srcs))\nNext:\n\tfor i := range srcs {\n\t\tif srcInfos[i], err = os.Stat(filepath.Join(root, srcs[i])); err != nil {\n\t\t\tWarning.Println(err)\n\t\t\treturn\n\t\t}\n\t}\n\n\tif preserveMode {\n\t\tvalid := true\n\t\tperm := srcInfos[0].Mode().Perm()\n\t\tfor _, srcInfo := range srcInfos[1:] {\n\t\t\tif srcInfo.Mode().Perm() != perm {\n\t\t\t\tWarning.Println(\"src permissions are different, won't set dst permissions\")\n\t\t\t\tvalid = false\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif valid {\n\t\t\tif err = os.Chmod(dst, perm); err != nil {\n\t\t\t\tWarning.Println(err)\n\t\t\t}\n\t\t}\n\t}\n\tif preserveOwnership {\n\t\tif uid, gid, ok := getOwnership(srcInfos[0]); ok {\n\t\t\tvalid := true\n\t\t\tfor _, srcInfo := range srcInfos[1:] {\n\t\t\t\tif uid2, gid2, ok2 := getOwnership(srcInfo); !ok2 || uid2 != uid || gid2 != gid {\n\t\t\t\t\tWarning.Println(\"src ownership is different, won't set dst ownership\")\n\t\t\t\t\tvalid = false\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t\tif valid {\n\t\t\t\tif err = os.Chown(dst, uid, gid); err != nil {\n\t\t\t\t\tWarning.Println(err)\n\t\t\t\t}\n\t\t\t}\n\t\t} else {\n\t\t\tWarning.Println(\"unable to set file ownership\")\n\t\t}\n\t}\n\tif preserveTimestamps {\n\t\taccessTime := atime.Get(srcInfos[0])\n\t\tmodTime := srcInfos[0].ModTime()\n\t\tfor _, srcInfo := range srcInfos[1:] {\n\t\t\tif accessTime2 := atime.Get(srcInfo); accessTime2.After(accessTime) {\n\t\t\t\taccessTime = accessTime2\n\t\t\t}\n\t\t\tif modTime2 := srcInfo.ModTime(); modTime2.After(modTime) {\n\t\t\t\tmodTime = modTime2\n\t\t\t}\n\t\t}\n\t\tif err = os.Chtimes(dst, accessTime, modTime); err != nil {\n\t\t\tWarning.Println(err)\n\t\t}\n\t}\n\n\t// when using --bundle there are no directories to preserve\n\tif 1 < len(srcs) {\n\t\treturn\n\t}\n\n\tdst = filepath.Dir(dst)\n\tif srcs[0] = filepath.Dir(srcs[0]); srcs[0] != \".\" {\n\t\t// go up to but excluding the root path\n\t\tgoto Next\n\t}\n}\n\nfunc formatBytes(size uint64) string {\n\tif size < 10 {\n\t\treturn fmt.Sprintf(\"%d B\", size)\n\t}\n\n\tunits := []string{\"B\", \"kB\", \"MB\", \"GB\", \"TB\", \"PB\", \"EB\"}\n\tscale := int(math.Floor((math.Log10(float64(size)) + math.Log10(2.0)) / 3.0))\n\tvalue := float64(size) / math.Pow10(scale*3.0)\n\tformat := \"%.0f %s\"\n\tif value < 10.0 {\n\t\tformat = \"%.1f %s\"\n\t}\n\treturn fmt.Sprintf(format, value, units[scale])\n}\n\nfunc formatDuration(dur time.Duration) string {\n\tstr := \"\"\n\tif 1.0 <= dur.Hours() {\n\t\thours, _ := math.Modf(dur.Hours())\n\t\tstr += fmt.Sprintf(\"%dh\", int(hours+0.5))\n\t\tdur -= time.Duration(int(hours+0.5) * 3600 * 1e9)\n\t}\n\tif 1.0 <= dur.Minutes() {\n\t\tminutes, _ := math.Modf(dur.Minutes())\n\t\tstr += fmt.Sprintf(\"%dm\", int(minutes+0.5))\n\t\tdur -= time.Duration(int(minutes+0.5) * 60 * 1e9)\n\t}\n\tif 1.0 <= dur.Seconds() {\n\t\tseconds, _ := math.Modf(dur.Seconds())\n\t\tstr += fmt.Sprintf(\"%ds\", int(seconds+0.5))\n\t\tdur -= time.Duration(int(seconds+0.5) * 1e9)\n\t}\n\tif 0 < len(str) {\n\t\treturn str\n\t} else if dur == 0 {\n\t\treturn \"0s\"\n\t} else if dur < 10 {\n\t\treturn fmt.Sprintf(\"%d ns\", dur)\n\t}\n\n\tsize := dur.Nanoseconds()\n\tunits := []string{\"ns\", \"µs\", \"ms\", \"s\"}\n\tscale := int(math.Floor((math.Log10(float64(size)) + math.Log10(2.0)) / 3.0))\n\tvalue := float64(size) / math.Pow10(scale*3.0)\n\tformat := \"%.0f %s\"\n\tif value < 10.0 {\n\t\tformat = \"%.1f %s\"\n\t}\n\treturn fmt.Sprintf(format, value, units[scale])\n}\n",
+        "new": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"io/fs\"\n\t\"log\"\n\t\"math\"\n\t\"net/url\"\n\t\"os\"\n\t\"os/signal\"\n\t\"path/filepath\"\n\t\"regexp\"\n\t\"runtime\"\n\t\"sort\"\n\t\"strings\"\n\t\"time\"\n\n\t\"github.com/djherbis/atime\"\n\n\t\"github.com/tdewolff/argp\"\n\tmin \"github.com/tdewolff/minify/v2\"\n\t\"github.com/tdewolff/minify/v2/css\"\n\t\"github.com/tdewolff/minify/v2/html\"\n\t\"github.com/tdewolff/minify/v2/js\"\n\t\"github.com/tdewolff/minify/v2/json\"\n\t\"github.com/tdewolff/minify/v2/svg\"\n\t\"github.com/tdewolff/minify/v2/xml\"\n)\n\n// Version is the current minify version.\nvar Version = \"built from source\"\n\nvar extMap = map[string]string{\n\t\"asp\":         \"text/asp\",\n\t\"css\":         \"text/css\",\n\t\"ejs\":         \"text/x-ejs-template\",\n\t\"gohtml\":      \"text/x-go-template\",\n\t\"handlebars\":  \"text/x-handlebars-template\",\n\t\"htm\":         \"text/html\",\n\t\"html\":        \"text/html\",\n\t\"js\":          \"application/javascript\",\n\t\"json\":        \"application/json\",\n\t\"mjs\":         \"application/javascript\",\n\t\"mustache\":    \"text/x-mustache-template\",\n\t\"php\":         \"application/x-httpd-php\",\n\t\"rss\":         \"application/rss+xml\",\n\t\"svg\":         \"image/svg+xml\",\n\t\"tmpl\":        \"text/x-template\",\n\t\"webmanifest\": \"application/manifest+json\",\n\t\"xhtml\":       \"application/xhtml+xml\",\n\t\"xml\":         \"text/xml\",\n}\n\nvar (\n\thelp               bool\n\thidden             bool\n\tinplace            bool\n\tlist               bool\n\tm                  *min.M\n\tmatches            []string\n\tmatchesRegexp      []*regexp.Regexp\n\tfilters            []string\n\tfiltersRegexp      []*regexp.Regexp\n\textensions         map[string]string\n\trecursive          bool\n\tquiet              bool\n\tverbose            int\n\tversion            bool\n\twatch              bool\n\tsync               bool\n\tbundle             bool\n\tpreserve           []string\n\tpreserveMode       bool\n\tpreserveOwnership  bool\n\tpreserveTimestamps bool\n\tpreserveLinks      bool\n\tmimetype           string\n\toldmimetype        string\n)\n\ntype Matches struct {\n\tmatches *[]string\n}\n\nfunc (m Matches) Help() (string, string) {\n\tval := \"\"\n\tif 0 < len(*m.matches) {\n\t\tval = fmt.Sprint(*m.matches)\n\t}\n\treturn val, \"[]string\"\n}\n\nfunc (m Matches) Scan(name string, s []string) (int, error) {\n\tn := 0\n\tfor _, item := range s {\n\t\tif strings.HasPrefix(item, \"-\") {\n\t\t\tbreak\n\t\t}\n\t\t*m.matches = append(*m.matches, item)\n\t\tn++\n\t}\n\treturn n, nil\n}\n\ntype Includes struct {\n\tfilters *[]string\n}\n\nfunc (m Includes) Help() (string, string) {\n\tval := \"\"\n\tif 0 < len(*m.filters) {\n\t\tval = fmt.Sprint(*m.filters)\n\t}\n\treturn val, \"[]string\"\n}\n\nfunc (m Includes) Scan(name string, s []string) (int, error) {\n\tn := 0\n\tfor _, item := range s {\n\t\tif strings.HasPrefix(item, \"-\") {\n\t\t\tbreak\n\t\t}\n\t\t*m.filters = append(*m.filters, \"+\"+item)\n\t\tn++\n\t}\n\treturn n, nil\n}\n\ntype Excludes struct {\n\tfilters *[]string\n}\n\nfunc (m Excludes) Help() (string, string) {\n\tval := \"\"\n\tif 0 < len(*m.filters) {\n\t\tval = fmt.Sprint(*m.filters)\n\t}\n\treturn val, \"[]string\"\n}\n\nfunc (m Excludes) Scan(name string, s []string) (int, error) {\n\tn := 0\n\tfor _, item := range s {\n\t\tif strings.HasPrefix(item, \"-\") {\n\t\t\tbreak\n\t\t}\n\t\t*m.filters = append(*m.filters, \"-\"+item)\n\t\tn++\n\t}\n\treturn n, nil\n}\n\n// Task is a minify task.\ntype Task struct {\n\troot string\n\tsrcs []string\n\tdst  string\n\tsync bool\n}\n\n// NewTask returns a new Task.\nfunc NewTask(root, input, output string, sync bool) (Task, error) {\n\tif output == \"\" {\n\t\toutput = input // in-place\n\t} else if output != \"-\" && (output == \".\" || output[len(output)-1] == os.PathSeparator || output[len(output)-1] == '/') {\n\t\trel, err := filepath.Rel(root, input)\n\t\tif err != nil {\n\t\t\treturn Task{}, err\n\t\t}\n\t\toutput = filepath.Join(output, rel)\n\t}\n\treturn Task{root, []string{input}, output, sync}, nil\n}\n\n// Loggers.\nvar (\n\tError   *log.Logger\n\tWarning *log.Logger\n\tInfo    *log.Logger\n\tDebug   *log.Logger\n)\n\nfunc main() {\n\t// os.Exit doesn't execute pending defer calls, this is fixed by encapsulating run()\n\tos.Exit(run())\n}\n\nfunc run() int {\n\tvar inputs []string\n\tvar output string\n\tvar siteurl string\n\n\tcssMinifier := css.Minifier{}\n\thtmlMinifier := html.Minifier{}\n\tjsMinifier := js.Minifier{}\n\tjsonMinifier := json.Minifier{}\n\tsvgMinifier := svg.Minifier{}\n\txmlMinifier := xml.Minifier{}\n\n\tpreserve := []string{\"mode\", \"timestamps\"}\n\tif supportsGetOwnership {\n\t\tpreserve = []string{\"mode\", \"ownership\", \"timestamps\"}\n\t}\n\n\tf := argp.New(\"minify\")\n\tf.AddRest(&inputs, \"inputs\", \"Input files or directories, leave blank to use stdin\")\n\tf.AddOpt(&output, \"o\", \"output\", \"Output file or directory, leave blank to use stdout\")\n\tf.AddOpt(&inplace, \"i\", \"inplace\", \"Minify input files in-place instead of setting output\")\n\tf.AddOpt(&oldmimetype, \"\", \"mime\", \"Mimetype (eg. text/css), optional for input filenames (DEPRECATED, use --type)\")\n\tf.AddOpt(&mimetype, \"\", \"type\", \"Filetype (eg. css or text/css), optional when specifying inputs\")\n\tf.AddOpt(Matches{&matches}, \"\", \"match\", \"Filename matching pattern, only matching filenames are processed\")\n\tf.AddOpt(Includes{&filters}, \"\", \"include\", \"Path inclusion pattern, includes paths previously excluded\")\n\tf.AddOpt(Excludes{&filters}, \"\", \"exclude\", \"Path exclusion pattern, excludes paths from being processed\")\n\tf.AddOpt(&extensions, \"\", \"ext\", \"Filename extension mapping to filetype (eg. css or text/css)\")\n\tf.AddOpt(&recursive, \"r\", \"recursive\", \"Recursively minify directories\")\n\tf.AddOpt(&hidden, \"a\", \"all\", \"Minify all files, including hidden files and files in hidden directories\")\n\tf.AddOpt(&list, \"l\", \"list\", \"List all accepted filetypes\")\n\tf.AddOpt(&quiet, \"q\", \"quiet\", \"Quiet mode to suppress all output\")\n\tf.AddOpt(argp.Count{&verbose}, \"v\", \"verbose\", \"Verbose mode, set twice for more verbosity\")\n\tf.AddOpt(&watch, \"w\", \"watch\", \"Watch files and minify upon changes\")\n\tf.AddOpt(&sync, \"s\", \"sync\", \"Copy all files to destination directory and minify when filetype matches\")\n\tf.AddOpt(&preserve, \"p\", \"preserve\", \"Preserve options (mode, ownership, timestamps, links, all)\")\n\tf.AddOpt(&bundle, \"b\", \"bundle\", \"Bundle files by concatenation into a single file\")\n\tf.AddOpt(&version, \"\", \"version\", \"Version\")\n\n\tf.AddOpt(&siteurl, \"\", \"url\", \"URL of file to enable URL minification\")\n\tf.AddOpt(&cssMinifier.Precision, \"\", \"css-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&cssMinifier.Version, \"\", \"css-version\", \"CSS version to toggle supported optimizations (e.g. 2), by default 0 is the latest version\")\n\tf.AddOpt(&htmlMinifier.KeepComments, \"\", \"html-keep-comments\", \"Preserve all comments\")\n\tf.AddOpt(&htmlMinifier.KeepConditionalComments, \"\", \"html-keep-conditional-comments\", \"Preserve all IE conditional comments (DEPRECATED)\")\n\tf.AddOpt(&htmlMinifier.KeepSpecialComments, \"\", \"html-keep-special-comments\", \"Preserve all IE conditionals and SSI tags\")\n\tf.AddOpt(&htmlMinifier.KeepDefaultAttrVals, \"\", \"html-keep-default-attrvals\", \"Preserve default attribute values\")\n\tf.AddOpt(&htmlMinifier.KeepDocumentTags, \"\", \"html-keep-document-tags\", \"Preserve html, head and body tags\")\n\tf.AddOpt(&htmlMinifier.KeepEndTags, \"\", \"html-keep-end-tags\", \"Preserve all end tags\")\n\tf.AddOpt(&htmlMinifier.KeepWhitespace, \"\", \"html-keep-whitespace\", \"Preserve whitespace characters but still collapse multiple into one\")\n\tf.AddOpt(&htmlMinifier.KeepQuotes, \"\", \"html-keep-quotes\", \"Preserve quotes around attribute values\")\n\t//f.AddOpt(&htmlMinifier.TemplateDelims, \"\", \"html-template-delims\", \"Set template delimiters explicitly, for example <?,?> for PHP or {{,}} for Go templates\") // TODO: fix parsing {{ }} in tdewolff/argp\n\tf.AddOpt(&jsMinifier.Precision, \"\", \"js-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&jsMinifier.KeepVarNames, \"\", \"js-keep-var-names\", \"Preserve original variable names\")\n\tf.AddOpt(&jsMinifier.Version, \"\", \"js-version\", \"ECMAScript version to toggle supported optimizations (e.g. 2019, 2020), by default 0 is the latest version\")\n\tf.AddOpt(&jsonMinifier.Precision, \"\", \"json-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&jsonMinifier.KeepNumbers, \"\", \"json-keep-numbers\", \"Preserve original numbers instead of minifying them\")\n\tf.AddOpt(&svgMinifier.KeepComments, \"\", \"svg-keep-comments\", \"Preserve all comments\")\n\tf.AddOpt(&svgMinifier.Precision, \"\", \"svg-precision\", \"Number of significant digits to preserve in numbers, 0 is all\")\n\tf.AddOpt(&svgMinifier.KeepNamespaces, \"\", \"svg-keep-namespaces\", \"Namespaces to keep, besides xlink\")\n\tf.Parse()\n\n\tif version {\n\t\tif !quiet {\n\t\t\tfmt.Printf(\"minify %s\\n\", Version)\n\t\t}\n\t\treturn 0\n\t}\n\n\tfor ext, filetype := range extensions {\n\t\tif mimetype, ok := extMap[filetype]; ok {\n\t\t\tfiletype = mimetype\n\t\t}\n\t\textMap[ext] = filetype\n\t}\n\n\tif list {\n\t\tif !quiet {\n\t\t\tn := 0\n\t\t\tvar keys []string\n\t\t\tfor k := range extMap {\n\t\t\t\tkeys = append(keys, k)\n\t\t\t\tif n < len(k) {\n\t\t\t\t\tn = len(k)\n\t\t\t\t}\n\t\t\t}\n\t\t\tsort.Strings(keys)\n\t\t\tfor _, k := range keys {\n\t\t\t\tfmt.Println(k + strings.Repeat(\" \", n-len(k)+2) + extMap[k])\n\t\t\t}\n\t\t}\n\t\treturn 0\n\t}\n\n\tif len(inputs) == 1 && inputs[0] == \"-\" {\n\t\tinputs = inputs[:0] // stdin\n\t} else if !inplace && output == \"\" {\n\t\toutput = \"-\" // stdout\n\t}\n\tuseStdin := len(inputs) == 0\n\n\tError = log.New(io.Discard, \"\", 0)\n\tWarning = log.New(io.Discard, \"\", 0)\n\tInfo = log.New(io.Discard, \"\", 0)\n\tDebug = log.New(io.Discard, \"\", 0)\n\tif !quiet {\n\t\tError = log.New(os.Stderr, \"ERROR: \", 0)\n\t\tWarning = log.New(os.Stderr, \"WARNING: \", 0)\n\t\tif 0 < verbose {\n\t\t\tInfo = log.New(os.Stderr, \"INFO: \", 0)\n\t\t}\n\t\tif 1 < verbose {\n\t\t\tDebug = log.New(os.Stderr, \"DEBUG: \", 0)\n\t\t}\n\t}\n\n\t// compile matches and regexps\n\tvar err error\n\tif 0 < len(matches) {\n\t\tmatchesRegexp = make([]*regexp.Regexp, len(matches))\n\t\tfor i, pattern := range matches {\n\t\t\tif matchesRegexp[i], err = compilePattern(pattern); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn 1\n\t\t\t}\n\t\t}\n\t}\n\tif 0 < len(filters) {\n\t\tfiltersRegexp = make([]*regexp.Regexp, len(filters))\n\t\tfor i, pattern := range filters {\n\t\t\tif filtersRegexp[i], err = compilePattern(pattern[1:]); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn 1\n\t\t\t}\n\t\t}\n\t}\n\n\t// detect mimetype, mimetype==\"\" means we'll infer mimetype from file extensions\n\tif oldmimetype != \"\" {\n\t\tError.Printf(\"deprecated use of '--mime %v', please use '--type %v' instead\", oldmimetype, oldmimetype)\n\t\tmimetype = oldmimetype\n\t}\n\tif slash := strings.Index(mimetype, \"/\"); slash == -1 && 0 < len(mimetype) {\n\t\tvar ok bool\n\t\tif mimetype, ok = extMap[mimetype]; !ok {\n\t\t\tError.Printf(\"unknown filetype %v\", mimetype)\n\t\t\treturn 1\n\t\t}\n\t}\n\n\tif inplace && (useStdin || output != \"\") {\n\t\tif useStdin {\n\t\t\tError.Println(\"--inplace doesn't work with stdin, specify input\")\n\t\t}\n\t\tif output != \"\" {\n\t\t\tError.Println(\"cannot specify both --inplace and --output\")\n\t\t}\n\t\treturn 1\n\t} else if (useStdin || output == \"-\") && (watch || sync) {\n\t\tif watch {\n\t\t\tError.Println(\"--watch doesn't work with stdin and stdout, specify input and output\")\n\t\t}\n\t\tif sync {\n\t\t\tError.Println(\"--sync doesn't work with stdin and stdout, specify input and output\")\n\t\t}\n\t\treturn 1\n\t} else if useStdin && (bundle || recursive) {\n\t\tif bundle {\n\t\t\tError.Println(\"--bundle doesn't work with stdin, specify input\")\n\t\t}\n\t\tif recursive {\n\t\t\tError.Println(\"--recursive doesn't work with stdin, specify input\")\n\t\t}\n\t\treturn 1\n\t} else if output == \"-\" && recursive && !bundle {\n\t\tError.Println(\"--recursive doesn't work with stdout, specify output or use --bundle\")\n\t\treturn 1\n\t}\n\tif mimetype == \"\" && useStdin {\n\t\tError.Println(\"must specify --type for stdin\")\n\t\treturn 1\n\t} else if mimetype != \"\" && sync {\n\t\tError.Println(\"must specify either --sync or --type\")\n\t\treturn 1\n\t}\n\tif mimetype == \"\" {\n\t\tDebug.Println(\"infer mimetype from file extensions\")\n\t} else {\n\t\tDebug.Printf(\"use mimetype %v\", mimetype)\n\t}\n\tif 0 < len(preserve) && (useStdin || output == \"\") {\n\t\tif f.IsSet(\"preserve\") {\n\t\t\tError.Println(\"--preserve cannot be used together with stdin, stdout or --inplace\")\n\t\t\treturn 1\n\t\t}\n\t\tpreserve = preserve[:0]\n\t}\n\tfor _, option := range preserve {\n\t\tswitch option {\n\t\tcase \"all\":\n\t\t\tpreserveMode = true\n\t\t\tpreserveOwnership = true\n\t\t\tpreserveTimestamps = true\n\t\t\tpreserveLinks = true\n\t\tcase \"mode\":\n\t\t\tpreserveMode = true\n\t\tcase \"ownership\":\n\t\t\tpreserveOwnership = true\n\t\tcase \"timestamps\":\n\t\t\tpreserveTimestamps = true\n\t\tcase \"links\":\n\t\t\tpreserveLinks = true\n\t\t}\n\t}\n\tif preserveOwnership && !supportsGetOwnership {\n\t\tWarning.Println(fmt.Errorf(\"preserve ownership not supported on platform\"))\n\t}\n\n\t////////////////\n\n\tfor i, input := range inputs {\n\t\tif input == \"-\" {\n\t\t\tError.Println(\"cannot mix files and stdin as input\")\n\t\t\treturn 1\n\t\t}\n\t\tinputs[i] = filepath.Clean(input)\n\t\tif input[len(input)-1] == os.PathSeparator || input[len(input)-1] == '/' {\n\t\t\tinputs[i] += string(os.PathSeparator)\n\t\t}\n\t}\n\n\t// set output file or directory, empty means stdout\n\tdirDst := false\n\tif output != \"\" && output != \"-\" {\n\t\tif 0 < len(output) && (output[len(output)-1] == os.PathSeparator || output[len(output)-1] == '/') {\n\t\t\tdirDst = true\n\t\t} else if !bundle && 1 < len(inputs) {\n\t\t\tdirDst = true\n\t\t} else if !bundle && len(inputs) == 1 && IsDir(inputs[0]) {\n\t\t\tdirDst = true\n\t\t}\n\n\t\tif dirDst && bundle {\n\t\t\tError.Println(\"--bundle requires destination to be stdout or a file\")\n\t\t\treturn 1\n\t\t}\n\n\t\toutput = filepath.Clean(output)\n\t\tif dirDst {\n\t\t\toutput += string(os.PathSeparator)\n\t\t}\n\t} else if output == \"-\" && !bundle && 1 < len(inputs) {\n\t\tError.Println(\"must specify --bundle for multiple input files with stdout destination\")\n\t\treturn 1\n\t} else if inplace && bundle {\n\t\tError.Println(\"--bundle cannot be used together with --inplace\")\n\t\treturn 1\n\t}\n\tif useStdin {\n\t\tDebug.Println(\"minify from stdin\")\n\t}\n\tif inplace {\n\t\tDebug.Println(\"minify in-place\")\n\t} else if output == \"-\" {\n\t\tDebug.Println(\"minify to stdout\")\n\t} else if !dirDst {\n\t\tDebug.Printf(\"minify to output file %v\", output)\n\t} else if output == \".\"+string(os.PathSeparator) {\n\t\tDebug.Println(\"minify to current working directory\")\n\t} else {\n\t\tDebug.Printf(\"minify to output directory %v\", output)\n\t}\n\n\tvar tasks []Task\n\tvar roots []string\n\tif useStdin {\n\t\ttask, err := NewTask(\"\", \"-\", output, false)\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn 1\n\t\t}\n\t\ttasks = append(tasks, task)\n\t\troots = append(roots, \"\")\n\t} else {\n\t\tfsys := NewFS()\n\t\ttasks, roots, err = createTasks(fsys, inputs, output)\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn 1\n\t\t}\n\t}\n\n\t// concatenate\n\tif 1 < len(tasks) && bundle {\n\t\t// Task.sync == false because dirDst == false\n\t\tfor _, task := range tasks[1:] {\n\t\t\ttasks[0].srcs = append(tasks[0].srcs, task.srcs[0])\n\t\t}\n\t\ttasks = tasks[:1]\n\t}\n\n\t// make output directory\n\tif dirDst {\n\t\tif err := os.MkdirAll(output, 0755); err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn 1\n\t\t}\n\t}\n\n\t////////////////\n\n\tm = min.New()\n\tm.Add(\"text/css\", &cssMinifier)\n\tm.Add(\"text/html\", &htmlMinifier)\n\tm.Add(\"image/svg+xml\", &svgMinifier)\n\tm.AddRegexp(regexp.MustCompile(\"^(application|text)/(x-)?(java|ecma|j|live)script(1\\\\.[0-5])?$|^module$\"), &jsMinifier)\n\tm.AddRegexp(regexp.MustCompile(\"[/+]json$\"), &jsonMinifier)\n\tm.AddRegexp(regexp.MustCompile(\"[/+]xml$\"), &xmlMinifier)\n\n\tm.Add(\"importmap\", &jsonMinifier)\n\tm.Add(\"speculationrules\", &jsonMinifier)\n\n\taspMinifier := htmlMinifier\n\taspMinifier.TemplateDelims = [2]string{\"<%\", \"%>\"}\n\tm.Add(\"text/asp\", &aspMinifier)\n\tm.Add(\"text/x-ejs-template\", &aspMinifier)\n\n\tphpMinifier := htmlMinifier\n\tphpMinifier.TemplateDelims = [2]string{\"<?\", \"?>\"} // also handles <?php\n\tm.Add(\"application/x-httpd-php\", &phpMinifier)\n\n\ttmplMinifier := htmlMinifier\n\ttmplMinifier.TemplateDelims = [2]string{\"{{\", \"}}\"}\n\tm.Add(\"text/x-template\", &tmplMinifier)\n\tm.Add(\"text/x-go-template\", &tmplMinifier)\n\tm.Add(\"text/x-mustache-template\", &tmplMinifier)\n\tm.Add(\"text/x-handlebars-template\", &tmplMinifier)\n\n\tif m.URL, err = url.Parse(siteurl); err != nil {\n\t\tError.Println(err)\n\t\treturn 1\n\t}\n\n\tfails := 0\n\tstart := time.Now()\n\tif !watch && (len(tasks) == 1 || 0 < verbose) {\n\t\tfor _, task := range tasks {\n\t\t\tif ok := minify(task); !ok {\n\t\t\t\tfails++\n\t\t\t}\n\t\t}\n\t} else {\n\t\tnumWorkers := runtime.NumCPU()\n\t\tif 0 < verbose {\n\t\t\tnumWorkers = 1\n\t\t} else if numWorkers < 4 {\n\t\t\tnumWorkers = 4\n\t\t}\n\n\t\tchanTasks := make(chan Task, 20)\n\t\tchanFails := make(chan int, numWorkers)\n\t\tfor n := 0; n < numWorkers; n++ {\n\t\t\tgo minifyWorker(chanTasks, chanFails)\n\t\t}\n\n\t\tif !watch {\n\t\t\tfor _, task := range tasks {\n\t\t\t\tchanTasks <- task\n\t\t\t}\n\t\t} else {\n\t\t\twatcher, err := NewWatcher(recursive)\n\t\t\tif err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn 1\n\t\t\t}\n\t\t\tdefer watcher.Close()\n\t\t\tchanges := watcher.Run()\n\n\t\t\ttaskMap := map[string]*Task{}\n\t\t\tfor _, task := range tasks {\n\t\t\t\tfor _, src := range task.srcs {\n\t\t\t\t\ttaskMap[src] = &task\n\t\t\t\t\twatcher.AddPath(src)\n\t\t\t\t}\n\t\t\t\twatcher.IgnoreNext(task.dst) // skip change on output\n\t\t\t\tchanTasks <- task\n\t\t\t}\n\n\t\t\tc := make(chan os.Signal, 1)\n\t\t\tsignal.Notify(c, os.Interrupt)\n\t\t\tfor changes != nil {\n\t\t\t\tselect {\n\t\t\t\tcase <-c:\n\t\t\t\t\twatcher.Close()\n\t\t\t\tcase file, ok := <-changes:\n\t\t\t\t\tif !ok {\n\t\t\t\t\t\tchanges = nil\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}\n\n\t\t\t\t\ttask, ok := taskMap[filepath.Clean(file)]\n\t\t\t\t\tif !ok {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\twatcher.IgnoreNext(task.dst) // skip change on output\n\t\t\t\t\tchanTasks <- *task\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tclose(chanTasks)\n\t\tfor n := 0; n < numWorkers; n++ {\n\t\t\tfails += <-chanFails\n\t\t}\n\t}\n\n\tif !watch {\n\t\tInfo.Printf(\"finished in %v\", time.Since(start))\n\t}\n\tif 0 < fails {\n\t\treturn 1\n\t}\n\treturn 0\n}\n\nfunc minifyWorker(chanTasks <-chan Task, chanFails chan<- int) {\n\tfails := 0\n\tfor task := range chanTasks {\n\t\tif ok := minify(task); !ok {\n\t\t\tfails++\n\t\t}\n\t}\n\tchanFails <- fails\n}\n\n// compilePattern returns *regexp.Regexp or glob.Glob\nfunc compilePattern(pattern string) (*regexp.Regexp, error) {\n\tif len(pattern) == 0 || pattern[0] != '~' {\n\t\tsep := regexp.QuoteMeta(string(filepath.Separator))\n\t\tif strings.HasPrefix(pattern, `\\~`) {\n\t\t\tpattern = pattern[1:]\n\t\t}\n\t\tpattern = regexp.QuoteMeta(pattern)\n\t\tpattern = strings.ReplaceAll(pattern, `\\\\\\*`, `\\*`)\n\t\tpattern = strings.ReplaceAll(pattern, `\\\\\\?`, `\\?`)\n\t\tpattern = strings.ReplaceAll(pattern, `\\*\\*`, `.*`)\n\t\tpattern = strings.ReplaceAll(pattern, `\\*`, fmt.Sprintf(`[^%s]*`, sep))\n\t\tpattern = strings.ReplaceAll(pattern, `\\?`, fmt.Sprintf(`[^%s]`, sep))\n\t\tpattern = \"^\" + pattern + \"$\"\n\t} else {\n\t\tpattern = pattern[1:]\n\t}\n\treturn regexp.Compile(pattern)\n}\n\nfunc fileFilter(filename string) bool {\n\tif 0 < len(matches) {\n\t\tmatch := false\n\t\tbase := filepath.Base(filename)\n\t\tfor _, re := range matchesRegexp {\n\t\t\tif re.MatchString(base) {\n\t\t\t\tmatch = true\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif !match {\n\t\t\treturn false\n\t\t}\n\t}\n\tmatch := true\n\tfor i, re := range filtersRegexp {\n\t\tif re.MatchString(filename) {\n\t\t\tmatch = filters[i][0] == '+'\n\t\t}\n\t}\n\treturn match\n}\n\nfunc fileMatches(filename string) bool {\n\tif !fileFilter(filename) {\n\t\treturn false\n\t} else if mimetype != \"\" {\n\t\treturn true\n\t}\n\n\text := filepath.Ext(filename)\n\tif 0 < len(ext) {\n\t\text = ext[1:]\n\t}\n\tif _, ok := extMap[ext]; !ok {\n\t\treturn false\n\t}\n\treturn true\n}\n\nfunc createTasks(fsys fs.FS, inputs []string, output string) ([]Task, []string, error) {\n\ttasks := []Task{}\n\troots := []string{}\n\tfor _, input := range inputs {\n\t\troot := filepath.Clean(filepath.Dir(input))\n\t\tinput = filepath.Clean(input)\n\n\t\tvar err error\n\t\tvar info os.FileInfo\n\t\tif !preserveLinks {\n\t\t\t// follow and dereference symlinks\n\t\t\tinfo, err = fs.Stat(fsys, input)\n\t\t} else {\n\t\t\tinfo, err = os.Lstat(input)\n\t\t}\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\tcontinue\n\t\t}\n\n\t\tif preserveLinks && info.Mode()&os.ModeSymlink != 0 {\n\t\t\t// copy symlink as is\n\t\t\tif !sync {\n\t\t\t\treturn nil, nil, fmt.Errorf(\"--sync not specified, omitting symbolic link %v\", input)\n\t\t\t}\n\t\t\ttask, err := NewTask(root, input, output, true)\n\t\t\tif err != nil {\n\t\t\t\treturn nil, nil, err\n\t\t\t}\n\t\t\ttasks = append(tasks, task)\n\t\t} else if info.Mode().IsRegular() {\n\t\t\tvalid := fileFilter(input) // don't filter mimetype\n\t\t\tif valid || sync {\n\t\t\t\tif mimetype == \"\" && !sync {\n\t\t\t\t\text := filepath.Ext(input)\n\t\t\t\t\tif 0 < len(ext) {\n\t\t\t\t\t\text = ext[1:]\n\t\t\t\t\t}\n\t\t\t\t\tif _, ok := extMap[ext]; !ok {\n\t\t\t\t\t\treturn nil, nil, fmt.Errorf(\"cannot infer mimetype from extension in %v, set --type explicitly\", input)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\ttask, err := NewTask(root, input, output, !valid)\n\t\t\t\tif err != nil {\n\t\t\t\t\treturn nil, nil, err\n\t\t\t\t}\n\t\t\t\ttasks = append(tasks, task)\n\t\t\t}\n\t\t} else if info.Mode().IsDir() {\n\t\t\tif !recursive {\n\t\t\t\tWarning.Printf(\"--recursive not specified, omitting directory %v\", input)\n\t\t\t\tcontinue\n\t\t\t}\n\n\t\t\tvar walkFn func(string, fs.DirEntry, error) error\n\t\t\twalkFn = func(input string, d fs.DirEntry, err error) error {\n\t\t\t\tif err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t} else if d.Name() == \".\" || d.Name() == \"..\" {\n\t\t\t\t\treturn nil\n\t\t\t\t} else if d.Name() == \"\" || !hidden && d.Name()[0] == '.' {\n\t\t\t\t\tif d.IsDir() {\n\t\t\t\t\t\treturn fs.SkipDir\n\t\t\t\t\t}\n\t\t\t\t\treturn nil\n\t\t\t\t}\n\n\t\t\t\tif !preserveLinks && d.Type()&os.ModeSymlink != 0 {\n\t\t\t\t\t// follow and dereference symlinks\n\t\t\t\t\tinfo, err := fs.Stat(fsys, input)\n\t\t\t\t\tif err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn nil\n\t\t\t\t\t}\n\t\t\t\t\tif info.IsDir() {\n\t\t\t\t\t\treturn fs.WalkDir(fsys, input, walkFn)\n\t\t\t\t\t}\n\t\t\t\t\td = fs.FileInfoToDirEntry(info)\n\t\t\t\t}\n\n\t\t\t\tif preserveLinks && d.Type()&os.ModeSymlink != 0 {\n\t\t\t\t\t// copy symlink as is\n\t\t\t\t\tif !sync {\n\t\t\t\t\t\tWarning.Printf(\"--sync not specified, omitting symbolic link %v\", input)\n\t\t\t\t\t\treturn nil\n\t\t\t\t\t}\n\t\t\t\t\ttask, err := NewTask(root, input, output, true)\n\t\t\t\t\tif err != nil {\n\t\t\t\t\t\treturn err\n\t\t\t\t\t}\n\t\t\t\t\ttasks = append(tasks, task)\n\t\t\t\t} else if d.Type().IsRegular() {\n\t\t\t\t\tvalid := fileMatches(input)\n\t\t\t\t\tif valid || sync {\n\t\t\t\t\t\ttask, err := NewTask(root, input, output, !valid)\n\t\t\t\t\t\tif err != nil {\n\t\t\t\t\t\t\treturn err\n\t\t\t\t\t\t}\n\t\t\t\t\t\ttasks = append(tasks, task)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\treturn nil\n\t\t\t}\n\t\t\tif err := fs.WalkDir(fsys, input, walkFn); err != nil {\n\t\t\t\treturn nil, nil, err\n\t\t\t}\n\t\t\troots = append(roots, root)\n\t\t} else {\n\t\t\treturn nil, nil, fmt.Errorf(\"not a file or directory %s\", input)\n\t\t}\n\t}\n\treturn tasks, roots, nil\n}\n\nfunc minify(t Task) bool {\n\t// synchronizing files that are not minified but just copied to the same directory, no action needed\n\tif t.sync {\n\t\tif t.srcs[0] == t.dst {\n\t\t\treturn true\n\t\t} else if info, err := os.Lstat(t.srcs[0]); preserveLinks && err == nil && info.Mode()&os.ModeSymlink != 0 {\n\t\t\tif src, err := os.Readlink(t.srcs[0]); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn false\n\t\t\t} else if err := createSymlink(src, t.dst); err != nil {\n\t\t\t\tError.Println(err)\n\t\t\t\treturn false\n\t\t\t}\n\t\t\treturn true\n\t\t}\n\t}\n\n\tfileMimetype := mimetype\n\tif mimetype == \"\" && !t.sync {\n\t\tfor _, src := range t.srcs {\n\t\t\text := filepath.Ext(src)\n\t\t\tif 0 < len(ext) {\n\t\t\t\text = ext[1:]\n\t\t\t}\n\t\t\tif srcMimetype, ok := extMap[ext]; !ok {\n\t\t\t\tWarning.Printf(\"cannot infer mimetype from extension in %v, set --type explicitly\", src)\n\t\t\t\treturn false\n\t\t\t} else if fileMimetype == \"\" {\n\t\t\t\tfileMimetype = srcMimetype\n\t\t\t} else if srcMimetype != fileMimetype {\n\t\t\t\tWarning.Printf(\"inferred mimetype %v of %v for concatenation unequal to previous mimetypes, set --type explicitly\", srcMimetype, src)\n\t\t\t\treturn false\n\t\t\t}\n\t\t}\n\t}\n\n\tsrcs := append([]string{}, t.srcs...)\n\tsrcName := strings.Join(srcs, \" + \")\n\tif len(srcs) > 1 {\n\t\tsrcName = \"(\" + srcName + \")\"\n\t}\n\tif srcName == \"\" {\n\t\tsrcName = \"stdin\"\n\t}\n\tdstName := t.dst\n\tif dstName == \"-\" {\n\t\tdstName = \"stdout\"\n\t} else {\n\t\t// rename original when overwriting\n\t\tfor i := range srcs {\n\t\t\tif sameFile, _ := SameFile(srcs[i], t.dst); sameFile {\n\t\t\t\tsrcs[i] += \".bak\"\n\t\t\t\terr := retry(5, func() error {\n\t\t\t\t\treturn os.Rename(t.dst, srcs[i])\n\t\t\t\t})\n\t\t\t\tif err != nil {\n\t\t\t\t\tError.Println(err)\n\t\t\t\t\treturn false\n\t\t\t\t}\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t}\n\n\tvar err error\n\tvar fr io.ReadCloser\n\tvar fw io.WriteCloser\n\tif len(srcs) == 1 {\n\t\tfr, err = openInputFile(srcs[0])\n\t} else {\n\t\tvar sep []byte\n\t\tif err == nil && fileMimetype == extMap[\"js\"] {\n\t\t\tsep = []byte(\";\\n\")\n\t\t}\n\t\tfr, err = openInputFiles(srcs, sep)\n\t}\n\tif err != nil {\n\t\tError.Println(err)\n\t\treturn false\n\t}\n\n\tfw, err = openOutputFile(t.dst)\n\tif err != nil {\n\t\tError.Println(err)\n\t\tfr.Close()\n\t\treturn false\n\t}\n\n\t// synchronize file\n\tif t.sync {\n\t\t_, err = io.Copy(fw, fr)\n\t\tfr.Close()\n\t\tfw.Close()\n\t\tif err != nil {\n\t\t\tError.Println(err)\n\t\t\treturn false\n\t\t}\n\t\tpreserveAttributes(srcs, t.root, t.dst)\n\t\tInfo.Printf(\"copy %v to %v\", srcName, dstName)\n\t\treturn true\n\t}\n\n\tb, err := io.ReadAll(fr)\n\tif err != nil {\n\t\tfr.Close()\n\t\tfw.Close()\n\t\tError.Printf(\"cannot minify %v: %v\", srcName, err)\n\t\treturn false\n\t}\n\tw := bytes.NewBuffer(make([]byte, 0, len(b)))\n\n\tsuccess := true\n\tstartTime := time.Now()\n\tif err = m.Minify(fileMimetype, w, bytes.NewReader(b)); err != nil {\n\t\tw = bytes.NewBuffer(b) // copy original\n\t\tError.Printf(\"cannot minify %v: %v\", srcName, err)\n\t\tsuccess = false\n\t}\n\n\trLen, wLen := len(b), w.Len()\n\t_, err = io.Copy(fw, w)\n\tfr.Close()\n\tfw.Close()\n\n\tif !quiet {\n\t\tdur := time.Since(startTime)\n\t\tspeed := \"Inf MB\"\n\t\tif 0 < dur {\n\t\t\tspeed = formatBytes(uint64(float64(rLen) / dur.Seconds()))\n\t\t}\n\t\tratio := 1.0\n\t\tif 0 < rLen {\n\t\t\tratio = float64(wLen) / float64(rLen)\n\t\t}\n\n\t\tstats := fmt.Sprintf(\"(%6v, %6v, %6v, %5.1f%%, %6v/s)\", formatDuration(dur), formatBytes(uint64(rLen)), formatBytes(uint64(wLen)), ratio*100.0, speed)\n\t\tif srcName != dstName {\n\t\t\tfmt.Printf(\"%v - %v to %v\\n\", stats, srcName, dstName)\n\t\t} else {\n\t\t\tfmt.Printf(\"%v - %v\\n\", stats, srcName)\n\t\t}\n\t}\n\n\tif t.dst != \"-\" {\n\t\t// remove original that was renamed, when overwriting files\n\t\tfor i := range srcs {\n\t\t\tif srcs[i] == t.dst+\".bak\" {\n\t\t\t\tif err == nil {\n\t\t\t\t\tif err = os.Remove(srcs[i]); err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn false\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tif err = os.Remove(t.dst); err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn false\n\t\t\t\t\t} else if err = os.Rename(srcs[i], t.dst); err != nil {\n\t\t\t\t\t\tError.Println(err)\n\t\t\t\t\t\treturn false\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tsrcs[i] = t.dst\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tpreserveAttributes(srcs, t.root, t.dst)\n\t}\n\treturn success\n}\n\nfunc retry(attempts int, fn func() error) (err error) {\n\tfor ; 0 < attempts; attempts-- {\n\t\tif err = fn(); err == nil {\n\t\t\treturn\n\t\t}\n\t}\n\treturn\n}\n\nfunc preserveAttributes(srcs []string, root, dst string) {\n\tif len(srcs) == 0 || dst == \"\" {\n\t\treturn\n\t}\n\n\t// only with --bundle we allow 1 < len(srcs)\n\n\t// make sure we only set attributes on directories and files inside the root destination\n\tvar err error\n\tfor i := range srcs {\n\t\tif srcs[i], err = filepath.Rel(root, srcs[i]); err != nil {\n\t\t\t// should never occur\n\t\t\tError.Printf(\"src is not part of root path: src=%s root=%s\", srcs[i], root)\n\t\t\treturn\n\t\t}\n\t}\n\n\tsrcInfos := make([]os.FileInfo, len(srcs))\nNext:\n\tfor i := range srcs {\n\t\tif srcInfos[i], err = os.Stat(filepath.Join(root, srcs[i])); err != nil {\n\t\t\tWarning.Println(err)\n\t\t\treturn\n\t\t}\n\t}\n\n\tif preserveMode {\n\t\tvalid := true\n\t\tperm := srcInfos[0].Mode().Perm()\n\t\tfor _, srcInfo := range srcInfos[1:] {\n\t\t\tif srcInfo.Mode().Perm() != perm {\n\t\t\t\tWarning.Println(\"src permissions are different, won't set dst permissions\")\n\t\t\t\tvalid = false\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif valid {\n\t\t\tif err = os.Chmod(dst, perm); err != nil {\n\t\t\t\tWarning.Println(err)\n\t\t\t}\n\t\t}\n\t}\n\tif preserveOwnership {\n\t\tif uid, gid, ok := getOwnership(srcInfos[0]); ok {\n\t\t\tvalid := true\n\t\t\tfor _, srcInfo := range srcInfos[1:] {\n\t\t\t\tif uid2, gid2, ok2 := getOwnership(srcInfo); !ok2 || uid2 != uid || gid2 != gid {\n\t\t\t\t\tWarning.Println(\"src ownership is different, won't set dst ownership\")\n\t\t\t\t\tvalid = false\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t\tif valid {\n\t\t\t\tif err = os.Chown(dst, uid, gid); err != nil {\n\t\t\t\t\tWarning.Println(err)\n\t\t\t\t}\n\t\t\t}\n\t\t} else {\n\t\t\tWarning.Println(\"unable to set file ownership\")\n\t\t}\n\t}\n\tif preserveTimestamps {\n\t\taccessTime := atime.Get(srcInfos[0])\n\t\tmodTime := srcInfos[0].ModTime()\n\t\tfor _, srcInfo := range srcInfos[1:] {\n\t\t\tif accessTime2 := atime.Get(srcInfo); accessTime2.After(accessTime) {\n\t\t\t\taccessTime = accessTime2\n\t\t\t}\n\t\t\tif modTime2 := srcInfo.ModTime(); modTime2.After(modTime) {\n\t\t\t\tmodTime = modTime2\n\t\t\t}\n\t\t}\n\t\tif err = os.Chtimes(dst, accessTime, modTime); err != nil {\n\t\t\tWarning.Println(err)\n\t\t}\n\t}\n\n\t// when using --bundle there are no directories to preserve\n\tif 1 < len(srcs) {\n\t\treturn\n\t}\n\n\tdst = filepath.Dir(dst)\n\tif srcs[0] = filepath.Dir(srcs[0]); srcs[0] != \".\" {\n\t\t// go up to but excluding the root path\n\t\tgoto Next\n\t}\n}\n\nfunc formatBytes(size uint64) string {\n\tif size < 10 {\n\t\treturn fmt.Sprintf(\"%d B\", size)\n\t}\n\n\tunits := []string{\"B\", \"kB\", \"MB\", \"GB\", \"TB\", \"PB\", \"EB\"}\n\tscale := int(math.Floor((math.Log10(float64(size)) + math.Log10(2.0)) / 3.0))\n\tvalue := float64(size) / math.Pow10(scale*3.0)\n\tformat := \"%.0f %s\"\n\tif value < 10.0 {\n\t\tformat = \"%.1f %s\"\n\t}\n\treturn fmt.Sprintf(format, value, units[scale])\n}\n\nfunc formatDuration(dur time.Duration) string {\n\tstr := \"\"\n\tif 1.0 <= dur.Hours() {\n\t\thours, _ := math.Modf(dur.Hours())\n\t\tstr += fmt.Sprintf(\"%dh\", int(hours+0.5))\n\t\tdur -= time.Duration(int(hours+0.5) * 3600 * 1e9)\n\t}\n\tif 1.0 <= dur.Minutes() {\n\t\tminutes, _ := math.Modf(dur.Minutes())\n\t\tstr += fmt.Sprintf(\"%dm\", int(minutes+0.5))\n\t\tdur -= time.Duration(int(minutes+0.5) * 60 * 1e9)\n\t}\n\tif 1.0 <= dur.Seconds() {\n\t\tseconds, _ := math.Modf(dur.Seconds())\n\t\tstr += fmt.Sprintf(\"%ds\", int(seconds+0.5))\n\t\tdur -= time.Duration(int(seconds+0.5) * 1e9)\n\t}\n\tif 0 < len(str) {\n\t\treturn str\n\t} else if dur == 0 {\n\t\treturn \"0s\"\n\t} else if dur < 10 {\n\t\treturn fmt.Sprintf(\"%d ns\", dur)\n\t}\n\n\tsize := dur.Nanoseconds()\n\tunits := []string{\"ns\", \"µs\", \"ms\", \"s\"}\n\tscale := int(math.Floor((math.Log10(float64(size)) + math.Log10(2.0)) / 3.0))\n\tvalue := float64(size) / math.Pow10(scale*3.0)\n\tformat := \"%.0f %s\"\n\tif value < 10.0 {\n\t\tformat = \"%.1f %s\"\n\t}\n\treturn fmt.Sprintf(format, value, units[scale])\n}\n"
+      },
+      {
+        "path": "gtsrc/xml/xml.go",
+        "old": "// Package xml minifies XML1.0 following the specifications at http://www.w3.org/TR/xml/.\npackage xml\n\nimport (\n\t\"io\"\n\n\t\"github.com/tdewolff/minify/v2\"\n\t\"github.com/tdewolff/parse/v2\"\n\t\"github.com/tdewolff/parse/v2/xml\"\n)\n\nvar (\n\tisBytes    = []byte(\"=\")\n\tspaceBytes = []byte(\" \")\n\tvoidBytes  = []byte(\"/>\")\n)\n\n////////////////////////////////////////////////////////////////\n\n// Minifier is an XML minifier.\ntype Minifier struct {\n\tKeepWhitespace bool\n}\n\n// Minify minifies XML data, it reads from r and writes to w.\nfunc Minify(m *minify.M, w io.Writer, r io.Reader, params map[string]string) error {\n\treturn (&Minifier{}).Minify(m, w, r, params)\n}\n\n// Minify minifies XML data, it reads from r and writes to w.\nfunc (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]string) error {\n\tomitSpace := true // on true the next text token must not start with a space\n\n\tattrByteBuffer := make([]byte, 0, 64)\n\n\tz := parse.NewInput(r)\n\tdefer z.Restore()\n\n\tl := xml.NewLexer(z)\n\ttb := NewTokenBuffer(l)\n\tfor {\n\t\tt := *tb.Shift()\n\t\tif t.TokenType == xml.CDATAToken {\n\t\t\t// convert CDATA to regular text if smaller\n\t\t\tif len(t.Text) == 0 {\n\t\t\t\tcontinue\n\t\t\t} else if text, useText := xml.EscapeCDATAVal(&attrByteBuffer, t.Text); useText {\n\t\t\t\tt.Data = text\n\t\t\t}\n\t\t}\n\t\tswitch t.TokenType {\n\t\tcase xml.ErrorToken:\n\t\t\tif _, err := w.Write(nil); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif l.Err() == io.EOF {\n\t\t\t\treturn nil\n\t\t\t}\n\t\t\treturn l.Err()\n\t\tcase xml.DOCTYPEToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.CDATAToken:\n\t\t\tw.Write(t.Data)\n\t\t\tif len(t.Text) > 0 && parse.IsWhitespace(t.Text[len(t.Text)-1]) {\n\t\t\t\tomitSpace = true\n\t\t\t}\n\t\tcase xml.TextToken:\n\t\t\tt.Data = parse.ReplaceMultipleWhitespaceAndEntities(t.Data, EntitiesMap, TextRevEntitiesMap)\n\n\t\t\t// whitespace removal; trim left\n\t\t\tif omitSpace && parse.IsWhitespace(t.Data[0]) {\n\t\t\t\tt.Data = t.Data[1:]\n\t\t\t}\n\n\t\t\t// whitespace removal; trim right\n\t\t\tomitSpace = false\n\t\t\tif len(t.Data) == 0 {\n\t\t\t\tomitSpace = true\n\t\t\t} else if parse.IsWhitespace(t.Data[len(t.Data)-1]) {\n\t\t\t\tomitSpace = true\n\t\t\t\ti := 0\n\t\t\t\tfor {\n\t\t\t\t\tnext := tb.Peek(i)\n\t\t\t\t\t// trim if EOF, text token with whitespace begin or block token\n\t\t\t\t\tif next.TokenType == xml.ErrorToken {\n\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.TextToken {\n\t\t\t\t\t\t// this only happens when a comment, doctype, cdata startpi tag was in between\n\t\t\t\t\t\t// remove if the text token starts with a whitespace\n\t\t\t\t\t\tif len(next.Data) > 0 && parse.IsWhitespace(next.Data[0]) {\n\t\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.CDATAToken {\n\t\t\t\t\t\tif len(next.Text) > 0 && parse.IsWhitespace(next.Text[0]) {\n\t\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.StartTagToken || next.TokenType == xml.EndTagToken {\n\t\t\t\t\t\tif !o.KeepWhitespace {\n\t\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}\n\t\t\t\t\ti++\n\t\t\t\t}\n\t\t\t}\n\t\t\tw.Write(t.Data)\n\t\tcase xml.StartTagToken:\n\t\t\tw.Write(t.Data)\n\t\t\tif o.KeepWhitespace {\n\t\t\t\tomitSpace = false\n\t\t\t}\n\t\tcase xml.StartTagPIToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.AttributeToken:\n\t\t\tw.Write(spaceBytes)\n\t\t\tw.Write(t.Text)\n\t\t\tw.Write(isBytes)\n\n\t\t\tif len(t.AttrVal) < 2 || t.AttrVal[0] != '\"' || t.AttrVal[len(t.AttrVal)-1] != '\"' {\n\t\t\t\tw.Write(t.AttrVal)\n\t\t\t} else {\n\t\t\t\tval := t.AttrVal[1 : len(t.AttrVal)-1]\n\t\t\t\tval = parse.ReplaceEntities(val, EntitiesMap, nil)\n\t\t\t\tval = xml.EscapeAttrVal(&attrByteBuffer, val) // prefer single or double quotes depending on what occurs more often in value\n\t\t\t\tw.Write(val)\n\t\t\t}\n\t\tcase xml.StartTagCloseToken:\n\t\t\tnext := tb.Peek(0)\n\t\t\tskipExtra := false\n\t\t\tif next.TokenType == xml.TextToken && parse.IsAllWhitespace(next.Data) {\n\t\t\t\tnext = tb.Peek(1)\n\t\t\t\tskipExtra = true\n\t\t\t}\n\t\t\tif next.TokenType == xml.EndTagToken {\n\t\t\t\t// collapse empty tags to single void tag\n\t\t\t\ttb.Shift()\n\t\t\t\tif skipExtra {\n\t\t\t\t\ttb.Shift()\n\t\t\t\t}\n\t\t\t\tw.Write(voidBytes)\n\t\t\t} else {\n\t\t\t\tw.Write(t.Data)\n\t\t\t}\n\t\tcase xml.StartTagCloseVoidToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.StartTagClosePIToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.EndTagToken:\n\t\t\tif len(t.Data) > 3+len(t.Text) {\n\t\t\t\tt.Data[2+len(t.Text)] = '>'\n\t\t\t\tt.Data = t.Data[:3+len(t.Text)]\n\t\t\t}\n\t\t\tw.Write(t.Data)\n\t\t\tif o.KeepWhitespace {\n\t\t\t\tomitSpace = false\n\t\t\t}\n\t\t}\n\t}\n}\n",
+        "new": "// Package xml minifies XML1.0 following the specifications at http://www.w3.org/TR/xml/.\npackage xml\n\nimport (\n\t\"bytes\"\n\t\"io\"\n\n\t\"github.com/tdewolff/minify/v2\"\n\t\"github.com/tdewolff/parse/v2\"\n\t\"github.com/tdewolff/parse/v2/xml\"\n)\n\nvar (\n\tisBytes    = []byte(\"=\")\n\tspaceBytes = []byte(\" \")\n\tvoidBytes  = []byte(\"/>\")\n)\n\n////////////////////////////////////////////////////////////////\n\n// Minifier is an XML minifier.\ntype Minifier struct{}\n\n// Minify minifies XML data, it reads from r and writes to w.\nfunc Minify(m *minify.M, w io.Writer, r io.Reader, params map[string]string) error {\n\treturn (&Minifier{}).Minify(m, w, r, params)\n}\n\n// Minify minifies XML data, it reads from r and writes to w.\nfunc (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]string) error {\n\tomitSpace := true // on true the next text token must not start with a space\n\n\t// Track emitted character data across lexer tokens (including removed comments).\n\t// Unwrapping CDATA must never create the forbidden XML text sequence \"]]>\".\n\ttextBrackets := 0\n\twriteText := func(data []byte) {\n\t\tstart := 0\n\t\tfor i, b := range data {\n\t\t\tif b == '>' && textBrackets >= 2 {\n\t\t\t\tw.Write(data[start:i])\n\t\t\t\tw.Write([]byte(\"&gt;\"))\n\t\t\t\tstart = i + 1\n\t\t\t}\n\t\t\tif b == ']' {\n\t\t\t\ttextBrackets++\n\t\t\t} else {\n\t\t\t\ttextBrackets = 0\n\t\t\t}\n\t\t}\n\t\tw.Write(data[start:])\n\t}\n\n\tattrByteBuffer := make([]byte, 0, 64)\n\n\tz := parse.NewInput(r)\n\tdefer z.Restore()\n\n\tl := xml.NewLexer(z)\n\ttb := NewTokenBuffer(l)\n\tfor {\n\t\tt := *tb.Shift()\n\t\tif t.TokenType != xml.TextToken && t.TokenType != xml.CDATAToken && t.TokenType != xml.CommentToken {\n\t\t\t// Emitted markup separates text; discarded comments and empty\n\t\t\t// CDATA do not, so their surrounding bracket state must survive.\n\t\t\ttextBrackets = 0\n\t\t}\n\t\tif t.TokenType == xml.CDATAToken {\n\t\t\t// The original CLI contract always unwraps CDATA, even when\n\t\t\t// escaping its contents costs more bytes than retaining the wrapper.\n\t\t\tif len(t.Text) == 0 {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tt.Data = bytes.ReplaceAll(t.Text, []byte(\"&\"), []byte(\"&amp;\"))\n\t\t\tt.Data = bytes.ReplaceAll(t.Data, []byte(\"<\"), []byte(\"&lt;\"))\n\t\t}\n\t\tswitch t.TokenType {\n\t\tcase xml.ErrorToken:\n\t\t\tif _, err := w.Write(nil); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif l.Err() == io.EOF {\n\t\t\t\treturn nil\n\t\t\t}\n\t\t\treturn l.Err()\n\t\tcase xml.DOCTYPEToken:\n\t\t\tw.Write(t.Data)\n\t\t\tomitSpace = false\n\t\tcase xml.CDATAToken:\n\t\t\twriteText(t.Data)\n\t\t\t// CDATA is character data too: a non-space suffix must not\n\t\t\t// inherit whitespace-trimming state from an earlier text token.\n\t\t\tomitSpace = len(t.Text) > 0 && parse.IsWhitespace(t.Text[len(t.Text)-1])\n\t\tcase xml.TextToken:\n\t\t\tt.Data = parse.ReplaceMultipleWhitespaceAndEntities(t.Data, EntitiesMap, TextRevEntitiesMap)\n\t\t\t// XML text whitespace runs collapse to spaces in both modes.\n\t\t\tfor i, b := range t.Data {\n\t\t\t\tif parse.IsWhitespace(b) {\n\t\t\t\t\tt.Data[i] = ' '\n\t\t\t\t}\n\t\t\t}\n\n\t\t\t// whitespace removal; trim left\n\t\t\tif omitSpace && len(t.Data) > 0 && parse.IsWhitespace(t.Data[0]) {\n\t\t\t\tt.Data = t.Data[1:]\n\t\t\t}\n\n\t\t\t// whitespace removal; trim right\n\t\t\tomitSpace = false\n\t\t\tif len(t.Data) == 0 {\n\t\t\t\tomitSpace = true\n\t\t\t} else if parse.IsWhitespace(t.Data[len(t.Data)-1]) {\n\t\t\t\tomitSpace = true\n\t\t\t\ti := 0\n\t\t\t\tfor {\n\t\t\t\t\tnext := tb.Peek(i)\n\t\t\t\t\t// trim if EOF, text token with whitespace begin or block token\n\t\t\t\t\tif next.TokenType == xml.ErrorToken {\n\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.TextToken {\n\t\t\t\t\t\t// this only happens when a comment, doctype, cdata startpi tag was in between\n\t\t\t\t\t\t// remove if the text token starts with a whitespace\n\t\t\t\t\t\tif len(next.Data) > 0 && parse.IsWhitespace(next.Data[0]) {\n\t\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.StartTagPIToken || next.TokenType == xml.DOCTYPEToken {\n\t\t\t\t\t\t// These tokens are preserved, unlike comments: whitespace on\n\t\t\t\t\t\t// either side is a distinct text boundary.\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.CDATAToken {\n\t\t\t\t\t\tif len(next.Text) > 0 && parse.IsWhitespace(next.Text[0]) {\n\t\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t} else if next.TokenType == xml.StartTagToken || next.TokenType == xml.EndTagToken {\n\t\t\t\t\t\tt.Data = t.Data[:len(t.Data)-1]\n\t\t\t\t\t\tomitSpace = false\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}\n\t\t\t\t\ti++\n\t\t\t\t}\n\t\t\t}\n\t\t\twriteText(t.Data)\n\t\tcase xml.StartTagToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.StartTagPIToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.AttributeToken:\n\t\t\tw.Write(spaceBytes)\n\t\t\tw.Write(t.Text)\n\t\t\tw.Write(isBytes)\n\n\t\t\tif len(t.AttrVal) < 2 || t.AttrVal[0] != '\"' || t.AttrVal[len(t.AttrVal)-1] != '\"' {\n\t\t\t\tw.Write(t.AttrVal)\n\t\t\t} else {\n\t\t\t\tval := t.AttrVal[1 : len(t.AttrVal)-1]\n\t\t\t\tval = parse.ReplaceEntities(val, EntitiesMap, nil)\n\t\t\t\tval = xml.EscapeAttrVal(&attrByteBuffer, val) // prefer single or double quotes depending on what occurs more often in value\n\t\t\t\tw.Write(val)\n\t\t\t}\n\t\tcase xml.StartTagCloseToken:\n\t\t\t// Only an originally empty element may become self-closing.\n\t\t\tif tb.Peek(0).TokenType == xml.EndTagToken {\n\t\t\t\ttb.Shift()\n\t\t\t\tw.Write(voidBytes)\n\t\t\t} else {\n\t\t\t\tw.Write(t.Data)\n\t\t\t}\n\t\tcase xml.StartTagCloseVoidToken:\n\t\t\tw.Write(t.Data)\n\t\tcase xml.StartTagClosePIToken:\n\t\t\tw.Write(t.Data)\n\t\t\tomitSpace = false\n\t\tcase xml.EndTagToken:\n\t\t\tif len(t.Data) > 3+len(t.Text) {\n\t\t\t\tt.Data[2+len(t.Text)] = '>'\n\t\t\t\tt.Data = t.Data[:3+len(t.Text)]\n\t\t\t}\n\t\t\tw.Write(t.Data)\n\t\t}\n\t}\n}\n"
+      },
+      {
+        "path": "gtsrc/xml/xml_test.go",
+        "old": "package xml\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n\t\"regexp\"\n\t\"testing\"\n\n\t\"github.com/tdewolff/minify/v2\"\n\t\"github.com/tdewolff/test\"\n)\n\nfunc TestXML(t *testing.T) {\n\txmlTests := []struct {\n\t\txml      string\n\t\texpected string\n\t}{\n\t\t{`<!-- comment -->`, ``},\n\t\t{`<A>x</A>`, `<A>x</A>`},\n\t\t{`<a><b>x</b></a>`, `<a><b>x</b></a>`},\n\t\t{\"<a><b>x\\ny</b></a>\", \"<a><b>x\\ny</b></a>\"},\n\t\t{`<a> <![CDATA[ a ]]> </a>`, `<a> a </a>`},\n\t\t{`<a >a</a >`, `<a>a</a>`},\n\t\t{`<?xml  version=\"1.0\" ?>`, `<?xml version=\"1.0\"?>`},\n\t\t{`<x></x>`, `<x/>`},\n\t\t{`<x> </x>`, `<x/>`},\n\t\t{`<x a=\"b\"></x>`, `<x a=\"b\"/>`},\n\t\t{`<x a=\"\"></x>`, `<x a=\"\"/>`},\n\t\t{`<x a=a></x>`, `<x a=a/>`},\n\t\t{`<x a=foo></x>`, `<x a=foo/>`},\n\t\t{\"<x a=\\\" a \\n\\r\\t b \\\"/>\", `<x a=\" a     b \"/>`},\n\t\t{`<x a=\"&apos;b&quot;\"></x>`, `<x a=\"'b&#34;\"/>`},\n\t\t{`<x a=\"&quot;&quot;'\"></x>`, `<x a='\"\"&#39;'/>`},\n\t\t{`<x a=\"&amp;&lt;&gt;\"></x>`, `<x a=\"&amp;&lt;&gt;\"/>`},\n\t\t{`<x>&amp;&lt;&gt;</x>`, `<x>&amp;&lt;&gt;</x>`},\n\t\t{`<x>&#38;&#038;&#60;</x>`, `<x>&amp;&amp;&lt;</x>`},\n\t\t{`<!DOCTYPE foo SYSTEM \"Foo.dtd\">`, `<!DOCTYPE foo SYSTEM \"Foo.dtd\">`},\n\t\t{`text <!--comment--> text`, `text text`},\n\t\t{\"text\\n<!--comment-->\\ntext\", \"text\\ntext\"},\n\t\t{`<!doctype html>`, `<!doctype html=>`}, // bad formatted, doctype must be uppercase and html must have attribute value\n\t\t{\"<x>\\n<!--y-->\\n</x>\", `<x></x>`},\n\t\t{`<style>lala{color:red}</style>`, `<style>lala{color:red}</style>`},\n\t\t{`cats  and \tdogs `, `cats and dogs`},\n\t\t{`<x> ]]&gt; </x>`, `<x>]]&gt;</x>`}, // #825\n\n\t\t// go fuzz\n\t\t{`</0`, `</0`},\n\t\t{`<!DOCTYPE`, `<!DOCTYPE`},\n\t\t{`<![CDATA[`, ``},\n\t}\n\n\tm := minify.New()\n\tfor _, tt := range xmlTests {\n\t\tt.Run(tt.xml, func(t *testing.T) {\n\t\t\tr := bytes.NewBufferString(tt.xml)\n\t\t\tw := &bytes.Buffer{}\n\t\t\terr := Minify(m, w, r, nil)\n\t\t\ttest.Minify(t, tt.xml, err, w.String(), tt.expected)\n\t\t})\n\t}\n}\n\nfunc TestXMLKeepWhitespace(t *testing.T) {\n\txmlTests := []struct {\n\t\txml      string\n\t\texpected string\n\t}{\n\t\t{`cats  and \tdogs `, `cats and dogs`},\n\t\t{` <div> <i> test </i> <b> test </b> </div> `, `<div> <i> test </i> <b> test </b> </div>`},\n\t\t{\"text\\n<!--comment-->\\ntext\", \"text\\ntext\"},\n\t\t{\"text\\n<!--comment-->text<!--comment--> text\", \"text\\ntext text\"},\n\t\t{\"<x>\\n<!--y-->\\n</x>\", \"<x>\\n</x>\"},\n\t\t{`<style>lala{color:red}</style>`, `<style>lala{color:red}</style>`},\n\t\t{`<x> <?xml?> </x>`, `<x><?xml?> </x>`},\n\t\t{`<x> <![CDATA[ x ]]> </x>`, `<x> x </x>`},\n\t\t{`<x> <![CDATA[ <<<<< ]]> </x>`, `<x><![CDATA[ <<<<< ]]></x>`},\n\n\t\t{` <![CDATA[ %d ]]> `, ` %d `},             // #722\n\t\t{`<a><![CDATA[ %d ]]></a>`, `<a> %d </a>`}, // #722\n\t\t{`<a><![CDATA[ %d ]]><b>`, `<a> %d <b>`},   // #722\n\t\t{`<a> %d <b>`, `<a> %d <b>`},               // #722\n\t}\n\n\tm := minify.New()\n\txmlMinifier := &Minifier{KeepWhitespace: true}\n\tfor _, tt := range xmlTests {\n\t\tt.Run(tt.xml, func(t *testing.T) {\n\t\t\tr := bytes.NewBufferString(tt.xml)\n\t\t\tw := &bytes.Buffer{}\n\t\t\terr := xmlMinifier.Minify(m, w, r, nil)\n\t\t\ttest.Minify(t, tt.xml, err, w.String(), tt.expected)\n\t\t})\n\t}\n}\n\nfunc TestReaderErrors(t *testing.T) {\n\tr := test.NewErrorReader(0)\n\tw := &bytes.Buffer{}\n\tm := minify.New()\n\terr := Minify(m, w, r, nil)\n\ttest.T(t, err, test.ErrPlain, \"return error at first read\")\n}\n\nfunc TestWriterErrors(t *testing.T) {\n\terrorTests := []struct {\n\t\txml string\n\t\tn   []int\n\t}{\n\t\t{`<!DOCTYPE foo>`, []int{0}},\n\t\t{`<?xml?>`, []int{0, 1}},\n\t\t{`<a x=y z=\"val\">`, []int{0, 1, 2, 3, 4, 8, 9}},\n\t\t{`<foo/>`, []int{1}},\n\t\t{`</foo>`, []int{0}},\n\t\t{`<foo></foo>`, []int{1}},\n\t\t{`<![CDATA[data<<<<<]]>`, []int{0}},\n\t\t{`text`, []int{0}},\n\t}\n\n\tm := minify.New()\n\tfor _, tt := range errorTests {\n\t\tfor _, n := range tt.n {\n\t\t\tt.Run(fmt.Sprint(tt.xml, \" \", tt.n), func(t *testing.T) {\n\t\t\t\tr := bytes.NewBufferString(tt.xml)\n\t\t\t\tw := test.NewErrorWriter(n)\n\t\t\t\terr := Minify(m, w, r, nil)\n\t\t\t\ttest.T(t, err, test.ErrPlain)\n\t\t\t})\n\t\t}\n\t}\n}\n\n////////////////////////////////////////////////////////////////\n\nfunc ExampleMinify() {\n\tm := minify.New()\n\tm.AddFuncRegexp(regexp.MustCompile(\"[/+]xml$\"), Minify)\n\n\tif err := m.Minify(\"text/xml\", os.Stdout, os.Stdin); err != nil {\n\t\tpanic(err)\n\t}\n}\n",
+        "new": "package xml\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n\t\"regexp\"\n\t\"testing\"\n\n\t\"github.com/tdewolff/minify/v2\"\n\t\"github.com/tdewolff/test\"\n)\n\nfunc TestXML(t *testing.T) {\n\txmlTests := []struct {\n\t\txml      string\n\t\texpected string\n\t}{\n\t\t{`<r><![CDATA[]]]]><![CDATA[>]]></r>`, `<r>]]&gt;</r>`},\n\t\t{`<r><![CDATA[]]]]>></r>`, `<r>]]&gt;</r>`},\n\t\t{`<r>]]<![CDATA[>]]></r>`, `<r>]]&gt;</r>`},\n\t\t{`<r><![CDATA[]]]><![CDATA[]]]><![CDATA[>]]></r>`, `<r>]]&gt;</r>`},\n\t\t{`<r>]]<!--gone-->></r>`, `<r>]]&gt;</r>`},\n\t\t{`<r>]]&gt;</r>`, `<r>]]&gt;</r>`},\n\t\t{`<r>]]<![CDATA[]]><![CDATA[>]]></r>`, `<r>]]&gt;</r>`},\n\t\t{`<r>]]<s/>></r>`, `<r>]]<s/>></r>`},\n\t\t{`<r><![CDATA[x>y]]></r>`, `<r>x>y</r>`},\n\t\t{`<r><![CDATA[a]]> b</r>`, `<r>a b</r>`},\n\t\t{`<!-- comment -->`, ``},\n\t\t{`<A>x</A>`, `<A>x</A>`},\n\t\t{`<a><b>x</b></a>`, `<a><b>x</b></a>`},\n\t\t{\"<a><b>x\\ny</b></a>\", \"<a><b>x y</b></a>\"},\n\t\t{`<a> <![CDATA[ a ]]> </a>`, `<a> a </a>`},\n\t\t{`<a >a</a >`, `<a>a</a>`},\n\t\t{`<?xml  version=\"1.0\" ?>`, `<?xml version=\"1.0\"?>`},\n\t\t{`<x></x>`, `<x/>`},\n\t\t{`<x> </x>`, `<x></x>`},\n\t\t{`<x a=\"b\"></x>`, `<x a=\"b\"/>`},\n\t\t{`<x a=\"\"></x>`, `<x a=\"\"/>`},\n\t\t{`<x a=a></x>`, `<x a=a/>`},\n\t\t{`<x a=foo></x>`, `<x a=foo/>`},\n\t\t{\"<x a=\\\" a \\n\\r\\t b \\\"/>\", `<x a=\" a     b \"/>`},\n\t\t{`<x a=\"&apos;b&quot;\"></x>`, `<x a=\"'b&#34;\"/>`},\n\t\t{`<x a=\"&quot;&quot;'\"></x>`, `<x a='\"\"&#39;'/>`},\n\t\t{`<x a=\"&amp;&lt;&gt;\"></x>`, `<x a=\"&amp;&lt;&gt;\"/>`},\n\t\t{`<x>&amp;&lt;&gt;</x>`, `<x>&amp;&lt;&gt;</x>`},\n\t\t{`<x>&#38;&#038;&#60;</x>`, `<x>&amp;&amp;&lt;</x>`},\n\t\t{`<!DOCTYPE foo SYSTEM \"Foo.dtd\">`, `<!DOCTYPE foo SYSTEM \"Foo.dtd\">`},\n\t\t{`text <!--comment--> text`, `text text`},\n\t\t{\"text\\n<!--comment-->\\ntext\", \"text text\"},\n\t\t{`<!doctype html>`, `<!doctype html=>`}, // bad formatted, doctype must be uppercase and html must have attribute value\n\t\t{\"<x>\\n<!--y-->\\n</x>\", `<x></x>`},\n\t\t{`<style>lala{color:red}</style>`, `<style>lala{color:red}</style>`},\n\t\t{`cats  and \tdogs `, `cats and dogs`},\n\t\t{`<x> ]]&gt; </x>`, `<x>]]&gt;</x>`}, // #825\n\n\t\t// go fuzz\n\t\t{`</0`, `</0`},\n\t\t{`<!DOCTYPE`, `<!DOCTYPE`},\n\t\t{`<![CDATA[`, ``},\n\t}\n\n\tm := minify.New()\n\tfor _, tt := range xmlTests {\n\t\tt.Run(tt.xml, func(t *testing.T) {\n\t\t\tr := bytes.NewBufferString(tt.xml)\n\t\t\tw := &bytes.Buffer{}\n\t\t\terr := Minify(m, w, r, nil)\n\t\t\ttest.Minify(t, tt.xml, err, w.String(), tt.expected)\n\t\t})\n\t}\n}\n\n\nfunc TestReaderErrors(t *testing.T) {\n\tr := test.NewErrorReader(0)\n\tw := &bytes.Buffer{}\n\tm := minify.New()\n\terr := Minify(m, w, r, nil)\n\ttest.T(t, err, test.ErrPlain, \"return error at first read\")\n}\n\nfunc TestWriterErrors(t *testing.T) {\n\terrorTests := []struct {\n\t\txml string\n\t\tn   []int\n\t}{\n\t\t{`<!DOCTYPE foo>`, []int{0}},\n\t\t{`<?xml?>`, []int{0, 1}},\n\t\t{`<a x=y z=\"val\">`, []int{0, 1, 2, 3, 4, 8, 9}},\n\t\t{`<foo/>`, []int{1}},\n\t\t{`</foo>`, []int{0}},\n\t\t{`<foo></foo>`, []int{1}},\n\t\t{`<![CDATA[data<<<<<]]>`, []int{0}},\n\t\t{`text`, []int{0}},\n\t}\n\n\tm := minify.New()\n\tfor _, tt := range errorTests {\n\t\tfor _, n := range tt.n {\n\t\t\tt.Run(fmt.Sprint(tt.xml, \" \", tt.n), func(t *testing.T) {\n\t\t\t\tr := bytes.NewBufferString(tt.xml)\n\t\t\t\tw := test.NewErrorWriter(n)\n\t\t\t\terr := Minify(m, w, r, nil)\n\t\t\t\ttest.T(t, err, test.ErrPlain)\n\t\t\t})\n\t\t}\n\t}\n}\n\n////////////////////////////////////////////////////////////////\n\nfunc ExampleMinify() {\n\tm := minify.New()\n\tm.AddFuncRegexp(regexp.MustCompile(\"[/+]xml$\"), Minify)\n\n\tif err := m.Minify(\"text/xml\", os.Stdout, os.Stdin); err != nil {\n\t\tpanic(err)\n\t}\n}\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_minify.py::test_json_removes_insignificant_whitespace",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_normalizes_numbers",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_keep_numbers_flag",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_precision_flag",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_preserves_string_content",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_empty_input",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_invalid_input_errors",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_collapses_selector_whitespace",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_removes_trailing_semicolons_and_empty_rules",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_drops_comments_but_keeps_bang_comments",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_lowercases_elements_atrules_hex_not_class",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_unquotes_attribute_selectors",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_collapses_declaration_whitespace",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_shortens_hex_colors",
+      "requirement_ids": [
+        "R1",
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mixed parent retains lowercase assertion unchanged.",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "keep-hex-lowercasing"
+        ]
+      }
+    },
+    {
+      "id": "test_minify.py::test_css_canonicalizes_colors_to_shortest_form",
+      "requirement_ids": [
+        "R2",
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_strips_units_from_zero_and_collapses_shorthands",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_normalizes_number_forms",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_precision_flag",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_font_weight_keywords_to_numbers",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_important_whitespace_removed",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_unquotes_url_values",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_media_query_whitespace",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_supports_import_charset",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_preserves_calc_var_and_custom_properties",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_lenient_on_malformed_input",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_empty_input",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_collapses_whitespace",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_self_closes_empty_elements",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_normalizes_attribute_whitespace",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_removes_comments",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_unwraps_cdata",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_keep_whitespace_flag",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_preserves_declaration",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_requires_type_for_stdin",
+      "requirement_ids": [
+        "O-CLI"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_output_to_file",
+      "requirement_ids": [
+        "O-CLI"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_collapses_three_and_four_value_shorthands",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_universal_selector_and_integer_floats",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_hex_to_color_name_when_shorter",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_grouping_with_pseudo_and_media_no_space",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_preserves_literals_and_nesting",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_preserves_unicode_escapes",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_collapses_nested_and_internal_text_whitespace",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_normalizes_multiple_attributes",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_preserves_entities",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_self_closes_mixed_and_collapses_siblings",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_does_not_collapse_asymmetric_shorthands",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_opaque_and_hsl_colors",
+      "requirement_ids": [
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_media_list_and_negation_preserved",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_nested_calc_preserved",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_shorthand_collapse_with_important",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_collapses_multiple_value_spaces",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_leading_zero_dropped_in_context",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_removes_empty_declarations",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_keeps_leading_zero",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_number_scientific_thresholds",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_attribute_operators_unquote_when_identifier",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_modern_space_separated_rgb",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_percentage_and_unit_number_normalization",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_var_fallback_whitespace",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_important_keyword_case_preserved",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_comment_between_selectors_removed",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_media_no_space_before_parenthesis",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_css_preserves_min_negative_and_alpha",
+      "requirement_ids": [
+        "O-CSS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_json_preserves_extreme_exponents_and_escapes",
+      "requirement_ids": [
+        "O-JSON"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_cdata_with_special_chars_is_escaped",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    },
+    {
+      "id": "test_minify.py::test_xml_removes_comment_between_elements",
+      "requirement_ids": [
+        "O-XML"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "reason": "Mapped to original requirements; unretired canonical coverage remains active."
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_hex_compression",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_named_to_hex",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_hex_to_name",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_rgb_conversion",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_hsl_conversion",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_opaque_alpha_elimination",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_legacy.py::test_transparent_conversion",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_six_digit_hex",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_named_color",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_hex_not_name",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_rgb",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_hsl",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_opaque_alpha",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_zero_alpha_rgba",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_new.py::test_keep_space_separated_rgb",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_whitespace_only_element",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_before_child",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_after_child",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_between_siblings",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_leading_text_boundary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_nested_boundaries",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_document_boundaries",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_processing_instruction_boundary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_deferred.py::test_keep_cdata_escape_boundary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_lexical_case",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_id_case",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_partial_alpha",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_numeric_precision",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_box_shorthand",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_json_numbers",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_preserved.py::test_xml_cdata",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_preserved.py::test_empty_element_origin",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_preserved.py::test_default_text_spaces",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_preserved.py::test_cdata_always_unwraps",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_context.py::test_color_like_strings",
+      "group": "p2p",
+      "requirement_ids": [
+        "P8"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_context.py::test_color_like_urls",
+      "group": "p2p",
+      "requirement_ids": [
+        "P8"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_context.py::test_function_color_comments",
+      "group": "p2p",
+      "requirement_ids": [
+        "P9"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_color_context.py::test_function_color_whitespace",
+      "group": "p2p",
+      "requirement_ids": [
+        "P9"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_preserved.py::test_merged_character_data_is_valid",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_xml_preserved.py::test_safe_greater_than_stays_short",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "keep-hex-lowercasing",
+      "root": "official_tests",
+      "path": "test_minify.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_minify.py::test_css_shortens_hex_colors"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "purpose": "retired_assertion",
+      "old": "def test_css_shortens_hex_colors():\n    \"\"\"Six/eight-digit hex colors collapse to three/four digits when possible; hex lowercased.\"\"\"\n    assert mini(\"css\", \"a{color:#ffffff}\") == \"a{color:#fff}\"\n    assert mini(\"css\", \"a{color:#aabbcc}\") == \"a{color:#abc}\"\n    assert mini(\"css\", \"a{color:#ABC}\") == \"a{color:#abc}\"\n    assert mini(\"css\", \"a{color:#aabbccdd}\") == \"a{color:#abcd}\"\n",
+      "new": "def test_css_shortens_hex_colors():\n    \"\"\"Six/eight-digit hex colors collapse to three/four digits when possible; hex lowercased.\"\"\"\n    assert mini(\"css\", \"a{color:#ABC}\") == \"a{color:#abc}\"\n",
+      "public_quote": "Continue ordinary lexical minification, including hexadecimal letter lowercasing.",
+      "reason": "Retire only the three color shortening assertions; the independent #ABC lowercasing assertion is still binding.",
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert mini(\"css\", \"a{color:#ABC}\") == \"a{color:#abc}\"",
+          "effective_quote": "assert mini(\"css\", \"a{color:#ABC}\") == \"a{color:#abc}\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "notes": "Only independent assert statements are removed; no fixture, driver, producer, or local variable is changed. Lowercase assertion remains at its original relative position."
+      }
+    }
+  ]
+}

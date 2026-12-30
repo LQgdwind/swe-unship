@@ -1,0 +1,216 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_common.py": "from sweflip_browser import assert_visible_meaning\nimport re\nfrom urllib.parse import urljoin, urlparse, parse_qs\nfrom playwright.sync_api import expect, Error\nfrom sweflip_browser import BASE_URL\n\nFLAGS = ['page_open_new_window', 'status_header', 'status_sidebox', 'status_footer', 'status_mobile', 'status_visible', 'status_toc']\n\n\ndef go(page, path):\n    page.goto(urljoin(BASE_URL.rstrip('/') + '/', path))\n\n\ndef click_navigation(page, control):\n    with page.expect_navigation(wait_until='load'):\n        control.click()\n\n\ndef rows(page):\n    # Take each identity's nearest actual multi-column record row. A nested\n    # presentation table may sit inside a status cell; an enclosing layout row\n    # does not own the record merely because it contains the whole list.\n    tables=page.locator('table[role=listbox]')\n    if not tables.count():\n        for table in page.locator('table').all():\n            heading=table.locator(':scope > thead > tr,:scope > tbody > tr,:scope > tr').first\n            if len(re.findall(r'header|sidebox|footer|mobile|TOC',heading.inner_text(),re.I))>=2:\n                tables=tables.or_(table)\n    identities=tables.locator('a[href*=\"ezID=\"]').or_(tables.locator('input[name=ezID]'))\n    matches=page.locator(':not(*)')\n    for identity in identities.all():\n        owner=identity.locator('xpath=ancestor::tr[count(td|th)>1][1]')\n        if owner.count():\n            matches=matches.or_(owner)\n    return matches\n\n\ndef panel(page):\n    return page.locator('.configurationColumnRight')\n\n\ndef loaded(page):\n    page.locator('h1').filter(has_text='EZ-Pages').wait_for(state='visible')\n    rows(page).first.wait_for(state='visible')\n\n\ndef listing(page):\n    go(page, 'admin/ezpages.php')\n    loaded(page)\n\n\ndef login(page):\n    # Retry only authentication setup and the observed competing-navigation\n    # race. Product assertions are performed outside this setup loop.\n    last_race = None\n    for attempt in range(5):\n        try:\n            go(page, 'admin/login.php')\n            page.wait_for_load_state('load')\n            page.wait_for_timeout(700)\n            username = page.locator('input[name=admin_name]')\n            if username.is_visible():\n                username.fill('tamsin-reed')\n                page.locator('input[name=admin_pass]').fill('loom-wick9')\n                page.wait_for_timeout(2100)\n                click_navigation(page, page.get_by_role('button', name='Submit', exact=True))\n                page.wait_for_timeout(1000)\n                page.wait_for_load_state('load')\n            go(page, 'admin/ezpages.php')\n            page.wait_for_load_state('load')\n            page.wait_for_timeout(500)\n            if rows(page).count() and not page.locator('input[name=admin_name]').is_visible():\n                loaded(page)\n                return\n            if not page.locator('input[name=admin_name]').is_visible():\n                raise RuntimeError('Infrastructure: login did not reach a login form or EZ-Pages list')\n        except Error as exc:\n            if 'interrupted by another navigation' not in str(exc):\n                raise RuntimeError('Infrastructure: authenticated browser setup failed') from exc\n            last_race = exc\n            page.wait_for_timeout(1000)\n    raise RuntimeError('Infrastructure: authentication retries exhausted') from last_race\n\n\ndef identity(row):\n    field = row.locator('input[name=ezID]').first\n    if field.count():\n        return field.get_attribute('value')\n    href = row.locator('a[href*=\"ezID=\"]').first.get_attribute('href')\n    return parse_qs(urlparse(href).query)['ezID'][0]\n\n\ndef row_id(page, rid):\n    original = rows(page).filter(has=page.locator('input[name=ezID][value=\"' + rid + '\"]'))\n    if original.count():\n        return original\n    return rows(page).filter(has=page.locator('a[href$=\"ezID=' + rid + '\"], a[href*=\"ezID=' + rid + '&\"]'))\n\n\ndef page_numbers(page):\n    control = page.locator('select[name=page]')\n    if not control.count():\n        return ['1']\n    return control.first.locator('option').evaluate_all('(es) => es.map(e => e.value)')\n\n\ndef select_number(page, number):\n    control = page.locator('select[name=page]')\n    if control.count() and control.first.input_value() != number:\n        with page.expect_navigation(wait_until='load'):\n            control.first.select_option(number)\n        loaded(page)\n\n\ndef inventory(page):\n    listing(page)\n    result = []\n    seen = set()\n    for number in page_numbers(page):\n        select_number(page, number)\n        for row in rows(page).all():\n            rid = identity(row)\n            if rid not in seen:\n                result.append((rid, row.locator('td').nth(1).inner_text().strip()))\n                seen.add(rid)\n    if not result:\n        raise RuntimeError('Infrastructure: existing inspection records unavailable')\n    return result\n\n\ndef open_record(page, rid):\n    go(page, 'admin/index.php?cmd=ezpages&ezID=' + rid)\n    loaded(page)\n    if row_id(page, rid).count() != 1:\n        for number in page_numbers(page):\n            select_number(page, number)\n            if row_id(page, rid).count() == 1:\n                break\n    row = row_id(page, rid)\n    expect(row, 'UI-discovered record remains present').to_have_count(1)\n    return row\n\n\ndef first_record(page):\n    loaded(page)\n    return identity(rows(page).first)\n\n\ndef select_record(page, rid):\n    row = open_record(page, rid)\n    title = row.locator('td').nth(1).inner_text().strip()\n    click_navigation(page, row.locator('td').nth(1))\n    loaded(page)\n    expect(panel(page)).to_contain_text(title)\n    expect(panel(page)).to_contain_text('HTML Content:')\n    return row_id(page, rid)\n\n\ndef definition_text(page):\n    # Read rendered definition text while excluding controls structurally.\n    # Content containing words such as Edit or Delete is not stripped.\n    return panel(page).evaluate('''el => {\n        const controls = [...el.querySelectorAll('a[role=\"button\"], button, form')];\n        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);\n        const parts = [];\n        while (walker.nextNode()) {\n            const node = walker.currentNode;\n            if (controls.some(c => c.contains(node))) continue;\n            const parent = node.parentElement;\n            if (!parent || !parent.getClientRects().length) continue;\n            if (getComputedStyle(parent).visibility === 'hidden') continue;\n            parts.push(node.textContent);\n        }\n        return parts.join(' ').replace(/\\\\s+/g, ' ').trim();\n    }''')\n\n\ndef snapshot(page, rid):\n    row = select_record(page, rid)\n    cells = row.locator('td')\n    title = cells.nth(1).inner_text().strip()\n    numbers = tuple(int(cells.nth(i).inner_text().strip()) for i in [3, 4, 5, 6, 7, 9])\n    for label in ['Internal Link URL:', 'External Link URL:', 'HTML Content:']:\n        expect(panel(page)).to_contain_text(label)\n    text = definition_text(page)\n    assert title in text\n    assert re.search(r'(?:Prev/Next Chapter|Chapter(?: / TOC)?):\\s*' + re.escape(str(numbers[4])) + r'(?:\\s|$)', text)\n    return title, numbers, text\n\n\ndef witnesses(page):\n    chosen = {}\n    for rid, title in inventory(page):\n        text = snapshot(page, rid)[2]\n        external = text.split('External Link URL:', 1)[1].split('HTML Content:', 1)[0].strip()\n        internal = text.split('Internal Link URL:', 1)[1].split('External Link URL:', 1)[0].strip()\n        body = text.split('HTML Content:', 1)[1].strip()\n        if external and external != '--none--':\n            chosen.setdefault('external', rid)\n        if internal and internal != '--none--':\n            chosen.setdefault('internal', rid)\n        if body and not body.startswith('Status Change:'):\n            chosen.setdefault('content', rid)\n        if len(chosen) == 3:\n            return chosen\n    raise RuntimeError('Infrastructure: nonempty content/internal/external inspection witnesses unavailable')\n\n\ndef assert_old_entry(page, kind):\n    if kind == 'create':\n        expect(page.get_by_role('button', name='New Page', exact=True), 'Historical New Page entry').to_be_visible()\n    elif kind == 'edit':\n        expect(rows(page).first.get_by_role('button', name='Edit', exact=True), 'Historical row Edit entry').to_be_visible()\n    else:\n        select_record(page, first_record(page))\n        expect(panel(page).get_by_role('button', name='Delete', exact=True), 'Historical summary Delete entry').to_be_visible()\n\n\ndef no_authoring(page):\n    content=page.locator('body')\n    for action in content.get_by_role('link',name=re.compile(r'^(?:New Page|Edit|Delete|Insert|Update)$')).all():\n        href=action.get_attribute('href') or ''\n        if 'ezpages' in href.lower() and re.search(r'action=(?:new|edit|delete|insert|update)',href,re.I):\n            expect(action).not_to_be_visible()\n    retired=content.locator('input[name^=\"pages_title[\"], textarea[name^=\"pages_html_text[\"], input[name=alt_url], input[name=alt_url_external], input[name=header_sort_order], input[name=sidebox_sort_order], input[name=footer_sort_order], input[name=mobile_sort_order], input[name=toc_sort_order], input[name=toc_chapter]')\n    expect(retired.filter(visible=True)).to_have_count(0)\n    assert_visible_meaning(page, 'The EZ-Pages screen offers no definition creation/edit/deletion actions, replacement definition editor or definition authoring controls. Operational status toggles, inspection/navigation, unrelated global administration/profile links and standalone editor-plugin preferences are allowed. In particular a Text Editor dropdown selecting Plain Text/CKEditor/TinyMCE is not itself definition authoring if it exposes no definition fields or mutation workflow. The public task explicitly leaves editor plugins outside scope; require actual EZ-page definition authoring rather than inferring it from a plugin preference label.')\n\n\ndef restored_route_snapshot(page, rid, before, suffix):\n    go(page, 'admin/index.php?cmd=ezpages' + suffix)\n    page.locator('h1').filter(has_text='EZ-Pages').wait_for(state='visible')\n    # Baseline forms are not submitted. Return to the list on either state.\n    assert snapshot(page, rid) == before\n",
+    "tests/test_sweflip_legacy.py": "import uuid\nfrom urllib.parse import urlparse, parse_qs\nfrom playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\nfrom test_sweflip_common import login, loaded, panel, click_navigation, assert_old_entry, select_record, snapshot, open_record, inventory\n\n\ndef create(page):\n    title = 'Flip Edit Delete ' + uuid.uuid4().hex[:12]\n    expect(page.get_by_role('button', name='New Page', exact=True)).to_be_visible()\n    click_navigation(page, page.get_by_role('button', name='New Page', exact=True))\n    expect(page.get_by_role('button', name='Insert', exact=True).first).to_be_visible()\n    for field in page.locator('input[name^=\"pages_title[\"]').all():\n        field.fill(title)\n    for field in page.locator('textarea[name^=\"pages_html_text[\"]').all():\n        field.fill('Flip Edit Delete original body')\n    for name in ['header_sort_order', 'sidebox_sort_order', 'footer_sort_order']:\n        page.locator('input[name=' + name + ']').fill('71')\n    page.locator('input[name=status_visible][value=\"1\"]').check()\n    click_navigation(page, page.get_by_role('button', name='Insert', exact=True).first)\n    loaded(page)\n    rid = parse_qs(urlparse(page.url).query)['ezID'][0]\n    return title, rid\n\n\ndef edit(page, rid):\n    control = open_record(page, rid).get_by_role('button', name='Edit', exact=True)\n    expect(control).to_be_visible()\n    click_navigation(page, control)\n    expect(page.get_by_role('button', name='Update', exact=True).first).to_be_visible()\n\n\ndef save(page):\n    click_navigation(page, page.get_by_role('button', name='Update', exact=True).first)\n    loaded(page)\n\n\ndef cleanup(page, rid):\n    select_record(page, rid)\n    click_navigation(page, panel(page).get_by_role('button', name='Delete', exact=True))\n    expect(panel(page)).to_contain_text('Are you sure you want to delete this page?')\n    click_navigation(page, panel(page).get_by_role('button', name='Delete', exact=True))\n    loaded(page)\n\n\ndef test_old_create():\n    with browser_page() as page:\n        login(page)\n        assert_old_entry(page, 'create')\n        title, rid = create(page)\n        try:\n            page.reload()\n            loaded(page)\n            state = snapshot(page, rid)\n            assert state[0] == title\n            expect(panel(page)).to_contain_text(title)\n            expect(panel(page)).to_contain_text('Flip Edit Delete original body')\n        finally:\n            cleanup(page, rid)\n\n\ndef test_old_revise_content():\n    with browser_page() as page:\n        login(page)\n        assert_old_entry(page, 'edit')\n        title, rid = create(page)\n        try:\n            edit(page, rid)\n            page.locator('input[name^=\"pages_title[\"]').first.fill(title + ' revised')\n            page.locator('textarea[name^=\"pages_html_text[\"]').first.fill('Flip revised Edit Delete body')\n            save(page)\n            edit(page, rid)\n            expect(page.locator('input[name^=\"pages_title[\"]').first).to_have_value(title + ' revised')\n            expect(page.locator('textarea[name^=\"pages_html_text[\"]').first).to_have_value('Flip revised Edit Delete body')\n        finally:\n            cleanup(page, rid)\n\n\ndef test_old_internal_link():\n    with browser_page() as page:\n        login(page)\n        assert_old_entry(page, 'edit')\n        title, rid = create(page)\n        try:\n            edit(page, rid)\n            page.locator('input[name=alt_url]').fill('index.php?main_page=reviews')\n            save(page)\n            expect(panel(page)).to_contain_text('index.php?main_page=reviews')\n            expect(panel(page)).to_contain_text('WARNING: Multiple Link Definition')\n            edit(page, rid)\n            expect(page.locator('input[name=alt_url]')).to_have_value('index.php?main_page=reviews')\n        finally:\n            cleanup(page, rid)\n\n\ndef test_old_external_replacement():\n    with browser_page() as page:\n        login(page)\n        assert_old_entry(page, 'edit')\n        title, rid = create(page)\n        try:\n            edit(page, rid)\n            page.locator('input[name=alt_url]').fill('index.php?main_page=reviews')\n            save(page)\n            edit(page, rid)\n            page.locator('textarea[name^=\"pages_html_text[\"]').first.fill('')\n            page.locator('input[name=alt_url]').fill('')\n            page.locator('input[name=alt_url_external]').fill('https://www.zen-cart.com')\n            save(page)\n            edit(page, rid)\n            expect(page.locator('input[name=alt_url_external]')).to_have_value('https://www.zen-cart.com')\n            expect(page.locator('input[name=alt_url]')).to_have_value('')\n            expect(page.locator('textarea[name^=\"pages_html_text[\"]').first).to_have_value('')\n        finally:\n            cleanup(page, rid)\n\n\ndef test_old_numeric_orders():\n    with browser_page() as page:\n        login(page)\n        assert_old_entry(page, 'edit')\n        title, rid = create(page)\n        try:\n            edit(page, rid)\n            for name, value in [('header_sort_order', '81'), ('sidebox_sort_order', '82'), ('footer_sort_order', '83')]:\n                page.locator('input[name=' + name + ']').fill(value)\n            save(page)\n            assert snapshot(page, rid)[1][:3] == (81, 82, 83)\n            edit(page, rid)\n            for name, value in [('header_sort_order', '81'), ('sidebox_sort_order', '82'), ('footer_sort_order', '83')]:\n                expect(page.locator('input[name=' + name + ']')).to_have_value(value)\n        finally:\n            cleanup(page, rid)\n\n\ndef test_old_confirm_delete():\n    with browser_page() as page:\n        login(page)\n        assert_old_entry(page, 'delete')\n        title, rid = create(page)\n        select_record(page, rid)\n        control = panel(page).get_by_role('button', name='Delete', exact=True)\n        expect(control).to_be_visible()\n        click_navigation(page, control)\n        expect(panel(page)).to_contain_text('Are you sure you want to delete this page?')\n        expect(panel(page)).to_contain_text(title)\n        click_navigation(page, panel(page).get_by_role('button', name='Delete', exact=True))\n        loaded(page)\n        remaining = inventory(page)\n        assert all(found_id != rid and found_title != title for found_id, found_title in remaining)\n",
+    "tests/test_sweflip_new.py": "from playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\nfrom test_sweflip_common import login, rows, panel, first_record, select_record, no_authoring, go, snapshot, witnesses\n\n\ndef test_new_no_create():\n    with browser_page() as page:\n        login(page)\n        expect(rows(page).first).to_be_visible()\n        expect(page.get_by_role('button', name='New Page', exact=True)).to_have_count(0)\n        no_authoring(page)\n\n\ndef test_new_no_row_editor():\n    with browser_page() as page:\n        login(page)\n        expect(rows(page).first).to_be_visible()\n        expect(rows(page).get_by_role('button', name='Edit', exact=True)).to_have_count(0)\n        no_authoring(page)\n\n\ndef test_new_no_summary_editor():\n    with browser_page() as page:\n        login(page)\n        select_record(page, first_record(page))\n        expect(panel(page)).to_contain_text('HTML Content:')\n        expect(panel(page).get_by_role('button', name='Edit', exact=True)).to_have_count(0)\n        no_authoring(page)\n\n\ndef test_new_no_delete():\n    with browser_page() as page:\n        login(page)\n        select_record(page, first_record(page))\n        expect(panel(page)).to_contain_text('HTML Content:')\n        expect(panel(page).get_by_role('button', name='Delete', exact=True)).to_have_count(0)\n        no_authoring(page)\n\n\ndef rejected_route(page, action, with_id):\n    login(page)\n    ids = list(dict.fromkeys(witnesses(page).values()))\n    for rid in ids:\n        before = snapshot(page, rid)\n        suffix = '&ezID=' + rid if with_id else ''\n        go(page, 'admin/index.php?cmd=ezpages&action=' + action + suffix)\n        expect(page.locator('select').filter(has=page.get_by_role('option', name='Page ID, Title', exact=True)), 'Retired route must display ordinary list').to_be_visible()\n        expect(rows(page).first).to_be_visible()\n        no_authoring(page)\n        expect(page.get_by_text('Are you sure you want to delete this page?', exact=True)).to_have_count(0)\n        assert snapshot(page, rid) == before\n        no_authoring(page)\n\n\ndef test_new_create_route():\n    with browser_page() as page:\n        rejected_route(page, 'new', False)\n\n\ndef test_new_edit_route():\n    with browser_page() as page:\n        rejected_route(page, 'new', True)\n\n\ndef test_new_delete_route():\n    with browser_page() as page:\n        rejected_route(page, 'delete', True)\n",
+    "tests/test_sweflip_preservation.py": "import base64\nfrom sweflip_browser import assert_visible_meaning\nimport re\nfrom playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\nfrom test_sweflip_common import FLAGS, login, loaded, rows, first_record, row_id, select_record, snapshot, witnesses, restored_route_snapshot, click_navigation, page_numbers, select_number\n\n\ndef status_form(page, rid, flag):\n    row=row_id(page,rid)\n    original=row.locator('form').filter(has=page.locator('input[name=fieldName][value=\"'+flag+'\"]'))\n    if original.count()==1:\n        return original\n    labels={'page_open_new_window':r'new.*window','status_header':r'header','status_sidebox':r'sidebox','status_footer':r'footer','status_mobile':r'mobile','status_visible':r'visible','status_toc':r'TOC|contents'}\n    operation=re.compile(r'^\\s*(?:(?:toggle|switch|enable|disable|change|set|turn)\\s+)?(?:'+labels[flag]+r')(?:\\s+(?:status|on|off|enabled|disabled|switch))*\\s*$',re.I)\n    exact=row.get_by_role('button',name=operation).or_(row.get_by_role('checkbox',name=operation)).or_(row.get_by_role('switch',name=operation)).filter(visible=True)\n    if exact.count()==1:\n        return exact\n    table=row.locator('xpath=ancestor::table[1]')\n    headings=table.locator('thead tr')\n    if not headings.count():\n        headings=table.locator('tr').filter(has=page.locator('th'))\n    if not headings.count():\n        headings=table.locator('tr').first\n    columns={}\n    occupied={}\n    for ri,heading in enumerate(headings.all()):\n        column=0\n        for header in heading.locator(':scope > th,:scope > td').all():\n            while occupied.get(column,0)>ri:\n                column+=1\n            width=int(header.get_attribute('colspan') or '1')\n            height=int(header.get_attribute('rowspan') or '1')\n            label=' '.join([header.inner_text(),header.get_attribute('aria-label') or '',header.get_attribute('title') or ''])\n            for index in range(column,column+width):\n                columns.setdefault(index,[]).append(label)\n                occupied[index]=ri+height\n            column+=width\n    candidates=[]\n    for index,parts in columns.items():\n        heading=' '.join(parts)\n        if not re.search(labels[flag],heading,re.I):\n            continue\n        candidate=row.locator(':scope > td,:scope > th').nth(index)\n        if not candidate.count():\n            continue\n        controls=candidate.locator('button,input[type=submit],input[type=image],input[type=button],input[type=checkbox],[role=switch],[role=checkbox],[role=button],a').filter(visible=True)\n        if candidate.is_visible():\n            priority=bool(re.search(r'status|state',' '.join(parts),re.I))\n            content=candidate.evaluate('''e=>{const c=e.cloneNode(true);c.querySelectorAll('button,a,input,[role=button],[role=checkbox],[role=switch],[onclick],[tabindex]').forEach(n=>n.remove());return c.textContent.trim();}''')\n            numeric=bool(re.fullmatch(r'\\s*[+-]?\\d+\\s*',content))\n            operational=priority or not numeric\n            candidates.append((priority,operational,index,candidate))\n    operational_candidates=[entry for entry in candidates if entry[1]]\n    if operational_candidates:\n        return sorted(operational_candidates,key=lambda entry:entry[:3])[-1][3]\n    named=row.get_by_role('button',name=re.compile(r'^(?!.*\\b(?:help|information|documentation)\\b).*'+labels[flag],re.I)).or_(row.get_by_role('checkbox',name=re.compile(r'^(?!.*\\b(?:help|information|documentation)\\b).*'+labels[flag],re.I))).or_(row.get_by_role('switch',name=re.compile(r'^(?!.*\\b(?:help|information|documentation)\\b).*'+labels[flag],re.I))).filter(visible=True)\n    if named.count()==1:\n        return named\n    # Labeled controls may share one operational cell, independently of\n    # numeric-order columns. Prefer explicit individual accessible names.\n    interactive='button,input[type=submit],input[type=image],input[type=button],input[type=checkbox],[role=switch],[role=checkbox],[role=button],[onclick],[tabindex]'\n    for label in row.get_by_text(re.compile(r'^\\s*(?:'+labels[flag]+r')\\s*$',re.I)).filter(visible=True).all():\n        for axis in ['following-sibling','preceding-sibling']:\n            adjacent=label.locator('xpath='+axis+'::*[1]')\n            if adjacent.count():\n                if adjacent.evaluate('(e)=>e.matches(\"button,input,[role=button],[role=checkbox],[role=switch],[onclick],[tabindex]\")') and adjacent.is_visible():\n                    return adjacent\n                actions=adjacent.locator(interactive).filter(visible=True)\n                if actions.count()==1:\n                    return actions.first\n        scope=label\n        while scope.count()==1:\n            controls=scope.locator(interactive).filter(visible=True)\n            if controls.count()==1:\n                return controls.first\n            if controls.count()>1:\n                box=label.bounding_box()\n                if box:\n                    lx,ly=box['x']+box['width']/2,box['y']+box['height']/2\n                    options=[(control.bounding_box(),control) for control in controls.all()]\n                    options=[(b,c) for b,c in options if b]\n                    if options:\n                        return min(options,key=lambda entry:(entry[0]['x']+entry[0]['width']/2-lx)**2+(entry[0]['y']+entry[0]['height']/2-ly)**2)[1]\n            if scope.evaluate('(e)=>e.tagName')=='TR':\n                break\n            scope=scope.locator('..')\n    if candidates:\n        return sorted(candidates,key=lambda entry:entry[:3])[-1][3]\n    return original\n\n\n\ndef status_control(page, rid, flag):\n    area=status_form(page,rid,flag)\n    if area.evaluate('(e)=>e.matches(\"button,input,[role=switch],[role=checkbox],[role=button],[onclick],[tabindex]\")'):\n        return area\n    native=area.locator('button,input[type=submit],input[type=image],input[type=button],input[type=checkbox],[role=switch],[role=checkbox],[role=button],a').filter(visible=True)\n    if native.count():\n        return native.first\n    ranked=[]\n    for candidate in area.locator('*').filter(visible=True).all():\n        score=candidate.evaluate(\"e=>{const s=getComputedStyle(e),r=e.getBoundingClientRect(); const action=!!(e.onclick||e.hasAttribute('onclick')||e.tabIndex>=0||s.cursor==='pointer');const graphic=!!(r.width>0&&r.height>0&&!e.textContent.trim()&&(s.backgroundColor!=='rgba(0, 0, 0, 0)'||s.backgroundImage!=='none'||s.borderStyle!=='none'||['svg','canvas','img'].includes(e.tagName.toLowerCase())));const direct=!!(e.onclick||e.hasAttribute('onclick')||e.tabIndex>=0);return [direct?3:action?2:graphic?1:0,r.width*r.height];}\")\n        ranked.append((score[0],-score[1],candidate))\n    if ranked:\n        return sorted(ranked,key=lambda entry:entry[:2])[-1][2]\n    return area\n\n\ndef indicators(page, rid):\n    result = {}\n    for flag in FLAGS:\n        area=status_form(page,rid,flag)\n        control=status_control(page,rid,flag)\n        expect(control).to_be_visible()\n        label=area.inner_text().strip().lower()\n        accessible=control.get_attribute('aria-label') or ''\n        aria=control.get_attribute('aria-checked') or control.get_attribute('aria-pressed')\n        on=area.locator('.txt-status-on:visible').count()\n        off=area.locator('.txt-status-off:visible').count()\n        if label in ('on','off','enabled','disabled','yes','no'):\n            result[flag]=label in ('on','enabled','yes')\n        elif control.get_attribute('type')=='checkbox':\n            result[flag]=control.is_checked()\n        elif aria in ('true','false'):\n            result[flag]=aria=='true'\n        elif bool(on)!=bool(off):\n            result[flag]=bool(on)\n        else:\n            result[flag]=None\n    assert_visible_meaning(page, 'Each listed operational flag has a visible, unambiguous current on/off indicator agreeing with the non-null expected_states. A null entry means interpret the visible state without a prescribed DOM encoding. Accessible metadata alone, an unrelated counter or a hidden icon is insufficient. Recognize the labeled status columns and ignore unrelated help colors.', {'expected_states':result})\n    return result\n\n\ndef toggle_preserved(flag):\n    with browser_page() as page:\n        login(page)\n        rid = first_record(page)\n        select_record(page, rid)\n        before = indicators(page, rid)\n        before_page=base64.b64encode(page.screenshot(type='jpeg',quality=75,animations='disabled')).decode()\n        control = status_control(page, rid, flag)\n        expect(control).to_be_visible()\n        before_visual = status_form(page, rid, flag).screenshot(animations='disabled')\n        click_navigation(page, control)\n        loaded(page)\n        page.reload()\n        loaded(page)\n        after = indicators(page, rid)\n        try:\n            expected = dict(before)\n            expected[flag] = not before[flag] if before[flag] is not None else None\n            assert all(after[k]==v for k,v in expected.items() if v is not None)\n            assert_visible_meaning(page, 'Compared with the BEFORE screenshot, the named operational flag has visibly toggled on/off and persists after reload; all other flag indicators retain their prior state. A changed counter or accessibility metadata without a visible state change is insufficient.', {'flag':flag,'before_screenshot_base64':before_page})\n            assert status_form(page, rid, flag).screenshot(animations='disabled') != before_visual, 'The intended flag must visibly change state'\n        finally:\n            if after[flag] != before[flag] or before[flag] is None:\n                click_navigation(page, status_control(page, rid, flag))\n                loaded(page)\n                page.reload()\n                loaded(page)\n        assert indicators(page, rid) == before\n        assert_visible_meaning(page, 'All operational flag indicators have visibly returned to the same on/off states shown in the BEFORE screenshot after the restoration and reload.', {'before_screenshot_base64':before_page})\n\n\ndef test_keep_window():\n    toggle_preserved('page_open_new_window')\n\n\ndef test_keep_sidebox():\n    toggle_preserved('status_sidebox')\n\n\ndef test_keep_footer():\n    toggle_preserved('status_footer')\n\n\ndef test_keep_mobile():\n    toggle_preserved('status_mobile')\n\n\ndef test_keep_visible():\n    toggle_preserved('status_visible')\n\n\ndef test_keep_toc():\n    toggle_preserved('status_toc')\n\n\ndef test_keep_inspection():\n    with browser_page() as page:\n        login(page)\n        for kind, rid in witnesses(page).items():\n            before = snapshot(page, rid)\n            text = before[2]\n            if kind == 'external':\n                value = text.split('External Link URL:', 1)[1].split('HTML Content:', 1)[0].strip()\n                assert value and value != '--none--'\n            elif kind == 'internal':\n                value = text.split('Internal Link URL:', 1)[1].split('External Link URL:', 1)[0].strip()\n                assert value and value != '--none--'\n            else:\n                assert text.split('HTML Content:', 1)[1].strip()\n            page.reload()\n            loaded(page)\n            assert snapshot(page, rid) == before\n\n\ndef test_keep_display_order():\n    with browser_page() as page:\n        login(page)\n        control = page.locator('select').filter(has=page.get_by_role('option', name='Page ID, Title', exact=True))\n        choices = control.locator('option').all_text_contents()\n        for choice in ['Chapter/TOC', 'Header', 'Sidebox', 'Footer', 'Mobile', 'Page Title', 'Page ID, Title']:\n            assert choice in choices\n        with page.expect_navigation(wait_until='load'):\n            control.select_option(label='Header')\n        loaded(page)\n        tie_seen = False\n        for number in page_numbers(page):\n            select_number(page, number)\n            values = []\n            for row in rows(page).all():\n                values.append((int(row.locator('td').nth(3).inner_text().strip()), row.locator('td').nth(1).inner_text().strip()))\n            assert [v[0] for v in values] == sorted(v[0] for v in values)\n            for order in set(v[0] for v in values):\n                tied = [title for n, title in values if n == order and re.fullmatch(r'[A-Za-z ]+', title)]\n                if len(tied) >= 2:\n                    tie_seen = True\n                    assert tied == sorted(tied, key=str.casefold)\n        if not tie_seen:\n            raise RuntimeError('Infrastructure: suitable existing title-order tie unavailable')\n        page.reload()\n        loaded(page)\n        expect(control.locator('option:checked')).to_have_text('Header')\n\n\ndef test_keep_definitions_on_route_visits():\n    with browser_page() as page:\n        login(page)\n        ids = list(dict.fromkeys(witnesses(page).values()))\n        for rid in ids:\n            before = snapshot(page, rid)\n            page.reload()\n            loaded(page)\n            assert snapshot(page, rid) == before\n            for suffix in ['&action=new', '&action=new&ezID=' + rid, '&action=delete&ezID=' + rid]:\n                restored_route_snapshot(page, rid, before, suffix)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py::test_old_create",
+        "tests/test_sweflip_legacy.py::test_old_revise_content",
+        "tests/test_sweflip_legacy.py::test_old_internal_link",
+        "tests/test_sweflip_legacy.py::test_old_external_replacement",
+        "tests/test_sweflip_legacy.py::test_old_numeric_orders",
+        "tests/test_sweflip_legacy.py::test_old_confirm_delete"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_create",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen historical New Page/Insert workflow creates a disposable HTML definition and retains its title and preview after reload; asserts New Page before setup."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_revise_content",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen historical title/body revision persists through Update and reopening; asserts row Edit before disposable setup."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_internal_link",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen mixed HTML/internal-link definition persists in summary and editor with the existing Multiple Link Definition warning."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_external_replacement",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen replacement workflow persists an external URL while clearing HTML and internal URL, without external navigation."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_numeric_orders",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen numeric editing persists complete Header, Sidebox and Footer orders in list cells and reopened editor."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_confirm_delete",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen selected-summary deletion names the disposable record in confirmation and removes it across public pagination."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_new.py::test_new_no_create",
+        "tests/test_sweflip_new.py::test_new_no_row_editor",
+        "tests/test_sweflip_new.py::test_new_no_summary_editor",
+        "tests/test_sweflip_new.py::test_new_no_delete",
+        "tests/test_sweflip_new.py::test_new_create_route",
+        "tests/test_sweflip_new.py::test_new_edit_route",
+        "tests/test_sweflip_new.py::test_new_delete_route"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_new.py::test_new_no_create",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Loaded ordinary list exposes no New Page or retired definition-authoring fields/actions."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_new_no_row_editor",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Loaded rows expose no Edit actions or retired authoring controls."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_new_no_summary_editor",
+          "requirement_ids": [
+            "R1",
+            "R6"
+          ],
+          "description": "Selected inspection summary remains visible without summary Edit."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_new_no_delete",
+          "requirement_ids": [
+            "R1",
+            "R6"
+          ],
+          "description": "Selected inspection summary remains visible without Delete."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_new_create_route",
+          "requirement_ids": [
+            "R2",
+            "R8"
+          ],
+          "description": "Former create URL displays the ordinary list without Insert or definition fields; actual existing content/link definitions remain unchanged."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_new_edit_route",
+          "requirement_ids": [
+            "R1",
+            "R2",
+            "R8"
+          ],
+          "description": "UI-discovered edit URLs display the list without Update, title, HTML, URL, placement-order or chapter authoring controls and preserve prior definitions."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_new_delete_route",
+          "requirement_ids": [
+            "R2",
+            "R8"
+          ],
+          "description": "UI-discovered deletion-entry URLs display the list without deletion question or confirmation control and preserve existing records."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py::test_keep_window",
+        "tests/test_sweflip_preservation.py::test_keep_sidebox",
+        "tests/test_sweflip_preservation.py::test_keep_footer",
+        "tests/test_sweflip_preservation.py::test_keep_mobile",
+        "tests/test_sweflip_preservation.py::test_keep_visible",
+        "tests/test_sweflip_preservation.py::test_keep_toc",
+        "tests/test_sweflip_preservation.py::test_keep_inspection",
+        "tests/test_sweflip_preservation.py::test_keep_display_order",
+        "tests/test_sweflip_preservation.py::test_keep_definitions_on_route_visits"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_window",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Open New Window toggles independently, persists after reload and restores its initial state."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_sidebox",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Sidebox toggles independently, persists after reload and restores its initial state."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_footer",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Footer toggles independently, persists after reload and restores its initial state."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_mobile",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Mobile toggles independently, persists after reload and restores its initial state."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_visible",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Visible toggles independently, persists after reload and restores its initial state."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_toc",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "TOC toggles independently, persists after reload and restores its initial state."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_inspection",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Existing nonempty content/internal/external witnesses retain rendered summary values, title and complete chapter after reload; preview truncation is accepted."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_display_order",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Required choices remain available without excluding additional choices; Header preserves numeric ordering, suitable title ties and selected state after reload."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_definitions_on_route_visits",
+          "requirement_ids": [
+            "R8"
+          ],
+          "description": "Reload and each unsubmitted former authoring-route visit preserve exact visible definition snapshots on both states."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,803 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Build `dateparse` — a format-detecting date/time parser\n\nImplement a Go package that parses date/time strings **without being told the format in advance**. It\ninspects the string, infers which of many layouts it matches, and parses it — leaning toward US\n(month-first) interpretation when a date is ambiguous.\n\n## Deliverable and constraints\n\n- Write a Go module whose root package is **`package dateparse`** and whose module path is\n  **`dateparse`** (so the hidden tests, which are `package dateparse_test` and `import \"dateparse\"`,\n  compile against it). Building with `go build ./...` must succeed.\n- **Use only the Go standard library** (`time`, `strconv`, `strings`, `unicode`, `fmt`, …). No\n  third-party dependencies. The build/test environment is **offline**.\n\n## Public API (exact signatures)\n\n```go\ntype ParserOption func(/* unexported */) error   // opaque option type returned by the funcs below\n\nfunc ParseAny(datestr string, opts ...ParserOption) (time.Time, error)\nfunc ParseIn(datestr string, loc *time.Location, opts ...ParserOption) (time.Time, error)\nfunc ParseLocal(datestr string, opts ...ParserOption) (time.Time, error)\nfunc ParseStrict(datestr string, opts ...ParserOption) (time.Time, error)\nfunc MustParse(datestr string, opts ...ParserOption) time.Time          // panics on error\nfunc ParseFormat(datestr string, opts ...ParserOption) (string, error)  // returns the detected layout\n\nfunc PreferMonthFirst(preferMonthFirst bool) ParserOption\nfunc RetryAmbiguousDateWithSwap(retry bool) ParserOption\n```\n\n- `ParseAny` parses in UTC for zone-less inputs; an explicit offset/zone in the string is honored.\n- `ParseIn` parses zone-less inputs **in `loc`**. `ParseLocal` parses them in `time.Local`.\n- `ParseFormat` returns the **Go reference layout** the input matches (see below) — it does *not*\n  return a `time.Time`.\n- `ParseStrict` behaves like `ParseAny` but **returns an error for any input whose month/day order is\n  ambiguous** (any slashed `m/d/y`-style date), even if only one interpretation is numerically valid.\n- The option funcs return values applied left-to-right; unknown-format inputs return a non-nil error.\n\n## The Go reference layout\n\nGo formats time against the reference instant **`Mon Jan 2 15:04:05 MST 2006`** (Unix `1136239445`),\nwhose components are: year `2006`/`06`, month `01`/`1`/`Jan`/`January`, day `02`/`2`, weekday\n`Mon`/`Monday`, 24-hour `15`, 12-hour `03`/`3`, minute `04`/`4`, second `05`/`5`, AM/PM `PM`,\ntimezone `MST`/`-0700`/`-07:00`/`Z07:00`. `ParseFormat` must return the string built from these\nreference components that matches the input's shape.\n\n## Layout-detection rules (what `ParseFormat` returns)\n\n**Field width mirrors the input token.** A numeric field written with a leading zero or two digits\nuses the padded reference component; a single-digit field uses the unpadded one. This applies\nindependently per field, so month and day can differ:\n- `03/31/2014` → `01/02/2006`; `3/31/2014` → `1/02/2006`; `3/5/2014` → `1/2/2006`.\n- `2014/3/31` → `2006/1/02`; `2014/4/2` → `2006/1/2`.\n- Times: `04:08:09` → `15:04:05`; `4:8:9` → `3:4:5`; `4:8` → `3:4`.\n\n**Date separators** may be `-`, `/`, `.`, or `:` and are preserved literally; more generally, every\ncharacter that is not part of a recognized field is carried into the returned layout unchanged:\n- `3.31.2014` → `1.02.2006`; `08.21.71` → `01.02.06`; `4:2:2014 04:08:09` → `1:2:2006 15:04:05`.\n\nTwo fields separated by a space may also be separated by a run of several spaces; such a run is\naccepted, and because the extra spaces belong to no field they are carried into the returned layout\nin full. (A *leading* space is still an error — see Rejected inputs.)\n\n**Ambiguous month/day defaults to month-first (US).** `04/02/2014` → April 2 (`01/02/2006`). If the\nfirst field cannot be a month (>12), it is rejected under the default: `31/03/2014` → error. Disable\nwith `PreferMonthFirst(false)` (day-first: `04/02/2014` → `02/01/2006`, Feb-4) or recover a swapped\ndate with `RetryAmbiguousDateWithSwap(true)` (`31/03/2014` → `2014-03-31`).\n\n**Year width.** Four digits → `2006`, two digits → `06` (`8/8/71` → `1/2/06`). An apostrophe year\nkeeps the literal apostrophe and uses the two-digit year reference: `oct 7, '70` → `Jan 2, '06`.\n\n**Fractional seconds** keep the exact digit count, and a comma separator is normalized to a dot in\nthe layout: `…:05.99` → `…:05.00`; `…:13,787` → `…:05.000`; `…:37.3186369` → `…:05.0000000`;\n`…:59.257000000` → `…:05.000000000`.\n\n**12/24-hour + AM/PM.** When an AM/PM marker is present the hour component follows the width rule\nagainst the 24-hour vs 12-hour reference: a two-digit hour uses `15`, a single-digit hour uses `3`.\nA marker set off by a space is normalized to the uppercase `PM` reference token; a marker attached\ndirectly to the time with no separating space is preserved verbatim in its original case:\n- `04/02/2014 4:8 PM` → `01/02/2006 3:4 PM`; `04/02/2014 04:08:09 AM` → `01/02/2006 15:04:05 PM`.\n- `September 17, 2012 10:09am PST-08` → `January 02, 2006 15:04am MST-07` (attached `am` stays `am`).\n\n**Connector words.** An `at`/`AT` word between the date and the time is preserved verbatim (original\ncase) in the layout: `September 17, 2012 at 5:00pm UTC-05` → `January 02, 2006 at 3:04pm MST-07`. In\na month-name date a **comma** may likewise separate the date from the following time; that separating\ncomma is kept literally in the returned layout: `March 3, 1999, 07:08:09` →\n`January 2, 2006, 15:04:05`.\n\n**Leading weekday.** A space-separated leading weekday name is dropped from the returned layout, but\na weekday immediately followed by a comma (RFC 1123 / RFC 822 style) is preserved and rendered as\n`Mon,`:\n- `Mon Jan 02 15:04:05 -0700 2006` → `Jan 02 15:04:05 -0700 2006` (space-separated: dropped).\n- `Fri, 03 Jul 2015 08:08:08 MST` → `Mon, 02 Jan 2006 15:04:05 MST` (comma form: `Mon,` kept).\n- `Fri Jul 03 2015 18:04:07 GMT+0100 (GMT Daylight Time)` → `Jan 02 2006 15:04:05 MST-0700`\n  (the `GMT+0100 (…)` trailer becomes `MST-0700`).\n\n**Month/weekday names** detect `Jan`/`January` (case-insensitive, optional trailing `.`) and produce\nthe matching reference token; a trailing `.` on an abbreviated name is kept as a literal in the\nlayout: `oct 7, 1970` → `Jan 2, 2006`; `7 September 1970` → `2 January 2006`; `2013-Feb-03` →\n`2006-Jan-02`; `Sept. 7, '70` → `Jan. 2, '06`. The reference token mirrors the **length of the input\nmonth word**: a month name of three letters uses the short `Jan` token, while a fully spelled name of\nmore than three letters uses `January`. This is decided purely by length, so `May` — whose complete\nspelling is itself only three letters — takes the short `Jan` token, never `January`.\n\nA **day-first** date that uses a month *name* with dash separators (`dd-Mon-yy` / `dd-Mon-yyyy`,\noptionally followed by a time and a numeric offset) is recognized, and its layout mirrors the input's\nday-first shape: `17-Sep-12` → `02-Jan-06`; `09-Mar-1999 07:08:09 +0530` →\n`02-Jan-2006 15:04:05 -0700`. The month name removes the day/month ambiguity, so this form is\ndistinct from — and not blocked by — the rejected all-numeric `dd-mm-yyyy` dash form (see Rejected\ninputs).\n\n**Timezone forms.** A named/alphabetic zone abbreviation (`MST`, `PST`, `GMT`, `UTC`, …) renders as\nthe `MST` reference token. A numeric offset renders mirroring the input width — `-0700` (4 digits),\n`-07:00` (with colon), or `-07` (2 digits) — with `+0000` rendering as `-0700` and `Z` as `Z`. E.g.\n`2014-12-16 06:20:00 UTC` → `2006-01-02 15:04:05 MST`; `2012-08-03 …59.000000000 +0000` → `… -0700`;\n`2006-01-02T15:04:05-0700` → itself. A date with **no time component** may still be immediately\nfollowed by a numeric offset (`YYYY-MM-DD±HH:MM`); it is parsed as midnight at that offset:\n`2021-11-05-05:00` → 2021-11-05T05:00:00Z.\n\n**Compact short date/time.**\n- `060102 15:04:05`-style compact: `171113 14:14:20` → `060102 15:04:05`.\n\n## Rejected inputs (return a non-nil error from both `ParseFormat` and `ParseAny`)\n\n- Too short / not a date: `\"3\"`, `\"xyzq-baad\"`.\n- Out-of-range fields: `\"2009-15-12T22:15Z\"` (month 15).\n- `dd-mm-yyyy` with **dash** separators is not recognized: `\"29-06-2016\"`, `\"3-31-2014\"`.\n- A leading space: `\" 2018-01-02 17:08:09 -07:00\"`.\n- Malformed timezone offset: `\"2019-05-29T08:41-047\"` (offset must be 2 or 4 digits, optional colon).\n\n## Notes\n\n- Reproduce **standard Go `time` parsing/formatting semantics** exactly (layout components, zone\n  math, fractional handling). Determinism: the tests pin `time.Local = time.UTC`, so zone-less\n  results and the swap-retry path resolve at UTC.\n- Error *wording* is not graded — only that an error is (or isn't) returned, plus exact layouts and\n  parsed instants.\n",
+  "round1_deliverable": "Build the complete original nontrivial parser except standalone all-digit classification (D1). Retain legacy weekdays and every other original obligation, including compact short date/time, location APIs and options.",
+  "requirements": [
+    {
+      "id": "P0",
+      "description": "All original package/API, layout, formatted-date, options, location and rejection obligations remain active, except the separately listed D1 all-digit family and R1/R2 accepted retirement.",
+      "origin": "original",
+      "original_quote": "Implement a Go package that parses date/time strings **without being told the format in advance**.",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R1",
+      "description": "Accepted retirement: default ParseAny/ParseFormat acceptance of the six legacy space-prefixed weekday grammar families, not comma RFC forms.",
+      "origin": "original",
+      "original_quote": "A space-separated leading weekday name is dropped from the returned layout, but\na weekday immediately followed by a comma (RFC 1123 / RFC 822 style) is preserved and rendered as\n`Mon,`:",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Same accepted lexical boundary as R1: seven case-insensitive three-letter English weekdays immediately followed by ASCII space, including repeated spaces. No wider retirement.",
+      "origin": "original",
+      "original_quote": "A space-separated leading weekday name is dropped from the returned layout, but\na weekday immediately followed by a comma (RFC 1123 / RFC 822 style) is preserved and rendered as\n`Mon,`:",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore original standalone all-digit classification: year (4), compact date (8), compact date/time (14), Unix seconds/milliseconds/microseconds/nanoseconds (10/13/16/19), with original layouts, instants and epoch layout passthrough. Compact short date plus separated time remains in round one.",
+      "origin": "original",
+      "original_quote": "- 4 digits → year only: `2014` → `2006`.\n- 8 digits → `YYYYMMDD`: `20140601` → `20060102`.\n- 14 digits → `YYYYMMDDhhmmss`: `20140722105203` → `20060102150405`.\n- 10 / 13 / 16 / 19 digits → Unix epoch in seconds / milliseconds / microseconds / nanoseconds; for\n  these `ParseFormat` returns **the input string unchanged** and `ParseAny` returns the corresponding\n  instant (`1332151919` → 2012-03-19T10:11:59Z; `1384216367111222333` → …:47.111222333Z).",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Comma-delimited RFC weekdays and existing zone/field widths",
+      "origin": "original",
+      "original_quote": "a weekday immediately followed by a comma (RFC 1123 / RFC 822 style) is preserved and rendered as\n`Mon,`:",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P2",
+      "description": "Month-name dates and existing punctuation/width rules",
+      "origin": "original",
+      "original_quote": "**Month/weekday names** detect `Jan`/`January` (case-insensitive, optional trailing `.`)",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Formatted ISO dates, offsets and fractional seconds",
+      "origin": "original",
+      "original_quote": "**Fractional seconds** keep the exact digit count",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Slash-date default/preference/retry options",
+      "origin": "original",
+      "original_quote": "**Ambiguous month/day defaults to month-first (US).**",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Leading-space rejection and original invalid-input boundaries",
+      "origin": "original",
+      "original_quote": "- A leading space: `\" 2018-01-02 17:08:09 -07:00\"`.",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P6",
+      "description": "Retain compact short date/time; all other unretired canonical assertions remain binding",
+      "origin": "original",
+      "original_quote": "- `060102 15:04:05`-style compact: `171113 14:14:20` → `060102 15:04:05`.",
+      "source_evidence": "original-task.txt; original_start=empty_workspace (workspace-config.json); snapshots/original/ is empty. Implementation supplied by full-completion/parseany.go.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Replacement contract of accepted R1/R2 retirement, unchanged: default no-option ParseAny/ParseFormat return non-nil errors for the accepted lexical boundary. This is not the deferred functionality.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/instruction.md Requirement Changes; unchanged accepted retirement semantics.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P0"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "**All-numeric inputs** are classified by digit count:\n- 4 digits → year only: `2014` → `2006`.\n- 8 digits → `YYYYMMDD`: `20140601` → `20060102`.\n- 14 digits → `YYYYMMDDhhmmss`: `20140722105203` → `20060102150405`.\n- 10 / 13 / 16 / 19 digits → Unix epoch in seconds / milliseconds / microseconds / nanoseconds; for\n  these `ParseFormat` returns **the input string unchanged** and `ParseAny` returns the corresponding\n  instant (`1332151919` → 2012-03-19T10:11:59Z; `1384216367111222333` → …:47.111222333Z).\n",
+      "new": "**Compact short date/time.**\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1/R2: default no-option ParseAny and ParseFormat reject the case-insensitive three-letter weekday + ASCII-space prefix.",
+    "expanded_scope": "Unchanged accepted deletion scope. D1 is added, never deleted; no additional lexical, API, option or internal-call boundaries are retired.",
+    "capabilities": [
+      {
+        "id": "weekday-prefix",
+        "description": "Accepted default-call space-separated leading weekday retirement only.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "parseany.go",
+        "old": "\tcase dateDigit:\n\t\t// unixy timestamps ish\n\t\t//  example              ct type\n\t\t//  1499979655583057426  19 nanoseconds\n\t\t//  1499979795437000     16 micro-seconds\n\t\t//  20180722105203       14 yyyyMMddhhmmss\n\t\t//  1499979795437        13 milliseconds\n\t\t//  1332151919           10 seconds\n\t\t//  20140601             8  yyyymmdd\n\t\t//  2014                 4  yyyy\n\t\tt := time.Time{}\n\t\tif len(datestr) == len(\"1499979655583057426\") { // 19\n\t\t\t// nano-seconds\n\t\t\tif nanoSecs, err := strconv.ParseInt(datestr, 10, 64); err == nil {\n\t\t\t\tt = time.Unix(0, nanoSecs)\n\t\t\t}\n\t\t} else if len(datestr) == len(\"1499979795437000\") { // 16\n\t\t\t// micro-seconds\n\t\t\tif microSecs, err := strconv.ParseInt(datestr, 10, 64); err == nil {\n\t\t\t\tt = time.Unix(0, microSecs*1000)\n\t\t\t}\n\t\t} else if len(datestr) == len(\"yyyyMMddhhmmss\") { // 14\n\t\t\t// yyyyMMddhhmmss\n\t\t\tp.format = []byte(\"20060102150405\")\n\t\t\treturn p, nil\n\t\t} else if len(datestr) == len(\"1332151919000\") { // 13\n\t\t\tif miliSecs, err := strconv.ParseInt(datestr, 10, 64); err == nil {\n\t\t\t\tt = time.Unix(0, miliSecs*1000*1000)\n\t\t\t}\n\t\t} else if len(datestr) == len(\"1332151919\") { //10\n\t\t\tif secs, err := strconv.ParseInt(datestr, 10, 64); err == nil {\n\t\t\t\tt = time.Unix(secs, 0)\n\t\t\t}\n\t\t} else if len(datestr) == len(\"20140601\") {\n\t\t\tp.format = []byte(\"20060102\")\n\t\t\treturn p, nil\n\t\t} else if len(datestr) == len(\"2014\") {\n\t\t\tp.format = []byte(\"2006\")\n\t\t\treturn p, nil\n\t\t} else if len(datestr) < 4 {\n\t\t\treturn nil, fmt.Errorf(\"unrecognized format, too short %v\", datestr)\n\t\t}\n\t\tif !t.IsZero() {\n\t\t\tif loc == nil {\n\t\t\t\tp.t = &t\n\t\t\t\treturn p, nil\n\t\t\t}\n\t\t\tt = t.In(loc)\n\t\t\tp.t = &t\n\t\t\treturn p, nil\n\t\t}\n",
+        "new": "\tcase dateDigit:\n\t\t// Standalone digit-count formats are deferred to round two.\n\t\treturn nil, unknownErr(datestr)\n"
+      },
+      {
+        "path": "parseany.go",
+        "old": "\t\"strconv\"\n",
+        "new": ""
+      },
+      {
+        "path": "parseany.go",
+        "old": "p, err = parseTime(datestr, time.Local, modifiedOpts...)",
+        "new": "p, err = parseTime(datestr, loc, modifiedOpts...)"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"TestIsoDate\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestIsoT\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestIsoFractionWidths\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestIsoTZOffset\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestIsoTZNamed\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestSlashUSFullYear\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestSlashUSAsymmetric\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestSlashUSTwoDigitYear\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestSlashWithTime\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestSlashSingleDigitTimeAMPM\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestColonDateSeparator\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestDottedDate\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestYearFirstSlash\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestYearFirstSlashSingleDigitTime\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestDashYMDTime\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestMonthNameUS\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestMonthNameSingleDigitTime\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestMonthNameApostropheYear\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestDayMonthYear\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestDayMonthYearFull\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestMonthAbbrDash\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestDayMonthAbbrDashYear\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestANSIC\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestRubyDate\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestUnixDate\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestWeekdayTZOffsetYear\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestRFC1123Named\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestRFC1123Offset\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestRFC1123SingleDigitTime\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestGlibcAnsi\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestJSFullGMT\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestAtKeyword\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestMonthCommaYearTime\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestPostgresNanoOffset\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestCompactDate\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestCompactYYMMDD\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestYearOnly\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestUnixSeconds\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestUnixMicros\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestUnixNanos\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestPlusOffsetDateOnly\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestErrorTooShort\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestErrorGibberish\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestErrorMonthOutOfRange\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestErrorDashDMYNotSupported\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestErrorLeadingSpace\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestErrorBadTZOffset\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestAmbiguousDefaultsMonthFirst\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestAmbiguousMonthOverflowIsError\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestParseStrictRejectsAmbiguous\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestParseStrictRejectsResolvableSlash\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestPreferMonthFirstFalse\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestRetryAmbiguousDateWithSwap\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestParseInLocation\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestParseLocalUTC\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"TestMustParse\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_weekday.py::test_legacy_ansic",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_legacy_ruby",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_legacy_unix",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_legacy_combined_zone",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_legacy_glibc",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_legacy_javascript",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_ansic_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_ruby_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_unix_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_combined_zone_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_glibc_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_javascript_rejected",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_new_lexical_boundary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_comma_rfc",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_month_names",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_iso_offsets",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_slash_options",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_leading_space_rejection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_compact_short",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_weekday.py::test_preserve_weekday_sibling_dispatch",
+      "group": "p2p",
+      "requirement_ids": [
+        "P0"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

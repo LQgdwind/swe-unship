@@ -1,0 +1,241 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_ban_browser.py": "from sweflip_browser import assert_visible_meaning\nfrom urllib.parse import urlencode, urlsplit, parse_qs\nfrom collections import Counter\nimport re\nfrom sweflip_browser import browser_page, BASE_URL\n\nROOT = BASE_URL.rstrip('/')\nDATE_ERROR = 'You entered an invalid expire date.'\nFIELDS = ['form[username]', 'form[ip]', 'form[email]', 'form[message]', 'expire_after', 'expire_before']\n\n\ndef start(page):\n    page.goto(ROOT + '/')\n    page.get_by_role('link', name='Login', exact=True).click()\n    page.locator('input[name=\"req_username\"]').fill('owen.briggs')\n    page.locator('input[name=\"req_password\"]').fill('slateQuill5!')\n    page.locator('input[name=\"login\"]').click()\n    try:\n        page.get_by_role('link', name='Administration', exact=True).wait_for(state='visible')\n    except Exception as exc:\n        raise RuntimeError('Infrastructure: authenticated administration setup failed') from exc\n    home(page)\n\n\ndef home(page):\n    page.goto(ROOT + '/admin_bans.php')\n\n\ndef rows(page):\n    result = []\n    for tr in page.locator('table tbody tr').all():\n        cells = tr.locator('td')\n        if cells.count() == 7:\n            result.append(tuple(c.inner_text().strip() for c in cells.all()))\n    return result\n\n\ndef url(criteria=None, order='username', direction='ASC', p=1):\n    args = {'find_ban': '', 'order_by': order, 'direction': direction, 'p': str(p)}\n    args.update(criteria or {})\n    return ROOT + '/admin_bans.php?' + urlencode(args)\n\n\ndef listing(page, criteria=None, order='username', direction='ASC', p=1):\n    page.goto(url(criteria, order, direction, p))\n    return rows(page)\n\n\ndef discover(page):\n    data = listing(page)\n    if not data:\n        raise RuntimeError('Infrastructure: no usable baseline ban fixtures')\n    seen = {page.url}\n    while page.get_by_role('link', name='Next', exact=True).count():\n        link = page.get_by_role('link', name='Next', exact=True).first\n        link.click()\n        if page.url in seen:\n            raise RuntimeError('Infrastructure: fixture enumeration did not advance')\n        seen.add(page.url)\n        data += rows(page)\n    if len(data) <= 50:\n        raise RuntimeError('Infrastructure: pagination fixture requires more than 50 bans')\n    return data\n\n\ndef witness(data):\n    counts = [Counter(r[i] for r in data) for i in range(5)]\n    for r in data:\n        if r[3] == 'Never' and all(r[i] and counts[i][r[i]] == 1 for i in (0, 1, 2, 4)):\n            return r\n    raise RuntimeError('Infrastructure: unique permanent fixture unavailable')\n\n\ndef control(page, name):\n    loc = page.locator('[name=\"' + name + '\"]')\n    assert loc.count() > 0, 'Retired historical criteria control missing: ' + name\n    assert loc.first.is_visible(), 'Historical criteria control not visible: ' + name\n    return loc.first\n\n\ndef search(page, criteria):\n    home(page)\n    for name, value in criteria.items():\n        control(page, name).fill(value)\n    page.locator('[name=\"find_ban\"]').first.click()\n    return rows(page)\n\n\ndef exact_history(page, field, index):\n    start(page)\n    data = discover(page)\n    r = witness(data)\n    got = search(page, {field: r[index]})\n    assert got == [r], 'Historical exact criterion must isolate its complete matching row'\n    assert any(other != r for other in data)\n\n\ndef wildcard(data):\n    names = [r[0] for r in data]\n    for name in names:\n        for size in range(1, len(name)):\n            prefix = name[:size]\n            subset = [r for r in data if r[0].startswith(prefix)]\n            if 2 <= len(subset) <= 50 and len(subset) < len(data):\n                return prefix + '*', subset\n    raise RuntimeError('Infrastructure: no discriminating wildcard fixture')\n\n\ndef compare(page, criteria, order='username', direction='ASC', p=1):\n    expected = listing(page, order=order, direction=direction, p=p)\n    if not expected:\n        raise RuntimeError('Infrastructure: criteria-free comparison page is empty')\n    got = listing(page, criteria, order, direction, p)\n    assert got == expected, 'Retired criteria must leave complete visible rows and ordering unchanged'\n    return expected\n\n\ndef test_h1_username():\n    with browser_page() as page:\n        exact_history(page, 'form[username]', 0)\n\n\ndef test_h2_ip():\n    with browser_page() as page:\n        exact_history(page, 'form[ip]', 2)\n\n\ndef test_h3_email():\n    with browser_page() as page:\n        exact_history(page, 'form[email]', 1)\n\n\ndef test_h4_message():\n    with browser_page() as page:\n        exact_history(page, 'form[message]', 4)\n\n\ndef test_h5_expire_after():\n    with browser_page() as page:\n        start(page)\n        r = witness(discover(page))\n        got = search(page, {'expire_after': '2000-01-01'})\n        assert page.get_by_role('heading', name='Search Results', exact=True).count() > 0\n        assert r not in got, 'Permanent bans historically do not satisfy an expiry lower bound'\n\n\ndef test_h6_expire_before():\n    with browser_page() as page:\n        start(page)\n        r = witness(discover(page))\n        got = search(page, {'expire_before': '2099-01-01'})\n        assert page.get_by_role('heading', name='Search Results', exact=True).count() > 0\n        assert r not in got, 'Permanent bans historically do not satisfy an expiry upper bound'\n\n\ndef test_h7_wildcard():\n    with browser_page() as page:\n        start(page)\n        data = discover(page)\n        pattern, expected = wildcard(data)\n        got = search(page, {'form[username]': pattern})\n        assert got == expected, 'Historical asterisk matching must return exactly its matching subset'\n\n\ndef test_h8_intersection():\n    with browser_page() as page:\n        start(page)\n        data = discover(page)\n        a = witness(data)\n        b = next(r for r in data if r[0] != a[0] and r[2] != a[2])\n        assert search(page, {'form[username]': a[0]}) == [a]\n        ip_rows = search(page, {'form[ip]': b[2]})\n        assert b in ip_rows and a not in ip_rows\n        got = search(page, {'form[username]': a[0], 'form[ip]': b[2]})\n        assert got == []\n        assert page.get_by_text('No match', exact=True).is_visible()\n\n\ndef test_h9_date_validation():\n    with browser_page() as page:\n        start(page)\n        discover(page)\n        for field in ('expire_after', 'expire_before'):\n            search(page, {field: 'not-a-date'})\n            assert page.get_by_text(DATE_ERROR, exact=True).is_visible()\n            assert rows(page) == []\n\n\ndef test_p1_default_pagination():\n    with browser_page() as page:\n        start(page)\n        # Establish the complete stable record inventory through an independent,\n        # retained explicit email ordering, not through the default under test.\n        inventory = listing(page, order='email', direction='DESC')\n        if not inventory:\n            raise RuntimeError('Infrastructure: no browser-visible pagination inventory')\n        seen = {page.url}\n        while page.get_by_role('link', name='Next', exact=True).count():\n            link = page.get_by_role('link', name='Next', exact=True).first\n            assert link.is_visible()\n            link.click()\n            if page.url in seen:\n                raise RuntimeError('Infrastructure: independent inventory enumeration did not advance')\n            seen.add(page.url)\n            portion = rows(page)\n            if not portion:\n                raise RuntimeError('Infrastructure: independent inventory page is empty')\n            inventory += portion\n        if len(inventory) <= 50:\n            raise RuntimeError('Infrastructure: pagination fixture requires more than 50 bans')\n        names = [r[0] for r in inventory]\n        if len(set(names)) != len(names) or not all(names):\n            raise RuntimeError('Infrastructure: pagination inventory requires unique nonempty usernames')\n        expected = sorted(inventory, key=lambda r: r[0])\n        home(page)\n        assert page.locator('[name=\"order_by\"]').input_value() == 'username', 'Fresh form must select Username by default'\n        assert page.locator('[name=\"direction\"]').input_value() == 'ASC', 'Fresh form must select Ascending by default'\n        page.locator('[name=\"find_ban\"]').first.click()\n        first = rows(page)\n        assert len(first) == 50\n        assert first == expected[:50], 'Default page one must contain the complete expected first portion'\n        link = page.get_by_role('link', name='2', exact=True).first\n        assert link.is_visible()\n        link.click()\n        assert parse_qs(urlsplit(page.url).query).get('p') == ['2']\n        second = rows(page)\n        assert second == expected[50:100], 'Default page two must contain the complete next portion without omissions'\n        assert second\n        names1 = [r[0] for r in first]\n        names2 = [r[0] for r in second]\n        assert not set(names1).intersection(names2)\n        assert names1 + names2 == sorted(names1 + names2)\n        back = page.get_by_role('link', name='1', exact=True).first\n        assert back.is_visible()\n        back.click()\n        assert rows(page) == first\n\n\ndef test_p2_ip_direction():\n    with browser_page() as page:\n        start(page)\n        discover(page)\n        home(page)\n        options = page.locator('[name=\"order_by\"] option')\n        assert 'ip' in options.evaluate_all('(es) => es.map(e => e.value)')\n        assert 'DESC' in page.locator('[name=\"direction\"] option').evaluate_all('(es) => es.map(e => e.value)')\n        page.locator('[name=\"order_by\"]').select_option('ip')\n        page.locator('[name=\"direction\"]').select_option('ASC')\n        page.locator('[name=\"find_ban\"]').first.click()\n        asc = rows(page)\n        home(page)\n        page.locator('[name=\"order_by\"]').select_option('ip')\n        page.locator('[name=\"direction\"]').select_option('DESC')\n        page.locator('[name=\"find_ban\"]').first.click()\n        desc = rows(page)\n        assert asc and desc and asc != desc\n        assert [r[2] for r in asc] == sorted(r[2] for r in asc)\n        assert [r[2] for r in desc] == sorted((r[2] for r in desc), reverse=True)\n        assert len(set(r[2] for r in asc + desc)) > 1\n\n\ndef editor(page):\n    assert page.get_by_role('heading', name='Ban advanced settings', exact=True).is_visible()\n    for field in ('ban_user', 'ban_ip', 'ban_email', 'ban_message', 'ban_expire', 'add_edit_ban'):\n        assert page.locator('[name=\"' + field + '\"]').is_visible()\n    assert_visible_meaning(page, 'The ban editor visibly retains guidance explaining all of: case-insensitive username matching; IP/address range input, space-separated addresses, and the meaning of a prefilled last-known IP; email/domain bans and the relevant banned-email permission; the message shown to a banned visitor; an automatically expiring date with yyyy-mm-dd format and blank for manual removal; caution that an IP range may affect multiple users. Accept equivalent wording in any language.')\n\n\ndef test_p3_add_editor():\n    with browser_page() as page:\n        start(page)\n        assert page.locator('[name=\"new_ban_user\"]').is_visible()\n        assert page.locator('[name=\"add_ban\"]').is_visible()\n        page.locator('[name=\"new_ban_user\"]').fill('')\n        page.locator('[name=\"add_ban\"]').click()\n        editor(page)\n        home(page)\n        assert page.locator('[name=\"add_ban\"]').is_visible()\n\n\ndef test_p4_edit_population():\n    with browser_page() as page:\n        start(page)\n        listing(page)\n        data = rows(page)\n        if not data:\n            raise RuntimeError('Infrastructure: no edit fixture')\n        r = next((r for r in data if all(r[i] for i in (0, 1, 2, 4))), None)\n        if r is None:\n            raise RuntimeError('Infrastructure: no fully populated edit fixture')\n        tr = page.locator('table tbody tr').filter(has=page.get_by_text(r[0], exact=True))\n        edit = tr.get_by_role('link', name='Edit', exact=True)\n        assert edit.count() == 1 and edit.is_visible()\n        edit.click()\n        editor(page)\n        for field, index in [('ban_user', 0), ('ban_ip', 2), ('ban_email', 1), ('ban_message', 4)]:\n            assert page.locator('[name=\"' + field + '\"]').input_value() == r[index]\n        home(page)\n        assert page.locator('[name=\"add_ban\"]').is_visible()\n",
+    "tests/test_sweflip_ban_new_contract.py": "from sweflip_browser import assert_visible_meaning\nfrom urllib.parse import urlsplit, parse_qs\nfrom sweflip_browser import browser_page, BASE_URL\nfrom test_sweflip_ban_browser import start, home, rows, listing, discover, witness, wildcard, compare, DATE_ERROR, FIELDS\n\n\ndef later_page(page):\n    data = listing(page, order='ip', direction='DESC', p=2)\n    if not data:\n        raise RuntimeError('Infrastructure: later-page comparison fixture is empty')\n    if parse_qs(urlsplit(page.url).query).get('p') != ['2']:\n        raise RuntimeError('Infrastructure: later-page fixture navigation failed')\n    return data\n\n\ndef check_later(page, criteria):\n    expected = later_page(page)\n    got = listing(page, criteria, order='ip', direction='DESC', p=2)\n    assert got == expected, 'Direct legacy page-two URL must ignore criteria with IP descending selected'\n    assert parse_qs(urlsplit(page.url).query).get('p') == ['2']\n    assert not page.get_by_text(DATE_ERROR, exact=True).count()\n    return expected\n\n\ndef test_n1_form_retirement():\n    with browser_page() as page:\n        start(page)\n        assert page.get_by_role('heading', name='Ban search', exact=True).is_visible()\n        form = page.locator('form').filter(has=page.locator('[name=\"order_by\"]'))\n        assert form.count() == 1\n        for field in FIELDS:\n            assert form.locator('[name=\"' + field + '\"]').count() == 0, 'Search criterion must be retired: ' + field\n        text = form.inner_text().lower()\n        assert 'wildcard' not in text and 'asterisk' not in text\n        assert 'yyyy-mm-dd' not in text\n        assert form.locator('[name=\"order_by\"]').is_visible()\n        assert form.locator('[name=\"direction\"]').is_visible()\n        assert form.locator('[name=\"find_ban\"]').first.is_visible()\n        form.locator('[name=\"find_ban\"]').first.click()\n        assert rows(page), 'Remaining browser form must open populated results'\n\n\ndef new_exact(page, field, index):\n    start(page)\n    data = discover(page)\n    r = witness(data)\n    # Exercise direct old URLs at a populated later page before the page-one check.\n    # Choose a later-page row so the old exact filter cannot equal that whole page.\n    late = later_page(page)\n    chosen = next((item for item in late if item[index] and any(other[index] != item[index] for other in late)), None)\n    if chosen is None:\n        raise RuntimeError('Infrastructure: no discriminating later-page text witness')\n    expected_late = check_later(page, {field: chosen[index]})\n    assert any(other[index] != chosen[index] for other in expected_late)\n    expected = compare(page, {field: r[index]})\n    assert any(other[index] != r[index] for other in expected)\n\n\ndef test_n2_username_url():\n    with browser_page() as page:\n        new_exact(page, 'form[username]', 0)\n\n\ndef test_n3_ip_url():\n    with browser_page() as page:\n        new_exact(page, 'form[ip]', 2)\n\n\ndef test_n4_email_url():\n    with browser_page() as page:\n        new_exact(page, 'form[email]', 1)\n\n\ndef test_n5_message_url():\n    with browser_page() as page:\n        new_exact(page, 'form[message]', 4)\n\n\ndef test_n6_expiry_urls():\n    with browser_page() as page:\n        start(page)\n        discover(page)\n        late = later_page(page)\n        if not any(r[3] == 'Never' for r in late):\n            raise RuntimeError('Infrastructure: no permanent later-page expiry witness')\n        for field, value in [('expire_after', '2000-01-01'), ('expire_before', '2099-01-01')]:\n            expected_late = check_later(page, {field: value})\n            assert any(r[3] == 'Never' for r in expected_late)\n            expected = compare(page, {field: value})\n            assert any(r[3] == 'Never' for r in expected)\n\n\ndef test_n7_invalid_expiry_urls():\n    with browser_page() as page:\n        start(page)\n        discover(page)\n        for field in ('expire_after', 'expire_before'):\n            check_later(page, {field: 'not-a-date'})\n            compare(page, {field: 'not-a-date'})\n            assert not page.get_by_text(DATE_ERROR, exact=True).count()\n\n\ndef test_n8_patterns_intersection_pagination():\n    with browser_page() as page:\n        start(page)\n        data = discover(page)\n        pattern, subset = wildcard(data)\n        a = witness(data)\n        b = next(r for r in data if r[0] != a[0] and r[2] != a[2])\n        late = later_page(page)\n        # Derive a pattern that excludes at least one row of the later page.\n        late_pattern = None\n        for item in late:\n            for size in range(1, len(item[0])):\n                prefix = item[0][:size]\n                matches = [r for r in data if r[0].startswith(prefix)]\n                if 2 <= len(matches) <= 50 and any(not r[0].startswith(prefix) for r in late):\n                    late_pattern = prefix + '*'\n                    break\n            if late_pattern is not None:\n                break\n        if late_pattern is None:\n            raise RuntimeError('Infrastructure: no discriminating later-page wildcard fixture')\n        check_later(page, {'form[username]': late_pattern})\n        check_later(page, {'form[username]': a[0], 'form[ip]': b[2]})\n        compare(page, {'form[username]': pattern}, 'ip')\n        compare(page, {'form[username]': a[0], 'form[ip]': b[2]}, 'ip')\n        link = page.get_by_role('link', name='2', exact=True).first\n        assert link.count() and link.is_visible(), 'Unfiltered legacy URL must expose generated page two'\n        link.click()\n        assert parse_qs(urlsplit(page.url).query).get('p') == ['2']\n        got = rows(page)\n        expected = listing(page, order='ip', p=2)\n        assert got == expected and got\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_ban_browser.py::test_h1_username",
+        "tests/test_sweflip_ban_browser.py::test_h2_ip",
+        "tests/test_sweflip_ban_browser.py::test_h3_email",
+        "tests/test_sweflip_ban_browser.py::test_h4_message",
+        "tests/test_sweflip_ban_browser.py::test_h5_expire_after",
+        "tests/test_sweflip_ban_browser.py::test_h6_expire_before",
+        "tests/test_sweflip_ban_browser.py::test_h7_wildcard",
+        "tests/test_sweflip_ban_browser.py::test_h8_intersection",
+        "tests/test_sweflip_ban_browser.py::test_h9_date_validation"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h1_username",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "H1"
+          ],
+          "description": "Frozen exact username isolation, with an explicit historical-control assertion."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h2_ip",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "H2"
+          ],
+          "description": "Frozen exact network lookup and complete matching-row isolation."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h3_email",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "H3"
+          ],
+          "description": "Frozen exact email lookup."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h4_message",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "H4"
+          ],
+          "description": "Frozen exact message lookup."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h5_expire_after",
+          "requirement_ids": [
+            "R3",
+            "C3",
+            "H5"
+          ],
+          "description": "Frozen expiry lower-bound exclusion of a browser-discovered permanent ban."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h6_expire_before",
+          "requirement_ids": [
+            "R3",
+            "C3",
+            "H6"
+          ],
+          "description": "Frozen expiry upper-bound exclusion of a permanent ban."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h7_wildcard",
+          "requirement_ids": [
+            "R4",
+            "C4",
+            "H7"
+          ],
+          "description": "Frozen asterisk-pattern subset matching, including exclusion of nonmatching records."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h8_intersection",
+          "requirement_ids": [
+            "R4",
+            "C4",
+            "H8"
+          ],
+          "description": "Individually matching criteria belonging to different bans historically intersect to No match."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_h9_date_validation",
+          "requirement_ids": [
+            "R3",
+            "C3",
+            "H9"
+          ],
+          "description": "Frozen validation error for invalid text in both expiry-search inputs; counted as one semantic scenario."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_ban_new_contract.py::test_n1_form_retirement",
+        "tests/test_sweflip_ban_new_contract.py::test_n2_username_url",
+        "tests/test_sweflip_ban_new_contract.py::test_n3_ip_url",
+        "tests/test_sweflip_ban_new_contract.py::test_n4_email_url",
+        "tests/test_sweflip_ban_new_contract.py::test_n5_message_url",
+        "tests/test_sweflip_ban_new_contract.py::test_n6_expiry_urls",
+        "tests/test_sweflip_ban_new_contract.py::test_n7_invalid_expiry_urls",
+        "tests/test_sweflip_ban_new_contract.py::test_n8_patterns_intersection_pagination"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n1_form_retirement",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "N1"
+          ],
+          "description": "Six search controls and criteria guidance are absent; retained browser controls submit successfully."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n2_username_url",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "N2"
+          ],
+          "description": "Direct legacy username URLs match complete criteria-free rows on default page one and IP-descending page two."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n3_ip_url",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "N3"
+          ],
+          "description": "Direct legacy IP URLs match complete criteria-free rows on default page one and IP-descending page two."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n4_email_url",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "N4"
+          ],
+          "description": "Direct legacy email URLs match complete criteria-free rows on default page one and IP-descending page two."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n5_message_url",
+          "requirement_ids": [
+            "R2",
+            "C2",
+            "N5"
+          ],
+          "description": "Direct legacy message URLs match complete criteria-free rows on default page one and IP-descending page two."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n6_expiry_urls",
+          "requirement_ids": [
+            "R3",
+            "C3",
+            "N6"
+          ],
+          "description": "Both valid expiry bounds are ignored on directly opened first- and later-page URLs, retaining permanent-ban witnesses and complete row ordering."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n7_invalid_expiry_urls",
+          "requirement_ids": [
+            "R3",
+            "C3",
+            "N7"
+          ],
+          "description": "Malformed text in either expiry parameter is ignored on directly opened page-two IP-descending URLs and default page-one URLs."
+        },
+        {
+          "id": "tests/test_sweflip_ban_new_contract.py::test_n8_patterns_intersection_pagination",
+          "requirement_ids": [
+            "R4",
+            "C4",
+            "N8"
+          ],
+          "description": "Direct later-page wildcard and conflicting criteria URLs match unfiltered IP-descending rows; first-page comparisons and generated IP-ascending pagination remain covered independently."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_ban_browser.py::test_p1_default_pagination",
+        "tests/test_sweflip_ban_browser.py::test_p2_ip_direction",
+        "tests/test_sweflip_ban_browser.py::test_p3_add_editor",
+        "tests/test_sweflip_ban_browser.py::test_p4_edit_population"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_p1_default_pagination",
+          "requirement_ids": [
+            "C5",
+            "P-default-pagination"
+          ],
+          "description": "Assert fresh-form username/ASC selections and compare complete first and second page portions against the browser-enumerated inventory obtained through explicit email-descending ordering; retain the 50-row boundary and generated page-one restoration."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_p2_ip_direction",
+          "requirement_ids": [
+            "C5",
+            "P-ip-descending"
+          ],
+          "description": "Required IP and Descending choices remain available; ascending and descending submissions retain string IP ordering."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_p3_add_editor",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "C6",
+            "P-add-editor"
+          ],
+          "description": "Blank-username Add opens all five advanced fields and Save with retained username, IP, email, message, expiry and IP-range warning guidance visible; no record is saved."
+        },
+        {
+          "id": "tests/test_sweflip_ban_browser.py::test_p4_edit_population",
+          "requirement_ids": [
+            "R1",
+            "C6",
+            "P-edit-population"
+          ],
+          "description": "A visible result's Edit link opens complete matching username, IP, email and message values and retains editor guidance; no record is saved."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,156 @@
+# syntax=docker/dockerfile:1.4
+# v1.0.1 ENV-PATCH overlay — milestone_seed_e9a3625_1_sub-03
+# Campaign: envfix_v101_20260818 (element-web env-deps repair, Batch 0)
+# Authored in reeval scratch; to be committed on data-repo branch envfix-v1.0.1
+# (worktree) and built from there at drain time. docs/image-patching.md SOP.
+#
+# Pathology (env-deps-audit Phase 4, 2026-08-17): the v1.0 image preserves base
+# v1.11.95 node_modules and never runs any install; 26 contract packages are
+# missing (html-react-parser@5.2.2 + its transitive closure, patch-package
+# chain, @element-hq/element-web-playwright-common) and 95 more drift from the
+# declared versions. 54 A-class cells; golden baseline silently zeroed the
+# three hrp suites.
+#
+# Eval-side only: base/base-offline/quarantine/prompts untouched; packages come
+# exclusively from the sealed union yarn cache of CLOSURE_IMAGE (coverage
+# evidence: evidence/cache-coverage-crosscheck.json). Deviation from the
+# 'yarn add --offline' instruction, recorded for review: yarn-add re-resolves
+# the whole tree and on stale-vintage images churns 60-90 packages (golden
+# risk + offline-resolution risk); this overlay instead copies the exact
+# lockfile-pinned payloads (integrity hash embedded in each cache dir name)
+# with correct nesting — minimal diff, node_modules only, same asserts.
+#
+# Build (BuildKit, offline):
+#   DOCKER_BUILDKIT=1 docker build --pull=false --network=none \
+#     -f dockerfiles/milestone_seed_e9a3625_1_sub-03/Dockerfile.v1.0.1 \
+#     -t swe-milestone/element-hq_element-web_v1.11.95_v1.11.97__milestone_seed_e9a3625_1_sub-03:v1.0.1-rc1 dockerfiles/milestone_seed_e9a3625_1_sub-03/
+ARG SOURCE_IMAGE=swe-milestone/element-hq_element-web_v1.11.95_v1.11.97__milestone_seed_e9a3625_1_sub-03:v1.0
+ARG CLOSURE_IMAGE=swe-milestone/element-hq_element-web_v1.11.95_v1.11.97__base-offline:v1.0
+
+FROM ${CLOSURE_IMAGE} AS closure
+FROM ${SOURCE_IMAGE}
+
+RUN --mount=type=bind,from=closure,source=/usr/local/share/.cache/yarn/v6,target=/usr/local/share/.cache/yarn/v6,readonly <<'EOS'
+set -eu
+cd /testbed
+C=/usr/local/share/.cache/yarn/v6
+NM=/testbed/node_modules
+cpkg() { # cpkg <cache-dir> <dest-parent> <name>
+  src="$C/$1/node_modules/$3"; test -d "$src" || { echo "ENVFIX-FATAL: cache payload missing: $1/$3"; exit 1; }
+  mkdir -p "$2/$(dirname "$3")" 2>/dev/null || true
+  rm -rf "${2:?}/$3"
+  cp -a "$src" "$2/$3"
+  echo "ENVFIX-COPY: $3@$(node -p "require('$2/$3/package.json').version") -> $2"
+}
+pv() { node -e '
+const{createRequire}=require("module");const path=require("path");
+const r=createRequire("/testbed/x.js");const n=process.argv[1];
+let d;try{d=path.dirname(r.resolve(n+"/package.json"));}
+catch(e){try{let m=r.resolve(n);d=path.dirname(m);
+ while(d!=="/"&&!d.endsWith("node_modules/"+n))d=path.dirname(d);}catch(e2){console.log("ABSENT");process.exit(0);}}
+console.log(require(path.join(d,"package.json")).version)' "$1" 2>/dev/null || echo ABSENT; }
+res() { node -e 'const{createRequire}=require("module");createRequire("/testbed/x.js").resolve(process.argv[1])' "$1" >/dev/null 2>&1; }
+# Restore point: the image's SHIPPED default git state (NOT assumed to be the
+# start tag — sub-chain images ship env-patch commits; preserve exactly).
+if BR=$(git symbolic-ref -q --short HEAD); then RESTORE="$BR"; else RESTORE=$(git rev-parse HEAD); fi
+echo "ENVFIX[milestone_seed_e9a3625_1_sub-03]: shipped state = $RESTORE ($(git rev-parse --short HEAD))"
+git checkout -q -f milestone-milestone_seed_e9a3625_1_sub-03-end
+# 599112e v1.0 precedent: materialize the END tag's frozen lockfile from the
+# sealed union cache (coverage pre-verified: 1762/1762 resp. 1761/1761 entries).
+yarn install --offline --frozen-lockfile
+# The END manifest dropped linkify-element, so the frozen install prunes it —
+# but the CTE envelope requires it (the mbf/05df321 D-class direction).
+# Re-add the exact base-lockfile payload, store-surgery, no manifest edits.
+if res linkify-element; then
+  echo "ENVFIX-INFO[milestone_seed_e9a3625_1_sub-03]: linkify-element=$(pv linkify-element) survived install (untouched)"
+else
+  echo "ENVFIX-ADD: linkify-element@4.2.0 (END manifest dropped it; envelope PRESENCE on rebuilt tree, ruling B-prime)"
+  cpkg npm-linkify-element-4.2.0-fb5c6d47576487a463fd22a0cc889e15833aa943-integrity "$NM" linkify-element
+  res linkifyjs || cpkg npm-linkifyjs-4.2.0-9dd30222b9cbabec9c950e725ec00031c7fa3f08-integrity "$NM/linkify-element/node_modules" linkifyjs
+fi
+git checkout -q -f "$RESTORE"
+git status --porcelain > /tmp/envfix-st && test ! -s /tmp/envfix-st && rm -f /tmp/envfix-st
+echo "ENVFIX-ACTION[milestone_seed_e9a3625_1_sub-03]: full offline install of END-vintage lockfile + linkify-element@4.2.0 envelope re-add"
+EOS
+
+RUN <<'EOS'
+set -eu
+cd /testbed
+# Codex finding #6: both END locks carry '@vector-im/matrix-wysiwyg-wasm@link:'
+# (builder-machine path). yarn v1 installs link: as a symlink; verify the
+# resolved target REALLY exists; if dead, repair from the payload embedded in
+# the published @vector-im/matrix-wysiwyg package. Loud either way.
+if node -e '
+const{createRequire}=require("module");const fs=require("fs");const path=require("path");
+const r=createRequire("/testbed/x.js");
+function pdir(n){let d;try{d=path.dirname(r.resolve(n+"/package.json"));}
+ catch(e){let m=r.resolve(n);d=path.dirname(m);
+  while(d!=="/"&&!d.endsWith("node_modules/"+n))d=path.dirname(d);}
+ return d;}
+const rw=createRequire(path.join(pdir("@vector-im/matrix-wysiwyg"),"package.json"));
+const t=rw.resolve("@vector-im/matrix-wysiwyg-wasm");
+fs.statSync(fs.realpathSync(t));
+console.log("ENVFIX-WASM: live target -> "+fs.realpathSync(t));'
+then
+  echo "ENVFIX-WASM-ASSERT[milestone_seed_e9a3625_1_sub-03] OK (link target live)"
+else
+  echo "ENVFIX-WASM: dead or unresolvable link — repairing from embedded payload"
+  WD=$(node -e 'const{createRequire}=require("module");const path=require("path");const r=createRequire("/testbed/x.js");let d;try{d=path.dirname(r.resolve("@vector-im/matrix-wysiwyg/package.json"));}catch(e){let m=r.resolve("@vector-im/matrix-wysiwyg");d=path.dirname(m);while(d!=="/"&&!d.endsWith("node_modules/@vector-im/matrix-wysiwyg"))d=path.dirname(d);}console.log(d)')
+  SRCW=""
+  for c in "$WD/bindings/wysiwyg-wasm" "$WD/../matrix-wysiwyg-wasm"; do
+    [ -d "$c" ] && SRCW="$c" && break
+  done
+  [ -n "$SRCW" ] || { echo "ENVFIX-FATAL[milestone_seed_e9a3625_1_sub-03]: no embedded wysiwyg-wasm payload found"; exit 1; }
+  rm -rf /testbed/node_modules/@vector-im/matrix-wysiwyg-wasm
+  cp -aL "$SRCW" /testbed/node_modules/@vector-im/matrix-wysiwyg-wasm
+  node -e '
+const{createRequire}=require("module");const fs=require("fs");const path=require("path");
+const r=createRequire("/testbed/x.js");
+function pdir(n){let d;try{d=path.dirname(r.resolve(n+"/package.json"));}
+ catch(e){let m=r.resolve(n);d=path.dirname(m);
+  while(d!=="/"&&!d.endsWith("node_modules/"+n))d=path.dirname(d);}
+ return d;}
+const rw=createRequire(path.join(pdir("@vector-im/matrix-wysiwyg"),"package.json"));
+const t=rw.resolve("@vector-im/matrix-wysiwyg-wasm");
+fs.statSync(fs.realpathSync(t));
+console.log("ENVFIX-WASM-ASSERT[milestone_seed_e9a3625_1_sub-03] OK (repaired, target -> "+fs.realpathSync(t)+")");'
+fi
+EOS
+
+RUN <<'EOS'
+set -eu
+cd /testbed
+node <<'EOJS'
+const{createRequire}=require('module');const path=require('path');
+const r=createRequire('/testbed/x.js');
+function pv(n){let d;try{d=path.dirname(r.resolve(n+'/package.json'));}
+ catch(e){let m=r.resolve(n);d=path.dirname(m);
+  while(d!=='/'&&!d.endsWith('node_modules/'+n))d=path.dirname(d);}
+ return require(path.join(d,'package.json')).version;}
+const hrp=pv('html-react-parser');
+if(hrp!=='5.2.2')throw new Error('assert hrp: '+hrp);
+require(r.resolve('html-react-parser'));   // full transitive load
+// linkify: PRESENCE semantics (ruling B-prime) — resolvable + loadable, any version
+require(r.resolve('linkify-element'));
+require(r.resolve('linkifyjs'));
+// own-contract images (e662c19/7ff1fd2): exact 4.0.1 + reality-based icon checks
+const cpd=pv('@vector-im/compound-design-tokens');
+if(cpd!=='4.0.1')throw new Error('assert compound: '+cpd);
+const icons=require(r.resolve('@vector-im/compound-design-tokens/assets/web/icons'));
+if(!('VisibilityOffIcon' in icons))throw new Error('assert compound icons index: VisibilityOffIcon missing');
+console.log(`ENVFIX-ASSERT[milestone_seed_e9a3625_1_sub-03] OK hrp=5.2.2 linkify=${pv('linkify-element')}(presence) compound=${pv('@vector-im/compound-design-tokens')}`);
+EOJS
+EOS
+
+RUN <<'EOS'
+set -eu
+cd /testbed
+node <<'EOJS'
+const{createRequire}=require('module');const r=createRequire('/testbed/x.js');
+// contract heads of the 26-missing set (full set guaranteed by the frozen-lockfile install)
+for (const n of ['patch-package','@element-hq/element-web-playwright-common','lodash-es',
+                 'fs-extra','html-dom-parser','style-to-object','react-string-replace'])
+  r.resolve(n);
+console.log('ENVFIX-ASSERT[milestone_seed_e9a3625_1_sub-03] OK contract-head packages resolve');
+EOJS
+EOS

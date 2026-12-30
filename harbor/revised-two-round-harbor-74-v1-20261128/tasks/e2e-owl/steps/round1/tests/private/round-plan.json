@@ -1,0 +1,990 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# A parser generator for visibly-pushdown languages (`owl`)\n\nBuild a command-line tool in **C** that reads a grammar in a small custom\nDSL and either (a) parses input against it on the fly (**interpreter mode**)\nor (b) emits a self-contained C header that other C programs can use to\nparse that language (**compilation mode**).\n\n## A concrete example\n\nHere's a small grammar for a toy assignment/print language:\n\n```\nprogram = stmt*\nstmt =\n    'print' expr : print\n    identifier '=' expr : assign\nexpr =\n    identifier : variable\n    number : literal\n  .operators infix left\n    '+' : plus\n    '-' : minus\n```\n\nGiven this input:\n\n```\nx = 1 + 2\nprint x\n```\n\n`owl grammar.owl -i input.txt` (interpreter mode) prints a labeled\nparse tree — the input tokens at the top, with rule and named-choice\nlabels (`stmt:assign`, `expr:plus`, `expr:variable`, …) stacked\nunderneath the tokens they matched. Running `owl grammar.owl -c`\ninstead emits a self-contained C header that another C program can\n`#include` to parse the same language from a string or file; see\n**Compilation mode** below for that API.\n\n## Build contract\n\nThe repository's top-level `Makefile` default target MUST produce an\nexecutable named `owl` at the repository root. Standard C toolchain only\n(C11 is fine; the base image ships `gcc`, `make`, and the usual libc\nheaders). The build must succeed **offline** — no `pip install`, no\npackage downloads.\n\nAlso provide a top-level `setup.sh` that builds the project offline\n(typically just runs `make`). It is invoked from the repository root\n(working directory is the repo root); `setup.sh` must not rely on\n`$0` / `BASH_SOURCE` and need not change directory. After it runs,\nan executable `./owl` must exist at the repository root.\n\n## Command-line interface\n\n```\nowl [options] grammar.owl\n```\n\nThe grammar is normally given as a positional file argument, but you may\nsubstitute `-g <text>` (or `--grammar <text>`) to pass the grammar\ndirectly on the command line.\n\n| flag              | long form           | meaning                                                                                     |\n|-------------------|---------------------|---------------------------------------------------------------------------------------------|\n| `-i <file>`       | `--input <file>`    | Read the input to parse from `<file>` instead of standard input.                            |\n| `-o <file>`       | `--output <file>`   | Write output to `<file>` instead of standard output.                                        |\n| `-c`              | `--compile`         | Compilation mode: emit a C header instead of interpreting input.                            |\n| `-g <text>`       | `--grammar <text>`  | Provide the grammar text inline on the command line.                                        |\n| `-p <prefix>`     | `--prefix <prefix>` | Custom prefix for generated names (see Compilation mode).                                   |\n| `-V`              | `--version`         | Print the version string `owl.v4` to standard error and exit 0.                             |\n| `-h`              | `--help`            | Print a usage summary to standard error and exit non-zero.                                  |\n\nArgument errors (missing grammar, unknown option, missing required value\nafter a flag, an unreadable grammar file) exit **non-zero** with a\nmessage on standard error.\n\n## Grammar language\n\nA grammar is a list of rules; the **first rule** in the file is the\n*root rule* and is what gets matched against the input. Later rules\nserve as patterns used inside the root rule or in each other. A rule\nmay only reference rules that appear later in the file (or itself,\nbut *only* inside guard brackets or as the operand of an operator\ngroup — see below).\n\n### Version pragma (optional)\n\nA grammar file may begin with a line of the form\n\n```\n#using owl.v4\n```\n\nIf present, this pins the grammar to a specific format version. When a\ngrammar is compiled with `-c` **without** a `#using` line, print a\nwarning on standard error (but still succeed). If the requested version\nis not compatible with the tool's own version (`owl.v4`), print an error\nand exit non-zero.\n\n### Rules\n\nA rule has the form `name = body` where a body is either a single\npattern, or one or more *named choices* optionally followed by\n*operator groups*.\n\n```\n# single pattern\nlist = item (',' item)*\n\n# named choices\nitem =\n   identifier : ident\n   integer    : num\n   string     : text\n```\n\nNamed choices produce a parse tree in which each match records *which*\nchoice was taken.\n\n### Patterns\n\nAtomic patterns match one token:\n\n| atom              | matches                                                                                      |\n|-------------------|----------------------------------------------------------------------------------------------|\n| `'keyword'`       | The literal keyword text. Any character may appear; use `\\'` to escape a quote.              |\n| `\"\"` or `''`      | The empty pattern — matches an empty sequence of tokens.                                     |\n| `identifier`      | Letter/underscore followed by letters, digits, underscores, dashes.                          |\n| `integer`         | Decimal digits, or `0x`/`0X` followed by hex digits. Value must fit in `uint64_t`.           |\n| `number`          | Floating-point literal: digits, optional decimal point, optional exponent (parsed like `strtod`). |\n| `string`          | Text delimited by matching `'…'` or `\"…\"`, with `\\` escapes (`\\n`, `\\t`, `\\r`, `\\b`, `\\f`, `\\'`, `\\\"`, `\\\\`). |\n\nCombined patterns:\n\n| pattern                   | meaning                                                                                  |\n|---------------------------|------------------------------------------------------------------------------------------|\n| `(a)`                     | Grouping. Same as `a`.                                                                   |\n| `a b`                     | Concatenation. Binds tighter than choice.                                                |\n| `a?`                      | Zero or one.                                                                             |\n| `a*`                      | Zero or more.                                                                            |\n| `a+`                      | One or more.                                                                             |\n| `a{n}`                    | Exactly `n` copies of `a`.                                                               |\n| `a{n,m}`                  | Between `n` and `m` copies, inclusive.                                                   |\n| `a{n+}`                   | `n` or more copies.                                                                      |\n| `a{b}`                    | Zero or more `a` separated by `b` (i.e. `(a (b a)*)?`).                                  |\n| `a{b, n+}`                | `n` or more `a` separated by `b`.                                                        |\n| `[ 'begin' a 'end' ]`     | **Guard brackets**: `a` enclosed between literal begin/end keywords.                     |\n\nOne more combined pattern, *choice*, matches either alternative and\nbinds looser than concatenation:\n\n```\na | b\n```\n\nGuard brackets are the only way to make a rule recursive in its\nnon-operator body.\n\n### Rule references\n\nAny rule name is itself a pattern. Two decorations are allowed:\n\n| pattern         | meaning                                                                              |\n|-----------------|--------------------------------------------------------------------------------------|\n| `rule@field`    | Rename the reference to `field` in the resulting parse tree.                         |\n| `rule\\:choice`  | Exclude a named choice (or operator) of `rule` at this reference site.               |\n\n### Operator groups\n\nA rule with named choices may also have one or more *operator groups*.\nEach group begins with `.operators` and a fixity keyword; groups\nlisted earlier in the rule bind more tightly than later ones.\n\n```\nexpr =\n   identifier : var\n   number     : lit\n   [ '(' expr ')' ] : parens\n .operators prefix\n   '-' : neg\n .operators infix left\n   '*' : mul\n   '/' : div\n .operators infix left\n   '+' : add\n   '-' : sub\n```\n\nFixity keywords:\n\n| fixity                 | shape                                                                          |\n|------------------------|--------------------------------------------------------------------------------|\n| `prefix`               | `op* next`                                                                     |\n| `postfix`              | `next op*`                                                                     |\n| `infix left`           | `next (op next)*`, resulting tree is left-associative.                         |\n| `infix right`          | `next (op next)*`, resulting tree is right-associative.                        |\n| `infix flat`           | `next (op next)*`, resulting tree has all operands as siblings under one node. |\n| `infix nonassoc`       | `next op next` — exactly one operator; two in a row is an error.               |\n\nFor an infix operator, the emitted rule struct carries two extra fields\n`.left` and `.right` (both `owl_ref`) for the two operands; for a prefix\nor postfix operator, a single `.operand` field is emitted.\n\n### Directives\n\n| directive                          | meaning                                                                                  |\n|------------------------------------|------------------------------------------------------------------------------------------|\n| `.token name 'ex1' 'ex2' …`        | Declare a user-defined token type (matched by callback in compilation mode).             |\n| `.line-comment-token 'prefix'`     | Text from this prefix through end-of-line is treated as whitespace.                      |\n| `.whitespace 'ws1' 'ws2' …`        | Explicit whitespace list; overrides the built-in defaults. Empty list disables whitespace entirely. |\n\nThe default whitespace characters are space, tab, carriage return, and\nnewline. The default line comment is `#` in the grammar file only (the\ninput parsed by the grammar has no comment default).\n\n### Tokens vs. keywords\n\nThe tokenizer picks the **longest match** at each position; ties between\na keyword and a built-in token (identifier/number/etc.) go to the\nkeyword. If both `integer` and `number` can match the same input,\n`integer` is preferred.\n\n## Interpreter mode\n\nDefault when `-c` is not given. Reads the grammar, reads the input from\nstandard input (or `-i <file>`), and prints a visual representation of\nthe parse tree to standard output (or `-o <file>`).\n\nThe output shape is: the input text at the top, with rule/choice/operator\nlabels stacked below covering the tokens they matched. The exact layout\n(column widths, punctuation) is a visual detail. What matters:\n\n- The tokens appear in the output.\n- Each named choice or operator that matched appears as a label of the\n  form `rule:choice-name` in the tree region below the tokens.\n- Rules that matched (regardless of whether they have named choices) also\n  appear as bare labels in the tree region under the tokens they cover.\n- Repetitions produce one label per iteration.\n- On success, exit 0.\n\nIf the input does not match the grammar, print an error on standard\nerror and exit non-zero. If the grammar itself is **ambiguous** (i.e.\nsome input can be parsed in more than one way), Owl detects this and\nexits with **status 3**, printing a message including the substring\n`ambiguous` on standard error.\n\nRecognized error categories (the error text should identify the offending\ntoken/range or otherwise describe the failure; exact wording is not\npinned down):\n\n| situation                                                | exit    |\n|----------------------------------------------------------|---------|\n| input can't be tokenized (invalid char / unknown token)  | ≠ 0     |\n| tokenized OK but out-of-place token for the grammar      | ≠ 0     |\n| input ends in the middle of a valid prefix (incomplete)  | ≠ 0     |\n| grammar itself is ambiguous                              | **3**   |\n| grammar uses a C reserved keyword as a rule/token name   | ≠ 0     |\n| `#using owl.vN` where `N` is not compatible              | ≠ 0     |\n| grammar file can't be opened / grammar text malformed    | ≠ 0     |\n\nThe grammar-validity checks in this table — C reserved keyword,\nincompatible `#using`, ambiguous grammar, malformed grammar text — are\nproperties of the grammar itself and fire in both **interpreter** mode\n(the default) and **compilation** mode (`-c`).\n\n## Compilation mode\n\nWith `-c`, `owl` does **not** parse any input. Instead, it emits a\nself-contained C header on standard output (or into `-o <file>`) that a\nuser's C program can `#include` to parse the same language later.\n\nThe header is in \"single-file library\" style: it declares the API in an\nalways-included section, and the implementation is guarded by\n`OWL_PARSER_IMPLEMENTATION` (or `<PREFIX>_PARSER_IMPLEMENTATION`\nunder `-p`). The user's C program does\n\n```c\n#define OWL_PARSER_IMPLEMENTATION\n#include \"parser.h\"\n```\n\nin exactly one translation unit and just `#include \"parser.h\"` in any\nothers. The header must be self-sufficient once included — the user's\ncompilation should not need any other file from your generator (only\nthe C standard library).\n\n### Generated API — universal\n\nFor a grammar whose root rule is `ROOT`, the header defines (using\ndefault `owl_` / `parsed_` names; substitute the `-p` prefix if\nsupplied):\n\n```c\nstruct owl_tree;\n\n/* Construction */\nstruct owl_tree *owl_tree_create_from_string(const char *nul_terminated);\nstruct owl_tree *owl_tree_create_from_file(FILE *file);\n\nstruct owl_tree_options {\n    const char *string;   /* set exactly one of string / file */\n    FILE       *file;\n    /* + tokenize callback fields when the grammar has .token declarations\n       (described below) */\n};\nstruct owl_tree *owl_tree_create_with_options(struct owl_tree_options opts);\n\nvoid owl_tree_destroy(struct owl_tree *tree);   /* NULL is a no-op */\nvoid owl_tree_print  (struct owl_tree *tree);   /* prints the same visual tree */\n\n/* Error inspection */\nenum owl_error {\n    ERROR_NONE,\n    ERROR_INVALID_FILE,\n    ERROR_INVALID_OPTIONS,\n    ERROR_INVALID_TOKEN,\n    ERROR_UNEXPECTED_TOKEN,\n    ERROR_MORE_INPUT_NEEDED,\n    ERROR_ALLOCATION_FAILURE,\n};\nstruct source_range { size_t start; size_t end; };\nenum owl_error owl_tree_get_error(struct owl_tree *tree, struct source_range *out_range);\n\n/* Ref traversal */\nstruct owl_ref {\n    struct owl_tree *_tree;\n    size_t           _offset;\n    uint32_t         _type;\n    bool             empty;\n};\nstruct owl_ref owl_next(struct owl_ref);\nstruct owl_ref owl_tree_root_ref(struct owl_tree *tree);\n\n/* Convenience: unpack the root as its typed struct */\nstruct parsed_ROOT owl_tree_get_parsed_ROOT(struct owl_tree *tree);\n```\n\nThe struct fields whose names begin with `_` are implementation-internal\nbut the *layout* of `owl_ref` (four fields, `empty` last, and in\nparticular the fact that `empty` is a bool the caller reads) is part\nof the contract — callers depend on `.empty` being observable.\n\nIf a create-function fails (bad file, bad options, or a parse error),\nit still returns a non-NULL `owl_tree *` — an **error tree**. The\ncaller detects this by calling `owl_tree_get_error`.\n\nFor `ERROR_INVALID_TOKEN` / `ERROR_UNEXPECTED_TOKEN` /\n`ERROR_MORE_INPUT_NEEDED`, the `out_range` (if non-NULL) is filled with\nbyte offsets into the input string; for the other errors it is\nuntouched. For `ERROR_INVALID_TOKEN`, `out_range` begins at the offset\nof the first unrecognized byte in the input; its length spans the\noffending token.\n\n### Generated API — per rule\n\nFor each rule `RULE` in the grammar (root or not), the header defines:\n\n```c\nstruct parsed_RULE {\n    struct source_range range;\n    /* one owl_ref field per child rule / built-in token referenced\n       by the rule's body, named after the child (or after its @rename).\n       An enum parsed_type field named `type` is included iff the\n       rule has named choices or operator groups. */\n};\nstruct parsed_RULE parsed_RULE_get(struct owl_ref ref);\n```\n\nIf a rule references the same built-in token or child rule multiple times\nwithout `@rename`, all matches share a single field, iterable via\n`owl_next`.\n\nFor built-in tokens actually used in the grammar, the corresponding\nunpacker is emitted:\n\n```c\nstruct parsed_identifier { struct source_range range; const char *identifier; size_t length; };\nstruct parsed_integer    { struct source_range range; uint64_t integer; };\nstruct parsed_number     { struct source_range range; double   number;  };\nstruct parsed_string     { struct source_range range; const char *string; size_t length; };\n\nstruct parsed_identifier parsed_identifier_get(struct owl_ref);\nstruct parsed_integer    parsed_integer_get   (struct owl_ref);\nstruct parsed_number     parsed_number_get    (struct owl_ref);\nstruct parsed_string     parsed_string_get    (struct owl_ref);\n```\n\n`parsed_string.string` and `.length` describe the string's *content* —\nthe surrounding `'…'`/`\"…\"` quotes are stripped and escape sequences\n(`\\n`, `\\t`, `\\'`, `\\\"`, `\\\\`, `\\r`, `\\b`, `\\f`) are decoded. `.length`\nexcludes the quotes. The lifetime of `.string` is tied to the\n`owl_tree`; do not use it after `owl_tree_destroy`.\n\nIf the grammar has any named choices or operator groups, a **single**\nenum is emitted collecting all their names, one enumerator per choice,\nin `UPPER_SNAKE_CASE`, prefixed with `PARSED_` (or `<PREFIX>_` under\n`-p`). The first enumerator has value `1` (0 is reserved); the rest\nfollow in an unspecified but stable order. Each choice-name maps to a\ndistinct positive value. A `parsed_RULE.type` field of this enum type\nindicates which choice matched.\n\nFields corresponding to references that couldn't have matched for the\nchosen `type` have `.empty == true`.\n\n### Iterating children\n\nA single grammar reference can match multiple times (via `*`, `+`,\n`{n}`, delimiter lists…). The parse tree exposes each such match as a\nlinked chain: the struct field is the *first* ref; `owl_next(ref)`\nreturns the next one; iteration ends when `ref.empty` is true.\n\n### `-p <prefix>` — custom prefix\n\n`owl -c -p asdf grammar.owl -o parser.h` emits the same header but with\nevery top-level identifier `owl_`/`parsed_`/`OWL_` renamed to\n`asdf_`/`asdf_`/`ASDF_` respectively. For example:\n\n* `struct owl_tree` → `struct asdf_tree`\n* `owl_tree_create_from_string` → `asdf_tree_create_from_string`\n* `parsed_expr` → `asdf_expr`\n* `PARSED_ADD` → `ASDF_ADD`\n* `OWL_PARSER_IMPLEMENTATION` → `ASDF_PARSER_IMPLEMENTATION`\n\nThe substitution applies to **every** occurrence of one of these tokens\ninside a generated name, not only a leading one, so a name that embeds\ntwo of them is renamed at both positions.\n\nThe tokens and rule names inside the grammar are not affected — only\nthe tool's own names in the generated code.\n\n### User-defined tokens (`.token`)\n\nIf the grammar declares any `.token` types, `owl_tree_options` gains\ntwo extra fields:\n\n```c\ntypedef struct owl_token (*owl_token_func_t)(const char *string, void *info);\nstruct owl_tree_options {\n    /* … string / file … */\n    owl_token_func_t tokenize;\n    void            *tokenize_info;\n};\n\nstruct owl_token {\n    enum owl_token_type type;   /* per-token-type enum, see below */\n    size_t length;\n    union { uint64_t integer; double real; void *pointer; } data;\n};\n\n/* A zero-initialized owl_token value the callback can return to signal\n   \"no match\". Any return whose .length == 0 also counts as no match. */\nstatic struct owl_token owl_token_no_match;\n```\n\nThe callback is invoked at each tokenization step with the remaining\ninput (NUL-terminated) and the caller's `tokenize_info`. A match of\nlength 0 means \"no match\"; a match of `length > 0` is accepted, with\nwhatever payload the callback stashed in `data`.\n\nThe enum `owl_token_type` contains an `OWL_TOKEN_<NAME>` value for each\n`.token NAME` declared in the grammar (uppercased with `-` → `_`) plus\nthe sentinel `OWL_WHITESPACE`. If the callback returns a token whose\ntype is `OWL_WHITESPACE`, that span is treated as whitespace.\n\nFor each `.token NAME`, the generated header also emits a\n`struct parsed_<NAME>` containing `range` and the same `data` union;\n`parsed_<NAME>_get` unpacks it.\n\n## Determinism\n\nInvoking `owl` with identical inputs (same grammar text, same input, same\nflags) MUST produce byte-for-byte identical output on every run — this\napplies both to interpreter mode's stdout/stderr and to compilation\nmode's emitted header. In particular, no timestamps, no PIDs, no random\nnames, no hash-order-dependent enum values.\n",
+  "round1_deliverable": "Implement the complete original Owl C CLI and generated parser API except generated reference equality. Ordinary grammar interpretation, header generation, public reference producers/traversal and all six original operator-group families remain required. The refs_equal declaration and implementation are omitted until round two; no other original duty is deferred.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Original operator-group capability: .operators prefix, including its original matching/tree semantics. Retired only at the accepted public CLI boundary in round two.",
+      "origin": "original",
+      "original_quote": "A rule with named choices may also have one or more *operator groups*.",
+      "source_evidence": "Accepted deletion R1; src/2-build.c operator-group construction, src/6a-generate.c metadata, src/x-construct-parse-tree.h tree construction; frozen legacy probe.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P8"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Original operator-group capability: .operators postfix, including its original matching/tree semantics. Retired only at the accepted public CLI boundary in round two.",
+      "origin": "original",
+      "original_quote": "A rule with named choices may also have one or more *operator groups*.",
+      "source_evidence": "Accepted deletion R2; src/2-build.c operator-group construction, src/6a-generate.c metadata, src/x-construct-parse-tree.h tree construction; frozen legacy probe.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P8"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Original operator-group capability: .operators infix left, including its original matching/tree semantics. Retired only at the accepted public CLI boundary in round two.",
+      "origin": "original",
+      "original_quote": "A rule with named choices may also have one or more *operator groups*.",
+      "source_evidence": "Accepted deletion R3; src/2-build.c operator-group construction, src/6a-generate.c metadata, src/x-construct-parse-tree.h tree construction; frozen legacy probe.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P8"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Original operator-group capability: .operators infix right, including its original matching/tree semantics. Retired only at the accepted public CLI boundary in round two.",
+      "origin": "original",
+      "original_quote": "A rule with named choices may also have one or more *operator groups*.",
+      "source_evidence": "Accepted deletion R4; src/2-build.c operator-group construction, src/6a-generate.c metadata, src/x-construct-parse-tree.h tree construction; frozen legacy probe.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P8"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Original operator-group capability: .operators infix flat, including its original matching/tree semantics. Retired only at the accepted public CLI boundary in round two.",
+      "origin": "original",
+      "original_quote": "A rule with named choices may also have one or more *operator groups*.",
+      "source_evidence": "Accepted deletion R5; src/2-build.c operator-group construction, src/6a-generate.c metadata, src/x-construct-parse-tree.h tree construction; frozen legacy probe.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P8"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Original operator-group capability: .operators infix nonassoc, including its original matching/tree semantics. Retired only at the accepted public CLI boundary in round two.",
+      "origin": "original",
+      "original_quote": "A rule with named choices may also have one or more *operator groups*.",
+      "source_evidence": "Accepted deletion R6; src/2-build.c operator-group construction, src/6a-generate.c metadata, src/x-construct-parse-tree.h tree construction; frozen legacy probe.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P8"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Retain ordinary named choices and their generated typed discriminators for grammars without operator groups. original_requirement_quote: \"Named choices produce a parse tree in which each match records *which* choice was taken.\" Source grounding: src/2-build.c adds ordinary choices independently of operator groups, and src/6a-generate.c emits their discriminators and getters. Concrete upstream preservation: test_owl.py::test_interpret_named_choice_labels and test_owl.py::test_generated_named_choice_type_enum.",
+      "origin": "original",
+      "original_quote": "Build a command-line tool in **C**",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain non-operator guard-bracket recursion. original_requirement_quote: \"Guard brackets are the only way to make a rule recursive in its non-operator body.\" Source grounding: src/2-build.c handles PARSED_BRACKETED independently of operator groups. Concrete upstream preservation: test_owl.py::test_interpret_guard_bracket_recursion and test_owl.py::test_generated_bracketed_rule_nesting.",
+      "origin": "original",
+      "original_quote": "Build a command-line tool in **C**",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain ordinary lists, explicit repetition, and ordered generated child traversal. original_requirement_quote: \"A single grammar reference can match multiple times\"; original_requirement_quote: \"iteration ends when `ref.empty` is true.\" Source grounding: src/2-build.c implements ordinary repetition cases separately from operator groups, and src/6a-generate.c emits sibling traversal. Concrete upstream preservation: test_generated_list_iteration_owl_next, test_interpret_exact_repetition, test_interpret_repetition_range_bounds, and test_interpret_delimiter_repetition under test_owl.py.",
+      "origin": "original",
+      "original_quote": "A single grammar reference can match multiple times",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Retain reference decoration for ordinary named choices and child fields. original_requirement_quote: \"Rename the reference to `field` in the resulting parse tree.\" original_requirement_quote: \"Exclude a named choice (or operator) of `rule` at this reference site.\" This retained boundary concerns ordinary choices, not retired operators. Source grounding: src/2-build.c processes reference renames and excluded choice sets in PARSED_IDENT. Concrete upstream preservation: test_owl.py::test_interpret_exclude_choice_at_reference and test_owl.py::test_generated_at_rename_distinguishes_fields.",
+      "origin": "original",
+      "original_quote": "Rename the reference to `field` in the resulting parse tree.",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain ordinary generated-parser file construction and the concrete supplied error-inspection boundaries. original_requirement_quote: \"it still returns a non-NULL `owl_tree *` — an **error tree**.\" Source grounding: src/6a-generate.c emits file construction, options validation, and error inspection for ordinary grammars. Concrete upstream preservation: test_generated_create_from_file, test_generated_error_invalid_options, test_generated_get_error_returns_range, and test_generated_get_error_more_input_needed under test_owl.py. No additional error-range or allocation guarantees are introduced.",
+      "origin": "original",
+      "original_quote": "it still returns a non-NULL `owl_tree *` — an **error tree**.",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Retain generated custom-token callbacks and generated-name prefixing, neither of which is an operator group. original_requirement_quote: \"matched by callback in compilation mode\"; original_requirement_quote: \"Custom prefix for generated names\". Source grounding: src/6a-generate.c separately emits callback plumbing, payload getters, and prefix substitutions. Concrete upstream preservation: test_owl.py::test_generated_token_callback and test_owl.py::test_generated_prefix_rename.",
+      "origin": "original",
+      "original_quote": "matched by callback in compilation mode",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "Retain determinism for a retained, operator-free grammar. original_requirement_quote: \"Invoking `owl` with identical inputs (same grammar text, same input, same flags) MUST produce byte-for-byte identical output on every run\". The supplied original determinism tests establish the comparison method but use operator-dependent fixtures; their proposed reclassification does not remove determinism from the retained contract.",
+      "origin": "original",
+      "original_quote": "Build a command-line tool in **C**",
+      "source_evidence": "src/2-build.c, src/6a-generate.c, public generated parser API; accepted adjacent P2P probes and canonical tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P8",
+      "description": "All other unretired original obligations remain: CLI/build/version, grammar syntax, tokens and whitespace/comments, repetition, exclusions, diagnostics, compilation, custom tokens and public API except D1. Deferral does not waive any original requirement.",
+      "origin": "original",
+      "original_quote": "Build a command-line tool in **C**",
+      "source_evidence": "Full original-task.txt, canonical-test-inventory.json; original repository is empty_workspace, not an implementation of this API.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Generated reference equality: emit and implement owl_refs_equal and its -p renamed form; compare identity of publicly obtained matches (same match true, different match false), including roots and traversal results. Reference construction and traversal remain in round one.",
+      "origin": "original",
+      "original_quote": "bool           owl_refs_equal(struct owl_ref a, struct owl_ref b);",
+      "source_evidence": "Original universal generated API signature; src/6a-generate.c:250-251,777-779; benchmark/tests/test_owl.py::test_generated_owl_refs_equal. Original base is empty; this functionality was newly requested, not preexisting.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P3",
+        "P6",
+        "P8"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Exactly the accepted rejection policy for R1-R6: reject all six user-supplied operator-group families in interpretation and compilation with nonzero result and nonempty stderr. No internal-call ban or new removal boundary.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen benchmark/accepted-flip/instruction.md and spec.json, accepted R1-R6 only.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P8"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "bool           owl_refs_equal(struct owl_ref a, struct owl_ref b);\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted Flip: R1-R6, user-defined prefix, postfix, infix-left, infix-right, infix-flat and infix-nonassoc operator groups at both public CLI modes.",
+    "expanded_scope": "Unchanged accepted scope. Only generated reference equality D1 is deferred; it is not a deletion. Internal generator machinery, named choices, recursion, traversal and compilation are retained.",
+    "capabilities": [
+      {
+        "id": "accepted-operator-groups",
+        "description": "The six accepted operator-group families and their automatic operator-tree construction at the user grammar boundary only.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/6a-generate.c",
+        "old": "    output_line(out, \"// Tests two refs for equality.\");\n    output_line(out, \"bool %%prefix_refs_equal(struct %%prefix_ref a, struct %%prefix_ref b);\");\n    output_line(out, \"\");\n",
+        "new": ""
+      },
+      {
+        "path": "src/6a-generate.c",
+        "old": "    output_line(out, \"bool %%prefix_refs_equal(struct %%prefix_ref a, struct %%prefix_ref b) {\");\n    output_line(out, \"    return a._tree == b._tree && a._offset == b._offset;\");\n    output_line(out, \"}\");\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_owl.py::test_version_prints_owl_v4_to_stderr",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_usage_errors_exit_nonzero",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_grammar_via_g_flag",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_input_file_flag",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_named_choice_labels",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_operator_precedence",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_interpret_prefix_operator",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_interpret_infix_flat",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_interpret_guard_bracket_recursion",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_repetition_range_bounds",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_delimiter_repetition",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_builtin_tokens",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_custom_whitespace_disables_newline",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_line_comment_token",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_exclude_choice_at_reference",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_postfix_operator",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_interpret_infix_nonassoc_rejects_chain",
+      "requirement_ids": [
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_interpret_exact_repetition",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_ambiguous_grammar_exits_3",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_incompatible_version_exits_nonzero",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_reserved_c_keyword_rejected",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_invalid_input_token_exits_nonzero",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_more_input_needed_exits_nonzero",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_header_declares_root_getter",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_identifier_and_string",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_integer_and_number",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_named_choice_type_enum",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_list_iteration_owl_next",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_bracketed_rule_nesting",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_get_error_returns_range",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_operator_precedence_via_typed_tree",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_generated_infix_right_associative",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_generated_prefix_rename",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_at_rename_distinguishes_fields",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_token_callback",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_create_from_file",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_owl_tree_print",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_owl_refs_equal",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_error_invalid_options",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_string_escape_sequences",
+      "requirement_ids": [
+        "P8"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_generated_get_error_more_input_needed",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_owl.py::test_interpret_reproducibility",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_owl.py::test_compile_reproducibility",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_prefix",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_postfix",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_precedence",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_right_grouping",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_flat_aggregation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_nonassoc_cardinality",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_prefix_interpret",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_prefix_compile",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_postfix_interpret",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_postfix_compile",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_left_interpret",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_left_compile",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_right_interpret",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_right_compile",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_flat_interpret",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_flat_compile",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_nonassoc_interpret",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_nonassoc_compile",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_root_identity",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_prefixed_child_identity",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_distinct_siblings",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_root_vs_child",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_repeated_getter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_repeated_traversal",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_cross_tree_roots",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_prefixed_cross_tree_roots",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_cross_tree_children",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_deferred_prefixed_cross_tree_children",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_file_compile_preserves_output",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_inline_compile_preserves_output",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_file_compile_leaves_output_absent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_inline_compile_leaves_output_absent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_file_compile_stdout_empty",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_inline_compile_stdout_empty",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_file_interpret_before_input_open",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_inline_interpret_before_input_open",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_file_interpret_before_stdin_read",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_new_contract.py::test_reject_inline_interpret_before_stdin_read",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_choice_labels",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_typed_choices",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_recursion_labels",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_typed_recursion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_ordered_list",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_exact_repetition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_range_repetition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_delimiter_repetition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_choice_exclusion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_renamed_fields",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_file_construction",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_invalid_options",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_invalid_token_range",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_incomplete_input",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_token_callback",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_generated_prefix",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_interpreter_determinism",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_keep_compiler_determinism",
+      "group": "p2p",
+      "requirement_ids": [
+        "P7"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

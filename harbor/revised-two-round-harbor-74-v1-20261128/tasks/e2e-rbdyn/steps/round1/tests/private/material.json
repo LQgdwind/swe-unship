@@ -1,0 +1,296 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_joint_retirement.py": "import subprocess\nfrom pathlib import Path\n\n\nCPP = r'''\n#include <RBDyn/NumericalIntegration.h>\n#include <RBDyn/IDIM.h>\n#include <RBDyn/ID.h>\n#include <RBDyn/FK.h>\n#include <RBDyn/FV.h>\n#include <RBDyn/Body.h>\n#include <RBDyn/Joint.h>\n#include <RBDyn/MultiBody.h>\n#include <RBDyn/MultiBodyConfig.h>\n#include <RBDyn/MultiBodyGraph.h>\n#include <SpaceVecAlg/SpaceVecAlg>\n#include <cmath>\n#include <iostream>\n#include <stdexcept>\n#include <string>\n#include <vector>\n\nusing namespace Eigen;\nusing namespace sva;\nusing namespace rbd;\nconst double dt = 0.3;\nconst double prec = 1e-10;\n\nvoid require(bool ok)\n{\n  if(!ok) throw std::runtime_error(\"contract assertion failed\");\n}\nvoid close(const std::vector<double> & got, const std::vector<double> & expected, double tol)\n{\n  require(got.size() == expected.size());\n  for(size_t i=0; i<got.size(); ++i)\n  {\n    if(!(std::abs(got[i]-expected[i]) <= tol))\n    {\n      std::cerr << \"coordinate \" << i << \": \" << got[i] << \" expected \" << expected[i] << '\\n';\n      require(false);\n    }\n  }\n}\nstruct Fixture\n{\n  Joint::Type type;\n  std::vector<double> q, v, a, expected;\n  double tolerance;\n};\nFixture fixture(int which)\n{\n  Fixture f;\n  const double h=std::sqrt(0.5);\n  f.tolerance=1e-10;\n  if(which==0 || which==1)\n  {\n    f.type=which==0 ? Joint::Rev : Joint::Prism;\n    f.q={0.5}; f.v={0.3}; f.a={-0.2};\n    f.expected={f.q[0]+f.v[0]*dt+f.a[0]*dt*dt/2};\n  }\n  else if(which==2)\n  {\n    f.type=Joint::Cylindrical;\n    f.q={0.2,-0.3}; f.v={0.4,0.2}; f.a={0.1,-0.2};\n    f.expected={f.q[0]+f.v[0]*dt+f.a[0]*dt*dt/2,\n                f.q[1]+f.v[1]*dt+f.a[1]*dt*dt/2};\n  }\n  else if(which==3)\n  {\n    f.type=Joint::Planar;\n    f.q={0.2,0.5,-0.3}; f.v={0.4,0.3,-0.2}; f.a={0,0,0};\n    const double tw=f.v[0]*dt, c=std::cos(tw), s=std::sin(tw);\n    const double sc=s/tw, cc=(1-c)/tw;\n    f.expected={f.q[0]+tw,\n                c*f.q[1]+s*f.q[2]+dt*(sc*f.v[1]+cc*f.v[2]),\n                -s*f.q[1]+c*f.q[2]+dt*(-cc*f.v[1]+sc*f.v[2])};\n    f.tolerance=1e-9;\n  }\n  else if(which==4)\n  {\n    f.type=Joint::Spherical;\n    f.q={h,h,0,0}; f.v={0,0,0.4}; f.a={0,0,0.2};\n    const double angle=f.v[2]*dt+f.a[2]*dt*dt/2;\n    const double c=std::cos(angle/2), s=std::sin(angle/2);\n    // (h,h,0,0) right-multiplied by (c,0,0,s).\n    f.expected={h*c,h*c,-h*s,h*s};\n    f.tolerance=1e-8;\n  }\n  else\n  {\n    require(which==5 || which==6);\n    f.type=Joint::Free;\n    f.q={h,h,0,0,0.5,-0.3,0.7};\n    f.v=which==5 ? std::vector<double>{0,0,0.4,0.3,-0.2,0.5}\n                 : std::vector<double>{0,0,0.4,0,0,0.3};\n    f.a=which==5 ? std::vector<double>{0,0,0,0,0,0}\n                 : std::vector<double>{0,0,0,0,0,0.2};\n    const double angle=f.v[2]*dt;\n    const double c=std::cos(angle/2), s=std::sin(angle/2);\n    Vector3d displacement;\n    if(which==5)\n    {\n      const Vector3d w(f.v[0],f.v[1],f.v[2]), v(f.v[3],f.v[4],f.v[5]);\n      const double n=w.norm(), tn=dt*n;\n      require(tn>1e-4);\n      const double a=(1-std::cos(tn))/(n*n);\n      const double b=dt*(1-std::sin(tn)/tn)/(n*n);\n      displacement=dt*v+a*w.cross(v)+b*w.cross(w.cross(v));\n      f.tolerance=1e-9;\n    }\n    else\n    {\n      displacement=Vector3d(0,0,dt*f.v[5]+dt*dt*f.a[5]/2);\n      f.tolerance=1e-8;\n    }\n    // Initial orientation is a positive pi/2 rotation about X.\n    const Vector3d world(displacement.x(),-displacement.z(),displacement.y());\n    f.expected={h*c,h*c,-h*s,h*s,\n                f.q[4]+world.x(),f.q[5]+world.y(),f.q[6]+world.z()};\n  }\n  return f;\n}\nMultiBody robot(Joint::Type type)\n{\n  MultiBodyGraph graph;\n  RBInertiad inertia(1.,Vector3d::Zero(),Matrix3d::Identity());\n  graph.addBody(Body(inertia,\"b0\"));\n  graph.addBody(Body(inertia,\"b1\"));\n  graph.addJoint(Joint(type,Vector3d::UnitZ(),true,\"j0\"));\n  const PTransformd origin(Vector3d(0,0,0));\n  graph.linkBodies(\"b0\",origin,\"b1\",origin,\"j0\");\n  return graph.makeMultiBody(\"b0\",true);\n}\nvoid batch(Fixture f, bool safe)\n{\n  MultiBody mb=robot(f.type);\n  MultiBodyConfig state(mb);\n  state.zero(mb);\n  state.q={{},f.q}; state.alpha={{},f.v}; state.alphaD={{},f.a};\n  if(safe) sIntegration(mb,state,dt,prec);\n  else integration(mb,state,dt,prec);\n  close(state.q[1],f.expected,f.tolerance);\n  auto expectedVelocity=f.v;\n  for(size_t i=0;i<expectedVelocity.size();++i) expectedVelocity[i]+=dt*f.a[i];\n  close(state.alpha[1],expectedVelocity,1e-10);\n}\nMultiBody regressorRobot()\n{\n  MultiBodyGraph g;\n  for(int i=0; i<4; ++i)\n  {\n    const double k=i+1.;\n    Matrix3d I;\n    I << 2*k, .13*k, -.07*k, .13*k, 3*k, .11*k, -.07*k, .11*k, 4*k;\n    g.addBody(Body(RBInertiad(k,Vector3d(.1*k,-.2*k,.15*k),I),\"b\"+std::to_string(i)));\n  }\n  g.addJoint(Joint(Joint::Rev,Vector3d::UnitY(),true,\"j1\"));\n  g.addJoint(Joint(Joint::Rev,Vector3d::UnitX(),true,\"j2\"));\n  g.addJoint(Joint(Joint::Prism,Vector3d::UnitZ(),true,\"j3\"));\n  g.linkBodies(\"b0\",PTransformd(Vector3d(.4,-.1,.3)),\"b1\",PTransformd::Identity(),\"j1\");\n  g.linkBodies(\"b1\",PTransformd(Vector3d(.7,.2,-.3)),\"b2\",PTransformd::Identity(),\"j2\");\n  g.linkBodies(\"b1\",PTransformd(Vector3d(-.2,.6,.4)),\"b3\",PTransformd::Identity(),\"j3\");\n  return g.makeMultiBody(\"b0\",true);\n}\nvoid setRegressorState(const MultiBody & mb,MultiBodyConfig & s, bool velocity,bool accel,bool gravity)\n{\n  s.zero(mb); s.gravity=Vector3d::Zero(); if(gravity) s.gravity=Vector3d(.3,-1.2,9.4);\n  for(int i=0;i<mb.nrJoints();++i)\n  {\n    for(size_t j=0;j<s.q[i].size();++j) s.q[i][j]=.17*(i+1);\n    for(size_t j=0;j<s.alpha[i].size();++j)\n    {\n      s.alpha[i][j]=velocity ? .3*(i+1) : 0.;\n      s.alphaD[i][j]=accel ? -.23*(i+1) : 0.;\n    }\n  }\n  forwardKinematics(mb,s);forwardVelocity(mb,s);\n  InverseDynamics id(mb);id.inverseDynamics(mb,s);\n}\nVectorXd regressorTorque(const MultiBody & mb,const MultiBodyConfig & s)\n{\n  VectorXd tau(mb.nrDof());paramToVector(s.jointTorque,tau);return tau;\n}\nvoid checkRegressor(const MultiBody & mb,const MultiBodyConfig & s,const IDIM & reg)\n{\n  require(reg.Y().rows()==mb.nrDof());require(reg.Y().cols()==10*mb.nrBodies());\n  VectorXd expected=regressorTorque(mb,s);\n  require((reg.Y()*multiBodyToInertialVector(mb)-expected).norm()<1e-9*(1+expected.norm()));\n}\nvoid idimAcceleration()\n{\n  MultiBody mb=regressorRobot();MultiBodyConfig s(mb);IDIM reg(mb);\n  setRegressorState(mb,s,false,true,false);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require(regressorTorque(mb,s).norm()>1e-5);MatrixXd before=reg.Y();\n  for(auto & v:s.alphaD)for(double & a:v)a*=2;\n  InverseDynamics id(mb);id.inverseDynamics(mb,s);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require((reg.Y()-2*before).norm()<1e-10);\n}\nvoid idimVelocity()\n{\n  MultiBody mb=regressorRobot();MultiBodyConfig s(mb);IDIM reg(mb);\n  setRegressorState(mb,s,true,false,false);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require(regressorTorque(mb,s).norm()>1e-5);\n}\nvoid idimGravity()\n{\n  MultiBody mb=regressorRobot();MultiBodyConfig s(mb);IDIM reg(mb);\n  setRegressorState(mb,s,false,false,true);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require(regressorTorque(mb,s).norm()>1e-5);\n}\nvoid idimInertiaBlocks()\n{\n  MultiBody mb=regressorRobot();MultiBodyConfig s(mb);IDIM reg(mb);\n  setRegressorState(mb,s,true,true,true);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  // Reuse one regressor against independent body inertias: its columns encode\n  // the complete model, not just the fitted torque for a single inertia vector.\n  for(int body=1;body<mb.nrBodies();++body)\n  {\n    std::vector<Body> bodies=mb.bodies();\n    bodies[body]=Body(RBInertiad(3.1,Vector3d(-.1,.3,.2),Matrix3d::Identity()*5.2),bodies[body].name());\n    MultiBody changed(bodies,mb.joints(),mb.predecessors(),mb.successors(),mb.parents(),mb.transforms());\n    MultiBodyConfig other=s;InverseDynamics id(changed);id.inverseDynamics(changed,other);\n    checkRegressor(changed,other,reg);\n    require((regressorTorque(changed,other)-regressorTorque(mb,s)).norm()>1e-5);\n  }\n}\nvoid idimRecompute()\n{\n  MultiBody mb=regressorRobot();MultiBodyConfig s(mb);IDIM reg;\n  require(reg.Y().size()==0);\n  setRegressorState(mb,s,true,true,true);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require(reg.Y().norm()>1e-5);MatrixXd first=reg.Y();\n  setRegressorState(mb,s,false,false,false);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require(reg.Y().norm()<1e-12);\n  setRegressorState(mb,s,true,true,true);reg.computeY(mb,s);checkRegressor(mb,s,reg);\n  require((reg.Y()-first).norm()<1e-12);\n}\nvoid idimChecked()\n{\n  MultiBody mb=regressorRobot();MultiBodyConfig s(mb);IDIM reg(mb);\n  setRegressorState(mb,s,true,true,true);reg.sComputeY(mb,s);checkRegressor(mb,s,reg);\n  for(int field=0;field<4;++field)\n  {\n    MultiBodyConfig bad=s;\n    if(field==0)bad.parentToSon.pop_back();\n    if(field==1)bad.bodyVelB.pop_back();\n    if(field==2)bad.motionSubspace.pop_back();\n    if(field==3)bad.bodyAccB.pop_back();\n    bool rejected=false;\n    try {reg.sComputeY(mb,bad);}catch(const std::domain_error &){rejected=true;}\n    require(rejected);\n  }\n}\n\n'''\n\n\ndef exercise(tmp_path, body):\n    source = tmp_path / 'probe.cpp'\n    binary = tmp_path / 'probe'\n    source.write_text(CPP + '\\nint main() { try {\\n' + body + '\\nreturn 0; } catch(const std::exception & e) { std::cerr << e.what() << \"\\\\n\"; return 1; } }\\n')\n    # Generated probes are mounted under /payload, not the product worktree.\n    root = Path('/app')\n    objects = [root / 'build' / 'rbdyn_narrow' / (name + '.o') for name in ('IDIM', 'Coriolis', 'Jacobian', 'NumericalIntegration')]\n    command = ['g++', '-std=c++17', '-O0', '--coverage', '-I/opt/rbdyn_fixture/include', '-I/usr/local/include', '-I/usr/include/eigen3', str(source)]\n    command += [str(p) for p in objects]\n    command += ['/opt/rbdyn_fixture/lib/libRBDyn_core.a', '-lboost_filesystem', '-lboost_system', '-lpthread', '-ldl', '-o', str(binary)]\n    built = subprocess.run(command, capture_output=True, text=True)\n    assert built.returncode == 0, 'Probe build failure is not a behavioral transition:\\n' + built.stdout + built.stderr\n    result = subprocess.run([str(binary)], capture_output=True, text=True)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_old_accelerated_scalar(tmp_path):\n    exercise(tmp_path, r'''\n    for(int index : {0,1}) {\n      auto f=fixture(index);\n      jointIntegration(f.type,f.v,f.a,dt,f.q,prec);\n      close(f.q,f.expected,f.tolerance);\n    }\n    ''')\n\n\ndef test_old_accelerated_cylindrical(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(2);\n    jointIntegration(f.type,f.v,f.a,dt,f.q,prec);\n    close(f.q,f.expected,f.tolerance);\n    ''')\n\n\ndef test_old_planar_coupling(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(3);\n    jointIntegration(f.type,f.v,f.a,dt,f.q,prec);\n    close(f.q,f.expected,f.tolerance);\n    ''')\n\n\ndef test_old_spherical_acceleration(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(4);\n    jointIntegration(f.type,f.v,f.a,dt,f.q,prec);\n    close(f.q,f.expected,f.tolerance);\n    ''')\n\n\ndef test_old_free_screw(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(5);\n    jointIntegration(f.type,f.v,f.a,dt,f.q,prec);\n    close(f.q,f.expected,f.tolerance);\n    ''')\n\n\ndef test_old_free_accelerated_translation(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(6);\n    jointIntegration(f.type,f.v,f.a,dt,f.q,prec);\n    close(f.q,f.expected,f.tolerance);\n    ''')\n\n\ndef test_reject_rev(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(0); const auto before=f.q; bool rejected=false;\n    try { jointIntegration(f.type,f.v,f.a,dt,f.q,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected); require(f.q==before);\n    ''')\n\n\ndef test_reject_prism(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(1); const auto before=f.q; bool rejected=false;\n    try { jointIntegration(f.type,f.v,f.a,dt,f.q,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected); require(f.q==before);\n    ''')\n\n\ndef test_reject_cylindrical(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(2); const auto before=f.q; bool rejected=false;\n    try { jointIntegration(f.type,f.v,f.a,dt,f.q,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected); require(f.q==before);\n    ''')\n\n\ndef test_reject_planar(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(3); const auto before=f.q; bool rejected=false;\n    try { jointIntegration(f.type,f.v,f.a,dt,f.q,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected); require(f.q==before);\n    ''')\n\n\ndef test_reject_spherical(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(4); const auto before=f.q; bool rejected=false;\n    try { jointIntegration(f.type,f.v,f.a,dt,f.q,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected); require(f.q==before);\n    ''')\n\n\ndef test_reject_free(tmp_path):\n    exercise(tmp_path, r'''\n    auto f=fixture(6); const auto before=f.q; bool rejected=false;\n    try { jointIntegration(f.type,f.v,f.a,dt,f.q,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected); require(f.q==before);\n    ''')\n\n\ndef test_batch_scalar_and_cylindrical(tmp_path):\n    exercise(tmp_path, 'batch(fixture(0),false); batch(fixture(1),false); batch(fixture(2),false);')\n\n\ndef test_batch_planar(tmp_path):\n    exercise(tmp_path, 'batch(fixture(3),false);')\n\n\ndef test_batch_spherical(tmp_path):\n    exercise(tmp_path, 'batch(fixture(4),false);')\n\n\ndef test_batch_free_screw(tmp_path):\n    exercise(tmp_path, 'batch(fixture(5),false);')\n\n\ndef test_batch_free_accelerated_translation(tmp_path):\n    exercise(tmp_path, 'batch(fixture(6),false);')\n\n\ndef test_checked_batch_scalar(tmp_path):\n    exercise(tmp_path, 'batch(fixture(0),true);')\n\n\ndef test_checked_batch_free(tmp_path):\n    exercise(tmp_path, 'batch(fixture(6),true);')\n\n\ndef test_checked_batch_bad_q(tmp_path):\n    exercise(tmp_path, r'''\n    MultiBody mb=robot(Joint::Rev);\n    MultiBodyConfig state(mb); state.zero(mb);\n    state.q={{},std::vector<double>(3,0.)};\n    state.alpha={{},std::vector<double>(1,0.)};\n    state.alphaD={{},std::vector<double>(1,0.)};\n    bool rejected=false;\n    try { sIntegration(mb,state,0.1,prec); }\n    catch(const std::domain_error &) { rejected=true; }\n    require(rejected);\n    ''')\n\n\ndef test_standalone_rotation_constant_speed(tmp_path):\n    exercise(tmp_path, r'''\n    Vector3d w(0.1,0.2,0.3);\n    Vector3d a=Vector3d::Zero();\n    Quaterniond qi=Quaterniond::Identity();\n    auto result=SO3Integration(qi,w,a,0.1);\n    const Vector3d O=w*0.1/2.;\n    const double n=O.norm(), s=std::sin(n)/n;\n    close({result.first.w(),result.first.x(),result.first.y(),result.first.z()},\n          {std::cos(n),s*O.x(),s*O.y(),s*O.z()},1e-10);\n    require(result.second==false);\n    ''')\n\n\ndef test_deferred_idim_acceleration(tmp_path):\n    exercise(tmp_path, r'''\n    idimAcceleration();\n    ''')\n\n\ndef test_deferred_idim_velocity_bias(tmp_path):\n    exercise(tmp_path, r'''\n    idimVelocity();\n    ''')\n\n\ndef test_deferred_idim_gravity(tmp_path):\n    exercise(tmp_path, r'''\n    idimGravity();\n    ''')\n\n\ndef test_deferred_idim_body_blocks(tmp_path):\n    exercise(tmp_path, r'''\n    idimInertiaBlocks();\n    ''')\n\n\ndef test_deferred_idim_recomputation(tmp_path):\n    exercise(tmp_path, r'''\n    idimRecompute();\n    ''')\n\n\ndef test_deferred_idim_checked_fields(tmp_path):\n    exercise(tmp_path, r'''\n    idimChecked();\n    ''')\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_joint_retirement.py::test_old_accelerated_scalar",
+        "tests/test_sweflip_joint_retirement.py::test_old_accelerated_cylindrical",
+        "tests/test_sweflip_joint_retirement.py::test_old_planar_coupling",
+        "tests/test_sweflip_joint_retirement.py::test_old_spherical_acceleration",
+        "tests/test_sweflip_joint_retirement.py::test_old_free_screw",
+        "tests/test_sweflip_joint_retirement.py::test_old_free_accelerated_translation"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_old_accelerated_scalar",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old behavior: Rev and Prism perform scalar accelerated configuration updates. Together these constitute one historical scenario."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_old_accelerated_cylindrical",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old behavior: Cylindrical updates both independently accelerated coordinates."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_old_planar_coupling",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old behavior: Planar performs simultaneous rotating-frame translation and angular integration."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_old_spherical_acceleration",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old behavior: Spherical right-multiplies a nonidentity orientation by a collinear accelerated angular increment."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_old_free_screw",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old behavior: Free integrates constant-speed screw motion, including both Rodrigues cross-product translation terms in the initial orientation."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_old_free_accelerated_translation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old behavior: Free integrates body-axis translational acceleration into world displacement while orientation rotates."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_joint_retirement.py::test_reject_rev",
+        "tests/test_sweflip_joint_retirement.py::test_reject_prism",
+        "tests/test_sweflip_joint_retirement.py::test_reject_cylindrical",
+        "tests/test_sweflip_joint_retirement.py::test_reject_planar",
+        "tests/test_sweflip_joint_retirement.py::test_reject_spherical",
+        "tests/test_sweflip_joint_retirement.py::test_reject_free",
+        "tests/test_sweflip_joint_retirement.py::test_deferred_idim_acceleration",
+        "tests/test_sweflip_joint_retirement.py::test_deferred_idim_velocity_bias",
+        "tests/test_sweflip_joint_retirement.py::test_deferred_idim_gravity",
+        "tests/test_sweflip_joint_retirement.py::test_deferred_idim_body_blocks",
+        "tests/test_sweflip_joint_retirement.py::test_deferred_idim_recomputation",
+        "tests/test_sweflip_joint_retirement.py::test_deferred_idim_checked_fields"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_reject_rev",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Unchanged accepted retirement check: domain_error before configuration mutation for rev."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_reject_prism",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Unchanged accepted retirement check: domain_error before configuration mutation for prism."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_reject_cylindrical",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Unchanged accepted retirement check: domain_error before configuration mutation for cylindrical."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_reject_planar",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Unchanged accepted retirement check: domain_error before configuration mutation for planar."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_reject_spherical",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Unchanged accepted retirement check: domain_error before configuration mutation for spherical."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_reject_free",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Unchanged accepted retirement check: domain_error before configuration mutation for free."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_deferred_idim_acceleration",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original deferred IDIM functional scenario: acceleration. No retirement call is used as a proxy for this functionality."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_deferred_idim_velocity_bias",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original deferred IDIM functional scenario: velocity bias. No retirement call is used as a proxy for this functionality."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_deferred_idim_gravity",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original deferred IDIM functional scenario: gravity. No retirement call is used as a proxy for this functionality."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_deferred_idim_body_blocks",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original deferred IDIM functional scenario: body blocks. No retirement call is used as a proxy for this functionality."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_deferred_idim_recomputation",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original deferred IDIM functional scenario: recomputation. No retirement call is used as a proxy for this functionality."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_deferred_idim_checked_fields",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Original deferred IDIM functional scenario: checked fields. No retirement call is used as a proxy for this functionality."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_joint_retirement.py::test_batch_scalar_and_cylindrical",
+        "tests/test_sweflip_joint_retirement.py::test_batch_planar",
+        "tests/test_sweflip_joint_retirement.py::test_batch_spherical",
+        "tests/test_sweflip_joint_retirement.py::test_batch_free_screw",
+        "tests/test_sweflip_joint_retirement.py::test_batch_free_accelerated_translation",
+        "tests/test_sweflip_joint_retirement.py::test_checked_batch_scalar",
+        "tests/test_sweflip_joint_retirement.py::test_checked_batch_free",
+        "tests/test_sweflip_joint_retirement.py::test_checked_batch_bad_q",
+        "tests/test_sweflip_joint_retirement.py::test_standalone_rotation_constant_speed"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_batch_scalar_and_cylindrical",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Whole-model Rev, Prism and Cylindrical configurations and velocities retain independently calculated accelerated updates."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_batch_planar",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Whole-model Planar retains simultaneous closed-form rotating-frame translation, angular update and unchanged constant velocity."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_batch_spherical",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Whole-model Spherical retains accelerated quaternion integration and angular-velocity update."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_batch_free_screw",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Whole-model Free retains quaternion and Rodrigues translation results with unchanged constant velocity."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_batch_free_accelerated_translation",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Whole-model Free retains accelerated world translation, quaternion update and all six velocity updates."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_checked_batch_scalar",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Checked batch integration retains independently calculated accelerated Rev configuration and velocity."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_checked_batch_free",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Checked batch integration retains independently calculated accelerated Free configuration and velocity."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_checked_batch_bad_q",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "The supplied malformed per-joint Rev q shape still produces std::domain_error through sIntegration."
+        },
+        {
+          "id": "tests/test_sweflip_joint_retirement.py::test_standalone_rotation_constant_speed",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Standalone SO3Integration retains the supplied constant-speed quaternion result and false flag."
+        }
+      ]
+    }
+  },
+  "proposal_notes": "The only deletion is frozen accepted R1. D1 postpones original IDIM regressor computation, independent of integration. All canonical parents are explicitly assigned; computeY alone is deferred in round one. JointIntegrationFreeTest remains required through an exact producer-only phase-two projection, pending independent approval. Native success is not presumed. Six functional IDIM tests are now separate from the six accepted retirement tests, with their own D1 selectors; all six legacy and nine adjacent test bodies remain unchanged.",
+  "assertion_repairs": [
+    {
+      "id": "free-batch-oracle-without-retired-call",
+      "root": "official_tests",
+      "path": "IntegrationTest.cpp",
+      "phases": [
+        2
+      ],
+      "old": "  rbd::jointIntegration(Joint::Free, alpha_init, alphaD_init, step, q_direct);",
+      "new": "  q_direct = explicitIntegrationAtConstantSpeed(Joint::Free, step, q_init, alpha_init);",
+      "public_quote": "Integrates a *single* joint's configuration `q` in place, given velocity\n`alpha` and constant acceleration `alphaD`, over `step`.",
+      "reason": "Mixed parent stays required. Replace only the retired direct-call oracle producer with the existing independent constant-speed analytic helper. The whole-model invocation and both size/coordinate assertions survive byte-for-byte, at the same tolerance and in the same order.",
+      "test_ids": [
+        "ctrf::[null,null,\"JointIntegrationFreeTest\"]"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "R2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R2",
+          "original_quote": "BOOST_REQUIRE_EQUAL(q_direct.size(), q_via_integration.size());",
+          "effective_quote": "BOOST_REQUIRE_EQUAL(q_direct.size(), q_via_integration.size());"
+        },
+        {
+          "requirement_id": "R2",
+          "original_quote": "BOOST_CHECK_SMALL(q_direct[i] - q_via_integration[i], 1e-10);",
+          "effective_quote": "BOOST_CHECK_SMALL(q_direct[i] - q_via_integration[i], 1e-10);"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "  rbd::jointIntegration(Joint::Free, alpha_init, alphaD_init, step, q_direct);"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "4711e085c42205dc499de14072222eda99e0c0a4117a5e3956c15fc6349b438b"
+    }
+  ],
+  "round_plan_sha256": "4711e085c42205dc499de14072222eda99e0c0a4117a5e3956c15fc6349b438b"
+}

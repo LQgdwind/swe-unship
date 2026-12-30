@@ -1,0 +1,367 @@
+{
+  "reference_edits": [
+    {
+      "path": "src/django_migration_linter/sql_analyser/base.py",
+      "old": "from __future__ import annotations\n\nimport logging\nimport re\nfrom copy import deepcopy\nfrom dataclasses import dataclass\nfrom enum import Enum\nfrom typing import Callable, Iterable\n\nlogger = logging.getLogger(\"django_migration_linter\")\n\n\ndef find_check_from_code(checks: list[Check], code: str) -> Check | None:\n    return next((c for c in checks if c.code == code), None)\n\n\ndef update_migration_checks(\n    base_checks: list[Check], specific_checks: list[Check]\n) -> list[Check]:\n    new_checks = deepcopy(base_checks)\n    for override_check in specific_checks:\n        migration_check = find_check_from_code(new_checks, override_check.code)\n\n        if migration_check is None or not override_check.code:\n            migration_check = deepcopy(override_check)\n            new_checks.append(migration_check)\n\n        for field in override_check.__dataclass_fields__:\n            setattr(migration_check, field, getattr(override_check, field))\n    return new_checks\n\n\ndef has_not_null_column(sql_statements: list[str], **kwargs) -> bool:\n    # TODO: improve to detect that the same column is concerned\n    not_null_column = False\n    has_default_value = False\n\n    for sql in sql_statements:\n        if re.search(\"(?<!DROP )(?<!IS )NOT NULL\", sql) and not (\n            sql.startswith(\"CREATE TABLE\")\n            or sql.startswith(\"CREATE INDEX\")\n            or sql.startswith(\"CREATE UNIQUE INDEX\")\n        ):\n            not_null_column = True\n        if re.search(\"DEFAULT (?!NULL).*NOT NULL\", sql):\n            has_default_value = True\n        if \"SET DEFAULT\" in sql and \"SET DEFAULT NULL\" not in sql:\n            has_default_value = True\n        if \"DROP DEFAULT\" in sql:\n            has_default_value = False\n\n    return not_null_column and not has_default_value\n\n\nclass CheckMode(Enum):\n    \"\"\"\n    Defines whether the Check.fn gets a str or a list[str] as first parameter.\n    \"\"\"\n\n    ONE_LINER = 1\n    TRANSACTION = 2\n\n\nclass CheckType(Enum):\n    ERROR = 1\n    WARNING = 2\n\n\n@dataclass\nclass Check:\n    \"\"\"\n    Represents a check that will be done against SQL statement(s).\n    \"\"\"\n\n    code: str\n    fn: Callable\n    message: str\n    mode: CheckMode\n    type: CheckType\n\n\n@dataclass\nclass Issue:\n    code: str\n    message: str\n    table: str | None = None\n    column: str | None = None\n\n\nclass BaseAnalyser:\n    base_migration_checks: list[Check] = [\n        Check(\n            code=\"RENAME_TABLE\",\n            fn=lambda sql, **kw: re.search(\"RENAME TABLE\", sql)\n            or re.search(\"ALTER TABLE .* RENAME TO\", sql),\n            message=\"RENAMING tables\",\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.ERROR,\n        ),\n        Check(\n            code=\"NOT_NULL\",\n            fn=has_not_null_column,\n            message=\"NOT NULL constraint on columns\",\n            mode=CheckMode.TRANSACTION,\n            type=CheckType.ERROR,\n        ),\n        Check(\n            code=\"DROP_COLUMN\",\n            fn=lambda sql, **kw: re.search(\"DROP COLUMN\", sql),\n            message=\"DROPPING columns\",\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.ERROR,\n        ),\n        Check(\n            code=\"DROP_TABLE\",\n            fn=lambda sql, **kw: sql.startswith(\"DROP TABLE\"),\n            message=\"DROPPING table\",\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.ERROR,\n        ),\n        Check(\n            code=\"RENAME_COLUMN\",\n            fn=lambda sql, **kw: re.search(\"ALTER TABLE .* CHANGE\", sql)\n            or re.search(\"ALTER TABLE .* RENAME COLUMN\", sql),\n            message=\"RENAMING columns\",\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.ERROR,\n        ),\n        Check(\n            code=\"ALTER_COLUMN\",\n            fn=lambda sql, **kw: re.search(\"ALTER TABLE .* ALTER COLUMN .* TYPE\", sql),\n            message=(\n                \"ALTERING columns (Could be backward compatible. \"\n                \"You may ignore this migration.)\"\n            ),\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.ERROR,\n        ),\n    ]\n\n    migration_checks: list[Check] = []\n\n    def __init__(self, exclude_migration_tests: Iterable[str] | None):\n        self.exclude_migration_tests: Iterable[str] = exclude_migration_tests or []\n        self.errors: list[Issue] = []\n        self.warnings: list[Issue] = []\n        self.ignored: list[Issue] = []\n        self.migration_checks = update_migration_checks(\n            self.base_migration_checks, self.migration_checks\n        )\n\n    def analyse(self, sql_statements: list[str]) -> None:\n        for statement in sql_statements:\n            for test in self.one_line_migration_checks:\n                self._check_sql(test, sql=statement)\n\n        for test in self.transaction_migration_checks:\n            self._check_sql(test, sql=sql_statements)\n\n    @property\n    def one_line_migration_checks(self) -> Iterable[Check]:\n        return (c for c in self.migration_checks if c.mode == CheckMode.ONE_LINER)\n\n    @property\n    def transaction_migration_checks(self) -> Iterable[Check]:\n        return (c for c in self.migration_checks if c.mode == CheckMode.TRANSACTION)\n\n    def _check_sql(self, check: Check, sql: list[str] | str) -> None:\n        if check.fn(sql, errors=self.errors):\n            if check.code in self.exclude_migration_tests:\n                action = \"IGNORED\"\n                list_to_add = self.ignored\n            elif check.type == CheckType.WARNING:\n                action = \"WARNING\"\n                list_to_add = self.warnings\n            else:\n                action = \"ERROR\"\n                list_to_add = self.errors\n            logger.debug(\"Testing %s -- %s\", sql, action)\n            issue = self.build_issue(migration_check=check, sql_statement=sql)\n            list_to_add.append(issue)\n        else:\n            logger.debug(\"Testing %s -- PASSED\", sql)\n\n    def build_issue(\n        self, migration_check: Check, sql_statement: list[str] | str\n    ) -> Issue:\n        table = self.detect_table(sql_statement)\n        col = self.detect_column(sql_statement)\n        return Issue(\n            code=migration_check.code,\n            message=migration_check.message,\n            table=table,\n            column=col,\n        )\n\n    @staticmethod\n    def detect_table(sql: list[str] | str) -> str | None:\n        if isinstance(sql, str):\n            regex_result = re.search(\"TABLE [`\\\"'](.*?)[`\\\"']\", sql, re.IGNORECASE)\n            if regex_result:\n                return regex_result.group(1)\n        return None\n\n    @staticmethod\n    def detect_column(sql: list[str] | str) -> str | None:\n        if isinstance(sql, str):\n            regex_result = re.search(\"COLUMN [`\\\"'](.*?)[`\\\"']\", sql, re.IGNORECASE)\n            if regex_result:\n                return regex_result.group(1)\n        return None\n",
+      "new": "from __future__ import annotations\r\n\r\nimport logging\r\nimport re\r\nfrom copy import deepcopy\r\nfrom dataclasses import dataclass\r\nfrom enum import Enum\r\nfrom typing import Callable, Iterable\r\n\r\nlogger = logging.getLogger(\"django_migration_linter\")\r\n\r\n\r\ndef find_check_from_code(checks: list[Check], code: str) -> Check | None:\r\n    return next((c for c in checks if c.code == code), None)\r\n\r\n\r\ndef update_migration_checks(\r\n    base_checks: list[Check], specific_checks: list[Check]\r\n) -> list[Check]:\r\n    new_checks = deepcopy(base_checks)\r\n    for override_check in specific_checks:\r\n        migration_check = find_check_from_code(new_checks, override_check.code)\r\n\r\n        if migration_check is None or not override_check.code:\r\n            migration_check = deepcopy(override_check)\r\n            new_checks.append(migration_check)\r\n\r\n        for field in override_check.__dataclass_fields__:\r\n            setattr(migration_check, field, getattr(override_check, field))\r\n    return new_checks\r\n\r\n\r\ndef has_not_null_column(sql_statements: list[str], **kwargs) -> bool:\r\n    # TODO: improve to detect that the same column is concerned\r\n    not_null_column = False\r\n    has_default_value = False\r\n\r\n    for sql in sql_statements:\r\n        if re.search(\"(?<!DROP )(?<!IS )NOT NULL\", sql) and not (\r\n            sql.startswith(\"CREATE TABLE\")\r\n            or sql.startswith(\"CREATE INDEX\")\r\n            or sql.startswith(\"CREATE UNIQUE INDEX\")\r\n        ):\r\n            not_null_column = True\r\n        if re.search(\"DEFAULT (?!NULL).*NOT NULL\", sql):\r\n            has_default_value = True\r\n        if \"SET DEFAULT\" in sql and \"SET DEFAULT NULL\" not in sql:\r\n            has_default_value = True\r\n        if \"DROP DEFAULT\" in sql:\r\n            has_default_value = False\r\n\r\n    return not_null_column and not has_default_value\r\n\r\n\r\ndef has_add_unique(sql_statements: list[str], **kwargs) -> bool:\r\n    # Capture every qualified component, not just the first quoted identifier.\r\n    # Keep dots inside quoted names distinct from qualification separators.\r\n    identifier = r'(?:\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|[^\\s.()\"`]+)'\r\n    table_name = rf\"{identifier}(?:\\.{identifier})*\"\r\n    for sql in sql_statements:\r\n        regex_result = re.search(\r\n            \"ALTER TABLE (.*) ADD CONSTRAINT .* UNIQUE\", sql\r\n        ) or re.search(\r\n            rf\"CREATE UNIQUE INDEX .* ON ({table_name})\", sql\r\n        )\r\n        if not regex_result:\r\n            continue\r\n\r\n        concerned_table = regex_result.group(1)\r\n        table_is_added_in_transaction = any(\r\n            re.search(rf\"^CREATE TABLE {re.escape(concerned_table)}(?=\\s|\\()\", statement)\r\n            for statement in sql_statements\r\n        )\r\n        # An exempt addition must not hide a later addition on an existing table.\r\n        if not table_is_added_in_transaction:\r\n            return True\r\n    return False\r\n\r\n\r\nclass CheckMode(Enum):\r\n    \"\"\"\r\n    Defines whether the Check.fn gets a str or a list[str] as first parameter.\r\n    \"\"\"\r\n\r\n    ONE_LINER = 1\r\n    TRANSACTION = 2\r\n\r\n\r\nclass CheckType(Enum):\r\n    ERROR = 1\r\n    WARNING = 2\r\n\r\n\r\n@dataclass\r\nclass Check:\r\n    \"\"\"\r\n    Represents a check that will be done against SQL statement(s).\r\n    \"\"\"\r\n\r\n    code: str\r\n    fn: Callable\r\n    message: str\r\n    mode: CheckMode\r\n    type: CheckType\r\n\r\n\r\n@dataclass\r\nclass Issue:\r\n    code: str\r\n    message: str\r\n    table: str | None = None\r\n    column: str | None = None\r\n\r\n\r\nclass BaseAnalyser:\r\n    base_migration_checks: list[Check] = [\r\n        Check(\r\n            code=\"RENAME_TABLE\",\r\n            fn=lambda sql, **kw: re.search(\"RENAME TABLE\", sql)\r\n            or re.search(\"ALTER TABLE .* RENAME TO\", sql),\r\n            message=\"RENAMING tables\",\r\n            mode=CheckMode.ONE_LINER,\r\n            type=CheckType.ERROR,\r\n        ),\r\n        Check(\r\n            code=\"NOT_NULL\",\r\n            fn=has_not_null_column,\r\n            message=\"NOT NULL constraint on columns\",\r\n            mode=CheckMode.TRANSACTION,\r\n            type=CheckType.ERROR,\r\n        ),\r\n        Check(\r\n            code=\"DROP_COLUMN\",\r\n            fn=lambda sql, **kw: re.search(\"DROP COLUMN\", sql),\r\n            message=\"DROPPING columns\",\r\n            mode=CheckMode.ONE_LINER,\r\n            type=CheckType.ERROR,\r\n        ),\r\n        Check(\r\n            code=\"DROP_TABLE\",\r\n            fn=lambda sql, **kw: sql.startswith(\"DROP TABLE\"),\r\n            message=\"DROPPING table\",\r\n            mode=CheckMode.ONE_LINER,\r\n            type=CheckType.ERROR,\r\n        ),\r\n        Check(\r\n            code=\"RENAME_COLUMN\",\r\n            fn=lambda sql, **kw: re.search(\"ALTER TABLE .* CHANGE\", sql)\r\n            or re.search(\"ALTER TABLE .* RENAME COLUMN\", sql),\r\n            message=\"RENAMING columns\",\r\n            mode=CheckMode.ONE_LINER,\r\n            type=CheckType.ERROR,\r\n        ),\r\n        Check(\r\n            code=\"ALTER_COLUMN\",\r\n            fn=lambda sql, **kw: re.search(\"ALTER TABLE .* ALTER COLUMN .* TYPE\", sql),\r\n            message=(\r\n                \"ALTERING columns (Could be backward compatible. \"\r\n                \"You may ignore this migration.)\"\r\n            ),\r\n            mode=CheckMode.ONE_LINER,\r\n            type=CheckType.ERROR,\r\n        ),\r\n        Check(\r\n            code=\"ADD_UNIQUE\",\r\n            fn=has_add_unique,\r\n            message=\"ADDING unique constraint\",\r\n            mode=CheckMode.TRANSACTION,\r\n            type=CheckType.ERROR,\r\n        ),\r\n    ]\r\n\r\n    migration_checks: list[Check] = []\r\n\r\n    def __init__(self, exclude_migration_tests: Iterable[str] | None):\r\n        self.exclude_migration_tests: Iterable[str] = exclude_migration_tests or []\r\n        self.errors: list[Issue] = []\r\n        self.warnings: list[Issue] = []\r\n        self.ignored: list[Issue] = []\r\n        self.migration_checks = update_migration_checks(\r\n            self.base_migration_checks, self.migration_checks\r\n        )\r\n\r\n    def analyse(self, sql_statements: list[str]) -> None:\r\n        for statement in sql_statements:\r\n            for test in self.one_line_migration_checks:\r\n                self._check_sql(test, sql=statement)\r\n\r\n        for test in self.transaction_migration_checks:\r\n            self._check_sql(test, sql=sql_statements)\r\n\r\n    @property\r\n    def one_line_migration_checks(self) -> Iterable[Check]:\r\n        return (c for c in self.migration_checks if c.mode == CheckMode.ONE_LINER)\r\n\r\n    @property\r\n    def transaction_migration_checks(self) -> Iterable[Check]:\r\n        return (c for c in self.migration_checks if c.mode == CheckMode.TRANSACTION)\r\n\r\n    def _check_sql(self, check: Check, sql: list[str] | str) -> None:\r\n        if check.fn(sql, errors=self.errors):\r\n            if check.code in self.exclude_migration_tests:\r\n                action = \"IGNORED\"\r\n                list_to_add = self.ignored\r\n            elif check.type == CheckType.WARNING:\r\n                action = \"WARNING\"\r\n                list_to_add = self.warnings\r\n            else:\r\n                action = \"ERROR\"\r\n                list_to_add = self.errors\r\n            logger.debug(\"Testing %s -- %s\", sql, action)\r\n            issue = self.build_issue(migration_check=check, sql_statement=sql)\r\n            list_to_add.append(issue)\r\n        else:\r\n            logger.debug(\"Testing %s -- PASSED\", sql)\r\n\r\n    def build_issue(\r\n        self, migration_check: Check, sql_statement: list[str] | str\r\n    ) -> Issue:\r\n        table = self.detect_table(sql_statement)\r\n        col = self.detect_column(sql_statement)\r\n        return Issue(\r\n            code=migration_check.code,\r\n            message=migration_check.message,\r\n            table=table,\r\n            column=col,\r\n        )\r\n\r\n    @staticmethod\r\n    def detect_table(sql: list[str] | str) -> str | None:\r\n        if isinstance(sql, str):\r\n            regex_result = re.search(\"TABLE [`\\\"'](.*?)[`\\\"']\", sql, re.IGNORECASE)\r\n            if regex_result:\r\n                return regex_result.group(1)\r\n        return None\r\n\r\n    @staticmethod\r\n    def detect_column(sql: list[str] | str) -> str | None:\r\n        if isinstance(sql, str):\r\n            regex_result = re.search(\"COLUMN [`\\\"'](.*?)[`\\\"']\", sql, re.IGNORECASE)\r\n            if regex_result:\r\n                return regex_result.group(1)\r\n        return None\r\n"
+    },
+    {
+      "path": "src/django_migration_linter/sql_analyser/postgresql.py",
+      "old": "from __future__ import annotations\n\nimport re\n\nfrom .base import BaseAnalyser, Check, CheckMode, CheckType\n\n\ndef has_create_index_in_transaction(sql_statements: list[str], **kwargs) -> bool:\n    \"\"\"Return if a migration opens a transaction, acquires EXCLUSIVE lock, then indexes.\n\n    Any locks that are obtained after a transaction is opened will not be released\n    until that transaction either commits or rolls back.\n\n    Accordingly, it's extremely important that a migration avoid any long-running\n    queries while exclusive locks are held.\n\n    Building an index is generally a long-running operation. A standard index\n    creation (that is, avoiding use of `CONCURRENTLY`) can be safe to run on\n    tables which are small in size and/or read-heavy. (`CREATE INDEX` only\n    prevents writes to a table; reads are allowed during index creation).\n\n    This check is a stricter version of `CREATE_INDEX` -- if a team wishes\n    to build indices nonconcurrently, it's imperative to be mindful of locks.\n    \"\"\"\n    if not (sql_statements and sql_statements[0].startswith(\"BEGIN\")):\n        return False\n\n    for i, sql in enumerate(sql_statements):\n        # If any statements acquire an exclusive lock, complain about index creation\n        # later.\n        # Nearly every single `ALTER TABLE` command requires an exclusive lock:\n        #     https://www.postgresql.org/docs/current/sql-altertable.html\n        # (Most common example is `ALTER TABLE... ADD COLUMN`, then later\n        # `CREATE INDEX`)\n        if sql.startswith(\"ALTER TABLE\"):\n            return has_create_index(sql_statements, ignore_concurrently=False)\n    return False\n\n\ndef has_create_index(\n    sql_statements: list[str], ignore_concurrently: bool = True, **kwargs\n) -> bool:\n    regex_result = None\n    for i, sql in enumerate(sql_statements):\n        regex_result = re.search(r\"CREATE (UNIQUE )?INDEX.*ON (.*) \\(\", sql)\n        if ignore_concurrently and re.search(\"INDEX CONCURRENTLY\", sql):\n            regex_result = None\n        if regex_result:\n            break\n    if not regex_result:\n        return False\n\n    preceding_sql_statements = sql_statements[:i]\n    concerned_table = regex_result.group(2)\n    table_is_added_in_transaction = any(\n        sql.startswith(f\"CREATE TABLE {concerned_table}\")\n        for sql in preceding_sql_statements\n    )\n    return not table_is_added_in_transaction\n\n\nclass PostgresqlAnalyser(BaseAnalyser):\n    migration_checks: list[Check] = [\n        Check(\n            code=\"CREATE_INDEX\",\n            fn=has_create_index,\n            message=\"CREATE INDEX locks table\",\n            mode=CheckMode.TRANSACTION,\n            type=CheckType.WARNING,\n        ),\n        Check(\n            code=\"CREATE_INDEX_EXCLUSIVE\",\n            fn=has_create_index_in_transaction,\n            message=\"CREATE INDEX prolongs transaction, delaying lock release\",\n            mode=CheckMode.TRANSACTION,\n            type=CheckType.WARNING,\n        ),\n        Check(\n            code=\"DROP_INDEX\",\n            fn=lambda sql, **kw: re.search(\"DROP INDEX\", sql)\n            and not re.search(\"INDEX CONCURRENTLY\", sql),\n            message=\"DROP INDEX locks table\",\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.WARNING,\n        ),\n        Check(\n            code=\"REINDEX\",\n            fn=lambda sql, **kw: sql.startswith(\"REINDEX\"),\n            message=\"REINDEX locks table\",\n            mode=CheckMode.ONE_LINER,\n            type=CheckType.WARNING,\n        ),\n    ]\n",
+      "new": "from __future__ import annotations\n\nimport re\n\nfrom .base import BaseAnalyser, Check, CheckMode, CheckType\n\n\ndef has_create_index_in_transaction(sql_statements: list[str], **kwargs) -> bool:\n    \"\"\"Return if a migration opens a transaction, acquires EXCLUSIVE lock, then indexes.\n\n    Any locks that are obtained after a transaction is opened will not be released\n    until that transaction either commits or rolls back.\n\n    Accordingly, it's extremely important that a migration avoid any long-running\n    queries while exclusive locks are held.\n\n    Building an index is generally a long-running operation. A standard index\n    creation (that is, avoiding use of `CONCURRENTLY`) can be safe to run on\n    tables which are small in size and/or read-heavy. (`CREATE INDEX` only\n    prevents writes to a table; reads are allowed during index creation).\n\n    This check is a stricter version of `CREATE_INDEX` -- if a team wishes\n    to build indices nonconcurrently, it's imperative to be mindful of locks.\n    \"\"\"\n    if not (sql_statements and sql_statements[0].startswith(\"BEGIN\")):\n        return False\n\n    for i, sql in enumerate(sql_statements):\n        # If any statements acquire an exclusive lock, complain about index creation\n        # later.\n        # Nearly every single `ALTER TABLE` command requires an exclusive lock:\n        #     https://www.postgresql.org/docs/current/sql-altertable.html\n        # (Most common example is `ALTER TABLE... ADD COLUMN`, then later\n        # `CREATE INDEX`)\n        if sql.startswith(\"ALTER TABLE\"):\n            return has_create_index(sql_statements, ignore_concurrently=False)\n    return False\n\n\ndef has_create_index(\n    sql_statements: list[str], ignore_concurrently: bool = True, **kwargs\n) -> bool:\n    regex_result = None\n    for i, sql in enumerate(sql_statements):\n        regex_result = re.search(r\"CREATE (UNIQUE )?INDEX.*ON (.*) \\(\", sql)\n        if ignore_concurrently and re.search(\"INDEX CONCURRENTLY\", sql):\n            regex_result = None\n        if regex_result:\n            break\n    if not regex_result:\n        return False\n\n    preceding_sql_statements = sql_statements[:i]\n    concerned_table = regex_result.group(2)\n    table_is_added_in_transaction = any(\n        sql.startswith(f\"CREATE TABLE {concerned_table}\")\n        for sql in preceding_sql_statements\n    )\n    return not table_is_added_in_transaction\n\n\nclass PostgresqlAnalyser(BaseAnalyser):\n    pass\n"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_unique.py": "import json\nimport os\nimport subprocess\nimport sys\n\n\ndef _unique_pipeline(tmp_path, sql=None, analyser=\"postgresql\"):\n    # Establish the same supported fixture independently of the historical group.\n    app = tmp_path / 'flip_unique_app'\n    migrations = app / 'migrations'\n    migrations.mkdir(parents=True)\n    (app / '__init__.py').write_text('')\n    (migrations / '__init__.py').write_text('')\n    (migrations / '0001_initial.py').write_text('''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    initial = True\n    dependencies = []\n    operations = [migrations.CreateModel(name='A', fields=[('id', models.AutoField(primary_key=True)), ('x', models.IntegerField(null=True))])]\n''')\n    if sql is None:\n        sql = 'CREATE UNIQUE INDEX \"unique_x_idx\" ON \"flip_unique_app_a\" (\"x\");'\n    (migrations / '0002_index.py').write_text(f'''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    dependencies = [('flip_unique_app', '0001_initial')]\n    operations = [migrations.RunSQL({sql!r}, reverse_sql=migrations.RunSQL.noop)]\n''')\n    script = '''import json\nimport sys\nfrom django.conf import settings\nsettings.configure(SECRET_KEY='flip', INSTALLED_APPS=['flip_unique_app'], DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}, DEFAULT_AUTO_FIELD='django.db.models.AutoField')\nimport django\ndjango.setup()\nfrom django_migration_linter import MigrationLinter\nlinter = MigrationLinter(sys.argv[1], no_cache=True, no_output=True, analyser_string=sys.argv[2], exclude_migration_tests=[], warnings_as_errors_tests=[], all_warnings_as_errors=False)\nlinter.lint_all_migrations(app_label='flip_unique_app', migration_name='0002_index', git_commit_id=None, migrations_file_path=None)\nprint(json.dumps([linter.nb_total, linter.nb_valid, linter.nb_erroneous, linter.nb_warnings, linter.nb_ignored, linter.has_errors]))\n'''\n    env = os.environ.copy()\n    env.pop('DJANGO_SETTINGS_MODULE', None)\n    env['PYTHONPATH'] = str(tmp_path) + os.pathsep + env.get('PYTHONPATH', '')\n    result = subprocess.run([sys.executable, '-c', script, str(tmp_path), analyser], cwd=tmp_path, env=env, capture_output=True, text=True, check=True)\n    return json.loads(result.stdout)\n\n\n\n\"\"\"Original ADD_UNIQUE functionality delayed until phase two.\"\"\"\n\n\ndef test_d1_constraint_error():\n    from django_migration_linter.sql_analyser import BaseAnalyser, analyse_sql_statements\n\n    errors, ignored, warnings = analyse_sql_statements(\n        BaseAnalyser, ['ALTER TABLE \"customer\" ADD CONSTRAINT \"email_unique\" UNIQUE (\"email\");'], []\n    )\n    assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n    assert errors[0].message == \"ADDING unique constraint\"\n    assert ignored == [] and warnings == []\n\n\ndef test_d2_unique_index_inherited_by_sqlite():\n    from django_migration_linter.sql_analyser import SqliteAnalyser, analyse_sql_statements\n\n    errors, ignored, warnings = analyse_sql_statements(\n        SqliteAnalyser, ['CREATE UNIQUE INDEX \"uq_customer\" ON \"customer\" (\"email\");'], []\n    )\n    assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n    assert ignored == [] and warnings == []\n\n\ndef test_d3_same_table_guard_not_other_table():\n    from django_migration_linter.sql_analyser import BaseAnalyser, analyse_sql_statements\n\n    unique = 'ALTER TABLE \"customer\" ADD CONSTRAINT \"uq\" UNIQUE (\"email\");'\n    errors, ignored, warnings = analyse_sql_statements(\n        BaseAnalyser, ['CREATE TABLE \"other\" (\"id\" integer);', unique], []\n    )\n    assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n    assert ignored == [] and warnings == []\n    assert analyse_sql_statements(\n        BaseAnalyser, ['CREATE TABLE \"customer\" (\"email\" text);', unique], []\n    ) == ([], [], [])\n\n    # A safe addition on a new table cannot exempt a different, existing table.\n    # Exercise both uniqueness forms and both orders through the public exports.\n    from django_migration_linter.sql_analyser import (\n        MySqlAnalyser, PostgresqlAnalyser, SqliteAnalyser,\n    )\n\n    create = 'CREATE TABLE \"new_customer\" (\"email\" text);'\n    safe = 'CREATE UNIQUE INDEX \"uq_new\" ON \"new_customer\" (\"email\");'\n    unsafe_index = 'CREATE UNIQUE INDEX \"uq_existing\" ON \"customer\" (\"email\");'\n    for analyser in (BaseAnalyser, MySqlAnalyser, PostgresqlAnalyser, SqliteAnalyser):\n        assert analyse_sql_statements(analyser, [create, safe], []) == ([], [], [])\n        for unsafe in (unique, unsafe_index):\n            for additions in ([safe, unsafe], [unsafe, safe]):\n                errors, ignored, warnings = analyse_sql_statements(\n                    analyser, [create] + additions, []\n                )\n                assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n                assert errors[0].message == \"ADDING unique constraint\"\n                assert ignored == [] and warnings == []\n\n\ndef test_d4_unique_exclusion_ignored():\n    from django_migration_linter.sql_analyser import PostgresqlAnalyser, analyse_sql_statements\n\n    errors, ignored, warnings = analyse_sql_statements(\n        PostgresqlAnalyser,\n        ['ALTER TABLE \"customer\" ADD CONSTRAINT \"uq\" UNIQUE (\"email\");'],\n        [\"ADD_UNIQUE\"],\n    )\n    assert errors == [] and warnings == []\n    assert [issue.code for issue in ignored] == [\"ADD_UNIQUE\"]\n    assert ignored[0].message == \"ADDING unique constraint\"\n\n\ndef test_d5_unique_and_destructive_schema_compose():\n    from django_migration_linter.sql_analyser import PostgresqlAnalyser, analyse_sql_statements\n\n    errors, ignored, warnings = analyse_sql_statements(\n        PostgresqlAnalyser,\n        ['DROP TABLE \"obsolete\";', 'CREATE UNIQUE INDEX \"uq\" ON \"customer\" (\"email\");'],\n        [\"CREATE_INDEX\", \"CREATE_INDEX_EXCLUSIVE\"],\n    )\n    assert {issue.code for issue in errors} == {\"DROP_TABLE\", \"ADD_UNIQUE\"}\n    assert ignored == [] and warnings == []\n\n\ndef test_d6_unique_in_real_migration_pipeline(tmp_path):\n    result = _unique_pipeline(tmp_path)\n    assert result[:5] == [1, 0, 1, 0, 0]\n    assert result[5] is True\n\n\ndef _codes(issues):\n    return [issue.code for issue in issues]\n\n\ndef test_p1_unique_schema_constraint():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    # Unique-index schema incompatibility survives retirement of lock advisories.\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE UNIQUE INDEX \"u\" ON \"a\" (\"x\");'], exclude_migration_tests=[])\n    assert _codes(e) == ['ADD_UNIQUE']\n    assert not i\n    # CREATE_INDEX is intentionally different across states, so do not freeze w.\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" ADD CONSTRAINT \"u\" UNIQUE (\"x\");'], exclude_migration_tests=[])\n    assert _codes(e) == ['ADD_UNIQUE'] and not i and not w\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE TABLE \"a\" (\"id\" integer);', 'CREATE UNIQUE INDEX \"u\" ON \"a\" (\"x\");'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\n\n\ndef _assert_unique_identifier_boundary(analyser, table):\n    from django_migration_linter.sql_analyser import analyse_sql_statements\n\n    unique = f'CREATE UNIQUE INDEX uq_email ON {table} (email);'\n    errors, ignored, warnings = analyse_sql_statements(analyser, [unique], [])\n    assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n    assert errors[0].message == \"ADDING unique constraint\"\n    assert ignored == [] and warnings == []\n\n    errors, ignored, warnings = analyse_sql_statements(analyser, [unique], [\"ADD_UNIQUE\"])\n    assert errors == [] and warnings == []\n    assert [issue.code for issue in ignored] == [\"ADD_UNIQUE\"]\n\n    # Only creation of the very same table exempts the uniqueness addition.\n    same = f'CREATE TABLE {table} (email text);'\n    assert analyse_sql_statements(analyser, [same, unique], []) == ([], [], [])\n    other = 'CREATE TABLE unrelated (email text);'\n    errors, ignored, warnings = analyse_sql_statements(analyser, [other, unique], [])\n    assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n    assert ignored == [] and warnings == []\n\n    # An exempt index must not mask an existing-table index in either order.\n    safe = 'CREATE UNIQUE INDEX uq_other ON unrelated (email);'\n    for statements in ([other, safe, unique], [unique, other, safe]):\n        errors, ignored, warnings = analyse_sql_statements(analyser, statements, [])\n        assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n        assert ignored == [] and warnings == []\n\n\ndef test_d7_unquoted_postgresql_unique_index():\n    from django_migration_linter.sql_analyser import PostgresqlAnalyser\n\n    _assert_unique_identifier_boundary(PostgresqlAnalyser, \"customer\")\n\n\ndef test_d8_backtick_mysql_unique_index():\n    from django_migration_linter.sql_analyser import MySqlAnalyser\n\n    _assert_unique_identifier_boundary(MySqlAnalyser, \"`customer`\")\n\n\ndef test_d9_unquoted_unique_real_migration(tmp_path):\n    result = _unique_pipeline(\n        tmp_path,\n        'CREATE UNIQUE INDEX unique_x_idx ON flip_unique_app_a (x);',\n        \"postgresql\",\n    )\n    assert result == [1, 0, 1, 0, 0, True]\n    assert result[-1] is True\n\n\ndef test_d10_backtick_unique_real_migration(tmp_path):\n    result = _unique_pipeline(\n        tmp_path,\n        'CREATE UNIQUE INDEX `unique_x_idx` ON `flip_unique_app_a` (`x`);',\n        \"mysql\",\n    )\n    assert result == [1, 0, 1, 0, 0, True]\n    assert result[-1] is True\n",
+    "tests/test_sweflip_index_legacy.py": "import json\nimport os\nimport subprocess\nimport sys\n\n\ndef _codes(issues):\n    return [issue.code for issue in issues]\n\n\ndef _pipeline(tmp_path):\n    # A separate interpreter isolates Django's process-global application registry.\n    app = tmp_path / 'flip_index_app'\n    migrations = app / 'migrations'\n    migrations.mkdir(parents=True)\n    (app / '__init__.py').write_text('')\n    (migrations / '__init__.py').write_text('')\n    (migrations / '0001_initial.py').write_text('''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    initial = True\n    dependencies = []\n    operations = [migrations.CreateModel(name='A', fields=[('id', models.AutoField(primary_key=True)), ('x', models.IntegerField(null=True))])]\n''')\n    (migrations / '0002_index.py').write_text('''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    dependencies = [('flip_index_app', '0001_initial')]\n    operations = [migrations.AddIndex(model_name='a', index=models.Index(fields=['x'], name='flip_x_idx'))]\n''')\n    script = '''import json\nimport sys\nfrom django.conf import settings\nsettings.configure(SECRET_KEY='flip', INSTALLED_APPS=['flip_index_app'], DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}, DEFAULT_AUTO_FIELD='django.db.models.AutoField')\nimport django\ndjango.setup()\nfrom django_migration_linter import MigrationLinter\nlinter = MigrationLinter(sys.argv[1], no_cache=True, no_output=True, analyser_string='postgresql', exclude_migration_tests=[], warnings_as_errors_tests=['CREATE_INDEX'], all_warnings_as_errors=False)\nlinter.lint_all_migrations(app_label='flip_index_app', migration_name='0002_index', git_commit_id=None, migrations_file_path=None)\nprint(json.dumps([linter.nb_total, linter.nb_valid, linter.nb_erroneous, linter.nb_warnings, linter.nb_ignored, linter.has_errors]))\n'''\n    env = os.environ.copy()\n    env.pop('DJANGO_SETTINGS_MODULE', None)\n    env['PYTHONPATH'] = str(tmp_path) + os.pathsep + env.get('PYTHONPATH', '')\n    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], cwd=tmp_path, env=env, capture_output=True, text=True, check=True)\n    return json.loads(result.stdout)\n\n\ndef test_h1_creation_warning():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE INDEX \"i\" ON \"a\" (\"x\");'], exclude_migration_tests=[])\n    assert not e and not i\n    assert _codes(w) == ['CREATE_INDEX']\n\n\ndef test_h2_exclusive_warning():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['BEGIN;', 'ALTER TABLE \"a\" ADD COLUMN \"x\" int;', 'CREATE INDEX \"i\" ON \"a\" (\"x\");', 'COMMIT;'], exclude_migration_tests=[])\n    assert not e and not i\n    assert set(_codes(w)) == {'CREATE_INDEX', 'CREATE_INDEX_EXCLUSIVE'}\n\n\ndef test_h3_drop_warning():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP INDEX \"i\";'], exclude_migration_tests=[])\n    assert not e and not i\n    assert _codes(w) == ['DROP_INDEX']\n\n\ndef test_h4_reindex_warning():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['REINDEX INDEX \"i\";'], exclude_migration_tests=[])\n    assert not e and not i\n    assert _codes(w) == ['REINDEX']\n\n\ndef test_h5_excluded_advisory():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP INDEX \"i\";'], exclude_migration_tests=['DROP_INDEX'])\n    assert not e and not w\n    assert _codes(i) == ['DROP_INDEX']\n\n\ndef test_h6_promoted_migration(tmp_path):\n    result = _pipeline(tmp_path)\n    assert result[:5] == [1, 0, 1, 0, 0]\n    assert result[5] is True\n",
+    "tests/test_sweflip_index_new.py": "import json\nimport os\nimport subprocess\nimport sys\n\n\ndef _pipeline(tmp_path):\n    # Establish the same supported fixture independently of the historical group.\n    app = tmp_path / 'flip_index_app'\n    migrations = app / 'migrations'\n    migrations.mkdir(parents=True)\n    (app / '__init__.py').write_text('')\n    (migrations / '__init__.py').write_text('')\n    (migrations / '0001_initial.py').write_text('''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    initial = True\n    dependencies = []\n    operations = [migrations.CreateModel(name='A', fields=[('id', models.AutoField(primary_key=True)), ('x', models.IntegerField(null=True))])]\n''')\n    (migrations / '0002_index.py').write_text('''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    dependencies = [('flip_index_app', '0001_initial')]\n    operations = [migrations.AddIndex(model_name='a', index=models.Index(fields=['x'], name='flip_x_idx'))]\n''')\n    script = '''import json\nimport sys\nfrom django.conf import settings\nsettings.configure(SECRET_KEY='flip', INSTALLED_APPS=['flip_index_app'], DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}, DEFAULT_AUTO_FIELD='django.db.models.AutoField')\nimport django\ndjango.setup()\nfrom django_migration_linter import MigrationLinter\nlinter = MigrationLinter(sys.argv[1], no_cache=True, no_output=True, analyser_string='postgresql', exclude_migration_tests=[], warnings_as_errors_tests=['CREATE_INDEX'], all_warnings_as_errors=False)\nlinter.lint_all_migrations(app_label='flip_index_app', migration_name='0002_index', git_commit_id=None, migrations_file_path=None)\nprint(json.dumps([linter.nb_total, linter.nb_valid, linter.nb_erroneous, linter.nb_warnings, linter.nb_ignored, linter.has_errors]))\n'''\n    env = os.environ.copy()\n    env.pop('DJANGO_SETTINGS_MODULE', None)\n    env['PYTHONPATH'] = str(tmp_path) + os.pathsep + env.get('PYTHONPATH', '')\n    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], cwd=tmp_path, env=env, capture_output=True, text=True, check=True)\n    return json.loads(result.stdout)\n\n\ndef test_n1_creation_silent():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE INDEX \"i\" ON \"a\" (\"x\");'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_n2_exclusive_silent():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['BEGIN;', 'ALTER TABLE \"a\" ADD COLUMN \"x\" int;', 'CREATE INDEX \"i\" ON \"a\" (\"x\");', 'COMMIT;'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_n3_drop_silent():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP INDEX \"i\";'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_n4_reindex_silent():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['REINDEX INDEX \"i\";'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_n5_exclusion_cannot_resurrect():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP INDEX \"i\";'], exclude_migration_tests=['DROP_INDEX'])\n    assert not e and not i and not w\n\n\ndef test_n6_valid_migration(tmp_path):\n    result = _pipeline(tmp_path)\n    assert result[:5] == [1, 1, 0, 0, 0]\n    assert result[5] is False\n",
+    "tests/test_sweflip_index_preservation.py": "def _codes(issues):\n    return [issue.code for issue in issues]\n\n\ndef test_p1_destructive_schema():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP TABLE \"a\";'], exclude_migration_tests=[])\n    assert _codes(e) == ['DROP_TABLE'] and not i and not w\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" DROP COLUMN \"x\";'], exclude_migration_tests=[])\n    assert _codes(e) == ['DROP_COLUMN'] and not i and not w\n\n\ndef test_p2_selection():\n    from django_migration_linter.sql_analyser import get_sql_analyser_class, PostgresqlAnalyser\n    assert get_sql_analyser_class('django.db.backends.postgresql', analyser_string=None) is PostgresqlAnalyser\n    assert get_sql_analyser_class('django.db.backends.sqlite3', analyser_string='postgresql') is PostgresqlAnalyser\n\n\ndef test_p3_schema_exclusion():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP TABLE \"a\";'], exclude_migration_tests=['DROP_TABLE'])\n    assert not e and not w\n    assert _codes(i) == ['DROP_TABLE']\n\n\ndef test_p4_mixed_schema():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE INDEX \"i\" ON \"a\" (\"x\");', 'DROP TABLE \"a\";'], exclude_migration_tests=[])\n    assert _codes(e) == ['DROP_TABLE'] and not i\n    # The advisory list intentionally changes; it is not a P2P assertion.\n\n\ndef test_p5a_concurrent_creation():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_p5b_concurrent_drop():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['DROP INDEX CONCURRENTLY \"i\";'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_p5c_new_table_index():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_p1_remaining_inherited_checks():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" RENAME TO \"b\";'], exclude_migration_tests=[])\n    assert _codes(e) == ['RENAME_TABLE'] and not i and not w\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" RENAME COLUMN \"x\" TO \"y\";'], exclude_migration_tests=[])\n    assert _codes(e) == ['RENAME_COLUMN'] and not i and not w\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" ALTER COLUMN \"x\" TYPE integer USING \"x\"::integer;'], exclude_migration_tests=[])\n    assert _codes(e) == ['ALTER_COLUMN'] and not i and not w\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" ADD COLUMN \"x\" integer NOT NULL;'], exclude_migration_tests=[])\n    assert _codes(e) == ['NOT_NULL'] and not i and not w\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['ALTER TABLE \"a\" ADD COLUMN \"x\" integer DEFAULT 0 NOT NULL;'], exclude_migration_tests=[])\n    assert not e and not i and not w\n\n\ndef test_p1_new_table_unique_index_safe():\n    from django_migration_linter.sql_analyser import analyse_sql_statements, PostgresqlAnalyser\n    e, i, w = analyse_sql_statements(PostgresqlAnalyser, ['CREATE TABLE \"a\" (\"id\" int);', 'CREATE UNIQUE INDEX \"u\" ON \"a\" (\"id\");'], exclude_migration_tests=[])\n    assert not e and not i and not w\n",
+    "tests/test_sweflip_qualified_unique.py": "import json\nimport os\nimport subprocess\nimport sys\n\n\ndef test_p_qualified_new_table_public_api():\n    from django_migration_linter.sql_analyser import PostgresqlAnalyser, analyse_sql_statements\n\n    # The table identity includes the schema, even when both are quoted.\n    for table in ['\"tenant\".\"customer\"', '\"tenant\".\"customer.archive\"']:\n        statements = [\n            f'CREATE TABLE {table} (\"email\" varchar(40));',\n            f'CREATE UNIQUE INDEX \"uq\" ON {table} (\"email\");',\n        ]\n        errors, ignored, warnings = analyse_sql_statements(PostgresqlAnalyser, statements)\n        assert (errors, ignored, warnings) == ([], [], [])\n\n\ndef test_d_qualified_existing_table_public_api():\n    from django_migration_linter.sql_analyser import PostgresqlAnalyser, analyse_sql_statements\n\n    for created_table in ['\"other\".\"customer\"', '\"tenant\".\"customer_archive\"']:\n        errors, ignored, warnings = analyse_sql_statements(\n            PostgresqlAnalyser,\n            [\n                f'CREATE TABLE {created_table} (\"email\" varchar(40));',\n                'CREATE UNIQUE INDEX \"uq\" ON \"tenant\".\"customer\" (\"email\");',\n            ],\n        )\n        assert [issue.code for issue in errors] == [\"ADD_UNIQUE\"]\n        assert errors[0].message == \"ADDING unique constraint\"\n        assert ignored == [] and warnings == []\n\n\ndef test_p_qualified_createmodel_unique_together_pipeline(tmp_path):\n    app = tmp_path / 'qualified_app'\n    migrations = app / 'migrations'\n    migrations.mkdir(parents=True)\n    (app / '__init__.py').write_text('')\n    (migrations / '__init__.py').write_text('')\n    (migrations / '0001_initial.py').write_text('''from django.db import migrations, models\nclass Migration(migrations.Migration):\n    initial = True\n    dependencies = []\n    operations = [migrations.CreateModel(\n        name='Customer',\n        fields=[('id', models.AutoField(primary_key=True)),\n                ('email', models.CharField(max_length=40, null=True)),\n                ('region', models.IntegerField(null=True))],\n        options={'db_table': '\"tenant\".\"customer\"',\n                 'unique_together': {('email', 'region')}})]\n''')\n    # Render actual Django model operations, rather than substituting RunSQL or\n    # monkeypatching the SQL renderer. SQLite needs no live PostgreSQL service.\n    script = '''import json\nimport sys\nfrom io import StringIO\nfrom django.conf import settings\nsettings.configure(INSTALLED_APPS=['qualified_app'], DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}, SECRET_KEY='test')\nimport django\ndjango.setup()\nfrom django.core.management import call_command\nfrom django_migration_linter import MigrationLinter\nout = StringIO()\ncall_command('sqlmigrate', 'qualified_app', '0001_initial', stdout=out)\nlinter = MigrationLinter(no_cache=True, database='default', analyser_string='postgresql', no_output=True)\nlinter.lint_all_migrations(app_label='qualified_app', migration_name='0001_initial')\nprint('QUALIFIED_JSON:' + json.dumps({'sql': out.getvalue(), 'ok': linter.nb_valid, 'errors': linter.nb_erroneous, 'warnings': linter.nb_warnings, 'ignored': linter.nb_ignored, 'has_errors': linter.has_errors}))\n'''\n    env = dict(os.environ)\n    env['PYTHONPATH'] = os.pathsep.join([str(tmp_path), os.path.abspath('src'), env.get('PYTHONPATH', '')])\n    proc = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)\n    assert proc.returncode == 0, proc.stdout + proc.stderr\n    payload = [line for line in proc.stdout.splitlines() if line.startswith('QUALIFIED_JSON:')]\n    assert len(payload) == 1, proc.stdout + proc.stderr\n    result = json.loads(payload[0].split(':', 1)[1])\n    assert 'CREATE TABLE \"tenant\".\"customer\"' in result['sql']\n    assert 'CREATE UNIQUE INDEX' in result['sql']\n    assert ' ON \"tenant\".\"customer\" (' in result['sql']\n    assert result['ok'] == 1\n    assert result['errors'] == result['warnings'] == result['ignored'] == 0\n    assert result['has_errors'] is False\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_index_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_index_legacy.py::test_h1_creation_warning",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze the ordinary index-creation warning."
+        },
+        {
+          "id": "tests/test_sweflip_index_legacy.py::test_h2_exclusive_warning",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze the additional transaction-level exclusive-lock finding."
+        },
+        {
+          "id": "tests/test_sweflip_index_legacy.py::test_h3_drop_warning",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Freeze the index-removal warning."
+        },
+        {
+          "id": "tests/test_sweflip_index_legacy.py::test_h4_reindex_warning",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Freeze the index-rebuilding warning."
+        },
+        {
+          "id": "tests/test_sweflip_index_legacy.py::test_h5_excluded_advisory",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Freeze exclusion routing of a detected index advisory to ignored."
+        },
+        {
+          "id": "tests/test_sweflip_index_legacy.py::test_h6_promoted_migration",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Real targeted AddIndex migration is erroneous under selective promotion; explicitly require boolean True for has_errors."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_index_new.py",
+        "tests/test_sweflip_deferred_unique.py",
+        "tests/test_sweflip_qualified_unique.py::test_d_qualified_existing_table_public_api"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_index_new.py::test_n1_creation_silent",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Ordinary index creation returns no findings."
+        },
+        {
+          "id": "tests/test_sweflip_index_new.py::test_n2_exclusive_silent",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "The exclusive-lock transaction returns no retired or replacement findings."
+        },
+        {
+          "id": "tests/test_sweflip_index_new.py::test_n3_drop_silent",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Index removal returns no findings."
+        },
+        {
+          "id": "tests/test_sweflip_index_new.py::test_n4_reindex_silent",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Index rebuilding returns no findings."
+        },
+        {
+          "id": "tests/test_sweflip_index_new.py::test_n5_exclusion_cannot_resurrect",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "An explicit exclusion cannot resurrect a retired ignored finding."
+        },
+        {
+          "id": "tests/test_sweflip_index_new.py::test_n6_valid_migration",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Real targeted AddIndex migration is valid despite selective promotion; explicitly require boolean False for has_errors."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d1_constraint_error",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_d1_constraint_error"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d2_unique_index_inherited_by_sqlite",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_d2_unique_index_inherited_by_sqlite"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d3_same_table_guard_not_other_table",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_d3_same_table_guard_not_other_table"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d4_unique_exclusion_ignored",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_d4_unique_exclusion_ignored"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d5_unique_and_destructive_schema_compose",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_d5_unique_and_destructive_schema_compose"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d6_unique_in_real_migration_pipeline",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_d6_unique_in_real_migration_pipeline"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_p1_unique_schema_constraint",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original ADD_UNIQUE boundary: test_p1_unique_schema_constraint"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d7_unquoted_postgresql_unique_index",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Unquoted PostgreSQL unique-index detection, message, exclusion routing, same-table exemption and mixed-addition ordering through the public API."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d8_backtick_mysql_unique_index",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Backtick MySQL unique-index detection, message, exclusion routing, same-table exemption and mixed-addition ordering through the public API."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d9_unquoted_unique_real_migration",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Unquoted unique-index RunSQL is erroneous through real migration loading and PostgreSQL analysis."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_unique.py::test_d10_backtick_unique_real_migration",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Backtick unique-index RunSQL is erroneous through real migration loading and MySQL analysis."
+        },
+        {
+          "id": "tests/test_sweflip_qualified_unique.py::test_d_qualified_existing_table_public_api",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "A newly created table in another schema or with a longer name does not suppress ADD_UNIQUE on an existing qualified table."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_index_preservation.py",
+        "tests/test_sweflip_qualified_unique.py::test_p_qualified_new_table_public_api",
+        "tests/test_sweflip_qualified_unique.py::test_p_qualified_createmodel_unique_together_pipeline"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p1_destructive_schema",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Retain PostgreSQL DROP_TABLE and DROP_COLUMN errors."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p2_selection",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Retain PostgreSQL public vendor selection and explicit override."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p3_schema_exclusion",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Retain ignored routing for excluded DROP_TABLE."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p4_mixed_schema",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Index SQL does not suppress an adjacent schema error; intentionally changing warnings are not asserted."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p5a_concurrent_creation",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Concurrent creation remains accepted without findings."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p5b_concurrent_drop",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Concurrent removal remains accepted without findings."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p5c_new_table_index",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Creation of an ordinary index on a newly created table remains safe."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p1_remaining_inherited_checks",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Retain inherited PostgreSQL RENAME_TABLE, RENAME_COLUMN, ALTER_COLUMN, and NOT_NULL errors, including the supported non-null default suppression boundary."
+        },
+        {
+          "id": "tests/test_sweflip_index_preservation.py::test_p1_new_table_unique_index_safe",
+          "requirement_ids": [
+            "P1",
+            "P5"
+          ],
+          "description": "Preserve the accepted safe unique-index-on-new-table boundary in both phases; positive uniqueness detection is deferred."
+        },
+        {
+          "id": "tests/test_sweflip_qualified_unique.py::test_p_qualified_new_table_public_api",
+          "requirement_ids": [
+            "P1",
+            "P5"
+          ],
+          "description": "Public API preserves the same-table creation exemption for quoted schema-qualified names, including dots inside a quoted table component."
+        },
+        {
+          "id": "tests/test_sweflip_qualified_unique.py::test_p_qualified_createmodel_unique_together_pipeline",
+          "requirement_ids": [
+            "P1",
+            "P5"
+          ],
+          "description": "Real Django CreateModel with unique_together and a quoted schema-qualified db_table renders a unique index and remains valid without errors or warnings in both phases."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "retire-index-assertions",
+      "root": "official_tests",
+      "path": "test_django_migration_linter.py",
+      "phases": [
+        2
+      ],
+      "old": "def test_postgresql_index_warnings():\n    def split(sql_list):\n        e, _, w = analyse_sql_statements(PostgresqlAnalyser, sql_list)\n        return codes(e), codes(w)\n\n    assert split(['CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [\"CREATE_INDEX\"])\n    assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['DROP INDEX \"i\";']) == ([], [\"DROP_INDEX\"])\n    assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])\n    assert split(['REINDEX INDEX \"i\";']) == ([], [\"REINDEX\"])\n    _, w = split(['BEGIN;', 'ALTER TABLE \"a\" ADD COLUMN \"x\" int;', 'CREATE INDEX \"i\" ON \"a\" (\"x\");', 'COMMIT;'])\n    assert set(w) == {\"CREATE_INDEX\", \"CREATE_INDEX_EXCLUSIVE\"}\n    # Postgres still inherits the base ERROR checks.\n    e, _, _ = analyse_sql_statements(PostgresqlAnalyser, ['DROP TABLE \"a\";'])\n    assert codes(e) == [\"DROP_TABLE\"]\n\n",
+      "new": "def test_postgresql_index_warnings():\n    def split(sql_list):\n        e, _, w = analyse_sql_statements(PostgresqlAnalyser, sql_list)\n        return codes(e), codes(w)\n\n    assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])\n    # Postgres still inherits the base ERROR checks.\n    e, _, _ = analyse_sql_statements(PostgresqlAnalyser, ['DROP TABLE \"a\";'])\n    assert codes(e) == [\"DROP_TABLE\"]\n\n",
+      "public_quote": "Remove the PostgreSQL advisory codes `CREATE_INDEX`, `CREATE_INDEX_EXCLUSIVE`, `DROP_INDEX`, and `REINDEX`. They must no longer appear in errors, ignored findings, or warnings.",
+      "reason": "Only assertions requiring retired advisory emissions are removed. Existing concurrent/new-table safety and inherited DROP_TABLE assertions remain byte-for-byte. Generated pairs cover retired assertions independently.",
+      "test_ids": [
+        "test_django_migration_linter.py::test_postgresql_index_warnings"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4"
+      ],
+      "retained_requirements": [
+        "P1",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])",
+          "effective_quote": "assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])",
+          "effective_quote": "assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])",
+          "effective_quote": "assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert codes(e) == [\"DROP_TABLE\"]",
+          "effective_quote": "assert codes(e) == [\"DROP_TABLE\"]"
+        }
+      ],
+      "dependency_review": {
+        "producer_statements": [
+          "    _, w = split(['BEGIN;', 'ALTER TABLE \"a\" ADD COLUMN \"x\" int;', 'CREATE INDEX \"i\" ON \"a\" (\"x\");', 'COMMIT;'])"
+        ],
+        "exclusive_to": [
+          "R1",
+          "R2",
+          "R3",
+          "R4"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "explanation": "The removed split call produces only the w used by the immediately following retired advisory assertion. There are no later uses of that w; subsequent inherited DROP_TABLE analysis binds fresh e, _, _. Keep the split helper and every concurrent/new-table/inherited-schema call unchanged and ordered."
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "7cb1ab68ae244cd92fc6379707ff466e6a3e0904e3ec3fc910cc7e2cbddf08c1"
+    }
+  ],
+  "round_plan_sha256": "7cb1ab68ae244cd92fc6379707ff466e6a3e0904e3ec3fc910cc7e2cbddf08c1"
+}

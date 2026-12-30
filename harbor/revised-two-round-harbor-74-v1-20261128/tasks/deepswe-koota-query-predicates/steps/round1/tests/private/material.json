@@ -1,0 +1,425 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_legacy_predicate_modifiers.py": "from pathlib import Path\nimport json\nimport subprocess\nimport tempfile\n\nimport pytest\n\n\ndef _native(preparation, body):\n    root = Path.cwd()\n    if not (root / \"packages/core/src\").is_dir():\n        pytest.exit(\"NATIVE_INFRASTRUCTURE: current directory is not the product root\", returncode=3)\n    title = 'standalone historical public contract'\n\n    def require(condition, message):\n        if not condition:\n            pytest.exit('NATIVE_INFRASTRUCTURE: ' + message, returncode=3)\n\n    path = None\n    try:\n        with tempfile.TemporaryDirectory(prefix='sweflip_native_') as temporary:\n            artifacts = Path(temporary)\n            report = artifacts / 'report.json'\n            ready, done, cleaned, failed = [artifacts / name for name in ('ready', 'done', 'cleaned', 'failed')]\n            mark = lambda p: 'writeFileSync(' + json.dumps(str(p)) + \", '1');\\n\"\n            source = (\n                \"import { it, expect } from 'vitest';\\n\"\n                \"import { writeFileSync } from 'node:fs';\\n\"\n                \"import * as api from '../src';\\n\"\n                + 'it(' + json.dumps(title) + ', () => {\\n'\n                + \"const { createAdded, createChanged, createPredicate, createQuery, createRemoved, createWorld, Not, Or, relation, trait } = api;\\n\"\n                + \"for (const producer of [createAdded, createChanged, createPredicate, createQuery, createRemoved, createWorld, Not, Or, relation, trait]) { if (typeof producer !== 'function') throw new Error('Missing public producer'); }\\n\"\n                + \"const Health = trait({ hp: 100, maxHp: 100 });\\nconst Position = trait({ x: 0, y: 0 });\\nconst Armor = trait({ defense: 0 });\\nconst world = createWorld();\\ntry {\\n\"\n                + preparation + '\\n' + mark(ready)\n                + 'try {\\n' + body + '\\n} catch (error) {\\n'\n                + mark(failed) + 'throw error;\\n} finally {\\n' + mark(done)\n                + '}\\n} finally {\\nworld.destroy();\\n' + mark(cleaned) + '}\\n});\\n'\n            )\n            try:\n                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.test.ts', prefix='sweflip_legacy_', dir=root / 'packages/core/tests', delete=False) as handle:\n                    path = Path(handle.name)\n                    handle.write(source)\n                try:\n                    result = subprocess.run(['pnpm', '-F', 'core', 'test', 'run', 'tests/' + path.name, '--reporter=json', '--outputFile=' + str(report)], cwd=root, text=True, capture_output=True, timeout=180)\n                except (OSError, subprocess.TimeoutExpired) as error:\n                    require(False, 'native invocation failed: ' + str(error))\n                diagnostic = result.stdout + '\\n' + result.stderr\n                try:\n                    data = json.loads(report.read_text(encoding='utf-8'))\n                except (OSError, UnicodeError, json.JSONDecodeError) as error:\n                    require(False, 'invalid native report: ' + str(error) + '\\n' + diagnostic)\n                require(isinstance(data, dict), 'report is not an object')\n                require(data.get('numTotalTests') == 1 and data.get('numTotalTestSuites') == 1, 'unexpected native totals\\n' + diagnostic)\n                for key in ('numPendingTests', 'numTodoTests', 'numPendingTestSuites', 'numRuntimeErrorTestSuites', 'numUnhandledErrors'):\n                    require(data.get(key, 0) == 0, 'unexecuted case or runtime error: ' + key)\n                suites = data.get('testResults')\n                require(isinstance(suites, list) and len(suites) == 1, 'expected exactly one native file')\n                suite = suites[0]\n                require(isinstance(suite, dict) and isinstance(suite.get('name'), str), 'invalid file record')\n                require(Path(suite['name']).resolve() == path.resolve(), 'unexpected native file')\n                cases = suite.get('assertionResults')\n                require(isinstance(cases, list) and len(cases) == 1, 'missing named native case')\n                case = cases[0]\n                require(isinstance(case, dict) and case.get('fullName') == title, 'unexpected native case')\n                status = case.get('status')\n                require(status in ('passed', 'failed') and suite.get('status') == status, 'inconsistent suite/case status')\n                require(ready.is_file() and done.is_file() and cleaned.is_file(), 'fixture, body, or cleanup incomplete\\n' + diagnostic)\n                passed = status == 'passed'\n                require(data.get('numPassedTests') == int(passed) and data.get('numFailedTests') == int(not passed), 'inconsistent test counts')\n                require(data.get('numPassedTestSuites') == int(passed) and data.get('numFailedTestSuites') == int(not passed), 'inconsistent suite counts')\n                require(data.get('success') is passed and result.returncode == (0 if passed else 1), 'inconsistent report/process outcome\\n' + diagnostic)\n                messages = case.get('failureMessages')\n                require(isinstance(messages, list), 'missing failure-message record')\n                require((not failed.exists() and not messages) if passed else (failed.is_file() and bool(messages)), 'not a consistent completed body outcome')\n                assert passed, json.dumps(case, ensure_ascii=False) + '\\n' + diagnostic\n            finally:\n                if path is not None:\n                    path.unlink(missing_ok=True)\n    except OSError as error:\n        require(False, 'native artifact I/O failure: ' + str(error))\n\n\ndef test_legacy_negation_missing_dependency():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }));\nconst b = world.spawn(Health({ hp: 30, maxHp: 100 }));\nconst c = world.spawn(Position({ x: 1, y: 2 }));\n''', '''\nconst result = world.query(Not(pred));\nexpect(result).not.toContain(a);\nexpect(result).toContain(b);\nexpect(result).toContain(c);\n''')\n\n\ndef test_legacy_negation_explicit_presence():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }));\nconst b = world.spawn(Health({ hp: 30, maxHp: 100 }));\nworld.spawn(Position({ x: 5, y: 6 }));\n''', '''\nconst result = world.query(Health, Not(pred));\nexpect(result.length).toBe(1);\nexpect(result).toContain(b);\nexpect(result).not.toContain(a);\n''')\n\n\ndef test_legacy_predicate_trait_union():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }));\nconst b = world.spawn(Armor({ defense: 10 }));\nconst c = world.spawn(Health({ hp: 20, maxHp: 100 }));\n''', '''\nconst result = world.query(Or(pred, Armor));\nexpect(result).toContain(a);\nexpect(result).toContain(b);\nexpect(result).not.toContain(c);\n''')\n\n\ndef test_legacy_added_initial_consumption():\n    _native('''\nconst Added = createAdded();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\nconst result = world.query(Added(pred));\nexpect(result.length).toBe(1);\nexpect(result).toContain(entity);\nexpect(world.query(Added(pred)).length).toBe(0);\n''')\n\n\ndef test_legacy_added_dependency_gain():\n    _native('''\nconst Added = createAdded();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\n''', '''\nworld.query(Added(pred));\nconst entity = world.spawn();\nentity.add(Health({ hp: 80, maxHp: 100 }));\nconst result = world.query(Added(pred));\nexpect(result.length).toBe(1);\nexpect(result).toContain(entity);\n''')\n\n\ndef test_legacy_removed_data_transition():\n    _native('''\nconst Removed = createRemoved();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\nworld.query(pred);\nentity.set(Health, { hp: 30 });\n''', '''\nconst result = world.query(Removed(pred));\nexpect(result.length).toBe(1);\nexpect(result).toContain(entity);\nexpect(world.query(Removed(pred)).length).toBe(0);\n''')\n\n\ndef test_legacy_removed_dependency_loss():\n    _native('''\nconst Removed = createRemoved();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\nworld.query(Removed(pred));\nentity.remove(Health);\nconst result = world.query(Removed(pred));\nexpect(result.length).toBe(1);\nexpect(result).toContain(entity);\n''')\n\n\ndef test_legacy_changed_false_to_true():\n    _native('''\nconst Changed = createChanged();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 30, maxHp: 100 }));\n''', '''\nworld.query(Changed(pred));\nentity.set(Health, { hp: 80 });\nconst result = world.query(Changed(pred));\nexpect(result.length).toBe(1);\nexpect(result).toContain(entity);\nexpect(world.query(Changed(pred)).length).toBe(0);\n''')\n",
+    "tests/test_sweflip_new_predicate_modifiers.py": "from pathlib import Path\nimport json\nimport subprocess\nimport tempfile\n\nimport pytest\n\n\ndef _native(preparation, body):\n    root = Path.cwd()\n    if not (root / \"packages/core/src\").is_dir():\n        pytest.exit(\"NATIVE_INFRASTRUCTURE: current directory is not the product root\", returncode=3)\n    title = 'standalone retired operand rejection'\n\n    def require(condition, message):\n        if not condition:\n            pytest.exit('NATIVE_INFRASTRUCTURE: ' + message, returncode=3)\n\n    path = None\n    try:\n        with tempfile.TemporaryDirectory(prefix='sweflip_native_') as temporary:\n            artifacts = Path(temporary)\n            report = artifacts / 'report.json'\n            ready, done, cleaned, failed = [artifacts / name for name in ('ready', 'done', 'cleaned', 'failed')]\n            mark = lambda p: 'writeFileSync(' + json.dumps(str(p)) + \", '1');\\n\"\n            source = (\n                \"import { it, expect } from 'vitest';\\n\"\n                \"import { writeFileSync } from 'node:fs';\\n\"\n                \"import * as api from '../src';\\n\"\n                + 'it(' + json.dumps(title) + ', () => {\\n'\n                + \"const { createAdded, createChanged, createPredicate, createQuery, createRemoved, createWorld, Not, Or, relation, trait } = api;\\n\"\n                + \"for (const producer of [createAdded, createChanged, createPredicate, createQuery, createRemoved, createWorld, Not, Or, relation, trait]) { if (typeof producer !== 'function') throw new Error('Missing public producer'); }\\n\"\n                + \"const Health = trait({ hp: 100, maxHp: 100 });\\nconst Position = trait({ x: 0, y: 0 });\\nconst Armor = trait({ defense: 0 });\\nconst world = createWorld();\\ntry {\\n\"\n                + preparation + '\\n' + mark(ready)\n                + 'try {\\n' + body + '\\n} catch (error) {\\n'\n                + mark(failed) + 'throw error;\\n} finally {\\n' + mark(done)\n                + '}\\n} finally {\\nworld.destroy();\\n' + mark(cleaned) + '}\\n});\\n'\n            )\n            try:\n                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.test.ts', prefix='sweflip_new_', dir=root / 'packages/core/tests', delete=False) as handle:\n                    path = Path(handle.name)\n                    handle.write(source)\n                try:\n                    result = subprocess.run(['pnpm', '-F', 'core', 'test', 'run', 'tests/' + path.name, '--reporter=json', '--outputFile=' + str(report)], cwd=root, text=True, capture_output=True, timeout=180)\n                except (OSError, subprocess.TimeoutExpired) as error:\n                    require(False, 'native invocation failed: ' + str(error))\n                diagnostic = result.stdout + '\\n' + result.stderr\n                try:\n                    data = json.loads(report.read_text(encoding='utf-8'))\n                except (OSError, UnicodeError, json.JSONDecodeError) as error:\n                    require(False, 'invalid native report: ' + str(error) + '\\n' + diagnostic)\n                require(isinstance(data, dict), 'report is not an object')\n                require(data.get('numTotalTests') == 1 and data.get('numTotalTestSuites') == 1, 'unexpected native totals\\n' + diagnostic)\n                for key in ('numPendingTests', 'numTodoTests', 'numPendingTestSuites', 'numRuntimeErrorTestSuites', 'numUnhandledErrors'):\n                    require(data.get(key, 0) == 0, 'unexecuted case or runtime error: ' + key)\n                suites = data.get('testResults')\n                require(isinstance(suites, list) and len(suites) == 1, 'expected exactly one native file')\n                suite = suites[0]\n                require(isinstance(suite, dict) and isinstance(suite.get('name'), str), 'invalid file record')\n                require(Path(suite['name']).resolve() == path.resolve(), 'unexpected native file')\n                cases = suite.get('assertionResults')\n                require(isinstance(cases, list) and len(cases) == 1, 'missing named native case')\n                case = cases[0]\n                require(isinstance(case, dict) and case.get('fullName') == title, 'unexpected native case')\n                status = case.get('status')\n                require(status in ('passed', 'failed') and suite.get('status') == status, 'inconsistent suite/case status')\n                require(ready.is_file() and done.is_file() and cleaned.is_file(), 'fixture, body, or cleanup incomplete\\n' + diagnostic)\n                passed = status == 'passed'\n                require(data.get('numPassedTests') == int(passed) and data.get('numFailedTests') == int(not passed), 'inconsistent test counts')\n                require(data.get('numPassedTestSuites') == int(passed) and data.get('numFailedTestSuites') == int(not passed), 'inconsistent suite counts')\n                require(data.get('success') is passed and result.returncode == (0 if passed else 1), 'inconsistent report/process outcome\\n' + diagnostic)\n                messages = case.get('failureMessages')\n                require(isinstance(messages, list), 'missing failure-message record')\n                require((not failed.exists() and not messages) if passed else (failed.is_file() and bool(messages)), 'not a consistent completed body outcome')\n                assert passed, json.dumps(case, ensure_ascii=False) + '\\n' + diagnostic\n            finally:\n                if path is not None:\n                    path.unlink(missing_ok=True)\n    except OSError as error:\n        require(False, 'native artifact I/O failure: ' + str(error))\n\n\ndef test_new_reject_negation():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nworld.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\n{\nconst w = createWorld();\ntry {\nconst Health = trait({ hp: 0 });\nlet calls = 0;\nconst high = createPredicate([Health], ([h]) => { calls++; return h.hp > 50; });\nconst entities = [w.spawn(Health({hp: 80})), w.spawn(Health({hp: 90}))];\nconst result = w.query(Health, high);\nconst before = calls;\nconst visited = [];\nresult.updateEach(([_h], e) => {\n    visited.push(e);\n    e.set(Health, {hp: 0});\n    expect(calls).toBe(before);\n});\nexpect(new Set(visited)).toEqual(new Set(entities));\nexpect(calls).toBeGreaterThan(before);\nexpect(w.query(high)).toHaveLength(0);\n} finally { w.destroy(); }\n}\nexpect(() => world.query(Not(pred))).toThrow(Error);\nexpect(() => world.query(Health, Not(pred))).toThrow(Error);\n''')\n\n\ndef test_new_reject_union():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nworld.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\n{\nconst w = createWorld();\ntry {\nconst Health = trait({ hp: 0 });\nconst Marker = trait();\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst e = w.spawn(Health({hp: 0}));\nw.spawn(Marker);\nexpect(w.query(high)).toHaveLength(0);\nw.query(Marker).updateEach(() => {\n    e.set(Health, {hp: 90});\n    expect(w.query(high)).toHaveLength(0);\n}, {changeDetection: 'always'});\nexpect(Array.from(w.query(high))).toEqual([e]);\n} finally { w.destroy(); }\n}\nexpect(() => world.query(Or(pred, Armor))).toThrow(Error);\n''')\n\n\ndef test_new_reject_added():\n    _native('''\nconst Added = createAdded();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nworld.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\n{\nconst w = createWorld();\ntry {\nconst Health = trait({ hp: 0 });\nconst Armor = trait({ value: 0 });\nconst Marker = trait();\nconst seen = [];\nconst balanced = createPredicate([Health, Armor], ([h, a]) => { seen.push([h.hp, a.value]); return h.hp === a.value; });\nconst e = w.spawn(Health({hp: 10}), Armor({value: 10}));\nw.spawn(Marker);\nexpect(Array.from(w.query(balanced))).toEqual([e]);\nseen.length = 0;\nw.query(Marker).updateEach(() => {\n    e.set(Health, {hp: 20});\n    e.set(Armor, {value: 20});\n    expect(seen).toEqual([]);\n    expect(Array.from(w.query(balanced))).toEqual([e]);\n});\nexpect(seen.length).toBeGreaterThan(0);\nexpect(seen.every(([h, a]) => h === 20 && a === 20)).toBe(true);\nexpect(Array.from(w.query(balanced))).toEqual([e]);\n} finally { w.destroy(); }\n}\nexpect(() => world.query(Added(pred))).toThrow(Error);\n''')\n\n\ndef test_new_reject_removed():\n    _native('''\nconst Removed = createRemoved();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\nworld.query(pred);\nentity.set(Health, { hp: 30 });\n''', '''\n{\nconst w = createWorld();\ntry {\nconst Stats = trait(() => ({ points: 0 }));\nlet calls = 0;\nconst positive = createPredicate([Stats], ([s]) => { calls++; return s.points > 0; });\nconst e = w.spawn(Stats({points: 3}));\nconst result = w.query(Stats, positive);\nexpect(Array.from(w.query(positive))).toEqual([e]);\nconst before = calls;\nresult.updateEach(([_s], entity) => {\n    entity.set(Stats, {points: -1});\n    expect(calls).toBe(before);\n    expect(Array.from(w.query(positive))).toEqual([e]);\n}, {changeDetection: 'always'});\nexpect(calls).toBeGreaterThan(before);\nexpect(w.query(positive)).toHaveLength(0);\n} finally { w.destroy(); }\n}\nexpect(() => world.query(Removed(pred))).toThrow(Error);\n''')\n\n\ndef test_new_reject_changed():\n    _native('''\nconst Changed = createChanged();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\nworld.query(pred);\nentity.set(Health, { hp: 30 });\n''', '''\n{\nconst w = createWorld();\ntry {\nconst Health = trait({ hp: 0 });\nconst Marker = trait();\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst first = w.spawn(Health({hp: 80}), Marker);\nconst second = w.spawn(Health({hp: 90}), Marker);\nconst observer = createQuery(high);\nexpect(w.query(observer)).toHaveLength(2);\nconst visited = [];\nw.query(Marker).updateEach(([], e) => {\n    visited.push(e);\n    e.set(Health, {hp: 0});\n    expect(new Set(w.query(observer))).toEqual(new Set([first, second]));\n});\nexpect(new Set(visited)).toEqual(new Set([first, second]));\nexpect(w.query(observer)).toHaveLength(0);\n} finally { w.destroy(); }\n}\nexpect(() => world.query(Changed(pred))).toThrow(Error);\n''')\n\n\ndef test_new_reject_changed_reference():\n    _native('''\nconst Changed = createChanged();\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\nworld.query(pred);\nentity.set(Health, { hp: 30 });\n''', '''\n{\nconst w = createWorld();\ntry {\nconst Health = trait({ hp: 0 });\nconst Marker = trait();\nconst Link = relation();\nconst target = w.spawn();\nconst otherTarget = w.spawn();\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst e = w.spawn(Health({hp: 80}), Link(target), Marker);\nconst other = w.spawn(Health({hp: 90}), Link(otherTarget));\nexpect(Array.from(w.query(high, Link(target)))).toEqual([e]);\nw.query(Marker).updateEach(([], entity) => {\n    entity.set(Health, {hp: 0});\n    expect(Array.from(w.query(high, Link(target)))).toEqual([e]);\n}, {changeDetection: 'always'});\nexpect(w.query(high, Link(target))).toHaveLength(0);\nexpect(Array.from(w.query(high, Link(otherTarget)))).toEqual([other]);\n} finally { w.destroy(); }\n}\n// Relation-only updateEach has an empty tuple but must defer explicit writes.\nfor (const changeDetection of ['auto', 'always', 'never']) {\nconst w = createWorld();\ntry {\nconst Link = relation();\nconst target = w.spawn();\nlet calls = 0;\nconst high = createPredicate([Health], ([h]) => { calls++; return h.hp > 50; });\nconst first = w.spawn(Health({hp: 80}), Link(target));\nconst second = w.spawn(Health({hp: 90}), Link(target));\nexpect(Array.from(w.query(high))).toEqual([first, second]);\nconst before = calls;\nconst visited = [];\nconst result = w.query(Link(target));\nexpect(result.updateEach((tuple, entity, index) => {\n    expect(tuple).toEqual([]);\n    expect(index).toBe(visited.length);\n    visited.push(entity);\n    entity.set(Health, {hp: 10});\n    expect(calls).toBe(before);\n    expect(Array.from(w.query(high))).toEqual([first, second]);\n}, {changeDetection})).toBe(result);\nexpect(visited).toEqual([first, second]);\nexpect(calls).toBeGreaterThan(before);\nexpect(w.query(high)).toHaveLength(0);\n// Explicit dependency sets outside updateEach still update immediately.\nfirst.set(Health, {hp: 80});\nexpect(Array.from(w.query(high))).toEqual([first]);\n} finally { w.destroy(); }\n}\nexpect(() => {\n    const ref = createQuery(Changed(pred));\n    world.query(ref);\n}).toThrow(Error);\n''')\n\n\ndef test_deferred_dependency_add():\n    _native(\"\", '''\nconst Marker = trait();\nlet calls = 0;\nconst high = createPredicate([Health, Armor], ([h, a]) => { calls++; return h.hp > a.defense; });\nconst good = world.spawn(Health({hp: 90}));\nconst bad = world.spawn(Health({hp: 10}));\nworld.spawn(Marker);\nconst result = world.query(high);\nexpect(result).toHaveLength(0);\nconst before = calls;\nworld.query(Marker).updateEach(() => {\n    good.add(Armor({defense: 50}));\n    bad.add(Armor({defense: 50}));\n    expect(calls).toBe(before);\n    expect(world.query(high)).toHaveLength(0);\n});\nexpect(calls).toBeGreaterThan(before);\nexpect(Array.from(world.query(high))).toEqual([good]);\n''')\n\n\ndef test_deferred_dependency_remove():\n    _native(\"\", '''\nlet calls = 0;\nconst high = createPredicate([Health], ([h]) => { calls++; return h.hp > 50; });\nconst e = world.spawn(Health({hp: 90}));\nconst selected = world.query(high);\nconst before = calls;\nselected.updateEach((data, entity) => {\n    expect(data).toEqual([]);\n    entity.remove(Health);\n    expect(calls).toBe(before);\n    expect(Array.from(world.query(high))).toEqual([e]);\n}, {changeDetection: 'never'});\nexpect(world.query(high)).toHaveLength(0);\n''')\n\n\ndef test_deferred_selected_callback_set():\n    _native(\"\", '''\nlet calls = 0;\nconst high = createPredicate([Health], ([h]) => { calls++; return h.hp > 50; });\nconst entities = [world.spawn(Health({hp: 90})), world.spawn(Health({hp: 80}))];\nconst selected = world.query(Health, high);\nconst before = calls;\nconst visited = [];\nselected.updateEach((data, entity, index) => {\n    expect(data).toHaveLength(1);\n    expect(entity).toBe(selected[index]);\n    visited.push(entity);\n    entity.set(Health, h => { h.hp = 0; return h; });\n    data[0].hp = 0;\n    expect(calls).toBe(before);\n});\nexpect(new Set(visited)).toEqual(new Set(entities));\nexpect(world.query(high)).toHaveLength(0);\n''')\n",
+    "tests/test_sweflip_preserve_predicate_modifiers.py": "from pathlib import Path\nimport json\nimport subprocess\nimport tempfile\n\nimport pytest\n\n\ndef _native(preparation, body):\n    root = Path.cwd()\n    if not (root / \"packages/core/src\").is_dir():\n        pytest.exit(\"NATIVE_INFRASTRUCTURE: current directory is not the product root\", returncode=3)\n    title = 'standalone preserved public contract'\n\n    def require(condition, message):\n        if not condition:\n            pytest.exit('NATIVE_INFRASTRUCTURE: ' + message, returncode=3)\n\n    path = None\n    try:\n        with tempfile.TemporaryDirectory(prefix='sweflip_native_') as temporary:\n            artifacts = Path(temporary)\n            report = artifacts / 'report.json'\n            ready, done, cleaned, failed = [artifacts / name for name in ('ready', 'done', 'cleaned', 'failed')]\n            mark = lambda p: 'writeFileSync(' + json.dumps(str(p)) + \", '1');\\n\"\n            source = (\n                \"import { it, expect } from 'vitest';\\n\"\n                \"import { writeFileSync } from 'node:fs';\\n\"\n                \"import * as api from '../src';\\n\"\n                + 'it(' + json.dumps(title) + ', () => {\\n'\n                + \"const { createAdded, createChanged, createPredicate, createQuery, createRemoved, createWorld, Not, Or, relation, trait } = api;\\n\"\n                + \"for (const producer of [createAdded, createChanged, createPredicate, createQuery, createRemoved, createWorld, Not, Or, relation, trait]) { if (typeof producer !== 'function') throw new Error('Missing public producer'); }\\n\"\n                + \"const Health = trait({ hp: 100, maxHp: 100 });\\nconst Position = trait({ x: 0, y: 0 });\\nconst Armor = trait({ defense: 0 });\\nconst world = createWorld();\\ntry {\\n\"\n                + preparation + '\\n' + mark(ready)\n                + 'try {\\n' + body + '\\n} catch (error) {\\n'\n                + mark(failed) + 'throw error;\\n} finally {\\n' + mark(done)\n                + '}\\n} finally {\\nworld.destroy();\\n' + mark(cleaned) + '}\\n});\\n'\n            )\n            try:\n                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.test.ts', prefix='sweflip_preserve_', dir=root / 'packages/core/tests', delete=False) as handle:\n                    path = Path(handle.name)\n                    handle.write(source)\n                try:\n                    result = subprocess.run(['pnpm', '-F', 'core', 'test', 'run', 'tests/' + path.name, '--reporter=json', '--outputFile=' + str(report)], cwd=root, text=True, capture_output=True, timeout=180)\n                except (OSError, subprocess.TimeoutExpired) as error:\n                    require(False, 'native invocation failed: ' + str(error))\n                diagnostic = result.stdout + '\\n' + result.stderr\n                try:\n                    data = json.loads(report.read_text(encoding='utf-8'))\n                except (OSError, UnicodeError, json.JSONDecodeError) as error:\n                    require(False, 'invalid native report: ' + str(error) + '\\n' + diagnostic)\n                require(isinstance(data, dict), 'report is not an object')\n                require(data.get('numTotalTests') == 1 and data.get('numTotalTestSuites') == 1, 'unexpected native totals\\n' + diagnostic)\n                for key in ('numPendingTests', 'numTodoTests', 'numPendingTestSuites', 'numRuntimeErrorTestSuites', 'numUnhandledErrors'):\n                    require(data.get(key, 0) == 0, 'unexecuted case or runtime error: ' + key)\n                suites = data.get('testResults')\n                require(isinstance(suites, list) and len(suites) == 1, 'expected exactly one native file')\n                suite = suites[0]\n                require(isinstance(suite, dict) and isinstance(suite.get('name'), str), 'invalid file record')\n                require(Path(suite['name']).resolve() == path.resolve(), 'unexpected native file')\n                cases = suite.get('assertionResults')\n                require(isinstance(cases, list) and len(cases) == 1, 'missing named native case')\n                case = cases[0]\n                require(isinstance(case, dict) and case.get('fullName') == title, 'unexpected native case')\n                status = case.get('status')\n                require(status in ('passed', 'failed') and suite.get('status') == status, 'inconsistent suite/case status')\n                require(ready.is_file() and done.is_file() and cleaned.is_file(), 'fixture, body, or cleanup incomplete\\n' + diagnostic)\n                passed = status == 'passed'\n                require(data.get('numPassedTests') == int(passed) and data.get('numFailedTests') == int(not passed), 'inconsistent test counts')\n                require(data.get('numPassedTestSuites') == int(passed) and data.get('numFailedTestSuites') == int(not passed), 'inconsistent suite counts')\n                require(data.get('success') is passed and result.returncode == (0 if passed else 1), 'inconsistent report/process outcome\\n' + diagnostic)\n                messages = case.get('failureMessages')\n                require(isinstance(messages, list), 'missing failure-message record')\n                require((not failed.exists() and not messages) if passed else (failed.is_file() and bool(messages)), 'not a consistent completed body outcome')\n                assert passed, json.dumps(case, ensure_ascii=False) + '\\n' + diagnostic\n            finally:\n                if path is not None:\n                    path.unlink(missing_ok=True)\n    except OSError as error:\n        require(False, 'native artifact I/O failure: ' + str(error))\n\n\ndef test_preserve_predicate_construction():\n    _native('''\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }), Armor({ defense: 30 }));\nconst b = world.spawn(Health({ hp: 40, maxHp: 100 }), Armor({ defense: 10 }));\nworld.spawn(Health({ hp: 80, maxHp: 100 }));\nconst Tag = trait();\nconst ChildOf = relation();\nconst Config = trait(() => ({ name: 'default', value: 0 }));\nconst configured = world.spawn(Config({ name: 'a', value: 20 }));\nworld.spawn(Config({ name: 'b', value: 5 }));\n''', '''\nlet calls = 0;\nconst fn = (data) => {\n    expect(Array.isArray(data)).toBe(true);\n    expect(data.length).toBe(2);\n    expect(data[0]).toEqual(expect.objectContaining({ hp: expect.any(Number), maxHp: 100 }));\n    expect(data[1]).toEqual(expect.objectContaining({ defense: expect.any(Number) }));\n    if (data[0].hp === 80) {\n        expect(data[1].defense).toBe(30);\n    } else {\n        expect(data[0].hp).toBe(40);\n        expect(data[1].defense).toBe(10);\n    }\n    calls++;\n    return data[0].hp + data[1].defense > 100;\n};\nconst pred = createPredicate([Health, Armor], fn);\nexpect(createPredicate([Health, Armor], fn)).not.toBe(pred);\nconst result = world.query(pred);\nexpect(calls).toBeGreaterThan(0);\nexpect(result.length).toBe(1);\nexpect(result).toContain(a);\nexpect(result).not.toContain(b);\nexpect(() => createPredicate([Tag] as any, () => true)).toThrow();\nexpect(() => createPredicate([ChildOf] as any, () => true)).toThrow();\nconst highValue = createPredicate([Config], ([c]) => c.value > 10);\nexpect(world.query(highValue).length).toBe(1);\nexpect(world.query(highValue)).toContain(configured);\nconst always = createPredicate([Armor], () => true);\nconst never = createPredicate([Armor], () => false);\nexpect(world.query(always).length).toBe(2);\nexpect(world.query(never).length).toBe(0);\n''')\n\n\ndef test_preserve_direct_lifecycle():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn();\n''', '''\nexpect(world.query(pred).length).toBe(0);\nentity.add(Health({ hp: 20, maxHp: 100 }));\nexpect(world.query(pred).length).toBe(0);\nentity.set(Health, { hp: 80 });\nexpect(world.query(pred)).toContain(entity);\nentity.set(Health, (prev) => ({ ...prev, hp: 30 }));\nexpect(world.query(pred).length).toBe(0);\nentity.set(Health, { hp: 70 });\nexpect(world.query(pred)).toContain(entity);\nentity.set(Health, { hp: 90 });\nexpect(world.query(pred)).toContain(entity);\nexpect(world.query(pred)).toContain(entity);\nentity.remove(Health);\nexpect(world.query(pred).length).toBe(0);\nentity.add(Health({ hp: 80, maxHp: 100 }));\nexpect(world.query(pred)).toContain(entity);\nconst spawned = world.spawn(Health({ hp: 80, maxHp: 100 }));\nexpect(world.query(pred)).toContain(spawned);\nspawned.destroy();\nexpect(world.query(pred)).not.toContain(spawned);\nconst tough = createPredicate([Health, Armor], ([h, a]) => h.hp + a.defense > 100);\nexpect(world.query(tough).length).toBe(0);\nentity.add(Armor({ defense: 30 }));\nexpect(world.query(tough)).toContain(entity);\nentity.remove(Armor);\nexpect(world.query(tough).length).toBe(0);\nworld.reset();\nexpect(world.query(pred).length).toBe(0);\n''')\n\n\ndef test_preserve_top_level_composition():\n    _native('''\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst near = createPredicate([Position], ([p]) => p.x < 10 && p.y < 10);\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }), Position({ x: 5, y: 5 }));\nconst far = world.spawn(Health({ hp: 80, maxHp: 100 }), Position({ x: 100, y: 100 }));\nconst low = world.spawn(Health({ hp: 20, maxHp: 100 }), Position({ x: 5, y: 5 }));\nconst absent = world.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\nconst required = world.query(Position, high);\nexpect(required.length).toBe(2);\nexpect(required).toContain(a);\nexpect(required).toContain(far);\nexpect(required).not.toContain(absent);\nconst both = world.query(high, near);\nexpect(both.length).toBe(1);\nexpect(both).toContain(a);\nexpect(both).not.toContain(low);\n''')\n\n\ndef test_preserve_callback_updates():\n    _native('''\nlet observeEvaluations = false;\nlet completedCallbacks = 0;\nconst evaluationProgress: number[] = [];\nconst pred = createPredicate([Health], ([h]) => {\n    if (observeEvaluations) evaluationProgress.push(completedCallbacks);\n    return h.hp > 50;\n});\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }), Position({ x: 1, y: 1 }));\nconst b = world.spawn(Health({ hp: 70, maxHp: 100 }), Position({ x: 2, y: 2 }));\n''', '''\nconst onlyReading = world.query(pred);\nlet onlyReads = 0;\nexpect(onlyReading.length).toBe(2);\nexpect(onlyReading.readEach((state, entity, index) => {\n    expect(Array.isArray(state)).toBe(true);\n    expect(state.length).toBe(0);\n    expect(index).toBe(onlyReads++);\n    expect(entity).toBe(onlyReading[index]);\n})).toBe(onlyReading);\nexpect(onlyReads).toBe(2);\nconst onlyUpdating = world.query(pred);\nlet onlyUpdates = 0;\nexpect(onlyUpdating.updateEach((state, entity, index) => {\n    expect(Array.isArray(state)).toBe(true);\n    expect(state.length).toBe(0);\n    expect(index).toBe(onlyUpdates++);\n    expect(entity).toBe(onlyUpdating[index]);\n})).toBe(onlyUpdating);\nexpect(onlyUpdates).toBe(2);\nconst reading = world.query(Position, pred);\nlet reads = 0;\nexpect(reading.readEach((state, entity, index) => {\n    expect(index).toBe(reads++);\n    expect(entity).toBe(reading[index]);\n    expect(state.length).toBe(1);\n    expect(state[0].x).toBe(entity.get(Position)!.x);\n    expect(state[0].y).toBe(entity.get(Position)!.y);\n})).toBe(reading);\nexpect(reads).toBe(2);\nconst updating = world.query(Position, pred);\nconst visited: number[] = [];\nobserveEvaluations = true;\nexpect(updating.updateEach((state, entity, index) => {\n    expect(index).toBe(visited.length);\n    expect(entity).toBe(updating[index]);\n    expect(state.length).toBe(1);\n    const [pos] = state;\n    expect(pos.x).toBe(entity.get(Position)!.x);\n    expect(pos.y).toBe(entity.get(Position)!.y);\n    visited.push(entity);\n    pos.x += 10;\n    entity.set(Health, { hp: 60 });\n    completedCallbacks++;\n})).toBe(updating);\nobserveEvaluations = false;\nexpect(visited.length).toBe(2);\nexpect(visited).toContain(a);\nexpect(visited).toContain(b);\nexpect(evaluationProgress.length).toBeGreaterThan(0);\n// D1 timing assertions live in the F2P probes; writeback remains P2P.\nexpect(a.get(Position)!.x).toBe(11);\nexpect(b.get(Position)!.x).toBe(12);\nexpect(world.query(pred).length).toBe(2);\na.set(Health, { hp: 10 });\nb.set(Health, { hp: 10 });\nexpect(world.query(pred).length).toBe(0);\nworld.query(Position).updateEach(([pos], entity) => {\n    if (pos.x === 12) entity.set(Health, { hp: 80 });\n});\nexpect(world.query(pred).length).toBe(1);\nexpect(world.query(pred)).toContain(b);\n''')\n\n\ndef test_preserve_relation_composition():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst ChildOf = relation();\nconst parent = world.spawn();\nconst initial = world.spawn(Health({ hp: 80, maxHp: 100 }), ChildOf(parent));\nconst related = world.spawn(Health({ hp: 30, maxHp: 100 }), ChildOf(parent));\nconst unrelated = world.spawn(Health({ hp: 30, maxHp: 100 }));\n''', '''\nlet result = world.query(pred, ChildOf(parent));\nexpect(result.length).toBe(1);\nexpect(result).toContain(initial);\nrelated.set(Health, { hp: 80 });\nunrelated.set(Health, { hp: 80 });\nresult = world.query(pred, ChildOf(parent));\nexpect(result.length).toBe(2);\nexpect(result).toContain(initial);\nexpect(result).toContain(related);\nexpect(result).not.toContain(unrelated);\n''')\n\n\ndef test_preserve_trait_modifiers():\n    _native('''\nconst Added = createAdded();\nconst Removed = createRemoved();\nconst Changed = createChanged();\nconst a = world.spawn(Health({ hp: 80, maxHp: 100 }));\nconst b = world.spawn(Armor({ defense: 10 }));\n''', '''\nexpect(world.query(Not(Health))).toContain(b);\nexpect(world.query(Not(Health))).not.toContain(a);\nconst union = world.query(Or(Health, Armor));\nexpect(union).toContain(a);\nexpect(union).toContain(b);\nexpect(world.query(Added(Health))).toContain(a);\nexpect(world.query(Added(Health)).length).toBe(0);\nworld.query(Removed(Health));\na.remove(Health);\nexpect(world.query(Not(Health))).toContain(a);\nexpect(world.query(Removed(Health))).toContain(a);\nexpect(world.query(Removed(Health)).length).toBe(0);\na.add(Health({ hp: 80, maxHp: 100 }));\nexpect(world.query(Not(Health))).not.toContain(a);\nworld.query(Changed(Health));\na.set(Health, { hp: 30 });\nexpect(world.query(Changed(Health))).toContain(a);\nexpect(world.query(Changed(Health)).length).toBe(0);\nconst AnyChanged = createChanged();\nworld.query(Or(AnyChanged(Health), AnyChanged(Armor)));\na.set(Health, { hp: 70 });\nb.set(Armor, { defense: 30 });\nconst changed = world.query(Or(AnyChanged(Health), AnyChanged(Armor)));\nexpect(changed).toContain(a);\nexpect(changed).toContain(b);\nexpect(world.query(Or(AnyChanged(Health), AnyChanged(Armor))).length).toBe(0);\n''')\n\n\ndef test_preserve_direct_reference():\n    _native('''\nconst pred = createPredicate([Health], ([h]) => h.hp > 50);\nconst entity = world.spawn(Health({ hp: 80, maxHp: 100 }));\n''', '''\nconst ref = createQuery(pred);\nexpect(world.query(ref)).toContain(entity);\nentity.set(Health, { hp: 30 });\nexpect(world.query(ref).length).toBe(0);\nentity.set(Health, { hp: 70 });\nexpect(world.query(ref)).toContain(entity);\n''')\n\n\ndef test_preserve_changed_trait_direct_predicate_gate():\n    _native(\"\", '''\nconst Changed = createChanged();\nconst Flag = trait({value: 0});\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst e = world.spawn(Flag, Health({hp: 10}));\nexpect(world.query(Changed(Flag), high)).toHaveLength(0);\ne.set(Health, {hp: 90});\nexpect(world.query(Changed(Flag), high)).toHaveLength(0);\ne.set(Flag, {value: 1});\nexpect(Array.from(world.query(Changed(Flag), high))).toEqual([e]);\nexpect(world.query(Changed(Flag), high)).toHaveLength(0);\ne.set(Health, {hp: 80});\nexpect(world.query(Changed(Flag), high)).toHaveLength(0);\ne.set(Health, {hp: 10});\ne.set(Flag, {value: 2});\nexpect(world.query(Changed(Flag), high)).toHaveLength(0);\n''')\n\n\ndef test_preserve_required_nondependency_removal_during_update():\n    _native('''\nconst Gate = trait();\nconst Tick = trait({ value: 0 });\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst removed = world.spawn(Health({ hp: 80, maxHp: 100 }), Gate, Tick);\nconst retained = world.spawn(Health({ hp: 90, maxHp: 100 }), Gate);\nconst ref = createQuery(high, Gate);\n''', '''\nexpect(Array.from(world.query(high, Gate))).toEqual(expect.arrayContaining([removed, retained]));\nexpect(world.query(high, Gate).length).toBe(2);\nexpect(world.query(ref).length).toBe(2);\nlet visits = 0;\nworld.query(Tick).updateEach((_, entity) => {\n    expect(entity).toBe(removed);\n    entity.remove(Gate);\n    expect(Array.from(world.query(high, Gate))).toEqual([retained]);\n    expect(Array.from(world.query(ref))).toEqual([retained]);\n    visits++;\n});\nexpect(visits).toBe(1);\nexpect(removed.has(Gate)).toBe(false);\nexpect(Array.from(world.query(high, Gate))).toEqual([retained]);\nexpect(Array.from(world.query(ref))).toEqual([retained]);\n// The predicate dependency was not removed or changed.\nexpect(world.query(high)).toContain(removed);\nexpect(world.query(high)).toContain(retained);\n''')\n\n\ndef test_preserve_changed_nondependency_event_during_update():\n    _native(r\"\"\"\nconst Health = trait({ hp: 0 });\nconst Flag = trait({ value: 0 });\nconst Tick = trait();\nconst high = createPredicate([Health], ([health]) => health.hp > 50);\nconst Changed = createChanged();\nconst e = world.spawn(Health({ hp: 80 }), Flag, Tick);\nconst low = world.spawn(Health({ hp: 10 }), Flag);\nexpect(Array.from(world.query(Changed(Flag), high))).toEqual([]);\n\"\"\", r\"\"\"\nworld.query(Tick).updateEach(() => {\n    e.set(Flag, { value: 1 });\n    low.set(Flag, { value: 1 });\n});\nexpect(Array.from(world.query(Changed(Flag), high))).toEqual([e]);\nexpect(Array.from(world.query(Changed(Flag), high))).toEqual([]);\n\"\"\")\n\n\ndef test_preserve_removed_nondependency_event_during_update():\n    _native(r\"\"\"\nconst Health = trait({ hp: 0 });\nconst Flag = trait({ value: 0 });\nconst Tick = trait();\nconst high = createPredicate([Health], ([health]) => health.hp > 50);\nconst Removed = createRemoved();\nconst e = world.spawn(Health({ hp: 80 }), Flag, Tick);\nconst low = world.spawn(Health({ hp: 10 }), Flag);\nexpect(Array.from(world.query(Removed(Flag), high))).toEqual([]);\n\"\"\", r\"\"\"\nworld.query(Tick).updateEach(() => {\n    e.remove(Flag);\n    low.remove(Flag);\n});\nexpect(Array.from(world.query(Removed(Flag), high))).toEqual([e]);\nexpect(Array.from(world.query(Removed(Flag), high))).toEqual([]);\nlow.add(Flag);\nlow.remove(Flag);\nexpect(Array.from(world.query(Removed(Flag), high))).toEqual([]);\n\"\"\")\n\n\ndef _required_nondependency_addition(during_update):\n    _native('''\nconst Gate = trait();\nconst Tick = trait({ value: 0 });\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst qualifying = world.spawn(Health({ hp: 80, maxHp: 100 }));\nconst excluded = world.spawn(Health({ hp: 20, maxHp: 100 }));\nworld.spawn(Tick);\nconst ref = createQuery(Gate, high);\n''', '''\nexpect(Array.from(world.query(Gate, high))).toEqual([]);\nexpect(Array.from(world.query(ref))).toEqual([]);\nconst addAndCheck = () => {\n    qualifying.add(Gate);\n    excluded.add(Gate);\n    expect(Array.from(world.query(Gate, high))).toEqual([qualifying]);\n    expect(Array.from(world.query(ref))).toEqual([qualifying]);\n    // A nondependency's removal and re-addition cannot discard predicate truth.\n    qualifying.remove(Gate);\n    expect(Array.from(world.query(ref))).toEqual([]);\n    qualifying.add(Gate);\n    expect(Array.from(world.query(ref))).toEqual([qualifying]);\n};\n''' + ('''\nlet visits = 0;\nworld.query(Tick).updateEach(() => { visits++; addAndCheck(); });\nexpect(visits).toBe(1);\n''' if during_update else 'addAndCheck();\\n') + '''\nexpect(Array.from(world.query(Gate, high))).toEqual([qualifying]);\nexpect(Array.from(world.query(ref))).toEqual([qualifying]);\nexpect(qualifying.has(Gate)).toBe(true);\nexpect(excluded.has(Gate)).toBe(true);\n''')\n\n\ndef test_preserve_required_nondependency_addition():\n    _required_nondependency_addition(False)\n\n\ndef test_preserve_required_nondependency_addition_during_update():\n    _required_nondependency_addition(True)\n\n\ndef _added_nondependency_predicate_gate(during_update):\n    _native('''\nconst Gate = trait();\nconst Tick = trait({ value: 0 });\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst qualifying = world.spawn(Health({ hp: 80, maxHp: 100 }));\nconst excluded = world.spawn(Health({ hp: 20, maxHp: 100 }));\nworld.spawn(Tick);\nconst Added = createAdded();\nconst AddedRef = createAdded();\nconst ref = createQuery(AddedRef(Gate), high);\n''', '''\nexpect(Array.from(world.query(Added(Gate), high))).toEqual([]);\nexpect(Array.from(world.query(ref))).toEqual([]);\nconst addAndCheck = () => {\n    qualifying.add(Gate);\n    excluded.add(Gate);\n    expect(Array.from(world.query(Added(Gate), high))).toEqual([qualifying]);\n    expect(Array.from(world.query(ref))).toEqual([qualifying]);\n    expect(Array.from(world.query(Added(Gate), high))).toEqual([]);\n    expect(Array.from(world.query(ref))).toEqual([]);\n};\n''' + ('''\nlet visits = 0;\nworld.query(Tick).updateEach(() => { visits++; addAndCheck(); });\nexpect(visits).toBe(1);\n''' if during_update else 'addAndCheck();\\n') + '''\nexpect(qualifying.has(Gate)).toBe(true);\nexpect(excluded.has(Gate)).toBe(true);\nexpect(Array.from(world.query(Added(Gate), high))).toEqual([]);\nexpect(Array.from(world.query(ref))).toEqual([]);\n''')\n\n\ndef test_preserve_added_nondependency_predicate_gate():\n    _added_nondependency_predicate_gate(False)\n\n\ndef test_preserve_added_nondependency_predicate_gate_during_update():\n    _added_nondependency_predicate_gate(True)\n\n\ndef _run_dependency_case(body):\n    _native(\"\", \"\"\"\nconst assert = {\n  deepEqual: (actual, expected) => expect(actual).toEqual(expected),\n  equal: (actual, expected) => expect(actual).toBe(expected),\n};\n\"\"\" + body)\n\n\ndef test_dependency_add_respects_required_trait_conjunction():\n    _run_dependency_case(r\"\"\"\nconst Value = trait({ n: 0 });\nconst Gate = trait();\nconst positive = createPredicate([Value], ([v]) => v.n > 0);\nconst world = createWorld();\nconst blocked = world.spawn();\nconst allowed = world.spawn(Gate);\nconst ref = createQuery(positive, Gate);\nassert.deepEqual(Array.from(world.query(positive, Gate)), []);\nassert.deepEqual(Array.from(world.query(ref)), []);\nblocked.add(Value({ n: 1 }));\nallowed.add(Value({ n: 1 }));\nassert.equal(blocked.has(Gate), false);\nassert.deepEqual(Array.from(world.query(positive, Gate)), [allowed]);\nassert.deepEqual(Array.from(world.query(ref)), [allowed]);\nblocked.add(Gate);\nassert.deepEqual(new Set(world.query(positive, Gate)), new Set([blocked, allowed]));\nassert.deepEqual(new Set(world.query(ref)), new Set([blocked, allowed]));\nworld.destroy();\n\"\"\")\n\n\ndef test_dependency_add_iteration_respects_required_trait_conjunction():\n    _run_dependency_case(r\"\"\"\nconst Value = trait({ n: 0 });\nconst Gate = trait();\nconst Tick = trait();\nconst positive = createPredicate([Value], ([v]) => v.n > 0);\nconst world = createWorld();\nconst blocked = world.spawn(Tick);\nconst allowed = world.spawn(Tick, Gate);\nconst ref = createQuery(positive, Gate);\nassert.deepEqual(Array.from(world.query(positive, Gate)), []);\nassert.deepEqual(Array.from(world.query(ref)), []);\nworld.query(Tick).updateEach((_, entity) => entity.add(Value({ n: 1 })));\nassert.equal(blocked.has(Gate), false);\nassert.deepEqual(Array.from(world.query(positive, Gate)), [allowed]);\nassert.deepEqual(Array.from(world.query(ref)), [allowed]);\nworld.destroy();\n\"\"\")\n\n\ndef _dependency_add_does_not_create_ordinary_event(kind):\n    _run_dependency_case(r\"\"\"\nconst kind = __KIND__;\nfor (const duringIteration of [false, true]) {\n  for (const gatePresent of [false, true]) {\n    const Value = trait({ n: 0 });\n    const Gate = trait({ n: 0 });\n    const Tick = trait();\n    const positive = createPredicate([Value], ([v]) => v.n > 0);\n    const world = createWorld();\n    const entity = gatePresent ? world.spawn(Tick, Gate) : world.spawn(Tick);\n    const makeTracking = kind === 'added' ? createAdded : kind === 'removed' ? createRemoved : createChanged;\n    const tracking = makeTracking();\n    const referenceTracking = makeTracking();\n    const params = [tracking(Gate), positive];\n    const ref = createQuery(referenceTracking(Gate), positive);\n    assert.deepEqual(Array.from(world.query(...params)), []);\n    assert.deepEqual(Array.from(world.query(ref)), []);\n    if (duringIteration) {\n      world.query(Tick).updateEach((_, e) => e.add(Value({ n: 1 })));\n    } else {\n      entity.add(Value({ n: 1 }));\n    }\n    assert.equal(entity.has(Gate), gatePresent);\n    assert.deepEqual(Array.from(world.query(...params)), []);\n    assert.deepEqual(Array.from(world.query(ref)), []);\n    assert.deepEqual(Array.from(world.query(...params)), []);\n    // A genuine Gate event still works, and remains one-shot per query.\n    if (kind === 'added') {\n      if (entity.has(Gate)) entity.remove(Gate);\n      entity.add(Gate);\n    } else if (kind === 'removed') {\n      if (!entity.has(Gate)) entity.add(Gate);\n      entity.remove(Gate);\n    } else {\n      if (!entity.has(Gate)) entity.add(Gate);\n      entity.set(Gate, { n: 2 });\n    }\n    assert.deepEqual(Array.from(world.query(...params)), [entity]);\n    assert.deepEqual(Array.from(world.query(ref)), [entity]);\n    assert.deepEqual(Array.from(world.query(...params)), []);\n    assert.deepEqual(Array.from(world.query(ref)), []);\n    world.destroy();\n  }\n}\n\"\"\".replace('__KIND__', repr(kind)))\n\n\ndef test_dependency_add_does_not_manufacture_added_trait_event():\n    _dependency_add_does_not_create_ordinary_event('added')\n\n\ndef test_dependency_add_does_not_manufacture_removed_trait_event():\n    _dependency_add_does_not_create_ordinary_event('removed')\n\n\ndef test_dependency_add_does_not_manufacture_changed_trait_event():\n    _dependency_add_does_not_create_ordinary_event('changed')\n\n\ndef _negated_nondependency_removal(during_update):\n    _native('''\nconst Gate = trait();\nconst Tick = trait({ value: 0 });\nconst high = createPredicate([Health], ([h]) => h.hp > 50);\nconst qualifying = world.spawn(Health({ hp: 80, maxHp: 100 }), Gate);\nconst excluded = world.spawn(Health({ hp: 20, maxHp: 100 }), Gate);\nworld.spawn(Tick);\nconst ref = createQuery(Not(Gate), high);\n''', '''\nexpect(Array.from(world.query(Not(Gate), high))).toEqual([]);\nexpect(Array.from(world.query(ref))).toEqual([]);\nconst removeAndCheck = () => {\n    qualifying.remove(Gate);\n    excluded.remove(Gate);\n    expect(qualifying.has(Gate)).toBe(false);\n    expect(excluded.has(Gate)).toBe(false);\n    expect(Array.from(world.query(Not(Gate), high))).toEqual([qualifying]);\n    expect(Array.from(world.query(ref))).toEqual([qualifying]);\n    qualifying.add(Gate);\n    excluded.add(Gate);\n    expect(Array.from(world.query(Not(Gate), high))).toEqual([]);\n    expect(Array.from(world.query(ref))).toEqual([]);\n    qualifying.remove(Gate);\n    excluded.remove(Gate);\n    expect(Array.from(world.query(ref))).toEqual([qualifying]);\n};\n''' + ('''\nlet visits = 0;\nworld.query(Tick).updateEach(() => { visits++; removeAndCheck(); });\nexpect(visits).toBe(1);\n''' if during_update else 'removeAndCheck();\\n') + '''\nexpect(Array.from(world.query(Not(Gate), high))).toEqual([qualifying]);\nexpect(Array.from(world.query(ref))).toEqual([qualifying]);\n''')\n\n\ndef test_preserve_negated_nondependency_removal():\n    _negated_nondependency_removal(False)\n\n\ndef test_preserve_negated_nondependency_removal_during_update():\n    _negated_nondependency_removal(True)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should update Or(predicate) query when set changes predicate result",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "The test requires predicate-based Or membership and subsequent updates, both within the frozen R2 retirement. Supplied execution records show baseline PASS and post-retirement FAIL with the explicit predicate-modifier rejection.",
+      "assertion_evidence": "benchmark/tests/test.patch queries Or(HighHealth, Armor), asserts inclusion of a and b and exclusion of c, then changes a's Health and expects a to leave while b remains. The initial retired Or query now throws from registerQuery's modifier validation."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should produce different queries for different predicate instances with independent tracking",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Despite its broader title, this test exercises independent Added(predicate) tracking, retired by R3. It does not independently assert predicate-instance identity. Distinct predicate construction remains an active obligation. The measured result changes from PASS to the explicit retirement error.",
+      "assertion_evidence": "The canonical body constructs Added1, Added2, pred1 and pred2, then expects query lengths 1, 1, 0, 0 from Added1(pred1) and Added2(pred2). Every result assertion depends on the retired Added(predicate) route; the first such query now throws."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should work with Added(predicate)",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The expected Added(predicate) result-and-consumption behavior directly conflicts with frozen R3. Supplied statuses establish PASS before and FAIL after retirement, with the intended rejection rather than a collection or infrastructure failure.",
+      "assertion_evidence": "The canonical test spawns a matching entity, expects Added(HighHealth) to return that entity with length 1, and expects the next query to have length 0. The first Added(predicate) query now throws the predicate-modifier retirement Error."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should work with Removed(predicate)",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "The test requires the Removed(predicate) transition stream retired by R4. Its direct-predicate setup is not itself retired. Supplied execution shows baseline PASS and post-retirement failure specifically at predicate-modifier rejection.",
+      "assertion_evidence": "After querying HighHealth directly and setting the entity's hp from 80 to 30, the canonical test expects Removed(HighHealth) to contain the entity once and then return an empty result. The Removed(predicate) query now throws."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should work with Changed(predicate) for false-to-true transition",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "This is a functional assertion of Changed(predicate), expressly retired by R5. The measured PASS-to-FAIL transition is caused by rejecting that operand, not by failure of preserved direct-predicate reevaluation.",
+      "assertion_evidence": "The canonical test initializes world.query(Changed(HighHealth)), changes hp from 30 to 80, and expects a one-entity Changed result followed by an empty result. The initial Changed(predicate) query now raises the explicit retirement Error."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should work with Or mixing predicates and traits",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "The mixed predicate/ordinary-trait union is exactly the behavior retired by R2. The supplied baseline passes and the post-retirement execution fails with the corresponding synchronous Error.",
+      "assertion_evidence": "The canonical test queries Or(HighHealth, Armor), expects the high-health entity and Armor-only entity to be included, and excludes the low-health entity. registerQuery now rejects the modifier's predicate operand before returning this union."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should work with Not(predicate) excluding matching entities",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "All membership assertions require the predicate-negation behavior retired by R1, including inclusion of entities missing dependencies. Supplied execution records baseline PASS and post-retirement failure with the intended rejection.",
+      "assertion_evidence": "world.query(Not(HighHealth)) is expected to exclude high-health a while including low-health b and dependency-missing c. That exact Not(predicate) expression now throws the predicate-modifier retirement Error."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should track Added when entity gains dep and predicate passes",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The asserted output is an Added(predicate) tracking event, retired by R3; this classification does not retire ordinary dependency-add reevaluation. The supplied PASS-to-FAIL evidence identifies the explicit modifier rejection.",
+      "assertion_evidence": "The canonical test first queries Added(HighHealth), adds matching Health data to an initially empty entity, then expects Added(HighHealth) to return that entity with length 1. The initial retired tracking query now throws."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should track Removed when dep trait is removed",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "This test observes dependency loss through the Removed(predicate) stream retired by R4. Direct-predicate membership after dependency loss remains preserved. Supplied statuses show PASS before and explicit retirement failure after.",
+      "assertion_evidence": "The canonical body initializes Removed(HighHealth), removes Health from the matching entity, and expects the subsequent Removed query to contain that entity with length 1. The initial Removed(predicate) query now throws."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should handle Not(predicate) with explicit dep trait requirement",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Frozen R1 explicitly covers predicate negation combined with an ordinary required dependency trait. The observed regression is therefore within the accepted deletion scope, with measured baseline PASS and post-retirement rejection.",
+      "assertion_evidence": "The canonical test calls world.query(Health, Not(HighHealth)) and expects exactly low-health b, excluding high-health a and the entity without Health. This exact combined expression now throws."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should work with Changed(predicate)",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "The test requires Changed(predicate) truthiness-transition tracking, retired by R5. Its successful direct-predicate setup does not make the subsequent retired tracking assertion a preserved obligation. Supplied execution establishes PASS before and the intended rejection after.",
+      "assertion_evidence": "After a direct HighHealth query and an hp change from 80 to 30, the canonical test expects Changed(HighHealth) to contain the entity once and then return length 0. The Changed(predicate) query now throws the retirement Error."
+    },
+    {
+      "test_id": "tests/predicate.test.ts: Query Predicates > should update Not(predicate) query when set changes predicate result",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The test requires maintained membership for a predicate-negated query, within frozen R1. It does not independently test preserved direct-predicate set reevaluation. Supplied execution records baseline PASS and post-retirement failure from the explicit modifier rejection.",
+      "assertion_evidence": "The canonical body expects world.query(Health, Not(HighHealth)) initially to contain only b, then to contain both a and b after lowering a's hp. The first Not(predicate) query now throws before those retired membership assertions."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy_predicate_modifiers.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_negation_missing_dependency",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical negation includes false and dependency-missing entities while excluding a true entity."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_negation_explicit_presence",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical explicit Health requirement restricts negation to the false entity possessing Health."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_predicate_trait_union",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Historical union admits predicate-only and trait-only matches and excludes a nonmatch."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_added_initial_consumption",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Historical initially satisfied predicate produces one consumable Added result."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_added_dependency_gain",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Historical dependency gain after tracker initialization produces an Added event."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_removed_data_transition",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Historical true-to-false data change produces a consumable Removed event."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_removed_dependency_loss",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Historical dependency removal produces a Removed event."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_predicate_modifiers.py::test_legacy_changed_false_to_true",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Historical false-to-true transition produces a consumable Changed event."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_new_predicate_modifiers.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_new_reject_negation",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "D1 functional deferral: auto selected-query departures. Also verifies the unchanged accepted retirement boundary."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_new_reject_union",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "D1 functional deferral: always observer-query arrivals. Also verifies the unchanged accepted retirement boundary."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_new_reject_added",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "D1 functional deferral: auto ordered multi-dependency final-state evaluation. Also verifies the unchanged accepted retirement boundary."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_new_reject_removed",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "D1 functional deferral: always factory-backed trait batching. Also verifies the unchanged accepted retirement boundary."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_new_reject_changed",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "D1 functional deferral: auto direct query-reference observers. Also verifies the unchanged accepted retirement boundary."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_new_reject_changed_reference",
+          "requirement_ids": [
+            "D1",
+            "N2"
+          ],
+          "description": "D1 functional deferral: relation-constrained observer membership, plus relation-only iteration with explicit dependency sets in all changeDetection modes, complete visitation, empty tuples, return identity, and immediate reactivity after iteration. Also verifies the unchanged accepted retirement boundary."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_deferred_dependency_add",
+          "requirement_ids": [
+            "D1",
+            "P2"
+          ],
+          "description": "Dependency addition queues evaluation and final membership, including passing and failing final-dependency gains."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_deferred_dependency_remove",
+          "requirement_ids": [
+            "D1",
+            "P2"
+          ],
+          "description": "Dependency removal defers existing predicate membership until iteration completion."
+        },
+        {
+          "id": "tests/test_sweflip_new_predicate_modifiers.py::test_deferred_selected_callback_set",
+          "requirement_ids": [
+            "D1",
+            "P4"
+          ],
+          "description": "Callback-based set and selected tuple writes preserve visitation and defer callbacks."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preserve_predicate_modifiers.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_predicate_construction",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Asserts an actual callback array with exactly two ordered differently shaped dependency records, distinct predicates, missing-dependency exclusion, invalid dependencies, AoS filtering, and constant callbacks."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_direct_lifecycle",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Direct membership responds to failing and passing dependency data, value and callback set, retained truth, dependency gain/loss, final multi-dependency gain, spawn, destruction, reset, and repeated queries."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_top_level_composition",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Ordinary required traits and conjunctive direct predicates remain supported."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_callback_updates",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "P4 tuple/read/update callback projection, saved writes, return contract and external reactive dependency changes; iteration timing is tested by D1 F2P cases."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_relation_composition",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Relation restrictions hold during initial direct membership and after dependency changes."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_trait_modifiers",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Ordinary trait Not, Or, Added, Removed, Changed, and Or of Changed modifiers retain presence, event reporting, and consumption."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_direct_reference",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Direct predicate references remain executable and responsive to dependency data changes."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_changed_trait_direct_predicate_gate",
+          "requirement_ids": [
+            "P2",
+            "P3",
+            "P6"
+          ],
+          "description": "Ordinary Changed constraints cannot be bypassed by direct predicate dependency updates; events report and consume normally."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_required_nondependency_removal_during_update",
+          "requirement_ids": [
+            "P2",
+            "P3"
+          ],
+          "description": "Removing a required nondependency trait during an unrelated updateEach evicts the entity from direct-predicate conjunctions and query references after iteration, without changing predicate-only eligibility."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_changed_nondependency_event_during_update",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Ordinary Changed events on a nondependency trait during updateEach remain reportable and consumable when conjoined with a direct predicate."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_removed_nondependency_event_during_update",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Ordinary Removed events on a nondependency trait during updateEach remain reportable and consumable when conjoined with a direct predicate."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_required_nondependency_addition",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Ordinary nondependency addition preserves direct-predicate conjunction, with true and false entities, normal/callback paths and query event consumption."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_required_nondependency_addition_during_update",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Ordinary nondependency addition preserves direct-predicate conjunction, with true and false entities, normal/callback paths and query event consumption."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_added_nondependency_predicate_gate",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Ordinary nondependency addition preserves direct-predicate conjunction, with true and false entities, normal/callback paths and query event consumption."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_added_nondependency_predicate_gate_during_update",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Ordinary nondependency addition preserves direct-predicate conjunction, with true and false entities, normal/callback paths and query event consumption."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_dependency_add_respects_required_trait_conjunction",
+          "requirement_ids": [
+            "P2",
+            "P3"
+          ],
+          "description": "Dependency additions preserve ordinary conjunction or real-event gating, outside and during iteration, for direct queries and references."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_dependency_add_iteration_respects_required_trait_conjunction",
+          "requirement_ids": [
+            "P2",
+            "P3"
+          ],
+          "description": "Dependency additions preserve ordinary conjunction or real-event gating, outside and during iteration, for direct queries and references."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_dependency_add_does_not_manufacture_added_trait_event",
+          "requirement_ids": [
+            "P2",
+            "P6"
+          ],
+          "description": "Dependency additions preserve ordinary conjunction or real-event gating, outside and during iteration, for direct queries and references."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_dependency_add_does_not_manufacture_removed_trait_event",
+          "requirement_ids": [
+            "P2",
+            "P6"
+          ],
+          "description": "Dependency additions preserve ordinary conjunction or real-event gating, outside and during iteration, for direct queries and references."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_dependency_add_does_not_manufacture_changed_trait_event",
+          "requirement_ids": [
+            "P2",
+            "P6"
+          ],
+          "description": "Dependency additions preserve ordinary conjunction or real-event gating, outside and during iteration, for direct queries and references."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_negated_nondependency_removal",
+          "requirement_ids": [
+            "P3",
+            "P6"
+          ],
+          "description": "Ordinary negated trait removal/readdition respects direct predicate truth, inline and by reference."
+        },
+        {
+          "id": "tests/test_sweflip_preserve_predicate_modifiers.py::test_preserve_negated_nondependency_removal_during_update",
+          "requirement_ids": [
+            "P3",
+            "P6"
+          ],
+          "description": "Ordinary negated trait removal/readdition respects direct predicate truth, inline and by reference."
+        }
+      ]
+    }
+  }
+}

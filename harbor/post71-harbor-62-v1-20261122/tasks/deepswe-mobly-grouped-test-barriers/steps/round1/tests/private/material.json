@@ -1,0 +1,517 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_context_legacy.py": "import threading\n\n\ndef _config(path, config_parser, records, entries):\n    config = config_parser.TestRunConfig()\n    config.log_path = str(path)\n    config.summary_writer = records.TestSummaryWriter(str(path / 'summary.yaml'))\n    config.controller_configs = entries\n    return config\n\n\ndef _explicit():\n    return {'TestDevice': [{'id': 'dev1', 'group': 'A'}, {'id': 'dev2', 'group': 'A'}]}\n\n\ndef test_old_no_entry_context(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            with self.synchronized_context('checkpoint'):\n                observations.append('body')\n            observations.append('after')\n\n    result = Probe(_config(tmp_path, config_parser, records, {})).run()\n    assert observations == ['body', 'after']\n    assert len(result.passed) == 1\n\n\ndef test_old_explicit_entry_rendezvous(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    lock = threading.Lock()\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            with lock:\n                observations.append(('before', self.current_device_id))\n            with self.synchronized_context('checkpoint', timeout=3):\n                with lock:\n                    observations.append(('body', self.current_device_id))\n\n    result = Probe(_config(tmp_path, config_parser, records, _explicit())).run()\n    assert len(result.passed) == 2\n    assert [kind for kind, _ in observations] == ['before', 'before', 'body', 'body']\n    assert {device for kind, device in observations if kind == 'body'} == {'dev1', 'dev2'}\n\n\ndef test_old_no_exit_rendezvous(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    exited = threading.Event()\n    received = threading.Event()\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            device = self.current_device_id\n            with self.synchronized_context('checkpoint', timeout=3):\n                if device == 'dev1':\n                    if exited.wait(3):\n                        received.set()\n            if device == 'dev2':\n                exited.set()\n                received.wait(3)\n\n    result = Probe(_config(tmp_path, config_parser, records, _explicit())).run()\n    assert received.is_set()\n    assert exited.is_set()\n    assert len(result.passed) == 2\n\n\ndef test_old_nonblocking_group_contexts(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n\n    class Probe(base_test.BaseTestClass):\n        def group_setup(self, devices):\n            with self.synchronized_context('setup', timeout=0.5):\n                observations.append('setup_body')\n\n        def test_operation(self):\n            pass\n\n        def group_teardown(self, devices):\n            with self.synchronized_context('teardown', timeout=0.5):\n                observations.append('teardown_body')\n\n    result = Probe(_config(tmp_path, config_parser, records, _explicit())).run()\n    assert observations == ['setup_body', 'teardown_body']\n    assert len(result.passed) == 2\n    assert not result.error\n\n\ndef test_old_context_name_reuse(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_first(self):\n            observations.append('first_before')\n            with self.synchronized_context('shared'):\n                observations.append('first_body')\n            observations.append('first_after')\n\n        def test_second(self):\n            observations.append('second_before')\n            with self.synchronized_context('shared'):\n                observations.append('second_body')\n            observations.append('second_after')\n\n    result = Probe(_config(tmp_path, config_parser, records, {})).run(['test_first', 'test_second'])\n    assert observations == ['first_before', 'first_body', 'first_after', 'second_before', 'second_body', 'second_after']\n    assert len(result.passed) == 2\n\n\ndef test_old_negative_context_timeout(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            with self.synchronized_context('checkpoint', timeout=-1):\n                pass\n\n    result = Probe(_config(tmp_path, config_parser, records, _explicit())).run()\n    assert len(result.error) == 2\n    assert all(record.termination_signal_type == 'ValueError' for record in result.error)\n",
+    "tests/test_sweflip_context_new.py": "import threading\n\nimport pytest\n\n\ndef _config(path, config_parser, records, entries):\n    config = config_parser.TestRunConfig()\n    config.log_path = str(path)\n    config.summary_writer = records.TestSummaryWriter(str(path / 'summary.yaml'))\n    config.controller_configs = entries\n    return config\n\n\ndef _explicit():\n    return {'TestDevice': [{'id': 'dev1', 'group': 'A'}, {'id': 'dev2', 'group': 'A'}]}\n\n\ndef _reject(instance, signals, bodies, timeout=None):\n    context = instance.synchronized_context('migration', timeout=timeout)\n    with pytest.raises(signals.TestError) as caught:\n        with context:\n            bodies.append('entered')\n    assert 'synchronized_step' in caught.value.details\n    assert not bodies\n\n\ndef test_new_no_entry_rejection(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    bodies = []\n    completed = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            context = self.synchronized_context('migration')\n            with pytest.raises(signals.TestError) as caught:\n                with context:\n                    bodies.append('entered')\n            assert 'synchronized_step' in caught.value.details\n            assert not bodies\n            _reject(self, signals, bodies, timeout=None)\n            completed.append('done')\n\n    result = Probe(_config(tmp_path, config_parser, records, {})).run()\n    assert completed == ['done']\n    assert not bodies\n    assert len(result.passed) == 1\n\n\ndef test_new_implicit_rejection(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    bodies = []\n    completed = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            _reject(self, signals, bodies, timeout=0.5)\n            completed.append('done')\n\n    entries = {'TestDevice': [{'id': 'first'}, {'id': 'second'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert completed == ['done']\n    assert not bodies\n    assert len(result.executed) == len(result.passed) == 1\n\n\ndef test_new_explicit_rejection_without_rendezvous(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    first_attempting = threading.Event()\n    first_rejected = threading.Event()\n    peer_released = threading.Event()\n    fallback_used = threading.Event()\n    observations = []\n    bodies = []\n    lock = threading.Lock()\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            device = self.current_device_id\n            if device == 'dev1':\n                context = self.synchronized_context('migration', timeout=10)\n                first_attempting.set()\n                with pytest.raises(signals.TestError) as caught:\n                    with context:\n                        bodies.append(device)\n                assert 'synchronized_step' in caught.value.details\n                assert not peer_released.is_set()\n                first_rejected.set()\n            else:\n                assert first_attempting.wait(5)\n                if not first_rejected.wait(2):\n                    fallback_used.set()\n                peer_released.set()\n                _reject(self, signals, bodies, timeout=10)\n            with lock:\n                observations.append(device)\n\n    result = Probe(_config(tmp_path, config_parser, records, _explicit())).run()\n    assert first_rejected.is_set()\n    assert peer_released.is_set()\n    assert not fallback_used.is_set()\n    assert set(observations) == {'dev1', 'dev2'}\n    assert not bodies\n    assert len(result.executed) == len(result.passed) == 2\n    assert not result.error\n    assert not result.failed\n\n\ndef test_new_group_setup_rejection(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    setup_devices = []\n    teardown_devices = []\n    test_devices = []\n\n    class Probe(base_test.BaseTestClass):\n        def group_setup(self, devices):\n            setup_devices.extend(device['id'] for device in devices)\n            group = devices[0]['group']\n            observations.append(('setup', group))\n            if group == 'A':\n                context = self.synchronized_context('setup', timeout=0.5)\n                observations.append(('constructed', group))\n                with context:\n                    observations.append(('body', group))\n\n        def test_operation(self):\n            test_devices.append(self.current_device_id)\n            observations.append(('test', self.current_device['group']))\n\n        def group_teardown(self, devices):\n            teardown_devices.extend(device['id'] for device in devices)\n            observations.append(('teardown', devices[0]['group']))\n\n    entries = {'TestDevice': [\n        {'id': 'dev1', 'group': 'A'},\n        {'id': 'dev2', 'group': 'A'},\n        {'id': 'dev3', 'group': 'B'},\n    ]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    from collections import Counter\n    assert [event for event in observations if event[1] == 'A'] == [\n        ('setup', 'A'), ('constructed', 'A'), ('teardown', 'A'),\n    ]\n    assert [event for event in observations if event[1] == 'B'] == [\n        ('setup', 'B'), ('test', 'B'), ('teardown', 'B'),\n    ]\n    assert len(observations) == 6\n    assert Counter(setup_devices) == Counter(['dev1', 'dev2', 'dev3'])\n    assert Counter(teardown_devices) == Counter(['dev1', 'dev2', 'dev3'])\n    assert test_devices == ['dev3']\n    assert len(result.executed) == len(result.passed) == 1\n    assert result.passed[0].test_name == 'test_operation'\n    assert not result.failed\n    errors = [record for record in result.error if record.test_name == 'group_setup']\n    assert len(errors) == len(result.error) == 1\n    assert errors[0].termination_signal_type == 'TestError'\n    assert 'synchronized_step' in errors[0].details\n\n\ndef test_new_group_teardown_rejection(tmp_path):\n    import copy\n    from mobly import base_test, config_parser, records, signals\n\n    observations = []\n    test_devices = []\n    teardown_devices = []\n    completed_records = []\n    completed_values = []\n    lock = threading.Lock()\n\n    class Probe(base_test.BaseTestClass):\n        @records.uid('completed-operation')\n        def test_operation(self):\n            device = self.current_device_id\n            with lock:\n                observations.append('test')\n                test_devices.append(device)\n            raise signals.TestPass(\n                'completed ' + device,\n                extras={'device_id': device, 'payload': ['retained', 7]},\n            )\n\n        def group_teardown(self, devices):\n            teardown_devices.extend(device['id'] for device in devices)\n            completed_records.extend(self.results.passed)\n            completed_values.extend(\n                copy.deepcopy(record.to_dict())\n                for record in self.results.passed\n            )\n            context = self.synchronized_context('teardown', timeout=0.5)\n            observations.append('constructed')\n            with context:\n                observations.append('body')\n\n    result = Probe(_config(tmp_path, config_parser, records, _explicit())).run()\n    assert observations == ['test', 'test', 'constructed']\n    assert set(test_devices) == {'dev1', 'dev2'}\n    assert set(teardown_devices) == {'dev1', 'dev2'}\n    assert len(result.executed) == len(completed_records) == len(result.passed) == 2\n    assert all(record.test_name == 'test_operation' for record in result.passed)\n    assert len(completed_values) == 2\n    enums = records.TestResultEnums\n    saved_payloads = [\n        (value[enums.RECORD_UID], value[enums.RECORD_DETAILS], value[enums.RECORD_EXTRAS])\n        for value in completed_values\n    ]\n    for device in ('dev1', 'dev2'):\n        assert (\n            'completed-operation',\n            'completed ' + device,\n            {'device_id': device, 'payload': ['retained', 7]},\n        ) in saved_payloads\n    final_values = [record.to_dict() for record in result.passed]\n    # Compare public values and multiplicity, not Python record identities.\n    remaining = list(final_values)\n    for saved in completed_values:\n        assert saved in remaining\n        remaining.remove(saved)\n    assert not remaining\n    assert all(record.result == enums.TEST_RESULT_PASS for record in completed_records)\n    errors = [record for record in result.error if record.test_name == 'group_teardown']\n    assert len(errors) == len(result.error) == 1\n    assert errors[0].termination_signal_type == 'TestError'\n    assert 'synchronized_step' in errors[0].details\n    assert not result.failed\n\n\ndef test_new_negative_context_rejection(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    bodies = []\n    completed = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            _reject(self, signals, bodies, timeout=-1)\n            completed.append('done')\n\n    result = Probe(_config(tmp_path, config_parser, records, {})).run()\n    assert completed == ['done']\n    assert not bodies\n    assert len(result.passed) == 1\n    assert not result.error\n\n\ndef test_new_zero_context_rejection_diagnostic(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    observations = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_context(self):\n            context = self.synchronized_context('zero', timeout=0)\n            observations.append('constructed')\n            with pytest.raises(signals.TestError) as caught:\n                with context:\n                    observations.append('body')\n            assert 'synchronized_step' in caught.value.details\n            observations.append('rejected')\n\n    result = Probe(_config(tmp_path, config_parser, records, {})).run()\n    assert observations == ['constructed', 'rejected']\n    assert len(result.executed) == len(result.passed) == 1\n    assert not result.error\n    assert not result.failed\n\n\ndef test_new_implicit_group_setup_rejection(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    observations = []\n    setup_devices = []\n    teardown_devices = []\n\n    class Probe(base_test.BaseTestClass):\n        def group_setup(self, devices):\n            setup_devices.extend(device['id'] for device in devices)\n            observations.append('setup')\n            context = self.synchronized_context('implicit_setup', timeout=0.5)\n            observations.append('constructed')\n            with context:\n                observations.append('body')\n            observations.append('after_entry')\n\n        def test_operation(self):\n            observations.append('test')\n\n        def group_teardown(self, devices):\n            teardown_devices.extend(device['id'] for device in devices)\n            observations.append('teardown')\n\n    entries = {'TestDevice': [{'id': 'first'}, {'id': 'second'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert observations == ['setup', 'constructed', 'teardown']\n    assert setup_devices == ['first', 'second']\n    assert teardown_devices == ['first', 'second']\n    assert not result.executed\n    assert not result.passed\n    assert not result.failed\n    assert len(result.error) == 1\n    error = result.error[0]\n    assert error.test_name == 'group_setup'\n    assert isinstance(error.termination_signal.exception, signals.TestError)\n    assert 'synchronized_step' in error.details\n\n\ndef test_new_implicit_group_teardown_rejection(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    observations = []\n    setup_devices = []\n    teardown_devices = []\n    completed_values = []\n    test_contexts = []\n\n    def pass_values(result):\n        return [\n            (record.test_name, record.result, record.details, record.extras)\n            for record in result.passed\n        ]\n\n    class Probe(base_test.BaseTestClass):\n        def group_setup(self, devices):\n            setup_devices.extend(device['id'] for device in devices)\n            observations.append('setup')\n\n        def test_operation(self):\n            test_contexts.append(self.current_device_id)\n            observations.append('test')\n\n        def group_teardown(self, devices):\n            teardown_devices.extend(device['id'] for device in devices)\n            observations.append('teardown')\n            completed_values.extend(pass_values(self.results))\n            context = self.synchronized_context('implicit_teardown', timeout=0.5)\n            observations.append('constructed')\n            with context:\n                observations.append('body')\n            observations.append('after_entry')\n\n    entries = {'TestDevice': [{'id': 'first'}, {'id': 'second'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert observations == ['setup', 'test', 'teardown', 'constructed']\n    assert setup_devices == ['first', 'second']\n    assert teardown_devices == ['first', 'second']\n    assert test_contexts == ['first']\n    expected_passes = [\n        ('test_operation', records.TestResultEnums.TEST_RESULT_PASS, None, None)\n    ]\n    assert completed_values == expected_passes\n    assert pass_values(result) == expected_passes\n    assert len(result.executed) == len(result.passed) == 1\n    assert not result.failed\n    assert len(result.error) == 1\n    error = result.error[0]\n    assert error.test_name == 'group_teardown'\n    assert isinstance(error.termination_signal.exception, signals.TestError)\n    assert 'synchronized_step' in error.details\n\n\ndef test_new_uncaught_context_entry_is_test_error_record(tmp_path):\n    from mobly import base_test, config_parser, records\n    bodies = []\n    class Probe(base_test.BaseTestClass):\n        def test_context_entry(self):\n            with self.synchronized_context('uncaught-retirement', timeout=0.5):\n                bodies.append('entered')\n    result = Probe(_config(tmp_path, config_parser, records, {})).run()\n    assert not bodies\n    assert len(result.executed) == len(result.error) == 1\n    assert not result.passed and not result.failed\n    record = result.error[0]\n    assert record.test_name == 'test_context_entry'\n    assert record.termination_signal_type == 'TestError'\n    assert 'synchronized_step' in str(record.details)\n\n\ndef test_new_uncaught_negative_context_entry_is_test_error_record(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n\n    observations = []\n\n    class Probe(base_test.BaseTestClass):\n        def test_negative_entry(self):\n            context = self.synchronized_context('uncaught-negative', timeout=-1)\n            observations.append('constructed')\n            observations.append('entering')\n            with context:\n                observations.append('body')\n            observations.append('after')\n\n    entries = {'TestDevice': [{'id': 'dev1', 'group': 'default'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert observations == ['constructed', 'entering']\n    assert len(result.executed) == len(result.error) == 1\n    assert not result.passed\n    assert not result.failed\n    record = result.error[0]\n    assert record.test_name == 'test_negative_entry'\n    assert record.result == records.TestResultEnums.TEST_RESULT_ERROR\n    assert record.termination_signal_type == 'TestError'\n    assert isinstance(record.termination_signal.exception, signals.TestError)\n    assert 'synchronized_step' in record.details\n",
+    "tests/test_sweflip_context_preserved.py": "import threading\n\n\ndef _config(path, config_parser, records, entries):\n    config = config_parser.TestRunConfig()\n    config.log_path = str(path)\n    config.summary_writer = records.TestSummaryWriter(str(path / 'summary.yaml'))\n    config.controller_configs = entries\n    return config\n\n\ndef test_preserved_explicit_step_rendezvous(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    lock = threading.Lock()\n\n    class Probe(base_test.BaseTestClass):\n        def test_step(self):\n            with lock:\n                observations.append(('before', self.current_device_id))\n            self.synchronized_step('checkpoint', timeout=3)\n            with lock:\n                observations.append(('after', self.current_device_id))\n\n    entries = {'TestDevice': [{'id': 'dev1', 'group': 'A'}, {'id': 'dev2', 'group': 'A'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert len(result.passed) == 2\n    assert [kind for kind, _ in observations] == ['before', 'before', 'after', 'after']\n    assert {device for kind, device in observations if kind == 'after'} == {'dev1', 'dev2'}\n\n\ndef test_preserved_step_timeout_validation(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    class Probe(base_test.BaseTestClass):\n        def test_negative(self):\n            self.synchronized_step('negative', timeout=-1)\n\n        def test_zero(self):\n            self.synchronized_step('zero', timeout=0)\n\n    result = Probe(_config(tmp_path, config_parser, records, {})).run(['test_negative', 'test_zero'])\n    assert len(result.error) == 2\n    assert {record.test_name: record.termination_signal_type for record in result.error} == {'test_negative': 'ValueError', 'test_zero': 'TestError'}\n\n\ndef test_preserved_implicit_first_device(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    first = {'id': 'first'}\n    second = {'id': 'second'}\n\n    class Probe(base_test.BaseTestClass):\n        def test_device(self):\n            observations.append((self.current_device, self.current_device_id))\n\n    entries = {'TestDevice': [first, second]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert observations == [(first, 'first')]\n    assert len(result.executed) == len(result.passed) == 1\n    assert not result.error\n\n\ndef test_preserved_implicit_step_noop(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    first = {'id': 'first'}\n    second = {'id': 'second'}\n\n    class Probe(base_test.BaseTestClass):\n        def test_step(self):\n            observations.append(('before', self.current_device, self.current_device_id))\n            self.synchronized_step('implicit_checkpoint', timeout=0.5)\n            observations.append(('after', self.current_device, self.current_device_id))\n\n    entries = {'TestDevice': [first, second]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert observations == [('before', first, 'first'), ('after', first, 'first')]\n    assert len(result.executed) == len(result.passed) == 1\n    assert result.passed[0].test_name == 'test_step'\n    assert not result.error\n    assert not result.failed\n\n\ndef test_preserved_second_generation_rendezvous(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    lock = threading.Lock()\n    first_calls_returned = threading.Barrier(2)\n    second_attempting = threading.Event()\n    second_departed = threading.Event()\n\n    class Probe(base_test.BaseTestClass):\n        def test_step(self):\n            device = self.current_device_id\n            with lock:\n                observations.append(('checkpoint1_before', device))\n            self.synchronized_step('checkpoint', timeout=4)\n            with lock:\n                observations.append(('checkpoint1_after', device))\n            first_calls_returned.wait(timeout=4)\n            if device == 'dev2':\n                assert second_attempting.wait(4)\n                assert not second_departed.wait(0.25)\n            with lock:\n                observations.append(('checkpoint2_before', device))\n            if device == 'dev1':\n                second_attempting.set()\n            self.synchronized_step('checkpoint', timeout=4)\n            with lock:\n                observations.append(('checkpoint2_after', device))\n            second_departed.set()\n            # Do not join callers outside production between these generations.\n            # A participant may immediately reuse the completed checkpoint while\n            # its peer is still returning from the preceding production call.\n            for generation in range(3, 23):\n                with lock:\n                    observations.append(('checkpoint%d_before' % generation, device))\n                self.synchronized_step('checkpoint', timeout=4)\n                with lock:\n                    observations.append(('checkpoint%d_after' % generation, device))\n\n    entries = {'TestDevice': [{'id': 'dev1', 'group': 'A'}, {'id': 'dev2', 'group': 'A'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert len(result.executed) == len(result.passed) == 2\n    assert not result.error\n    assert not result.failed\n    assert len(observations) == 88\n    expected_local = []\n    for generation in range(1, 23):\n        expected_local.extend(['checkpoint%d_before' % generation, 'checkpoint%d_after' % generation])\n    for device in ('dev1', 'dev2'):\n        assert [kind for kind, participant in observations if participant == device] == expected_local\n    for generation in range(1, 23):\n        before = [i for i, event in enumerate(observations) if event[0] == 'checkpoint%d_before' % generation]\n        after = [i for i, event in enumerate(observations) if event[0] == 'checkpoint%d_after' % generation]\n        assert len(before) == len(after) == 2\n        assert max(before) < min(after)\n        assert {participant for kind, participant in observations if kind == 'checkpoint%d_after' % generation} == {'dev1', 'dev2'}\n\n\ndef test_preserved_active_instance_isolation(tmp_path):\n    from concurrent.futures import ThreadPoolExecutor\n    from mobly import base_test, config_parser, records\n\n    attempting = {label: threading.Event() for label in ('A', 'B')}\n    departed = {label: threading.Event() for label in ('A', 'B')}\n    release_peers = threading.Event()\n    observations = []\n    lock = threading.Lock()\n\n    class Probe(base_test.BaseTestClass):\n        def test_step(self):\n            label = self.user_params['label']\n            device = self.current_device_id\n            if device == 'dev2':\n                assert release_peers.wait(5)\n            with lock:\n                observations.append((label, 'before', device))\n            if device == 'dev1':\n                attempting[label].set()\n            self.synchronized_step('shared', timeout=4)\n            with lock:\n                observations.append((label, 'after', device))\n            departed[label].set()\n\n    instances = []\n    for label in ('A', 'B'):\n        path = tmp_path / label\n        path.mkdir()\n        entries = {'TestDevice': [{'id': 'dev1', 'group': 'same'}, {'id': 'dev2', 'group': 'same'}]}\n        config = _config(path, config_parser, records, entries)\n        config.user_params = {'label': label}\n        instances.append(Probe(config))\n    with ThreadPoolExecutor(max_workers=2) as executor:\n        futures = [executor.submit(instance.run) for instance in instances]\n        try:\n            assert attempting['A'].wait(4)\n            assert attempting['B'].wait(4)\n            assert not departed['A'].wait(0.25)\n            assert not departed['B'].wait(0.25)\n        finally:\n            release_peers.set()\n        results = [future.result(timeout=8) for future in futures]\n    for result in results:\n        assert len(result.executed) == len(result.passed) == 2\n        assert not result.error\n        assert not result.failed\n    for label in ('A', 'B'):\n        events = [(kind, device) for owner, kind, device in observations if owner == label]\n        assert [kind for kind, _ in events] == ['before', 'before', 'after', 'after']\n        assert {device for kind, device in events if kind == 'after'} == {'dev1', 'dev2'}\n\n\ndef test_preserved_active_test_scope_isolation(tmp_path):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n    lock = threading.Lock()\n    first_calls_returned = threading.Barrier(2)\n    second_attempting = threading.Event()\n    second_departed = threading.Event()\n\n    class Probe(base_test.BaseTestClass):\n        def test_first(self):\n            device = self.current_device_id\n            with lock:\n                observations.append(('test_first', 'before', device))\n            self.synchronized_step('shared', timeout=4)\n            with lock:\n                observations.append(('test_first', 'after', device))\n            # Coordinate inside this method, not by requiring a participant\n            # to advance to another selected method ahead of its peer.\n            first_calls_returned.wait(timeout=4)\n\n        def test_second(self):\n            device = self.current_device_id\n            if device == 'dev2':\n                assert second_attempting.wait(4)\n                assert not second_departed.wait(0.25)\n            with lock:\n                observations.append(('test_second', 'before', device))\n            if device == 'dev1':\n                second_attempting.set()\n            self.synchronized_step('shared', timeout=4)\n            with lock:\n                observations.append(('test_second', 'after', device))\n            second_departed.set()\n\n    entries = {'TestDevice': [{'id': 'dev1', 'group': 'A'}, {'id': 'dev2', 'group': 'A'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run(['test_first', 'test_second'])\n    assert second_attempting.is_set()\n    assert second_departed.is_set()\n    assert len(observations) == 8\n    for method in ('test_first', 'test_second'):\n        events = [(kind, device) for scope, kind, device in observations if scope == method]\n        assert [kind for kind, _ in events] == ['before', 'before', 'after', 'after']\n        assert {device for kind, device in events if kind == 'before'} == {'dev1', 'dev2'}\n        assert {device for kind, device in events if kind == 'after'} == {'dev1', 'dev2'}\n    for device in ('dev1', 'dev2'):\n        assert [(scope, kind) for scope, kind, participant in observations if participant == device] == [\n            ('test_first', 'before'), ('test_first', 'after'),\n            ('test_second', 'before'), ('test_second', 'after'),\n        ]\n    assert len(result.executed) == len(result.passed) == 4\n    assert [record.test_name for record in result.passed].count('test_first') == 2\n    assert [record.test_name for record in result.passed].count('test_second') == 2\n    assert not result.error\n    assert not result.failed\n\n\ndef test_preserved_timeout_releases_waiter_and_reuses_name(tmp_path):\n    import time\n    import pytest\n    from mobly import base_test, config_parser, records, signals\n\n    long_attempting = threading.Event()\n    initial_calls_returned = threading.Barrier(3)\n    caught_events = {device: threading.Event() for device in ('dev1', 'dev2')}\n    rejections = []\n    short_attempts = []\n    long_intervals = []\n    reuse_observations = []\n    lock = threading.Lock()\n\n    class Probe(base_test.BaseTestClass):\n        def test_step(self):\n            device = self.current_device_id\n            if device == 'dev2':\n                started = time.monotonic()\n                long_attempting.set()\n                with pytest.raises(signals.TestError) as caught:\n                    self.synchronized_step('reusable', timeout=30)\n                finished = time.monotonic()\n                assert 'reusable' in caught.value.details\n                with lock:\n                    long_intervals.append((started, finished))\n                    rejections.append(device)\n                caught_events[device].set()\n                # Returning before its own 30-second timeout demonstrates\n                # release by a peer failure, not an assumed enrollment event.\n                assert finished - started < 12\n            elif device == 'dev1':\n                assert long_attempting.wait(5)\n                deadline = time.monotonic() + 8\n                # The event precedes the long call and is NOT proof of joining.\n                # Retry bounded short generations until the real long call\n                # reports rejection. A late join therefore is not a failure.\n                while not caught_events['dev2'].is_set() and time.monotonic() < deadline:\n                    started = time.monotonic()\n                    with pytest.raises(signals.TestError) as caught:\n                        self.synchronized_step('reusable', timeout=0.5)\n                    finished = time.monotonic()\n                    assert 'reusable' in caught.value.details\n                    with lock:\n                        short_attempts.append((started, finished))\n                assert caught_events['dev2'].wait(2)\n                assert short_attempts\n                with lock:\n                    rejections.append(device)\n                caught_events[device].set()\n            else:\n                # Do not complete any initial generation: the long caller\n                # must be released by timeout/failure, not by rendezvous.\n                assert caught_events['dev2'].wait(12)\n                assert caught_events['dev1'].wait(3)\n            initial_calls_returned.wait(timeout=15)\n            with lock:\n                reuse_observations.append(('before', device))\n            self.synchronized_step('reusable', timeout=4)\n            with lock:\n                reuse_observations.append(('after', device))\n\n    entries = {'TestDevice': [{'id': device, 'group': 'A'} for device in ('dev1', 'dev2', 'dev3')]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert set(rejections) == {'dev1', 'dev2'}\n    assert len(rejections) == 2\n    assert len(long_intervals) == 1\n    long_started, long_finished = long_intervals[0]\n    assert long_finished - long_started < 12\n    assert short_attempts\n    assert any(started < long_finished and finished > long_started\n               for started, finished in short_attempts)\n    assert [kind for kind, _ in reuse_observations] == ['before', 'before', 'before', 'after', 'after', 'after']\n    assert {device for kind, device in reuse_observations if kind == 'after'} == {'dev1', 'dev2', 'dev3'}\n    assert len(result.executed) == len(result.passed) == 3\n    assert not result.error\n    assert not result.failed\n\n\ndef test_preserved_concurrent_named_test_scopes(tmp_path):\n    import pytest\n    from mobly import base_test, config_parser, records, signals\n\n    entries = {'TestDevice': [\n        {'id': 'dev1', 'group': 'A'},\n        {'id': 'dev2', 'group': 'A'},\n    ]}\n    lock = threading.Lock()\n    rejections = []\n    observations = []\n\n    def reject(instance, scope, checkpoint):\n        assert instance.current_test_info.name == scope\n        with pytest.raises(signals.TestError) as caught:\n            instance.synchronized_step(checkpoint, timeout=1)\n        assert checkpoint in caught.value.details\n        with lock:\n            rejections.append((scope, checkpoint, instance.current_device_id))\n\n    class CollisionProbe(base_test.BaseTestClass):\n        def test_a(self):\n            device = self.current_device_id\n            with lock:\n                observations.append(('test_a', device))\n            if device == 'dev1':\n                reject(self, 'test_a', 'b_c')\n\n        def test_a_b(self):\n            device = self.current_device_id\n            with lock:\n                observations.append(('test_a_b', device))\n            if device == 'dev2':\n                reject(self, 'test_a_b', 'c')\n\n    collision_path = tmp_path / 'collision'\n    collision_path.mkdir()\n    result = CollisionProbe(_config(collision_path, config_parser, records, entries)).run([\n        'test_a', 'test_a_b',\n    ])\n    assert sorted(rejections) == [\n        ('test_a', 'b_c', 'dev1'), ('test_a_b', 'c', 'dev2'),\n    ]\n    for device in ('dev1', 'dev2'):\n        assert [scope for scope, participant in observations if participant == device] == [\n            'test_a', 'test_a_b',\n        ]\n    assert len(result.executed) == len(result.passed) == 4\n    assert not result.error and not result.failed\n\n    attempting_later_method = threading.Event()\n    checkpoint_events = []\n\n    class CleanupProbe(base_test.BaseTestClass):\n        def test_a(self):\n            if self.current_device_id == 'dev1':\n                # This bounded observation encourages, but does not require,\n                # overlap with the later selected method. A method-by-method\n                # runner can simply finish the observation interval and advance.\n                attempting_later_method.wait(0.3)\n\n        def test_a_b(self):\n            device = self.current_device_id\n            attempting_later_method.set()\n            # The event is not treated as proof of production enrollment.\n            # Observe actual successful rendezvous and generation ordering.\n            for generation in range(20):\n                with lock:\n                    checkpoint_events.append((generation, 'before', device))\n                self.synchronized_step('pending', timeout=4)\n                with lock:\n                    checkpoint_events.append((generation, 'after', device))\n\n    cleanup_path = tmp_path / 'cleanup'\n    cleanup_path.mkdir()\n    result = CleanupProbe(_config(cleanup_path, config_parser, records, entries)).run([\n        'test_a', 'test_a_b',\n    ])\n    assert attempting_later_method.is_set()\n    assert len(checkpoint_events) == 80\n    for generation in range(20):\n        events = [(kind, device) for number, kind, device in checkpoint_events\n                  if number == generation]\n        assert [kind for kind, _ in events] == ['before', 'before', 'after', 'after']\n        assert {device for kind, device in events if kind == 'after'} == {'dev1', 'dev2'}\n    for device in ('dev1', 'dev2'):\n        assert [(number, kind) for number, kind, participant in checkpoint_events\n                if participant == device] == [\n                    (number, kind) for number in range(20) for kind in ('before', 'after')\n                ]\n    assert len(result.executed) == len(result.passed) == 4\n    assert [record.test_name for record in result.passed].count('test_a') == 2\n    assert [record.test_name for record in result.passed].count('test_a_b') == 2\n    assert not result.error and not result.failed\n\n\ndef _lifecycle_context_entry_probe(tmp_path, phase):\n    from mobly import base_test, config_parser, records\n\n    observations = []\n\n    def rejecting_hook(self):\n        context = self.synchronized_context('lifecycle_migration', timeout=0.5)\n        observations.append('constructed')\n        observations.append('entering')\n        with context:\n            observations.append('body')\n\n    class Probe(base_test.BaseTestClass):\n        def test_operation(self):\n            observations.append('test')\n\n    setattr(Probe, phase, rejecting_hook)\n    result = Probe(_config(tmp_path, config_parser, records, {})).run()\n    assert observations.count('constructed') == 1\n    assert observations.count('entering') == 1\n    assert observations.index('constructed') < observations.index('entering')\n    assert 'body' not in observations\n    errors = [record for record in result.error if record.test_name == phase]\n    assert len(errors) == len(result.error) == 1\n    assert errors[0].termination_signal_type == 'TestError'\n    assert 'synchronized_step' in errors[0].details\n    if phase in ('global_setup', 'setup_class'):\n        assert 'test' not in observations\n        assert not result.executed\n        assert not result.passed\n    else:\n        assert observations == ['test', 'constructed', 'entering']\n        assert len(result.executed) == len(result.passed) == 1\n        assert result.passed[0].test_name == 'test_operation'\n    assert not result.failed\n\n\ndef test_preserved_global_setup_context_construction(tmp_path):\n    _lifecycle_context_entry_probe(tmp_path, 'global_setup')\n\n\ndef test_preserved_setup_class_context_construction(tmp_path):\n    _lifecycle_context_entry_probe(tmp_path, 'setup_class')\n\n\ndef test_preserved_teardown_class_context_construction(tmp_path):\n    _lifecycle_context_entry_probe(tmp_path, 'teardown_class')\n\n\ndef test_preserved_global_teardown_context_construction(tmp_path):\n    _lifecycle_context_entry_probe(tmp_path, 'global_teardown')\n\n\ndef test_preserved_context_and_step_phase_exclusions(tmp_path):\n    from mobly import base_test, config_parser, records, signals\n    observations = []\n    lock = threading.Lock()\n\n    def forbidden(instance, phase):\n        checks = []\n        for attribute in ('current_device', 'current_device_id'):\n            try:\n                getattr(instance, attribute)\n            except (AttributeError, RuntimeError):\n                checks.append(attribute)\n            else:\n                raise AssertionError('device context escaped its permitted phases')\n        try:\n            instance.synchronized_step('forbidden-' + phase, timeout=0.2)\n        except signals.TestError as error:\n            assert 'synchronized_step' in str(error)\n            checks.append('step')\n        else:\n            raise AssertionError('step accepted an excluded phase')\n        context = instance.synchronized_context('forbidden-context-' + phase, timeout=0.2)\n        checks.append('constructed')\n        try:\n            with context:\n                checks.append('context_body')\n        except signals.TestError as error:\n            assert 'synchronized_step' in error.details\n            checks.append('context')\n        else:\n            raise AssertionError('context accepted an excluded phase')\n        with lock:\n            observations.append((phase, tuple(checks)))\n\n    class Probe(base_test.BaseTestClass):\n        def global_setup(self):\n            forbidden(self, 'global_setup')\n        def global_teardown(self):\n            forbidden(self, 'global_teardown')\n        def setup_test(self):\n            forbidden(self, 'setup_test')\n        def teardown_test(self):\n            forbidden(self, 'teardown_test')\n        def test_body(self):\n            assert self.current_device_id in ('dev1', 'dev2')\n            self.synchronized_step('allowed-body', timeout=3)\n\n    entries = {'TestDevice': [{'id': 'dev1', 'group': 'A'}, {'id': 'dev2', 'group': 'A'}]}\n    result = Probe(_config(tmp_path, config_parser, records, entries)).run()\n    assert len(result.executed) == len(result.passed) == 2\n    assert not result.failed and not result.error\n    assert {phase for phase, _ in observations} == {'global_setup', 'global_teardown', 'setup_test', 'teardown_test'}\n    assert all(checks == ('current_device', 'current_device_id', 'step', 'constructed', 'context') for _, checks in observations)\n    assert sum(phase == 'setup_test' for phase, _ in observations) == 2\n    assert sum(phase == 'teardown_test' for phase, _ in observations) == 2\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "AR1-setup-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('setup_barrier'):\n                    barrier_count.append('executed')\n",
+      "new": "",
+      "public_quote": "Successful no-op entry is no longer supported in any of these settings.",
+      "reason": "Remove only retired context-success setup from this mixed hook fixture. Keep the hook, its device-list collection, nested test, configuration, run(), and original device-delivery and two-pass assertions."
+    },
+    {
+      "id": "AR2-setup-retired-count",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertEqual(len(barrier_count), 1)\n        self.assertEqual(set(device_list_in_setup), {'dev1', 'dev2'})\n        self.assertEqual(len(test_instance.results.passed), 2)\n",
+      "new": "        self.assertEqual(set(device_list_in_setup), {'dev1', 'dev2'})\n        self.assertEqual(len(test_instance.results.passed), 2)\n",
+      "public_quote": "Group hooks retain their device lists and first-device context.",
+      "reason": "Delete only the context-body-success assertion. Retain both legitimate original suffix assertions literally and keep this parent required."
+    },
+    {
+      "id": "AR3-teardown-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('teardown_barrier'):\n                    barrier_count.append('executed')\n",
+      "new": "",
+      "public_quote": "Successful no-op entry is no longer supported in any of these settings.",
+      "reason": "Remove only retired successful-context setup. Preserve the original teardown hook, two-device collection, completed participant tests, and entire execution context. Actual uncaught teardown rejection with these two participants is additionally tested by the strengthened generated new-contract case."
+    },
+    {
+      "id": "AR4-teardown-retired-count",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertEqual(len(barrier_count), 1)\n        self.assertEqual(set(device_list_in_teardown), {'dev1', 'dev2'})\n        self.assertEqual(len(test_instance.results.passed), 2)\n",
+      "new": "        self.assertEqual(set(device_list_in_teardown), {'dev1', 'dev2'})\n        self.assertEqual(len(test_instance.results.passed), 2)\n",
+      "public_quote": "An uncaught rejection in `group_teardown` must create the corresponding `group_teardown` error record without removing or changing an already completed passing test record.",
+      "reason": "Delete only retired body success. The original two-device delivery and two completed passing-record assertions remain literal and scored."
+    },
+    {
+      "id": "AR5-implicit-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('implicit_ctx', timeout=0.2):\n                    pass\n",
+      "new": "",
+      "public_quote": "In implicit and no-entry test execution, valid step calls remain immediate no-ops.",
+      "reason": "Remove only the retired context setup. Preserve the preceding synchronized_step call, implicit three-entry fixture, run(), one-pass assertion, and zero-error assertion. A failing retained step therefore still fails this parent."
+    },
+    {
+      "id": "AR6-group-setup-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('setup_ctx_no_block', timeout=0.05):\n                    pass\n",
+      "new": "",
+      "public_quote": "Step calls in group hooks remain nonblocking.",
+      "reason": "Remove only the retired context call. Keep the original setup counter, preceding step call and timeout, hook execution, participant tests, and all original outer assertions."
+    },
+    {
+      "id": "AR7-group-teardown-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('teardown_ctx_no_block', timeout=0.05):\n                    pass\n",
+      "new": "",
+      "public_quote": "Step calls in group hooks remain nonblocking.",
+      "reason": "Remove only retired context setup. The teardown counter, retained step call, two participant passes, and zero-error assertion remain unchanged and executable."
+    },
+    {
+      "id": "AR8-no-device-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('checkpoint'):\n                    execution_log.append('inside_context')\n",
+      "new": "",
+      "public_quote": "In implicit and no-entry test execution, valid step calls remain immediate no-ops.",
+      "reason": "Remove only retired context setup/body. Keep both nested method identities, the independent step method, before_context prefix, after_context suffix, run(), two-pass/zero-error assertions, and ordinary observation assertions."
+    },
+    {
+      "id": "AR9-no-device-retired-body",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertIn('inside_context', execution_log)\n",
+      "new": "",
+      "public_quote": "Entering the returned context must raise the existing `mobly.signals.TestError` before executing the context body and without performing a synchronization rendezvous.",
+      "reason": "Delete only retired context-body execution expectation. Every other original assertion in the mixed parent is preserved."
+    },
+    {
+      "id": "AR10-reuse-first-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('shared_context'):\n                    context_usage.append('test1_inside')\n",
+      "new": "",
+      "public_quote": "Callers must now express synchronization explicitly rather than enter a synchronization context.",
+      "reason": "Remove only first-method retired context setup/body. Preserve the ordinary before and after observations, method identity, selection, and execution context."
+    },
+    {
+      "id": "AR11-reuse-second-context",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "                with self.synchronized_context('shared_context'):\n                    context_usage.append('test2_inside')\n",
+      "new": "",
+      "public_quote": "Callers must now express synchronization explicitly rather than enter a synchronization context.",
+      "reason": "Remove only second-method retired context setup/body, retaining its ordinary prefix/suffix and execution."
+    },
+    {
+      "id": "AR12-reuse-retired-body-counts",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertEqual(context_usage.count('test1_inside'), 1)\n        self.assertEqual(context_usage.count('test2_inside'), 1)\n",
+      "new": "",
+      "public_quote": "Entering the returned context must raise the existing `mobly.signals.TestError` before executing the context body and without performing a synchronization rendezvous.",
+      "reason": "Delete only the two context-body-success assertions. Preserve the original two-passing-record assertion and ordinary selected-method sequence."
+    },
+    {
+      "id": "AR13-reuse-sequence",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertEqual(\n            context_usage,\n            ['test1_before', 'test1_inside', 'test1_after',\n             'test2_before', 'test2_inside', 'test2_after']\n        )\n",
+      "new": "        self.assertEqual(\n            context_usage,\n            ['test1_before', 'test1_after',\n             'test2_before', 'test2_after']\n        )\n",
+      "public_quote": "Retirement changes context-entry outcomes, not the result API.",
+      "reason": "Remove only the retired inside observations from the aggregate expectation. Continue asserting both original before/after pairs in their original order and two executed passing methods."
+    },
+    {
+      "id": "AR14-negative-context-predicate",
+      "root": "app",
+      "path": "tests/mobly/execution_phases_test.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "    def test_synchronized_context_negative_timeout_raises_value_error(self):\n        class TestNegativeTimeoutContext(base_test.BaseTestClass):\n            def test_negative_timeout(self):\n                with self.synchronized_context('checkpoint', timeout=-1):\n                    pass\n\n        config = self._create_test_config()\n        config.controller_configs = {'TestDevice': [{'id': 'dev1', 'group': 'default'}]}\n        test_instance = TestNegativeTimeoutContext(config)\n        test_instance.run()\n\n        self.assertEqual(len(test_instance.results.passed), 0)\n        all_failures = test_instance.results.failed + test_instance.results.error\n        self.assertGreater(len(all_failures), 0)\n        self.assertTrue(\n            any(r.termination_signal_type == 'ValueError' for r in all_failures),\n            'Expected ValueError for negative timeout'\n        )\n",
+      "new": "    def test_synchronized_context_negative_timeout_raises_value_error(self):\n        class TestNegativeTimeoutContext(base_test.BaseTestClass):\n            def test_negative_timeout(self):\n                with self.synchronized_context('checkpoint', timeout=-1):\n                    pass\n\n        config = self._create_test_config()\n        config.controller_configs = {'TestDevice': [{'id': 'dev1', 'group': 'default'}]}\n        test_instance = TestNegativeTimeoutContext(config)\n        test_instance.run()\n\n        self.assertEqual(len(test_instance.results.passed), 0)\n        all_failures = test_instance.results.failed + test_instance.results.error\n        self.assertGreater(len(all_failures), 0)\n        self.assertTrue(\n            any(r.termination_signal_type == 'TestError' and 'synchronized_step' in str(r.details) for r in all_failures),\n            'Expected context retirement TestError identifying synchronized_step'\n        )\n",
+      "public_quote": "In particular, a negative context timeout must produce entry-time `TestError`, not the former `ValueError`.",
+      "reason": "The complete function provides a unique canonical anchor because the original ValueError predicate also occurs in the retained step test. Change only the retired predicate and its explanatory message. Preserve the identity, uncaught call, fixture, run(), zero-pass assertion, and nonempty failure/error assertion."
+    }
+  ],
+  "upstream_reclassifications": [
+    {
+      "test_id": "tests.mobly.execution_phases_test.ExecutionPhasesTest.test_synchronized_context_manager_works",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed pure-context retirement mapping under R1, pending named before/after measurement on the bound installed v5 lineage and individual independent critical approval. The unchanged assertions require successful synchronized_context entry, body execution, and continuation after exit. No retained synchronized_step assertion or mixed parent is waived; unrelated execution and reporting obligations remain required.",
+      "assertion_evidence": "The supplied original-body evidence describes a nested method entering `with self.synchronized_context('checkpoint'):`, assigning `self.context_value = 'entered'` in the body, asserting that value after exit, and assigning `self.exit_value = 'exited'`. Its parent asserts one passing record and both values. AR1–AR14 do not change this identity. These observations depend directly on retired successful context operation. Earlier traceback and outcome reports are historical only; the latest recorded comparison lacks an after-state outcome, and no named v5 transition is claimed. Qualification requires the unchanged named outer assertion to pass before retirement and fail behaviorally afterward, not merely a nested Mobly ERROR."
+    },
+    {
+      "test_id": "tests.mobly.execution_phases_test.ExecutionPhasesTest.test_synchronized_context_only_syncs_on_entry",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed pure-context retirement mapping under R1, pending named before/after measurement on the bound installed v5 lineage and individual independent critical approval. The unchanged assertions require successful context entry and an outside-to-inside event handshake demonstrating no exit rendezvous. No retained synchronized_step assertion or mixed parent is waived. The mapping authorizes neither an added exit barrier nor a step regression.",
+      "assertion_evidence": "The supplied original-body evidence describes both explicit participants entering `self.synchronized_context('entry_barrier')`. Inside, dev1 waits for dev2_exited and sets dev1_received_signal upon receipt; after exit, dev2 sets dev2_exited and waits for the response. The parent asserts two passing records and both events. AR1–AR14 do not change this identity. These observations depend directly on retired successful context operation. Earlier traceback and outcome reports are historical only; the latest recorded comparison lacks an after-state outcome, and no named v5 transition is claimed. Require a named outer PASS-to-FAIL assertion transition attributable to entry rejection, not infrastructure failure, missing outcome, or nested ERROR alone."
+    },
+    {
+      "test_id": "tests.mobly.execution_phases_test.ExecutionPhasesTest.test_synchronized_context_with_multiple_named_barriers",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed pure-context retirement mapping under R1, pending named before/after measurement on the bound installed v5 lineage and individual independent critical approval. The unchanged assertions require successful entry into successive named synchronized_context blocks and observations produced inside them. No retained synchronized_step assertion or mixed parent is waived. Device context, participant execution, reporting, and explicit step barriers remain required.",
+      "assertion_evidence": "The supplied original-body evidence describes each participant appending its device ID to barrier_calls['alpha'] inside `self.synchronized_context('context_alpha')` and to barrier_calls['beta'] inside `self.synchronized_context('context_beta')`. The parent asserts two passing records, both keys, two observations per checkpoint, and participant sets {'dev1', 'dev2'} at both checkpoints. AR1–AR14 do not change this identity. All checkpoint observations depend on successful context entry. Earlier traceback and outcome reports are historical only; the latest recorded comparison lacks an after-state outcome, and no named v5 transition is claimed. Require the unchanged named outer assertion's measured PASS-to-FAIL transition caused by retired context entry, not a nested ERROR, infrastructure failure, or missing outcome."
+    }
+  ],
+  "upstream_subcase_retirements": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_context_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_context_legacy.py::test_old_no_entry_context",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old no-entry context body and continuation."
+        },
+        {
+          "id": "tests/test_sweflip_context_legacy.py::test_old_explicit_entry_rendezvous",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old explicit entry rendezvous."
+        },
+        {
+          "id": "tests/test_sweflip_context_legacy.py::test_old_no_exit_rendezvous",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old absence of exit synchronization."
+        },
+        {
+          "id": "tests/test_sweflip_context_legacy.py::test_old_nonblocking_group_contexts",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old successful nonblocking group-hook context entry."
+        },
+        {
+          "id": "tests/test_sweflip_context_legacy.py::test_old_context_name_reuse",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old same-name context use across selected methods."
+        },
+        {
+          "id": "tests/test_sweflip_context_legacy.py::test_old_negative_context_timeout",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen old uncaught negative-timeout ValueError reporting."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_context_new.py::test_new_no_entry_rejection",
+        "tests/test_sweflip_context_new.py::test_new_implicit_rejection",
+        "tests/test_sweflip_context_new.py::test_new_explicit_rejection_without_rendezvous",
+        "tests/test_sweflip_context_new.py::test_new_group_setup_rejection",
+        "tests/test_sweflip_context_new.py::test_new_group_teardown_rejection",
+        "tests/test_sweflip_context_new.py::test_new_negative_context_rejection",
+        "tests/test_sweflip_context_new.py::test_new_zero_context_rejection_diagnostic",
+        "tests/test_sweflip_context_new.py::test_new_implicit_group_setup_rejection",
+        "tests/test_sweflip_context_new.py::test_new_implicit_group_teardown_rejection",
+        "tests/test_sweflip_context_new.py::test_new_uncaught_context_entry_is_test_error_record",
+        "tests/test_sweflip_context_new.py::test_new_uncaught_negative_context_entry_is_test_error_record"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_no_entry_rejection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "No-entry construction succeeds with timeout omitted and with explicit timeout=None. Each entry raises TestError identifying synchronized_step before its body executes; caught rejection permits normal surrounding completion."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_implicit_rejection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Implicit rejection with exactly one surrounding execution."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_explicit_rejection_without_rendezvous",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Independent explicit-participant rejection before a peer attempts entry."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_group_setup_rejection",
+          "requirement_ids": [
+            "R1",
+            "P4",
+            "P5"
+          ],
+          "description": "Two-device delivery and uncaught setup rejection in group A suppress only A's tests, retain A's teardown, and allow unaffected group B to execute and tear down, without requiring cross-group traversal order."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_group_teardown_rejection",
+          "requirement_ids": [
+            "R1",
+            "P4",
+            "P5"
+          ],
+          "description": "Two-device teardown delivery and preservation of completed explicit passing-result values and multiplicity despite uncaught entry rejection. Populate UID, details, and participant-specific JSON extras through records.uid and TestPass, verify the payload before rejection, and compare public dictionaries afterward without requiring stable Python record identities."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_negative_context_rejection",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Negative timeout constructs successfully and rejects on entry with TestError."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_zero_context_rejection_diagnostic",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Zero-timeout entry rejection identifies synchronized_step."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_implicit_group_setup_rejection",
+          "requirement_ids": [
+            "R1",
+            "P4",
+            "P5"
+          ],
+          "description": "Implicit group setup delivers both entries, constructs the context successfully, then records entry-time TestError identifying synchronized_step without executing its body or tests; ordinary group teardown still receives both entries."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_implicit_group_teardown_rejection",
+          "requirement_ids": [
+            "R1",
+            "P4",
+            "P5"
+          ],
+          "description": "Implicit group teardown delivers both entries and constructs successfully before entry-time TestError; its body never executes and the once-total completed passing result remains unchanged."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_uncaught_context_entry_is_test_error_record",
+          "requirement_ids": [
+            "R1",
+            "P4",
+            "P5"
+          ],
+          "description": "Uncaught positive-timeout context-entry rejection produces one named ERROR record, no body execution, and no passing or failed records; this case does not test R2."
+        },
+        {
+          "id": "tests/test_sweflip_context_new.py::test_new_uncaught_negative_context_entry_is_test_error_record",
+          "requirement_ids": [
+            "R2",
+            "P4",
+            "P5"
+          ],
+          "description": "Uncaught negative-timeout entry constructs successfully, never executes the body, and produces exactly one named ERROR record containing a genuine TestError and synchronized_step diagnostic, with no failed or passing records. AR14's original surrounding assertions remain intact."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_context_preserved.py::test_preserved_explicit_step_rendezvous",
+        "tests/test_sweflip_context_preserved.py::test_preserved_step_timeout_validation",
+        "tests/test_sweflip_context_preserved.py::test_preserved_implicit_first_device",
+        "tests/test_sweflip_context_preserved.py::test_preserved_implicit_step_noop",
+        "tests/test_sweflip_context_preserved.py::test_preserved_second_generation_rendezvous",
+        "tests/test_sweflip_context_preserved.py::test_preserved_active_instance_isolation",
+        "tests/test_sweflip_context_preserved.py::test_preserved_active_test_scope_isolation",
+        "tests/test_sweflip_context_preserved.py::test_preserved_timeout_releases_waiter_and_reuses_name",
+        "tests/test_sweflip_context_preserved.py::test_preserved_global_setup_context_construction",
+        "tests/test_sweflip_context_preserved.py::test_preserved_setup_class_context_construction",
+        "tests/test_sweflip_context_preserved.py::test_preserved_teardown_class_context_construction",
+        "tests/test_sweflip_context_preserved.py::test_preserved_global_teardown_context_construction",
+        "tests/test_sweflip_context_preserved.py::test_preserved_context_and_step_phase_exclusions",
+        "tests/test_sweflip_context_preserved.py::test_preserved_concurrent_named_test_scopes"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_explicit_step_rendezvous",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Explicit step arrival/departure ordering."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_step_timeout_validation",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Negative step ValueError and zero step TestError."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_implicit_first_device",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Once-total implicit execution with first-device context."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_implicit_step_noop",
+          "requirement_ids": [
+            "P1",
+            "P4"
+          ],
+          "description": "Implicit step continuation with first-device context and clean reporting."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_second_generation_rendezvous",
+          "requirement_ids": [
+            "P1",
+            "P2"
+          ],
+          "description": "Retain event-staggered second-checkpoint ordering, then perform twenty additional same-name generations without an external between-generation rendezvous. Require both arrivals before either departure in every generation, complete participant sets, local order, two passing executions, and clean results. No successful-return convention is imposed; finite execution does not guarantee every possible interleaving."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_active_instance_isolation",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Simultaneously active same-named barriers in separate instances cannot release each other's participants."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_active_test_scope_isolation",
+          "requirement_ids": [
+            "P1",
+            "P2"
+          ],
+          "description": "Retain the existing selector while testing same-name step rendezvous across two selected methods without requiring cross-method overlap. Both first-method calls return before either participant starts the second method's step. Stagger second-method arrivals and require both arrivals before either departure, both participant sets, local method order, four passing executions, and clean results. Method-by-method group scheduling and per-participant test-list scheduling are both permitted."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_timeout_releases_waiter_and_reuses_name",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Bounded repeated short-timeout calls accommodate late enrollment of a real long-timeout peer. Require overlapping public call intervals and the long call's rejection well before its own timeout while the third participant withholds rendezvous, then require all participants to rendezvous using the same scoped name. No external-barrier release is treated as proof of enrollment."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_global_setup_context_construction",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Global setup constructs successfully before uncaught entry-time TestError; tests do not run."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_setup_class_context_construction",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Class setup constructs successfully before uncaught entry-time TestError; tests do not run."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_teardown_class_context_construction",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Class teardown constructs successfully before named entry rejection while preserving the completed pass."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_global_teardown_context_construction",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Global teardown constructs successfully before named entry rejection while preserving the completed pass."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_context_and_step_phase_exclusions",
+          "requirement_ids": [
+            "P1",
+            "P2",
+            "P3",
+            "P4",
+            "P6"
+          ],
+          "description": "In global and per-test hooks, check both device-context exclusions, step rejection, successful context construction, and entry-time TestError identifying synchronized_step without body execution. Require both explicit participants' setup_test and teardown_test checks and clean surrounding test completion."
+        },
+        {
+          "id": "tests/test_sweflip_context_preserved.py::test_preserved_concurrent_named_test_scopes",
+          "requirement_ids": [
+            "P1",
+            "P2"
+          ],
+          "description": "Use ordinary selected methods through run() in two independent fixtures. First require separate timeout rejections for (test_a, b_c) and (test_a_b, c), with ordinary participant observations and four clean passes. Then exercise completion of a prefix-related earlier method alongside later-method checkpoints when scheduling naturally permits overlap; require twenty successful immediate-reuse generations, both arrivals before either departure, local order, and four clean passes. Method-by-method scheduling remains accepted. Events are not proof of production enrollment, and finite runs alone do not certify all interleavings. No nested exec_one_test, private state, replacement runner, successful-return convention, or required pipelining."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe supplied controller_assertion_approval is present, matches the input policy, and approves the exact AR1–AR14 repairs against complete canonical and phase-effective bodies. The supplied execution attestations match controller_assertion_approval.receipt.policy_sha256, canonical_source_sha256, and applicable effective_source_sha256 phase bindings. Do not describe this approval or these attestations as absent. AR1–AR14 and their exact anchors remain unchanged in this proposal. Obtain renewed exact approval or controller confirmation of the applicable binding for the proposed candidate before new executions; refer to receipt fields rather than hardcoding a current approval-artifact hash. Preserve every nonretired assertion, original identity/count, and frozen artifact.",
+    "The seven mixed parents are no longer upstream reclassification candidates. Their phase-1 bodies remain canonical. Phase-2 repairs remove only retired context setup/assertions, except the narrow replacement of the negative-context-timeout exception predicate.",
+    "The supplied subcase_policy_proposal is empty. No substitute or invented subcase accounting is requested.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe supplied input-candidate matrix contains all six separately executed state/group records with matching current-byte identities: six historical PASS-to-FAIL transitions, eleven new-contract FAIL-to-PASS transitions, and thirteen preservation probes passing in both states. The complete original-preservation audit checks all 887 required identities, not merely the displayed status sample. All six supplied native state/group records match the supplied current material.test_files hashes, including the strengthened new and preservation bodies. Their execution is established. Only the newly amended new-contract file in this repair requires fresh before/after execution and byte identities; do not substitute its supplied pre-amendment records for those outcomes. Retain established legacy and preservation evidence and validate the groups independently as required by the trusted controller's remaining gates. Preserve native wrapper/parser reporting, actual completed-source identities, matching phase-effective attestations, logs, and infrastructure checks. The correction budget is at most three attempts, not a demand for three passing reviews of identical artifacts.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe supplied corrected-baseline and round2-upstream evidence, together with original_preservation_audit, establishes named PASSED-to-FAILED outcomes for exactly the three proposed pure-retirement upstream mappings. Individual final critical approval of each mapping remains pending; assertion-repair approval is not that approval. Keep earlier comparison-specific traceback quotations labeled as historical evidence and retain the supplied current full-identity audit separately. No mixed parent is reclassified, and previous ten-parent accounting does not authorize excluding any repaired mixed parent. Preserve these outcomes in subsequent required native validation; MISSING never counts as FAILED.",
+    "Perform fresh critical full-contract review and exported no-op/oracle checks for this repaired release. In particular, verify that second-generation no-op barriers, cross-instance/test-scope coupling, lost completed teardown records, failed retained mixed-parent steps, and incorrect uncaught negative-timeout records are detected.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe reference edit remains production-only and changes only synchronized_context. No production baseline, grader, runner, dependency/config, conftest.py, or setup/test.sh edit is proposed. This scope repair changes the generated preservation file: successful step calls no longer assert a return value, and the historical active-test-scope selector now checks within-method rendezvous and fresh same-name reuse across selected methods without requiring cross-method overlap. These corrections supersede the corresponding None-return and overlap obligations in historical authoring narratives. The existing file selector and all thirteen preservation test identities remain declared in groups.p2p; no new top-level function or selector is introduced. Fresh native validation of the amended preservation bytes is pending. Unchanged legacy/new-contract executions and upstream assertion evidence remain historical evidence for their exact identities, not proof that the amended preservation file has executed. Refer to controller_assertion_approval.receipt and its matching policy/canonical/phase-effective identity fields for approval provenance; renewed exact binding, independent review, and all later release gates remain required. No execution or approval of this proposal is claimed.",
+    "{\"original_obligation_retained\": true, \"original_task_changed\": false, \"original_scored_tests_changed\": false, \"reference_baseline_changed\": false, \"added_flip_scope_removed\": [\"test_required_registration_shortfall_uses_raw_entries\", \"test_required_registration_excess_uses_raw_entries\", \"test_required_unregistered_entries_remain_participants\"], \"historical_defect\": \"The completed reference does not implement all originally described partial/excess-registration fallback behavior. This revision does not certify or repair that historical defect.\", \"scope_reason\": \"These extra P2P cases were introduced during repair and did not appear among the original scored assertions. They concern registration cardinality, independently of the synchronized_context retirement. Retain actual original scoring and meaningful supported adjacent P2P.\", \"independent_scope_and_all_native_gates_required\": true}",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe separately approved versioned completion already corrects the original allow-only phase obligation. Preserve it without editing baseline source; historical permissive behavior is archived, not a preservation guarantee. Keep six frozen legacy probes, eleven new-contract probes, thirteen preservation probes, successful step None assertions, and unchanged AR1–AR14. The supplied observations.passed and current_material_test_identity.passed fields establish the six native state/group records for every supplied current test-file hash. This includes caught context-entry rejection in both per-test hooks, populated explicit passing records before teardown rejection, and overlapping public calls in the active test-scope probe. The supplied executed_assertion_attestation fields match controller_assertion_approval.receipt.policy_sha256, canonical_source_sha256, and the applicable effective_source_sha256 phase bindings. This repair adds only the omitted-timeout entry check alongside explicit timeout=None in the existing no-entry new-contract probe. Fresh before/after execution of that amended new_f2p file and the applicable exact approval binding remain pending; the already established executions are not pending or absent. Final independent critical approval of each upstream mapping, public alignment, publication, and exported no-op/oracle gates remain mandatory. No new execution, approval, or acceptance is claimed here."
+  ]
+}

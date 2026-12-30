@@ -1,0 +1,552 @@
+{
+  "reference_edits": [
+    {
+      "path": "scanner/phase_2_missing_tracks.go",
+      "old": "func (p *phaseMissingTracks) processCrossLibraryMoves(in *missingTracks) (*missingTracks, error) {\n\t// Skip if input is nil (meaning previous stage found matches)",
+      "new": "func (p *phaseMissingTracks) processCrossLibraryMoves(in *missingTracks) (*missingTracks, error) {\n\t// Libraries are identity boundaries. Discovery remains available for administrator\n\t// review, but scanning must not apply relocations across those boundaries.\n\treturn in, nil\n}\n\n// reconcileCrossLibraryMovesLegacy is retained temporarily for compatibility with\n// package-internal consumers; the scanning pipeline does not invoke it.\nfunc (p *phaseMissingTracks) reconcileCrossLibraryMovesLegacy(in *missingTracks) (*missingTracks, error) {\n\t// Skip if input is nil (meaning previous stage found matches)"
+    },
+    {
+      "path": "server/nativeapi/native_api.go",
+      "old": "\t\t\tr.Use(server.URLParamsMiddleware)\n\t\t\tif pathPrefix == \"/user\" {",
+      "new": "\t\t\tr.Use(server.URLParamsMiddleware)\n\t\t\tif pathPrefix == \"/library\" {\n\t\t\t\tr.With(adminOnlyMiddleware).Get(\"/relocation-candidates\", relocationCandidates(n.ds))\n\t\t\t}\n\t\t\tif pathPrefix == \"/user\" {"
+    }
+  ],
+  "reference_create_files": {
+    "server/nativeapi/relocation_candidates.go": "package nativeapi\n\nimport (\n \"encoding/json\"\n \"errors\"\n \"net/http\"\n \"sort\"\n \"strconv\"\n \"time\"\n\n \"github.com/go-chi/chi/v5\"\n \"github.com/navidrome/navidrome/model\"\n)\n\ntype relocationIdentity struct {\n ID string `json:\"id\"`\n LibraryID int `json:\"libraryId\"`\n Path string `json:\"path\"`\n AlbumID string `json:\"albumId\"`\n}\n\ntype relocationEvidence struct {\n relocationIdentity\n Tier string `json:\"tier\"`\n Exact bool `json:\"exact\"`\n Equivalent bool `json:\"equivalent\"`\n}\n\nfunc relocationCandidates(ds model.DataStore) http.HandlerFunc {\n return func(w http.ResponseWriter, r *http.Request) {\n  libraryID, err := strconv.Atoi(chi.URLParam(r, \"id\"))\n  missingID := r.URL.Query().Get(\"missingId\")\n  since, timeErr := time.Parse(time.RFC3339Nano, r.URL.Query().Get(\"since\"))\n  if err != nil || libraryID <= 0 || missingID == \"\" || timeErr != nil {\n   http.Error(w, \"Invalid relocation review parameters\", http.StatusBadRequest)\n   return\n  }\n  fail := func(err error) {\n   status := http.StatusInternalServerError\n   if errors.Is(err, model.ErrNotFound) { status = http.StatusNotFound }\n   http.Error(w, http.StatusText(status), status)\n  }\n  if _, err = ds.Library(r.Context()).Get(libraryID); err != nil {\n   fail(err)\n   return\n  }\n  repo := ds.MediaFile(r.Context())\n  source, err := repo.Get(missingID)\n  if err != nil {\n   fail(err)\n   return\n  }\n  if !source.Missing || source.LibraryID != libraryID {\n   http.Error(w, \"Source is not missing from this library\", http.StatusConflict)\n   return\n  }\n  eligible := func(files model.MediaFiles) model.MediaFiles {\n   result := make(model.MediaFiles, 0, len(files))\n   for _, file := range files {\n    if file.LibraryID != source.LibraryID { result = append(result, file) }\n   }\n   return result\n  }\n  var files model.MediaFiles\n  tier := \"properties\"\n  if source.MbzReleaseTrackID != \"\" {\n   files, err = repo.FindRecentFilesByMBZTrackID(*source, since)\n   if err != nil {\n    http.Error(w, \"Candidate discovery failed\", http.StatusInternalServerError)\n    return\n   }\n   files = eligible(files)\n   tier = \"musicbrainz\"\n  }\n  if len(files) == 0 {\n   files, err = repo.FindRecentFilesByProperties(*source, since)\n   if err != nil {\n    http.Error(w, \"Candidate discovery failed\", http.StatusInternalServerError)\n    return\n   }\n   files = eligible(files)\n   tier = \"properties\"\n  }\n  sort.SliceStable(files, func(i, j int) bool {\n   if files[i].LibraryID != files[j].LibraryID { return files[i].LibraryID < files[j].LibraryID }\n   if files[i].ID != files[j].ID { return files[i].ID < files[j].ID }\n   return files[i].Path < files[j].Path\n  })\n  identity := func(file model.MediaFile) relocationIdentity {\n   return relocationIdentity{ID:file.ID, LibraryID:file.LibraryID, Path:file.Path, AlbumID:file.AlbumID}\n  }\n  candidates := make([]relocationEvidence, 0, len(files))\n  for _, file := range files {\n   candidates = append(candidates, relocationEvidence{relocationIdentity:identity(file), Tier:tier, Exact:source.Equals(file), Equivalent:source.IsEquivalent(file)})\n  }\n  response := struct {\n   Source relocationIdentity `json:\"source\"`\n   Since string `json:\"since\"`\n   Candidates []relocationEvidence `json:\"candidates\"`\n  }{Source:identity(*source), Since:since.Format(time.RFC3339Nano), Candidates:candidates}\n  w.Header().Set(\"Content-Type\", \"application/json\")\n  _ = json.NewEncoder(w).Encode(response)\n }\n}\n"
+  },
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "scanner/sweflip_fixtures_test.go": "package scanner\n\nimport (\n \"context\"\n \"errors\"\n \"reflect\"\n \"testing\"\n \"time\"\n\n \"github.com/navidrome/navidrome/conf\"\n \"github.com/navidrome/navidrome/consts\"\n \"github.com/navidrome/navidrome/model\"\n)\n\ntype flipStore struct {\n model.DataStore\n media *flipMedia\n albums *flipAlbums\n calls []string\n}\nfunc (s *flipStore) MediaFile(context.Context) model.MediaFileRepository { return s.media }\nfunc (s *flipStore) Album(context.Context) model.AlbumRepository { return s.albums }\nfunc (s *flipStore) WithTx(fn func(model.DataStore) error, scope ...string) error {\n s.calls = append(s.calls, \"tx\")\n return fn(s)\n}\ntype flipMedia struct {\n model.MediaFileRepository\n rows map[string]model.MediaFile\n mbz, properties model.MediaFiles\n mbzErr error\n calls []string\n putErr error\n purgeCount int64\n}\nfunc (m *flipMedia) Put(file *model.MediaFile) error {\n m.calls = append(m.calls, \"put:\"+file.ID)\n if m.putErr != nil { return m.putErr }\n m.rows[file.ID] = *file\n return nil\n}\nfunc (m *flipMedia) Delete(id string) error {\n m.calls = append(m.calls, \"delete:\"+id)\n delete(m.rows,id)\n return nil\n}\nfunc (m *flipMedia) FindRecentFilesByMBZTrackID(file model.MediaFile, since time.Time) (model.MediaFiles,error) {\n m.calls = append(m.calls,\"mbz:\"+file.ID)\n if !since.Equal(file.CreatedAt) { return nil,errors.New(\"wrong discovery timestamp\") }\n return m.mbz,m.mbzErr\n}\nfunc (m *flipMedia) FindRecentFilesByProperties(file model.MediaFile, since time.Time) (model.MediaFiles,error) {\n m.calls = append(m.calls,\"properties:\"+file.ID)\n if !since.Equal(file.CreatedAt) { return nil,errors.New(\"wrong discovery timestamp\") }\n return m.properties,nil\n}\nfunc (m *flipMedia) DeleteAllMissing() (int64,error) {\n m.calls = append(m.calls,\"purge\")\n return m.purgeCount,nil\n}\ntype flipAlbums struct {\n model.AlbumRepository\n calls [][2]string\n}\nfunc (a *flipAlbums) ReassignAnnotation(old, next string) error {\n a.calls = append(a.calls,[2]string{old,next})\n return nil\n}\nfunc flipFixture(t *testing.T) (*phaseMissingTracks,*missingTracks,*flipStore,model.MediaFile) {\n t.Helper()\n old := conf.Server.Scanner.PurgeMissing\n conf.Server.Scanner.PurgeMissing = consts.PurgeMissingNever\n t.Cleanup(func(){ conf.Server.Scanner.PurgeMissing = old })\n source := model.MediaFile{ID:\"old\",LibraryID:1,Path:\"old/song.mp3\",AlbumID:\"album-old\",Title:\"Song\",Missing:true,MbzReleaseTrackID:\"track\",CreatedAt:time.Date(2020,1,2,3,4,5,6,time.UTC)}\n target := source\n target.ID=\"new\"\n target.LibraryID=2\n target.Path=\"new/song.mp3\"\n target.AlbumID=source.AlbumID\n target.Missing=false\n store := &flipStore{media:&flipMedia{rows:map[string]model.MediaFile{source.ID:source,target.ID:target}},albums:&flipAlbums{}}\n phase := createPhaseMissingTracks(context.Background(), &scanState{},store)\n group := &missingTracks{lib:model.Library{ID:1,Name:\"one\"},pid:\"pid\",missing:model.MediaFiles{source}}\n return phase,group,store,target\n}\nfunc flipExact(t *testing.T, source, target model.MediaFile) {\n t.Helper()\n if !source.Equals(target) { t.Fatal(\"fixture is not an exact comparison match\") }\n}\nfunc flipEquivalent(t *testing.T, source model.MediaFile) model.MediaFile {\n t.Helper()\n for _, name := range []string{\"Size\",\"BitRate\",\"Duration\",\"Title\",\"Album\",\"Artist\",\"Suffix\",\"TrackNumber\",\"DiscNumber\"} {\n  candidate := source\n  field := reflect.ValueOf(&candidate).Elem().FieldByName(name)\n  if !field.IsValid() || !field.CanSet() { continue }\n  switch field.Kind() {\n  case reflect.String: field.SetString(field.String()+\"changed\")\n  case reflect.Int,reflect.Int64,reflect.Int32: field.SetInt(field.Int()+123)\n  case reflect.Float64,reflect.Float32: field.SetFloat(field.Float()+123)\n  default: continue\n  }\n  if !source.Equals(candidate) && source.IsEquivalent(candidate) { return candidate }\n }\n t.Fatal(\"no supported equivalent-but-not-exact fixture\")\n return model.MediaFile{}\n}\nfunc flipAssertMoved(t *testing.T,p *phaseMissingTracks,g *missingTracks,s *flipStore,target model.MediaFile) {\n t.Helper()\n got,err := p.processCrossLibraryMoves(g)\n if err != nil || got != g { t.Fatalf(\"result %p %v\",got,err) }\n flipAssertPersisted(t,p,g,s,target)\n}\nfunc flipAssertPersisted(t *testing.T,p *phaseMissingTracks,g *missingTracks,s *flipStore,target model.MediaFile) {\n t.Helper()\n expected:=target\n expected.ID=g.missing[0].ID\n if !reflect.DeepEqual(s.media.rows[expected.ID],expected) { t.Fatalf(\"surviving row: %#v, want %#v\",s.media.rows[expected.ID],expected) }\n if _,ok:=s.media.rows[target.ID];ok { t.Fatal(\"discarded destination row remains\") }\n if p.totalMatched.Load()!=1 || !p.state.changesDetected.Load() { t.Fatal(\"move counters not updated\") }\n}\nfunc flipCalls(t *testing.T,got,want []string) {\n t.Helper()\n if !reflect.DeepEqual(got,want) { t.Fatalf(\"calls %v, want %v\",got,want) }\n}\n",
+    "scanner/sweflip_legacy_test.go": "package scanner\n\nimport (\n \"errors\"\n \"testing\"\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc TestFlipLegacyMusicBrainzRelocation(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n flipExact(t,g.missing[0],target)\n s.media.mbz=model.MediaFiles{target}\n flipAssertMoved(t,p,g,s,target)\n flipCalls(t,s.media.calls,[]string{\"mbz:old\",\"put:old\",\"delete:new\"})\n}\nfunc TestFlipLegacyPropertyRelocation(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n g.missing[0].MbzReleaseTrackID=\"\"\n target.MbzReleaseTrackID=\"\"\n s.media.rows[\"old\"]=g.missing[0]\n s.media.rows[\"new\"]=target\n flipExact(t,g.missing[0],target)\n s.media.properties=model.MediaFiles{target}\n flipAssertMoved(t,p,g,s,target)\n flipCalls(t,s.media.calls,[]string{\"properties:old\",\"put:old\",\"delete:new\"})\n}\nfunc TestFlipLegacyExactAmongMultiple(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n other:=target\n other.ID=\"other\"\n other.Title=\"Unrelated\"\n if g.missing[0].Equals(other) { t.Fatal(\"ambiguous fixture accidentally exact\") }\n flipExact(t,g.missing[0],target)\n s.media.mbz=model.MediaFiles{other,target}\n flipAssertMoved(t,p,g,s,target)\n}\nfunc TestFlipLegacyLookupErrorFallback(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n s.media.mbzErr=errors.New(\"discovery unavailable\")\n s.media.properties=model.MediaFiles{target}\n flipAssertMoved(t,p,g,s,target)\n flipCalls(t,s.media.calls,[]string{\"mbz:old\",\"properties:old\",\"put:old\",\"delete:new\"})\n}\nfunc TestFlipLegacyMusicBrainzPrecedence(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n alternate:=target\n alternate.ID=\"alternate\"\n alternate.Path=\"alternate/song.mp3\"\n s.media.mbz=model.MediaFiles{target}\n s.media.properties=model.MediaFiles{alternate}\n flipAssertMoved(t,p,g,s,target)\n flipCalls(t,s.media.calls,[]string{\"mbz:old\",\"put:old\",\"delete:new\"})\n}\nfunc TestFlipLegacyCrossLibraryAlbumTransfer(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n target.AlbumID=\"album-new\"\n s.media.rows[target.ID]=target\n s.media.mbz=model.MediaFiles{target}\n flipAssertMoved(t,p,g,s,target)\n if len(s.albums.calls)!=1 || s.albums.calls[0] != [2]string{\"album-old\",\"album-new\"} { t.Fatalf(\"album transfers: %v\",s.albums.calls) }\n}\n",
+    "scanner/sweflip_new_test.go": "package scanner\n\nimport (\n ppl \"github.com/google/go-pipeline/pkg/pipeline\"\n \"reflect\"\n \"testing\"\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc flipRetired(t *testing.T, mode string) {\n t.Helper()\n p,g,s,target:=flipFixture(t)\n if mode==\"properties\" { g.missing[0].MbzReleaseTrackID=\"\"; target.MbzReleaseTrackID=\"\" }\n if mode==\"equivalent\" {\n  target=flipEquivalent(t,g.missing[0])\n  target.ID=\"new\"; target.LibraryID=2; target.Path=\"new/song.mp3\"; target.Missing=false\n  if g.missing[0].Equals(target) || !g.missing[0].IsEquivalent(target) { t.Fatal(\"invalid equivalent destination\") }\n }\n s.media.rows[\"old\"]=g.missing[0]; s.media.rows[\"new\"]=target\n s.media.mbz=model.MediaFiles{target}; s.media.properties=model.MediaFiles{target}\n beforeRows:=map[string]model.MediaFile{\"old\":g.missing[0],\"new\":target}\n beforeGroup:=*g\n beforeGroup.missing=append(model.MediaFiles(nil),g.missing...)\n p.totalMatched.Store(7)\n got,err:=p.processCrossLibraryMoves(g)\n if err!=nil || got!=g || !reflect.DeepEqual(*g,beforeGroup) { t.Fatalf(\"group changed: %#v %v\",got,err) }\n if !reflect.DeepEqual(s.media.rows,beforeRows) { t.Fatal(\"domain rows changed\") }\n if len(s.media.calls)!=0 || len(s.calls)!=0 || len(s.albums.calls)!=0 { t.Fatal(\"retired processing performed domain operations\") }\n if p.totalMatched.Load()!=7 || p.state.changesDetected.Load() { t.Fatal(\"state changed\") }\n}\nfunc TestFlipRetiredMusicBrainz(t *testing.T) { flipRetired(t,\"musicbrainz\") }\nfunc TestFlipRetiredProperties(t *testing.T) { flipRetired(t,\"properties\") }\nfunc TestFlipRetiredEquivalent(t *testing.T) { flipRetired(t,\"equivalent\") }\n\n// Copy exported nested model data without serializing away PID or other json:\"-\" fields.\n// Unexported immutable time.Time internals are retained by value.\nfunc flipDeepValue(v reflect.Value) reflect.Value {\n switch v.Kind() {\n case reflect.Pointer:\n  if v.IsNil() { return reflect.Zero(v.Type()) }; n:=reflect.New(v.Type().Elem()); n.Elem().Set(flipDeepValue(v.Elem())); return n\n case reflect.Map:\n  if v.IsNil() { return reflect.Zero(v.Type()) }; n:=reflect.MakeMapWithSize(v.Type(),v.Len()); it:=v.MapRange(); for it.Next() { n.SetMapIndex(it.Key(),flipDeepValue(it.Value())) }; return n\n case reflect.Slice:\n  if v.IsNil() { return reflect.Zero(v.Type()) }; n:=reflect.MakeSlice(v.Type(),v.Len(),v.Len()); for i:=0;i<v.Len();i++ { n.Index(i).Set(flipDeepValue(v.Index(i))) }; return n\n case reflect.Struct:\n  n:=reflect.New(v.Type()).Elem(); n.Set(v); for i:=0;i<v.NumField();i++ { if v.Type().Field(i).PkgPath==\"\" { n.Field(i).Set(flipDeepValue(v.Field(i))) } }; return n\n default: return v\n }\n}\nfunc flipDeepFiles(files model.MediaFiles) model.MediaFiles { return flipDeepValue(reflect.ValueOf(files)).Interface().(model.MediaFiles) }\nfunc TestFlipRetiredPopulatedTrue(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n gain:=1.25\n g.lib=model.Library{ID:1,Name:\"one\",Path:\"/old\",RemotePath:\"remote\",TotalSongs:17,TotalSize:12345,LastScanStartedAt:g.missing[0].CreatedAt}\n g.missing[0].PID=\"persistent-a\"\n g.missing[0].Tags=model.Tags{\"title\":[]string{\"Song\",\"Alternate\"}}\n g.missing[0].Participants=model.Participants{model.RoleArtist:model.ParticipantList{{Artist:model.Artist{ID:\"artist-a\",Name:\"Artist A\"}}}}\n g.missing[0].RGTrackGain=&gain\n second:=flipDeepFiles(g.missing)[0];second.ID=\"second\";second.PID=\"persistent-b\";second.Path=\"old/second.mp3\";second.Tags[\"title\"][1]=\"Second\"\n g.missing=append(g.missing,second)\n local:=flipDeepFiles(g.missing)[0];local.ID=\"local\";local.Path=\"local/song.mp3\";local.Missing=false\n another:=flipDeepFiles(g.missing)[1];another.ID=\"local-second\";another.Missing=false\n g.matched=model.MediaFiles{local,another}\n target=flipDeepFiles(g.missing)[0];target.ID=\"new\";target.LibraryID=2;target.Path=\"new/song.mp3\";target.Missing=false\n flipExact(t,g.missing[0],target)\n s.media.mbz=model.MediaFiles{target};s.media.properties=model.MediaFiles{target}\n s.media.rows=map[string]model.MediaFile{}\n for _,f:=range append(append(flipDeepFiles(g.missing),flipDeepFiles(g.matched)...),target) { s.media.rows[f.ID]=f }\n beforeRows:=make(map[string]model.MediaFile)\n for id,f:=range s.media.rows { beforeRows[id]=flipDeepFiles(model.MediaFiles{f})[0] }\n before:=*g;before.missing=flipDeepFiles(g.missing);before.matched=flipDeepFiles(g.matched)\n p.totalMatched.Store(7);p.state.changesDetected.Store(true)\n p.processedAlbumAnnotations[\"already-processed\"]=true\n got,err:=p.processCrossLibraryMoves(g)\n if err!=nil || got!=g || !reflect.DeepEqual(*g,before) { t.Fatalf(\"populated group changed: %#v %v\",got,err) }\n if !reflect.DeepEqual(s.media.rows,beforeRows) { t.Fatal(\"nested stored rows changed\") }\n if len(s.media.calls)!=0 || len(s.calls)!=0 || len(s.albums.calls)!=0 { t.Fatal(\"domain calls made\") }\n if p.totalMatched.Load()!=7 || !p.state.changesDetected.Load() { t.Fatal(\"preexisting state changed\") }\n if !reflect.DeepEqual(p.processedAlbumAnnotations,map[string]bool{\"already-processed\":true}) { t.Fatal(\"annotation state changed\") }\n}\n\n// ppl.Do joins the actual production stages, including the cross-library stage.\nfunc TestFlipRetiredScanningPipeline(t *testing.T) {\n p,g,s,target:=flipFixture(t)\n flipExact(t,g.missing[0],target)\n s.media.mbz=model.MediaFiles{target};s.media.properties=model.MediaFiles{target}\n beforeRows:=map[string]model.MediaFile{\"old\":g.missing[0],\"new\":target}\n before:=*g;before.missing=flipDeepFiles(g.missing)\n delivered:=0\n producer:=ppl.NewProducer(func(put func(*missingTracks))error { delivered++;put(g);return nil })\n if err:=ppl.Do(producer,p.stages()...);err!=nil { t.Fatal(err) }\n if delivered!=1 { t.Fatal(\"fixture did not execute\") }\n if !reflect.DeepEqual(*g,before) || !reflect.DeepEqual(s.media.rows,beforeRows) { t.Fatal(\"pipeline changed identities or domain data\") }\n if len(s.media.calls)!=0 || len(s.calls)!=0 || len(s.albums.calls)!=0 { t.Fatal(\"pipeline discovered or applied a cross-library move\") }\n if p.totalMatched.Load()!=0 || p.state.changesDetected.Load() || len(p.processedAlbumAnnotations)!=0 { t.Fatal(\"pipeline changed reconciliation state\") }\n}\n",
+    "scanner/sweflip_preserve_test.go": "package scanner\n\nimport (\n \"errors\"\n \"testing\"\n \"github.com/navidrome/navidrome/conf\"\n \"github.com/navidrome/navidrome/consts\"\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc flipLocal(t *testing.T,mode string,changedAlbum bool) {\n t.Helper()\n p,g,s,target:=flipFixture(t)\n target.LibraryID=1\n if changedAlbum { target.AlbumID=\"album-new\" } else { target.AlbumID=g.missing[0].AlbumID }\n if mode==\"equivalent\" {\n  equivalent:=flipEquivalent(t,g.missing[0])\n  equivalent.ID=target.ID; equivalent.LibraryID=1; equivalent.Path=target.Path; equivalent.Missing=false; equivalent.AlbumID=target.AlbumID\n  target=equivalent\n  if g.missing[0].Equals(target) || !g.missing[0].IsEquivalent(target) { t.Fatal(\"invalid equivalent fixture\") }\n }\n if mode==\"single\" {\n  target.Title=\"Different title\"\n  target.Path=\"other/different.mp3\"\n  if g.missing[0].Equals(target) || g.missing[0].IsEquivalent(target) { t.Fatal(\"single-PID fixture unexpectedly comparable\") }\n }\n if mode==\"exact\" { flipExact(t,g.missing[0],target) }\n s.media.rows[target.ID]=target\n g.matched=model.MediaFiles{target}\n if mode==\"equivalent\" {\n  other:=target; other.ID=\"unrelated\"; other.Path=\"other/unrelated.mp3\"; other.Title=\"Unrelated\"\n  g.matched=append(g.matched,other)\n }\n got,err:=p.processMissingTracks(g)\n if err!=nil || got!=nil { t.Fatalf(\"local result %p %v\",got,err) }\n flipAssertPersisted(t,p,g,s,target)\n flipCalls(t,s.media.calls,[]string{\"put:old\",\"delete:new\"})\n if changedAlbum {\n  if len(s.albums.calls)!=1 || s.albums.calls[0]!=[2]string{\"album-old\",\"album-new\"} { t.Fatal(\"missing album transfer\") }\n } else if len(s.albums.calls)!=0 { t.Fatal(\"unchanged album transferred\") }\n}\nfunc TestFlipPreserveLocalExact(t *testing.T) { flipLocal(t,\"exact\",false) }\nfunc TestFlipPreserveLocalEquivalent(t *testing.T) { flipLocal(t,\"equivalent\",false) }\nfunc TestFlipPreserveLocalSinglePID(t *testing.T) { flipLocal(t,\"single\",false) }\nfunc TestFlipPreserveLocalAlbumTransfer(t *testing.T) { flipLocal(t,\"equivalent\",true) }\nfunc TestFlipPreserveNilGroup(t *testing.T) {\n p,_,s,_:=flipFixture(t)\n got,err:=p.processCrossLibraryMoves(nil)\n if got!=nil || err!=nil || len(s.media.calls)!=0 || len(s.calls)!=0 || len(s.albums.calls)!=0 { t.Fatal(\"nil group performed work\") }\n}\nfunc TestFlipPreservePriorError(t *testing.T) {\n p,_,s,_:=flipFixture(t)\n conf.Server.Scanner.PurgeMissing=consts.PurgeMissingAlways\n sentinel:=errors.New(\"previous phase failed\")\n if p.finalize(sentinel)!=sentinel || len(s.media.calls)!=0 { t.Fatal(\"prior error not preserved\") }\n}\nfunc flipPurge(t *testing.T,mode string,full bool,count int64,wantCall bool,wantChanged bool) {\n t.Helper()\n p,_,s,_:=flipFixture(t)\n switch mode { case \"always\":conf.Server.Scanner.PurgeMissing=consts.PurgeMissingAlways; case \"full\":conf.Server.Scanner.PurgeMissing=consts.PurgeMissingFull; case \"never\":conf.Server.Scanner.PurgeMissing=consts.PurgeMissingNever }\n p.state.fullScan=full\n s.media.purgeCount=count\n if err:=p.finalize(nil);err!=nil { t.Fatal(err) }\n if (len(s.media.calls)==1)!=wantCall || p.state.changesDetected.Load()!=wantChanged { t.Fatalf(\"purge calls/state: %v %v\",s.media.calls,p.state.changesDetected.Load()) }\n if wantCall && s.media.calls[0]!=\"purge\" { t.Fatal(s.media.calls) }\n}\nfunc TestFlipPreserveAlwaysQuick(t *testing.T) { flipPurge(t,\"always\",false,2,true,true) }\nfunc TestFlipPreserveAlwaysFull(t *testing.T) { flipPurge(t,\"always\",true,2,true,true) }\nfunc TestFlipPreserveFullQuick(t *testing.T) { flipPurge(t,\"full\",false,2,false,false) }\nfunc TestFlipPreserveFullFull(t *testing.T) { flipPurge(t,\"full\",true,2,true,true) }\nfunc TestFlipPreserveNeverQuick(t *testing.T) { flipPurge(t,\"never\",false,2,false,false) }\nfunc TestFlipPreserveNeverFull(t *testing.T) { flipPurge(t,\"never\",true,2,false,false) }\nfunc TestFlipPreserveZeroPurge(t *testing.T) { flipPurge(t,\"always\",false,0,true,false) }\n",
+    "scanner/sweflip_producer_test.go": "package scanner\n\nimport (\n \"context\"\n \"reflect\"\n \"testing\"\n \"time\"\n \"github.com/navidrome/navidrome/model\"\n \"github.com/navidrome/navidrome/tests\"\n)\n\nfunc TestFlipPreserveMissingOnlyProducer(t *testing.T) {\n mr:=tests.CreateMockMediaFileRepo()\n lib:=model.Library{ID:7,Name:\"Archive\",Path:\"/archive\",LastScanStartedAt:time.Date(2023,1,2,3,4,5,0,time.UTC),TotalSongs:12}\n a:=model.MediaFile{ID:\"a\",LibraryID:7,PID:\"A\",Missing:true,Path:\"old/a.mp3\",Title:\"A\",Tags:model.Tags{\"title\":[]string{\"A\",\"Alternate\"}}}\n b:=model.MediaFile{ID:\"b\",LibraryID:7,PID:\"A\",Missing:true,Path:\"old/b.mp3\",Title:\"B\",Size:456}\n c:=model.MediaFile{ID:\"c\",LibraryID:7,PID:\"B\",Missing:true,Path:\"old/c.mp3\",AlbumID:\"album-c\"}\n mr.SetData(model.MediaFiles{a,b,c,{ID:\"unmatched-live\",LibraryID:7,PID:\"C\",Path:\"live.mp3\"},{ID:\"foreign\",LibraryID:8,PID:\"A\",Missing:true},{ID:\"blank\",LibraryID:7,Missing:true}})\n ds:=&tests.MockDataStore{MockedMediaFile:mr}\n p:=createPhaseMissingTracks(context.Background(),&scanState{libraries:model.Libraries{lib}},ds)\n var got []*missingTracks\n if err:=p.produce(func(g *missingTracks){got=append(got,g)});err!=nil { t.Fatal(err) }\n want:=[]*missingTracks{{lib:lib,pid:\"A\",missing:model.MediaFiles{a,b}},{lib:lib,pid:\"B\",missing:model.MediaFiles{c}}}\n if !reflect.DeepEqual(got,want) { t.Fatalf(\"complete produced groups: %#v, want %#v\",got,want) }\n if p.totalMatched.Load()!=0 || p.state.changesDetected.Load() { t.Fatal(\"producer changed match state\") }\n}\n",
+    "persistence/sweflip_discovery_test.go": "package persistence\n\nimport (\n \"context\"\n \"path/filepath\"\n \"reflect\"\n \"testing\"\n \"time\"\n\n \"github.com/navidrome/navidrome/conf\"\n \"github.com/navidrome/navidrome/conf/configtest\"\n \"github.com/navidrome/navidrome/db\"\n \"github.com/navidrome/navidrome/log\"\n \"github.com/navidrome/navidrome/model\"\n \"github.com/navidrome/navidrome/model/request\"\n \"github.com/navidrome/navidrome/tests\"\n \"github.com/pocketbase/dbx\"\n)\n\nfunc TestFlipPreserveRelocationDiscovery(t *testing.T) {\n // Standard Go tests do not execute the Ginkgo BeforeSuite. Initialize a\n // separate database using the supplied suite's initialization machinery.\n t.Cleanup(configtest.SetupConfig())\n tests.Init(t,true)\n conf.Server.DbPath=filepath.Join(t.TempDir(),\"sweflip.db\")+\"?_foreign_keys=on\"\n closeDB:=db.Init(context.Background());defer closeDB()\n ctx:=request.WithUser(log.NewContext(context.Background()),model.User{ID:\"userid\",IsAdmin:true})\n conn:=GetDBXBuilder()\n lr:=NewLibraryRepository(ctx,conn)\n other:=model.Library{Name:\"Flip destination\",Path:t.TempDir()}\n if err:=lr.Put(&other);err!=nil { t.Fatal(err) }\n if other.ID==1 || other.ID<=0 { t.Fatalf(\"destination library ID %d\",other.ID) }\n mr:=NewMediaFileRepository(ctx,conn)\n since:=time.Date(2023,2,3,4,5,6,0,time.UTC)\n source:=model.MediaFile{ID:\"source\",LibraryID:1,Title:\"Flip Song\",Album:\"Flip Album\",Size:1000,Suffix:\"mp3\",DiscNumber:1,TrackNumber:2,MbzReleaseTrackID:\"flip-mbz\"}\n base:=source;base.LibraryID=other.ID;base.Missing=false\n add:=func(id string,at time.Time,change func(*model.MediaFile)) {\n  t.Helper();f:=base;f.ID=id;f.Path=\"flip/\"+id+\".mp3\";f.Tags=model.Tags{};f.Participants=model.Participants{}\n  change(&f)\n  if err:=mr.Put(&f);err!=nil { t.Fatal(err) }\n  if _,err:=conn.Update(\"media_file\",map[string]interface{}{\"created_at\":at},dbx.HashExp{\"id\":f.ID}).Execute();err!=nil { t.Fatal(err) }\n }\n noop:=func(*model.MediaFile){}\n add(\"mbz-ok\",since.Add(time.Hour),noop)\n add(\"mbz-local\",since.Add(time.Hour),func(f *model.MediaFile){f.LibraryID=1})\n add(\"mbz-old\",since.Add(-time.Hour),noop)\n add(\"mbz-equal\",since,noop)\n add(\"mbz-missing\",since.Add(time.Hour),func(f *model.MediaFile){f.Missing=true})\n add(\"mbz-suffix\",since.Add(time.Hour),func(f *model.MediaFile){f.Suffix=\"flac\"})\n add(\"mbz-other\",since.Add(time.Hour),func(f *model.MediaFile){f.MbzReleaseTrackID=\"another\"})\n property:=func(f *model.MediaFile){f.MbzReleaseTrackID=\"\"}\n add(\"property-ok\",since.Add(2*time.Hour),property)\n add(\"property-local\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.LibraryID=1})\n add(\"property-old\",since.Add(-time.Hour),property)\n add(\"property-equal\",since,property)\n add(\"property-missing\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.Missing=true})\n add(\"property-title\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.Title=\"different\"})\n add(\"property-size\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.Size++})\n add(\"property-suffix\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.Suffix=\"flac\"})\n add(\"property-disc\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.DiscNumber++})\n add(\"property-track\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.TrackNumber++})\n add(\"property-album\",since.Add(time.Hour),func(f *model.MediaFile){property(f);f.Album=\"other\"})\n check:=func(files model.MediaFiles,err error,want []string) {\n  t.Helper();if err!=nil { t.Fatal(err) };ids:=make([]string,0,len(files));for _,f:=range files { ids=append(ids,f.ID);if f.LibraryID==source.LibraryID || f.Missing { t.Fatal(\"ineligible returned\",f) } }\n  if !reflect.DeepEqual(ids,want) { t.Fatalf(\"discovery IDs %v, want %v\",ids,want) }\n }\n files,err:=mr.FindRecentFilesByMBZTrackID(source,since);check(files,err,[]string{\"mbz-ok\"})\n files,err=mr.FindRecentFilesByProperties(source,since);check(files,err,[]string{\"property-ok\"})\n source.MbzReleaseTrackID=\"\"\n files,err=mr.FindRecentFilesByMBZTrackID(source,since);check(files,err,[]string{})\n files,err=mr.FindRecentFilesByProperties(source,since.Add(3*time.Hour));check(files,err,[]string{})\n}\n",
+    "server/nativeapi/sweflip_review_fixtures_test.go": "package nativeapi\n\nimport (\n \"bytes\"\n \"context\"\n \"encoding/json\"\n \"errors\"\n \"net/http\"\n \"net/http/httptest\"\n \"net/url\"\n \"reflect\"\n \"strconv\"\n \"sync/atomic\"\n \"testing\"\n \"time\"\n\n \"github.com/navidrome/navidrome/conf\"\n \"github.com/navidrome/navidrome/conf/configtest\"\n \"github.com/navidrome/navidrome/consts\"\n \"github.com/navidrome/navidrome/core\"\n \"github.com/navidrome/navidrome/core/auth\"\n \"github.com/navidrome/navidrome/model\"\n \"github.com/navidrome/navidrome/server\"\n \"github.com/navidrome/navidrome/server/events\"\n \"github.com/navidrome/navidrome/tests\"\n)\n\ntype flipReviewStore struct {\n model.DataStore\n source model.MediaFile\n mbz,properties model.MediaFiles\n libraryErr,sourceErr,mbzErr,propertiesErr error\n accessors []string\n calls []string\n effects []string\n since time.Time\n}\ntype flipReviewLibraries struct { model.LibraryRepository; s *flipReviewStore }\ntype flipReviewMedia struct { model.MediaFileRepository; s *flipReviewStore }\ntype flipReviewAlbums struct { model.AlbumRepository; s *flipReviewStore }\nfunc (s *flipReviewStore) Library(context.Context) model.LibraryRepository { s.accessors=append(s.accessors,\"library\");return &flipReviewLibraries{s:s} }\nfunc (s *flipReviewStore) MediaFile(context.Context) model.MediaFileRepository { s.accessors=append(s.accessors,\"media\");return &flipReviewMedia{s:s} }\nfunc (s *flipReviewStore) Album(context.Context) model.AlbumRepository { return &flipReviewAlbums{s:s} }\nfunc (s *flipReviewStore) WithTx(fn func(model.DataStore)error,scope ...string) error { return fn(s) }\nfunc (s *flipReviewStore) WithTxImmediate(fn func(model.DataStore)error,scope ...string) error { return fn(s) }\nfunc (r *flipReviewLibraries) Get(id int)(*model.Library,error) { r.s.calls=append(r.s.calls,\"library:\"+strconv.Itoa(id));return &model.Library{ID:id,Name:\"Library\"},r.s.libraryErr }\nfunc (r *flipReviewLibraries) Put(lib *model.Library)error { r.s.effects=append(r.s.effects,\"library put\");return nil }\nfunc (r *flipReviewLibraries) Delete(id int)error { r.s.effects=append(r.s.effects,\"library delete\");return nil }\nfunc (r *flipReviewMedia) Get(id string)(*model.MediaFile,error) { r.s.calls=append(r.s.calls,\"source:\"+id);copy:=r.s.source;return &copy,r.s.sourceErr }\nfunc (r *flipReviewMedia) Put(file *model.MediaFile)error { r.s.effects=append(r.s.effects,\"media put\");return nil }\nfunc (r *flipReviewMedia) Delete(id string)error { r.s.effects=append(r.s.effects,\"media delete\");return nil }\nfunc (r *flipReviewAlbums) ReassignAnnotation(old,next string)error { r.s.effects=append(r.s.effects,\"annotation\");return nil }\nfunc (r *flipReviewMedia) discovery(file model.MediaFile,since time.Time,tier string)(model.MediaFiles,error) {\n r.s.calls=append(r.s.calls,tier)\n if !reflect.DeepEqual(file,r.s.source) || !since.Equal(r.s.since) { return nil,errors.New(\"discovery arguments changed\") }\n if tier==\"mbz\" { return r.s.mbz,r.s.mbzErr }\n return r.s.properties,r.s.propertiesErr\n}\nfunc (r *flipReviewMedia) FindRecentFilesByMBZTrackID(file model.MediaFile,since time.Time)(model.MediaFiles,error) { return r.discovery(file,since,\"mbz\") }\nfunc (r *flipReviewMedia) FindRecentFilesByProperties(file model.MediaFile,since time.Time)(model.MediaFiles,error) { return r.discovery(file,since,\"properties\") }\nfunc flipReviewFixture() *flipReviewStore {\n since,_:=time.Parse(time.RFC3339Nano,\"2023-02-03T04:05:06.123456789+05:30\")\n s:=&flipReviewStore{DataStore:&tests.MockDataStore{},source:model.MediaFile{ID:\"missing\",LibraryID:1,Path:\"old/song.mp3\",AlbumID:\"album-old\",Title:\"Song\",Missing:true,MbzReleaseTrackID:\"mbz\"},since:since}\n gain:=1.25;s.source.RGTrackGain=&gain\n if err:=json.Unmarshal([]byte(`{\"comment\":[\"original\",\"nested\"]}`),&s.source.Tags);err!=nil { panic(err) }\n return s\n}\nfunc flipReviewTarget(s *flipReviewStore,id string,lib int,path string)model.MediaFile {\n file:=s.source;file.ID=id;file.LibraryID=lib;file.Path=path;file.AlbumID=\"album-\"+id;file.Missing=false;return file\n}\n\ntype flipLifecycle struct { scans,watches,stops,messages,broadcasts atomic.Int64; scanDone chan struct{} }\nfunc (e *flipLifecycle) ScanAll(context.Context,bool)([]string,error) { e.scans.Add(1);if e.scanDone!=nil { e.scanDone<-struct{}{} };return nil,nil }\nfunc (e *flipLifecycle) Watch(context.Context,*model.Library)error { e.watches.Add(1);return nil }\nfunc (e *flipLifecycle) StopWatching(context.Context,int)error { e.stops.Add(1);return nil }\nfunc (e *flipLifecycle) SendMessage(context.Context,events.Event) { e.messages.Add(1) }\nfunc (e *flipLifecycle) SendBroadcastMessage(context.Context,events.Event) { e.broadcasts.Add(1) }\nfunc (e *flipLifecycle) ServeHTTP(http.ResponseWriter,*http.Request) { e.messages.Add(1) }\nfunc (e *flipLifecycle) assertZero(t *testing.T) {\n t.Helper();if e.scans.Load()!=0 || e.watches.Load()!=0 || e.stops.Load()!=0 || e.messages.Load()!=0 || e.broadcasts.Load()!=0 { t.Fatalf(\"domain lifecycle effects: scans=%d watches=%d stops=%d messages=%d broadcasts=%d\",e.scans.Load(),e.watches.Load(),e.stops.Load(),e.messages.Load(),e.broadcasts.Load()) }\n}\nfunc flipAuthenticatedRouter(t *testing.T,ds model.DataStore,life *flipLifecycle,admin bool)(http.Handler,string) {\n t.Helper();t.Cleanup(configtest.SetupConfig())\n conf.Server.SessionTimeout=time.Hour\n conf.Server.DevAutoLoginUsername=\"\"\n conf.Server.ReverseProxyWhitelist=\"\"\n user:=model.User{ID:\"flip-caller\",UserName:\"flip-caller\",IsAdmin:admin,NewPassword:\"local-only\"}\n if err:=ds.User(context.Background()).Put(&user);err!=nil { t.Fatal(err) }\n auth.Init(ds)\n token,err:=auth.CreateToken(&user);if err!=nil { t.Fatal(err) }\n if _,err=auth.Validate(token);err!=nil { t.Fatalf(\"fixture token invalid: %v\",err) }\n service:=core.NewLibrary(ds,life,life,life)\n native:=New(ds,core.NewShare(ds),core.NewPlaylists(ds),nil,service)\n return server.JWTVerifier(native),token\n}\nfunc flipReviewRequest(t *testing.T,s *flipReviewStore,id,query string,admin bool)*httptest.ResponseRecorder {\n t.Helper()\n life:=&flipLifecycle{}\n router,token:=flipAuthenticatedRouter(t,s,life,admin)\n req:=httptest.NewRequest(http.MethodGet,\"/library/\"+id+\"/relocation-candidates\"+query,nil)\n req.Header.Set(consts.UIAuthorizationHeader,\"Bearer \"+token)\n result:=httptest.NewRecorder()\n snapshot:=func()[]byte {\n  value:=struct { Source model.MediaFile; MBZ,Properties model.MediaFiles; SourcePID string; CandidatePIDs []string }{Source:s.source,MBZ:s.mbz,Properties:s.properties,SourcePID:s.source.PID}\n  for _,files:=range []model.MediaFiles{s.mbz,s.properties} { for _,file:=range files { value.CandidatePIDs=append(value.CandidatePIDs,file.PID) } }\n  data,err:=json.Marshal(value);if err!=nil { t.Fatal(err) };return data\n }\n before:=snapshot()\n t.Cleanup(func(){if !bytes.Equal(before,snapshot()) { t.Fatal(\"review mutated source or discovery domain data\") }})\n s.accessors=nil\n router.ServeHTTP(result,req)\n if (result.Code==400 || result.Code==403) && len(s.accessors)!=0 { t.Fatalf(\"rejected request acquired repositories: %v\",s.accessors) }\n if len(s.effects)!=0 { t.Fatalf(\"review mutated domain: %v\",s.effects) }\n life.assertZero(t)\n t.Cleanup(func(){life.assertZero(t)})\n return result\n}\nfunc flipReviewQuery(s *flipReviewStore)string { return \"?missingId=\"+url.QueryEscape(s.source.ID)+\"&since=\"+url.QueryEscape(s.since.Format(time.RFC3339Nano)) }\nfunc flipReviewCalls(t *testing.T,s *flipReviewStore,want ...string) {\n t.Helper()\n if len(s.calls)!=len(want) { t.Fatalf(\"calls %v, want %v\",s.calls,want) }\n for i:=range want { if s.calls[i]!=want[i] { t.Fatalf(\"calls %v, want %v\",s.calls,want) } }\n}\nfunc flipReviewJSON(t *testing.T,s *flipReviewStore,result *httptest.ResponseRecorder,files model.MediaFiles,tier string) {\n t.Helper()\n if result.Code!=200 || result.Header().Get(\"Content-Type\")!=\"application/json\" { t.Fatalf(\"response %d: %s\",result.Code,result.Body.String()) }\n identity:=func(file model.MediaFile)map[string]interface{} { return map[string]interface{}{\"id\":file.ID,\"libraryId\":file.LibraryID,\"path\":file.Path,\"albumId\":file.AlbumID} }\n candidates:=make([]interface{},0,len(files))\n for _,file:=range files {\n  item:=identity(file);item[\"tier\"]=tier;item[\"exact\"]=s.source.Equals(file);item[\"equivalent\"]=s.source.IsEquivalent(file);candidates=append(candidates,item)\n }\n want:=map[string]interface{}{\"source\":identity(s.source),\"since\":s.since.Format(time.RFC3339Nano),\"candidates\":candidates}\n encoded,err:=json.Marshal(want);if err!=nil { t.Fatal(err) }\n var expected,actual interface{}\n if err=json.Unmarshal(encoded,&expected);err!=nil { t.Fatal(err) }\n if err=json.Unmarshal(result.Body.Bytes(),&actual);err!=nil { t.Fatal(err) }\n if !reflect.DeepEqual(actual,expected) { t.Fatalf(\"JSON %s, want %s\",result.Body.String(),encoded) }\n}\n",
+    "server/nativeapi/sweflip_review_new_test.go": "package nativeapi\n\nimport (\n \"errors\"\n \"reflect\"\n \"testing\"\n\n \"github.com/navidrome/navidrome/model\"\n)\n\nfunc TestFlipReviewMusicBrainzCandidates(t *testing.T) {\n s:=flipReviewFixture()\n a:=flipReviewTarget(s,\"a\",2,\"a/song.mp3\");b:=flipReviewTarget(s,\"b\",3,\"b/song.mp3\")\n s.mbz=model.MediaFiles{b,a}\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\")\n flipReviewJSON(t,s,result,model.MediaFiles{a,b},\"musicbrainz\")\n}\nfunc TestFlipReviewPropertyCandidates(t *testing.T) {\n s:=flipReviewFixture();s.source.MbzReleaseTrackID=\"\"\n a:=flipReviewTarget(s,\"a\",2,\"new/song.mp3\");s.properties=model.MediaFiles{a}\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"properties\")\n flipReviewJSON(t,s,result,model.MediaFiles{a},\"properties\")\n}\nfunc TestFlipReviewEmptyMusicBrainzFallback(t *testing.T) {\n s:=flipReviewFixture();a:=flipReviewTarget(s,\"a\",2,\"new/song.mp3\");s.properties=model.MediaFiles{a}\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\",\"properties\")\n flipReviewJSON(t,s,result,model.MediaFiles{a},\"properties\")\n}\nfunc TestFlipReviewSameLibraryFiltering(t *testing.T) {\n s:=flipReviewFixture();local:=flipReviewTarget(s,\"local\",1,\"local/song.mp3\");a:=flipReviewTarget(s,\"a\",2,\"new/song.mp3\")\n s.mbz=model.MediaFiles{local};s.properties=model.MediaFiles{local,a}\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\",\"properties\")\n flipReviewJSON(t,s,result,model.MediaFiles{a},\"properties\")\n}\nfunc TestFlipReviewEmptyCandidates(t *testing.T) {\n s:=flipReviewFixture()\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\",\"properties\")\n flipReviewJSON(t,s,result,nil,\"properties\")\n}\nfunc TestFlipReviewEvidenceAndOrdering(t *testing.T) {\n s:=flipReviewFixture()\n equivalent:=s.source\n found:=false\n for _,name:=range []string{\"Size\",\"BitRate\",\"Duration\",\"Title\",\"Album\",\"Artist\",\"Suffix\",\"TrackNumber\",\"DiscNumber\"} {\n  candidate:=s.source;field:=reflect.ValueOf(&candidate).Elem().FieldByName(name)\n  if !field.IsValid() || !field.CanSet() { continue }\n  switch field.Kind() {\n  case reflect.String:field.SetString(field.String()+\"changed\")\n  case reflect.Int,reflect.Int64,reflect.Int32:field.SetInt(field.Int()+123)\n  case reflect.Float64,reflect.Float32:field.SetFloat(field.Float()+123)\n  default:continue\n  }\n  if !s.source.Equals(candidate) && s.source.IsEquivalent(candidate) { equivalent=candidate;found=true;break }\n }\n if !found { t.Fatal(\"no supported equivalent/non-exact fixture\") }\n equivalent.ID=\"a\";equivalent.LibraryID=2;equivalent.Path=\"new/song.mp3\";equivalent.Missing=false\n if s.source.Equals(equivalent) || !s.source.IsEquivalent(equivalent) { t.Fatal(\"invalid evidence fixture\") }\n b:=flipReviewTarget(s,\"b\",2,\"z/song.mp3\");c:=flipReviewTarget(s,\"b\",2,\"a/song.mp3\");d:=flipReviewTarget(s,\"d\",10,\"d/song.mp3\")\n s.mbz=model.MediaFiles{d,b,equivalent,c}\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\")\n flipReviewJSON(t,s,result,model.MediaFiles{equivalent,c,b,d},\"musicbrainz\")\n}\nfunc TestFlipReviewAuthorization(t *testing.T) {\n s:=flipReviewFixture();result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),false)\n if result.Code!=403 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s)\n}\nfunc flipReviewBadParameter(t *testing.T,id,query string) {\n t.Helper();s:=flipReviewFixture();result:=flipReviewRequest(t,s,id,query,true)\n if result.Code!=400 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s)\n}\nfunc TestFlipReviewNonintegerID(t *testing.T) { s:=flipReviewFixture();flipReviewBadParameter(t,\"invalid\",flipReviewQuery(s)) }\nfunc TestFlipReviewZeroID(t *testing.T) { s:=flipReviewFixture();flipReviewBadParameter(t,\"0\",flipReviewQuery(s)) }\nfunc TestFlipReviewNegativeID(t *testing.T) { s:=flipReviewFixture();flipReviewBadParameter(t,\"-1\",flipReviewQuery(s)) }\nfunc TestFlipReviewEmptyMissingID(t *testing.T) { flipReviewBadParameter(t,\"1\",\"?since=2023-01-01T00:00:00Z\") }\nfunc TestFlipReviewAbsentSince(t *testing.T) { flipReviewBadParameter(t,\"1\",\"?missingId=missing\") }\nfunc TestFlipReviewMalformedSince(t *testing.T) { flipReviewBadParameter(t,\"1\",\"?missingId=missing&since=yesterday\") }\nfunc flipReviewLoadError(t *testing.T,library bool,err error,status int) {\n t.Helper();s:=flipReviewFixture()\n if library { s.libraryErr=err } else { s.sourceErr=err }\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n if result.Code!=status { t.Fatalf(\"status %d\",result.Code) }\n if library { flipReviewCalls(t,s,\"library:1\") } else { flipReviewCalls(t,s,\"library:1\",\"source:missing\") }\n}\nfunc TestFlipReviewMissingLibrary(t *testing.T) { flipReviewLoadError(t,true,model.ErrNotFound,404) }\nfunc TestFlipReviewLibraryError(t *testing.T) { flipReviewLoadError(t,true,errors.New(\"library unavailable\"),500) }\nfunc TestFlipReviewMissingSource(t *testing.T) { flipReviewLoadError(t,false,model.ErrNotFound,404) }\nfunc TestFlipReviewSourceError(t *testing.T) { flipReviewLoadError(t,false,errors.New(\"source unavailable\"),500) }\nfunc TestFlipReviewNonMissingSource(t *testing.T) {\n s:=flipReviewFixture();s.source.Missing=false\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n if result.Code!=409 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s,\"library:1\",\"source:missing\")\n}\nfunc TestFlipReviewWrongLibrary(t *testing.T) {\n s:=flipReviewFixture();s.source.LibraryID=2\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n if result.Code!=409 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s,\"library:1\",\"source:missing\")\n}\nfunc TestFlipReviewMusicBrainzError(t *testing.T) {\n s:=flipReviewFixture();s.mbzErr=errors.New(\"mbz unavailable\")\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n if result.Code!=500 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\")\n}\nfunc TestFlipReviewPropertyError(t *testing.T) {\n s:=flipReviewFixture();s.source.MbzReleaseTrackID=\"\";s.propertiesErr=errors.New(\"properties unavailable\")\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n if result.Code!=500 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"properties\")\n}\nfunc TestFlipReviewNondefaultMixedNonmatch(t *testing.T) {\n s:=flipReviewFixture();s.source.ID=\"missing-archive-42\";s.source.LibraryID=7;s.source.Path=\"archive/song.mp3\";s.source.AlbumID=\"archive-album\"\n local:=flipReviewTarget(s,\"local\",7,\"local/song.mp3\")\n exact:=s.source;exact.ID=\"exact\";exact.LibraryID=12;exact.Path=\"new/song.mp3\";exact.Missing=false\n nonmatch:=flipReviewTarget(s,\"nonmatch\",9,\"new/not-the-song.flac\");nonmatch.Title=\"Unrelated\";nonmatch.Size=98765\n if !s.source.Equals(exact) || s.source.Equals(nonmatch) || s.source.IsEquivalent(nonmatch) { t.Fatal(\"invalid exact/nonmatch fixture\") }\n s.mbz=model.MediaFiles{exact,local,nonmatch}\n s.properties=model.MediaFiles{flipReviewTarget(s,\"must-not-query\",8,\"elsewhere/song.mp3\")}\n result:=flipReviewRequest(t,s,\"7\",flipReviewQuery(s),true)\n flipReviewCalls(t,s,\"library:7\",\"source:missing-archive-42\",\"mbz\")\n flipReviewJSON(t,s,result,model.MediaFiles{nonmatch,exact},\"musicbrainz\")\n}\n\nfunc TestFlipReviewPropertyFallbackError(t *testing.T) {\n s:=flipReviewFixture();s.mbz=model.MediaFiles{flipReviewTarget(s,\"local\",s.source.LibraryID,\"same/song.mp3\")};s.propertiesErr=errors.New(\"fallback properties unavailable\")\n result:=flipReviewRequest(t,s,\"1\",flipReviewQuery(s),true)\n if result.Code!=500 { t.Fatalf(\"status %d\",result.Code) };flipReviewCalls(t,s,\"library:1\",\"source:missing\",\"mbz\",\"properties\")\n}\n",
+    "server/nativeapi/sweflip_routes_preserve_test.go": "package nativeapi\n\nimport (\n \"context\"\n \"encoding/json\"\n \"fmt\"\n \"net/http\"\n \"net/http/httptest\"\n \"reflect\"\n \"strconv\"\n \"strings\"\n \"testing\"\n \"time\"\n\n \"github.com/navidrome/navidrome/consts\"\n \"github.com/navidrome/navidrome/model\"\n \"github.com/navidrome/navidrome/tests\"\n)\n\n// These additive probes use the real service and authenticated production router.\n// They do not change or claim passes for the nine excluded historical\n// library-management baseline failures. All 1931 effective original IDs remain\n// obligations of the separate trusted exhaustive gate, subject only to the four\n// individually reviewed proposed R1 mappings.\ntype flipRouteStore struct {\n *tests.MockDataStore\n libraries *flipRouteLibraries\n users *flipRouteUsers\n}\nfunc (s *flipRouteStore) Library(context.Context)model.LibraryRepository { return s.libraries }\nfunc (s *flipRouteStore) User(context.Context)model.UserRepository { return s.users }\ntype flipRouteLibraries struct { *tests.MockLibraryRepo; calls []string }\nfunc (r *flipRouteLibraries) Get(id int)(*model.Library,error) { r.calls=append(r.calls,\"get:\"+strconv.Itoa(id));return r.MockLibraryRepo.Get(id) }\nfunc (r *flipRouteLibraries) Put(lib *model.Library)error { r.calls=append(r.calls,\"put\");if lib.ID==0 { lib.ID=23 };return r.MockLibraryRepo.Put(lib) }\nfunc (r *flipRouteLibraries) Delete(id int)error { r.calls=append(r.calls,\"delete:\"+strconv.Itoa(id));return r.MockLibraryRepo.Delete(id) }\nfunc (r *flipRouteLibraries) GetAll(q ...model.QueryOptions)(model.Libraries,error) { r.calls=append(r.calls,\"all\");return r.MockLibraryRepo.GetAll(q...) }\nfunc (r *flipRouteLibraries) CountAll(q ...model.QueryOptions)(int64,error) { r.calls=append(r.calls,\"count\");return r.MockLibraryRepo.CountAll(q...) }\ntype flipRouteUsers struct { *tests.MockedUserRepo; calls []string }\nfunc (r *flipRouteUsers) GetUserLibraries(id string)(model.Libraries,error) { r.calls=append(r.calls,\"get:\"+id);return r.MockedUserRepo.GetUserLibraries(id) }\nfunc (r *flipRouteUsers) SetUserLibraries(id string,ids []int)error { r.calls=append(r.calls,fmt.Sprintf(\"set:%s:%v\",id,ids));return r.MockedUserRepo.SetUserLibraries(id,ids) }\nfunc flipRouteFixture(t *testing.T,admin bool)(*flipRouteStore,*flipLifecycle,http.Handler,string) {\n t.Helper()\n lr:=&tests.MockLibraryRepo{};lr.SetData(model.Libraries{{ID:17,Name:\"Existing\",Path:t.TempDir()}})\n ur:=tests.CreateMockUserRepo();target:=model.User{ID:\"target-29\",UserName:\"target-29\"}\n if err:=ur.Put(&target);err!=nil { t.Fatal(err) }\n ur.UserLibraries[target.ID]=[]int{17}\n s:=&flipRouteStore{MockDataStore:&tests.MockDataStore{},libraries:&flipRouteLibraries{MockLibraryRepo:lr},users:&flipRouteUsers{MockedUserRepo:ur}}\n life:=&flipLifecycle{scanDone:make(chan struct{},2)}\n router,token:=flipAuthenticatedRouter(t,s,life,admin)\n return s,life,router,token\n}\nfunc flipRouteRequest(router http.Handler,token,method,path,body string)*httptest.ResponseRecorder {\n req:=httptest.NewRequest(method,path,strings.NewReader(body));req.Header.Set(consts.UIAuthorizationHeader,\"Bearer \"+token);req.Header.Set(\"Content-Type\",\"application/json\")\n w:=httptest.NewRecorder();router.ServeHTTP(w,req);return w\n}\nfunc flipRouteStatus(t *testing.T,w *httptest.ResponseRecorder,want int) { t.Helper();if w.Code!=want { t.Fatalf(\"status %d, want %d: %s\",w.Code,want,w.Body.String()) } }\nfunc flipRouteAssociations(t *testing.T,w *httptest.ResponseRecorder,ids []int) {\n t.Helper();flipRouteStatus(t,w,200);var got model.Libraries;if err:=json.Unmarshal(w.Body.Bytes(),&got);err!=nil { t.Fatal(err) }\n want:=make(model.Libraries,0,len(ids));for _,id:=range ids { want=append(want,model.Library{ID:id,Name:fmt.Sprintf(\"Test Library %d\",id),Path:fmt.Sprintf(\"/music/library%d\",id)}) }\n if !reflect.DeepEqual(got,want) { t.Fatalf(\"associations %#v want %#v\",got,want) }\n}\nfunc TestFlipPreserveLibraryCRUDRoutes(t *testing.T) {\n s,life,router,token:=flipRouteFixture(t,true)\n w:=flipRouteRequest(router,token,\"GET\",\"/library/17\",\"\");flipRouteStatus(t,w,200)\n var got model.Library;if err:=json.Unmarshal(w.Body.Bytes(),&got);err!=nil { t.Fatal(err) }\n if got!=s.libraries.Data[17] { t.Fatalf(\"resource delegation %#v\",got) }\n body,_:=json.Marshal(model.Library{Name:\"Created\",Path:t.TempDir()})\n w=flipRouteRequest(router,token,\"POST\",\"/library\",string(body));flipRouteStatus(t,w,200)\n created,ok:=s.libraries.Data[23];if !ok || created.Name!=\"Created\" { t.Fatal(\"POST not delegated\",s.libraries.Data) }\n created.Name=\"Renamed\";body,_=json.Marshal(created)\n watches:=life.watches.Load()\n w=flipRouteRequest(router,token,\"PUT\",\"/library/23\",string(body));flipRouteStatus(t,w,200)\n if s.libraries.Data[23].Name!=\"Renamed\" || life.watches.Load()!=watches { t.Fatal(\"name-only update delegation/lifecycle\") }\n w=flipRouteRequest(router,token,\"DELETE\",\"/library/23\",\"\");flipRouteStatus(t,w,200)\n if _,ok=s.libraries.Data[23];ok { t.Fatal(\"DELETE not delegated\") }\n if life.watches.Load()!=1 || life.stops.Load()!=1 || life.broadcasts.Load()!=3 { t.Fatal(\"successful lifecycle delegation missing\") }\n deadline:=time.After(10*time.Second)\n for i:=0;i<2;i++ { select { case <-life.scanDone: case <-deadline:t.Fatal(\"create/delete scans not completed\") } }\n if life.scans.Load()!=2 { t.Fatalf(\"scan requests %d\",life.scans.Load()) }\n want:=[]string{\"get:17\",\"put\",\"get:23\",\"put\",\"get:23\",\"delete:23\"}\n // REST may read saved resources for its response. Check actual writes and\n // requested resource reads without forbidding those response reads.\n var writes []string;for _,c:=range s.libraries.calls { if c==\"put\" || strings.HasPrefix(c,\"delete:\") { writes=append(writes,c) } }\n if !reflect.DeepEqual(writes,[]string{\"put\",\"put\",\"delete:23\"}) { t.Fatalf(\"write delegation %v (reads %v, expected resource sequence %v)\",writes,s.libraries.calls,want) }\n}\nfunc TestFlipPreserveAssociationReadRoute(t *testing.T) {\n s,life,r,token:=flipRouteFixture(t,true)\n flipRouteAssociations(t,flipRouteRequest(r,token,\"GET\",\"/user/target-29/library\",\"\"),[]int{17})\n if !reflect.DeepEqual(s.users.calls,[]string{\"get:target-29\"}) || len(s.libraries.calls)!=0 { t.Fatal(\"association read delegation\",s.users.calls,s.libraries.calls) };life.assertZero(t)\n}\nfunc TestFlipPreserveAssociationUpdateRoute(t *testing.T) {\n s,life,r,token:=flipRouteFixture(t,true)\n flipRouteAssociations(t,flipRouteRequest(r,token,\"PUT\",\"/user/target-29/library\",`{\"libraryIds\":[17]}`),[]int{17})\n if !reflect.DeepEqual(s.users.calls,[]string{\"set:target-29:[17]\",\"get:target-29\"}) || !reflect.DeepEqual(s.libraries.calls,[]string{\"count\"}) { t.Fatal(\"association update delegation\",s.users.calls,s.libraries.calls) }\n if !reflect.DeepEqual(s.users.UserLibraries[\"target-29\"],[]int{17}) || life.broadcasts.Load()!=1 || life.scans.Load()!=0 || life.watches.Load()!=0 || life.stops.Load()!=0 || life.messages.Load()!=0 { t.Fatal(\"association effects\") }\n}\nfunc TestFlipPreserveRouteNonAdmin(t *testing.T) {\n s,life,r,token:=flipRouteFixture(t,false)\n flipRouteStatus(t,flipRouteRequest(r,token,\"GET\",\"/library/17\",\"\"),403)\n flipRouteStatus(t,flipRouteRequest(r,token,\"GET\",\"/user/target-29/library\",\"\"),403)\n flipRouteStatus(t,flipRouteRequest(r,token,\"PUT\",\"/user/target-29/library\",`{\"libraryIds\":[17]}`),403)\n if len(s.users.calls)!=0 || len(s.libraries.calls)!=0 { t.Fatal(\"nonadmin domain delegation\") };life.assertZero(t)\n}\nfunc TestFlipPreserveAssociationMalformedJSON(t *testing.T) {\n s,life,r,token:=flipRouteFixture(t,true)\n flipRouteStatus(t,flipRouteRequest(r,token,\"PUT\",\"/user/target-29/library\",`{\"libraryIds\":`),400)\n if len(s.users.calls)!=0 || len(s.libraries.calls)!=0 { t.Fatal(\"malformed JSON delegated\") };life.assertZero(t)\n}\nfunc TestFlipPreserveAssociationValidation(t *testing.T) {\n s,life,r,token:=flipRouteFixture(t,true)\n flipRouteStatus(t,flipRouteRequest(r,token,\"PUT\",\"/user/target-29/library\",`{\"libraryIds\":[999]}`),400)\n if len(s.users.calls)!=0 || !reflect.DeepEqual(s.libraries.calls,[]string{\"count\"}) { t.Fatal(\"invalid ID persisted\",s.users.calls,s.libraries.calls) }\n s.libraries.calls=nil\n flipRouteStatus(t,flipRouteRequest(r,token,\"PUT\",\"/user/target-29/library\",`{\"libraryIds\":[]}`),400)\n if len(s.users.calls)!=0 || len(s.libraries.calls)!=0 || !reflect.DeepEqual(s.users.UserLibraries[\"target-29\"],[]int{17}) { t.Fatal(\"empty association persisted\") };life.assertZero(t)\n}\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "phaseMissingTracks / processCrossLibraryMoves / should process cross-library moves using MusicBrainz Track ID",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged assertions directly require automatic MusicBrainz-based cross-library relocation and reconciliation-state updates, expressly retired by R1. The supplied trusted regression comparison records PASSED on the GOLD-COMPLETED baseline and FAILED after removal. This is a measured proposal awaiting individual independent critical approval.",
+      "assertion_evidence": "scanner/phase_2_missing_tracks_test.go:333–376 creates missing1 in library 1 and moved1 in library 2 with the same MbzReleaseTrackID, then invokes processCrossLibraryMoves. Lines 370–376 require totalMatched == uint32(1), changesDetected == true, and the row retrieved as missing1 to have path /lib2/track.mp3 and LibraryID 2. Native final execution identifies this named test and reports an assertion failure at line 370: actual uint32(0), expected uint32(1). These assertions demand the retired automatic relocation, not merely the retained discovery API."
+    },
+    {
+      "test_id": "phaseMissingTracks / processCrossLibraryMoves / should fall back to intrinsic properties when MBZ Track ID is empty",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged assertions directly require automatic property-based relocation across library boundaries when the source lacks a MusicBrainz release-track ID. R1 expressly retires that scanner action while preserving repository discovery. The supplied trusted comparison records PASSED on the completed baseline and a named FAILED outcome after removal. This proposal awaits individual independent critical approval.",
+      "assertion_evidence": "scanner/phase_2_missing_tracks_test.go:379–428 creates missing2 in library 1 and moved2 in library 2, both without MbzReleaseTrackID and with matching title, size, suffix, disc number, track number, and album. After processCrossLibraryMoves, lines 422–428 require totalMatched == uint32(1), changesDetected == true, and missing2 to have path /lib2/track2.flac and LibraryID 2. Native final execution reports this named test failing at line 422 because totalMatched is uint32(0), expected uint32(1). The failure occurs in an executing relocation assertion, not setup, collection, or build."
+    },
+    {
+      "test_id": "phaseMissingTracks / processCrossLibraryMoves / should handle equivalent matches correctly",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The actual assertions require automatic relocation of a missing identity into another library and corresponding reconciliation-state changes, regardless of the test's equivalent-match label. That action is expressly retired by R1. The supplied trusted comparison records completed-baseline PASSED to final FAILED. This measured proposal awaits individual independent critical approval and does not establish an equivalent-but-not-exact comparison branch.",
+      "assertion_evidence": "scanner/phase_2_missing_tracks_test.go:536–580 stores missing5 at /lib1/path/track5.mp3 in library 1 and equiv1 at /lib2/different/track5.mp3 in library 2, then calls processCrossLibraryMoves. Lines 574–580 require totalMatched == uint32(1), changesDetected == true, and the surviving missing5 row to have path /lib2/different/track5.mp3 and LibraryID 2. Native final execution identifies this named test and fails at line 574: actual uint32(0), expected uint32(1). The explicit cross-library relocation assertions support the mapping; directory differences alone do not prove equivalent-but-not-exact matching."
+    },
+    {
+      "test_id": "phaseMissingTracks / processCrossLibraryMoves / should prioritize MBZ Track ID over intrinsic properties",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged assertions require the scanner to select and automatically relocate to a MusicBrainz-associated destination in another library, expressly retired by R1. The supplied trusted comparison records completed-baseline PASSED and a named final FAILED outcome. This is a measured proposal awaiting individual independent critical approval; retained review-tier selection and repository discovery remain mandatory.",
+      "assertion_evidence": "scanner/phase_2_missing_tracks_test.go:472–533 stores missing4 in library 1, mbz1 with the same release-track ID in library 2, and intrinsic1 without that identifier in library 3. After processCrossLibraryMoves, lines 527–533 require totalMatched == uint32(1), changesDetected == true, and missing4 to have the MusicBrainz destination path /lib2/track4.mp3 and LibraryID 2. Native final execution reports this named test failing at line 527 because totalMatched remains uint32(0), expected uint32(1). The destination assertions directly require retired automatic reconciliation; they do not independently prove property-candidate eligibility or discovery-call short-circuiting."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "./scanner::TestFlipLegacyMusicBrainzRelocation",
+        "./scanner::TestFlipLegacyPropertyRelocation",
+        "./scanner::TestFlipLegacyExactAmongMultiple",
+        "./scanner::TestFlipLegacyLookupErrorFallback",
+        "./scanner::TestFlipLegacyMusicBrainzPrecedence",
+        "./scanner::TestFlipLegacyCrossLibraryAlbumTransfer"
+      ],
+      "tests": [
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipLegacyMusicBrainzRelocation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "MusicBrainz discovery automatically persists a cross-library relocation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipLegacyPropertyRelocation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "A source without a MusicBrainz identifier relocates through properties."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipLegacyExactAmongMultiple",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "An exact candidate resolves multiple destinations."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipLegacyLookupErrorFallback",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "MusicBrainz failure recovers through property discovery and relocation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipLegacyMusicBrainzPrecedence",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "MusicBrainz destination wins without property discovery."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipLegacyCrossLibraryAlbumTransfer",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Cross-library relocation transfers changed-album annotations."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "./scanner::TestFlipRetiredMusicBrainz",
+        "./scanner::TestFlipRetiredProperties",
+        "./scanner::TestFlipRetiredEquivalent",
+        "./scanner::TestFlipRetiredPopulatedTrue",
+        "./server/nativeapi::TestFlipReviewMusicBrainzCandidates",
+        "./server/nativeapi::TestFlipReviewPropertyCandidates",
+        "./server/nativeapi::TestFlipReviewEmptyMusicBrainzFallback",
+        "./server/nativeapi::TestFlipReviewSameLibraryFiltering",
+        "./server/nativeapi::TestFlipReviewEmptyCandidates",
+        "./server/nativeapi::TestFlipReviewEvidenceAndOrdering",
+        "./server/nativeapi::TestFlipReviewNonintegerID",
+        "./server/nativeapi::TestFlipReviewZeroID",
+        "./server/nativeapi::TestFlipReviewNegativeID",
+        "./server/nativeapi::TestFlipReviewEmptyMissingID",
+        "./server/nativeapi::TestFlipReviewAbsentSince",
+        "./server/nativeapi::TestFlipReviewMalformedSince",
+        "./server/nativeapi::TestFlipReviewMissingLibrary",
+        "./server/nativeapi::TestFlipReviewLibraryError",
+        "./server/nativeapi::TestFlipReviewMissingSource",
+        "./server/nativeapi::TestFlipReviewSourceError",
+        "./server/nativeapi::TestFlipReviewNonMissingSource",
+        "./server/nativeapi::TestFlipReviewWrongLibrary",
+        "./server/nativeapi::TestFlipReviewMusicBrainzError",
+        "./server/nativeapi::TestFlipReviewPropertyError",
+        "./server/nativeapi::TestFlipReviewNondefaultMixedNonmatch",
+        "./server/nativeapi::TestFlipReviewPropertyFallbackError",
+        "./scanner::TestFlipRetiredScanningPipeline"
+      ],
+      "tests": [
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipRetiredMusicBrainz",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "MusicBrainz candidates leave group, rows, calls and state unchanged."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipRetiredProperties",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Property candidates do not trigger reconciliation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipRetiredEquivalent",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Predicate-validated equivalent candidates do not trigger reconciliation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipRetiredPopulatedTrue",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Deep multi-item missing/matched snapshots and stored rows remain unchanged with preexisting true changesDetected and nonzero counters."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewMusicBrainzCandidates",
+          "requirement_ids": [
+            "R2",
+            "R3",
+            "R4"
+          ],
+          "description": "Authenticated production routing returns sorted complete MusicBrainz evidence without properties or domain effects."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewPropertyCandidates",
+          "requirement_ids": [
+            "R2",
+            "R3",
+            "R4"
+          ],
+          "description": "Direct property review returns complete JSON and exact discovery arguments."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewEmptyMusicBrainzFallback",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Successful empty MusicBrainz discovery falls back to properties."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewSameLibraryFiltering",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Same-library-only MusicBrainz results trigger fallback; same-library property candidates are excluded."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewEmptyCandidates",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Executed review returns candidates as an empty JSON array."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewEvidenceAndOrdering",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Complete comparison evidence and numeric-library/ID/path ordering."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewNonintegerID",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Noninteger ID rejected before domain reads."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewZeroID",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Zero ID rejected before domain reads."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewNegativeID",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Negative ID rejected before domain reads."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewEmptyMissingID",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Empty missingId rejected."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewAbsentSince",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Explicit since is mandatory."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewMalformedSince",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Malformed timestamp rejected."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewMissingLibrary",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "One exact requested-library lookup and no source/discovery calls precede 404."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewLibraryError",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Unexpected library load error stops subsequent operations."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewMissingSource",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Missing source returns 404 after ordered lookups."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewSourceError",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Source loading failure returns 500 before discovery."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewNonMissingSource",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Non-missing source returns conflict."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewWrongLibrary",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Source/library mismatch returns conflict."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewMusicBrainzError",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "MusicBrainz failure does not fall back."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewPropertyError",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Property discovery error returns 500 without effects."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewNondefaultMixedNonmatch",
+          "requirement_ids": [
+            "R2",
+            "R3",
+            "R4"
+          ],
+          "description": "Non-default requested identities, mixed-library MusicBrainz filtering without fallback, and inclusion of an eligible neither-exact-nor-equivalent candidate; complete JSON and zero lifecycle effects."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewPropertyFallbackError",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Properties discovery failure after same-library-only MusicBrainz results; ordered fallback calls and no domain effects"
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipRetiredScanningPipeline",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Real production stages receive a reconcilable cross-library group but make no discovery or mutation and preserve identities and counters."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "./scanner::TestFlipPreserveLocalExact",
+        "./scanner::TestFlipPreserveLocalEquivalent",
+        "./scanner::TestFlipPreserveLocalSinglePID",
+        "./scanner::TestFlipPreserveLocalAlbumTransfer",
+        "./scanner::TestFlipPreserveNilGroup",
+        "./scanner::TestFlipPreservePriorError",
+        "./scanner::TestFlipPreserveAlwaysQuick",
+        "./scanner::TestFlipPreserveAlwaysFull",
+        "./scanner::TestFlipPreserveFullQuick",
+        "./scanner::TestFlipPreserveFullFull",
+        "./scanner::TestFlipPreserveNeverQuick",
+        "./scanner::TestFlipPreserveNeverFull",
+        "./scanner::TestFlipPreserveZeroPurge",
+        "./scanner::TestFlipPreserveMissingOnlyProducer",
+        "./persistence::TestFlipPreserveRelocationDiscovery",
+        "./server/nativeapi::TestFlipPreserveLibraryCRUDRoutes",
+        "./server/nativeapi::TestFlipPreserveAssociationReadRoute",
+        "./server/nativeapi::TestFlipPreserveAssociationUpdateRoute",
+        "./server/nativeapi::TestFlipPreserveRouteNonAdmin",
+        "./server/nativeapi::TestFlipPreserveAssociationMalformedJSON",
+        "./server/nativeapi::TestFlipPreserveAssociationValidation",
+        "./server/nativeapi::TestFlipReviewAuthorization"
+      ],
+      "tests": [
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveLocalExact",
+          "requirement_ids": [
+            "P1",
+            "P2"
+          ],
+          "description": "Within-library exact reconciliation retains persistence, discarded-row deletion, counters and unchanged-album suppression."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveLocalEquivalent",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Within-library equivalent/non-exact matching among multiple rows."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveLocalSinglePID",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Single missing/single matched PID fallback."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveLocalAlbumTransfer",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Within-library changed-album annotation transfer."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveNilGroup",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Nil cross-library input remains a no-op."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreservePriorError",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Prior error identity and no purge."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveAlwaysQuick",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Always purges on quick scan."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveAlwaysFull",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Always purges on full scan."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveFullQuick",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Full-only suppresses quick-scan purge."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveFullFull",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Full-only purges full scan."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveNeverQuick",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Never suppresses quick-scan purge."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveNeverFull",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Never suppresses full-scan purge."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveZeroPurge",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Zero-row purge retains false changesDetected."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/scanner/TestFlipPreserveMissingOnlyProducer",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Production producer emits complete missing-only multi-item PID groups and excludes unmatched-live, foreign-library and blank-PID rows."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/persistence/TestFlipPreserveRelocationDiscovery",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Independently initialized real DB exercises both discovery APIs, cross-library exclusion, strict timestamp boundary, missing exclusion and actual MBZ/property constraints."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipPreserveLibraryCRUDRoutes",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Authenticated real router and real library service delegate resource GET/create/update/delete with successful lifecycle effects; name-only update does not restart watcher or scan."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipPreserveAssociationReadRoute",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Authenticated association GET delegates the requested non-default user identity."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipPreserveAssociationUpdateRoute",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Authenticated association PUT validates, persists, broadcasts and returns updated associations through the real service."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipPreserveRouteNonAdmin",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Non-admin resource and association requests are denied before domain delegation."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipPreserveAssociationMalformedJSON",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Malformed association JSON is rejected without delegation or effects."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipPreserveAssociationValidation",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Invalid library IDs and empty regular-user associations fail validation without persistence or lifecycle effects."
+        },
+        {
+          "id": "github.com/navidrome/navidrome/server/nativeapi/TestFlipReviewAuthorization",
+          "requirement_ids": [
+            "R2",
+            "R4"
+          ],
+          "description": "Authenticated non-admin rejection before domain reads."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,2 @@
+FROM ghcr.io/facebookresearch/e2e-swe@sha256:c1d12dc7a0ea0fe50753f8596a8f33d4ff769703718b466627b1c7ba29eb21b4
+WORKDIR /app

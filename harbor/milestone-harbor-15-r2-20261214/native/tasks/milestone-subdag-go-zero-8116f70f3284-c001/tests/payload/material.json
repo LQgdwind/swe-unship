@@ -1,0 +1,264 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "core/breaker/sweflip_legacy_test.go": "package breaker\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc flipHistorical(t *testing.T, surface int) {\n\tt.Helper()\n\tvar ctx context.Context\n\tvar cancel context.CancelFunc\n\tif surface%2 == 0 {\n\t\tctx, cancel = context.WithCancel(context.Background())\n\t\tcancel()\n\t} else {\n\t\tctx, cancel = context.WithDeadline(context.Background(), time.Unix(1, 0))\n\t}\n\tdefer cancel()\n\trequests, fallbacks, predicates := 0, 0, 0\n\tsentinel := errors.New(\"historical fallback result\")\n\terr := flipSurface(t, surface, ctx, func() error {\n\t\trequests++\n\t\treturn nil\n\t}, func(error) error {\n\t\tfallbacks++\n\t\treturn sentinel\n\t}, func(error) bool {\n\t\tpredicates++\n\t\treturn true\n\t})\n\tif requests != 0 || predicates != 0 {\n\t\tt.Fatalf(\"unexpected request or predicate: %d, %d\", requests, predicates)\n\t}\n\tif err != ctx.Err() || fallbacks != 0 {\n\t\tt.Fatalf(\"historical suppression: error=%v fallback calls=%d; want %v and zero calls\", err, fallbacks, ctx.Err())\n\t}\n}\n\nfunc TestSweflipLegacyInstanceBasic(t *testing.T) { flipHistorical(t, 0) }\nfunc TestSweflipLegacyInstanceAcceptable(t *testing.T) { flipHistorical(t, 1) }\nfunc TestSweflipLegacyNamedBasic(t *testing.T) { flipHistorical(t, 2) }\nfunc TestSweflipLegacyNamedAcceptable(t *testing.T) { flipHistorical(t, 3) }\nfunc TestSweflipLegacyNopBasic(t *testing.T) { flipHistorical(t, 4) }\nfunc TestSweflipLegacyNopAcceptable(t *testing.T) { flipHistorical(t, 5) }\n",
+    "core/breaker/sweflip_recovery_test.go": "package breaker\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"testing\"\n\t\"time\"\n\n\t\"github.com/zeromicro/go-zero/core/collection\"\n)\n\nfunc flipCompleted(t *testing.T, surface int) {\n\tt.Helper()\n\tfor _, deadline := range []bool{false, true} {\n\t\tfor _, successful := range []bool{false, true} {\n\t\t\tvar ctx context.Context\n\t\t\tvar cancel context.CancelFunc\n\t\t\tif deadline {\n\t\t\t\tctx, cancel = context.WithDeadline(context.Background(), time.Unix(1, 0))\n\t\t\t} else {\n\t\t\t\tctx, cancel = context.WithCancel(context.Background())\n\t\t\t\tcancel()\n\t\t\t}\n\t\t\trequests, fallbacks, predicates := 0, 0, 0\n\t\t\tvar want error = errors.New(\"local recovery result\")\n\t\t\tif successful { want = nil }\n\t\t\terr := flipSurface(t, surface, ctx, func() error {\n\t\t\t\trequests++\n\t\t\t\treturn nil\n\t\t\t}, func(got error) error {\n\t\t\t\tfallbacks++\n\t\t\t\tif got != ctx.Err() { t.Errorf(\"fallback argument=%v, want exact %v\", got, ctx.Err()) }\n\t\t\t\treturn want\n\t\t\t}, func(error) bool {\n\t\t\t\tpredicates++\n\t\t\t\treturn true\n\t\t\t})\n\t\t\tcancel()\n\t\t\tif err != want || requests != 0 || predicates != 0 || fallbacks != 1 {\n\t\t\t\tt.Fatalf(\"surface=%d deadline=%v successful=%v: result=%v want=%v request=%d predicate=%d fallback=%d\", surface, deadline, successful, err, want, requests, predicates, fallbacks)\n\t\t\t}\n\t\t}\n\t}\n}\n\nfunc flipInflight(t *testing.T, surface int) {\n\tt.Helper()\n\t// Acceptable classification affects accounting, not eligibility for\n\t// recovery of an error matching this completed context.\n\tif surface == 1 || surface == 3 {\n\t\tfor _, wrapped := range []bool{false, true} {\n\t\t\tfor _, successful := range []bool{false, true} {\n\t\t\t\tctx, cancel := context.WithCancel(context.Background())\n\t\t\t\trequests, predicates, fallbacks := 0, 0, 0\n\t\t\t\tvar actual error\n\t\t\t\tvar want error = errors.New(\"accepted interruption recovery result\")\n\t\t\t\tif successful { want = nil }\n\t\t\t\terr := flipSurface(t, surface, ctx, func() error {\n\t\t\t\t\trequests++\n\t\t\t\t\tif ctx.Err() != nil { t.Error(\"accepted request did not start active\") }\n\t\t\t\t\tcancel()\n\t\t\t\t\tactual = ctx.Err()\n\t\t\t\t\tif wrapped { actual = fmt.Errorf(\"accepted interruption: %w\", actual) }\n\t\t\t\t\treturn actual\n\t\t\t\t}, func(got error) error {\n\t\t\t\t\tfallbacks++\n\t\t\t\t\tif got != actual { t.Errorf(\"accepted recovery replaced request error: %v\", got) }\n\t\t\t\t\tif predicates != 1 { t.Errorf(\"accepted recovery preceded classification: %d\", predicates) }\n\t\t\t\t\treturn want\n\t\t\t\t}, func(got error) bool {\n\t\t\t\t\tpredicates++\n\t\t\t\t\tif got != actual { t.Errorf(\"accepted predicate replaced request error: %v\", got) }\n\t\t\t\t\tif fallbacks != 0 { t.Error(\"fallback ran before accepted classification\") }\n\t\t\t\t\treturn true\n\t\t\t\t})\n\t\t\t\tcancel()\n\t\t\t\tif err != want || requests != 1 || predicates != 1 || fallbacks != 1 {\n\t\t\t\t\tt.Fatalf(\"accepted matching interruption: surface=%d wrapped=%v successful=%v result=%v want=%v request=%d predicate=%d fallback=%d\", surface, wrapped, successful, err, want, requests, predicates, fallbacks)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tfor _, deadline := range []bool{false, true} {\n\t\tfor _, wrapped := range []bool{false, true} {\n\t\t\tfor _, successful := range []bool{false, true} {\n\t\t\t\tctx, cancel := context.WithCancel(context.Background())\n\t\t\t\tif deadline {\n\t\t\t\t\tcancel()\n\t\t\t\t\tctx, cancel = context.WithTimeout(context.Background(), time.Second)\n\t\t\t\t}\n\t\t\t\trequests, fallbacks, predicates := 0, 0, 0\n\t\t\t\tvar actual error\n\t\t\t\tvar want error = errors.New(\"in-flight recovery result\")\n\t\t\t\tif successful { want = nil }\n\t\t\t\terr := flipSurface(t, surface, ctx, func() error {\n\t\t\t\t\trequests++\n\t\t\t\t\tif ctx.Err() != nil { t.Error(\"context was not active at request entry\") }\n\t\t\t\t\tif deadline { <-ctx.Done() } else { cancel() }\n\t\t\t\t\tactual = ctx.Err()\n\t\t\t\t\texpected := error(context.Canceled)\n\t\t\t\t\tif deadline { expected = context.DeadlineExceeded }\n\t\t\t\t\tif actual != expected { t.Errorf(\"completion error=%v want=%v\", actual, expected) }\n\t\t\t\t\tif wrapped { actual = fmt.Errorf(\"request interrupted: %w\", actual) }\n\t\t\t\t\treturn actual\n\t\t\t\t}, func(got error) error {\n\t\t\t\t\tfallbacks++\n\t\t\t\t\tif got != actual { t.Errorf(\"fallback replaced actual request error: %v\", got) }\n\t\t\t\t\tif surface < 4 && surface%2 == 1 && predicates != 1 {\n\t\t\t\t\t\tt.Errorf(\"recovery preceded request classification: predicate calls=%d\", predicates)\n\t\t\t\t\t}\n\t\t\t\t\treturn want\n\t\t\t\t}, func(got error) bool {\n\t\t\t\t\tpredicates++\n\t\t\t\t\tif got != actual { t.Errorf(\"predicate did not receive actual error: %v\", got) }\n\t\t\t\t\treturn false\n\t\t\t\t})\n\t\t\t\tcancel()\n\t\t\t\tif err != want || requests != 1 || fallbacks != 1 {\n\t\t\t\t\tt.Fatalf(\"surface=%d deadline=%v wrapped=%v successful=%v: result=%v want=%v request=%d fallback=%d\", surface, deadline, wrapped, successful, err, want, requests, fallbacks)\n\t\t\t\t}\n\t\t\t\tif surface >= 4 && predicates != 0 { t.Fatal(\"nop breaker evaluated acceptable\") }\n\t\t\t}\n\t\t}\n\t}\n}\n\nfunc TestSweflipCompletedInstanceBasic(t *testing.T) { flipCompleted(t, 0) }\nfunc TestSweflipCompletedInstanceAcceptable(t *testing.T) { flipCompleted(t, 1) }\nfunc TestSweflipCompletedNamedBasic(t *testing.T) { flipCompleted(t, 2) }\nfunc TestSweflipCompletedNamedAcceptable(t *testing.T) { flipCompleted(t, 3) }\nfunc TestSweflipCompletedNopBasic(t *testing.T) { flipCompleted(t, 4) }\nfunc TestSweflipCompletedNopAcceptable(t *testing.T) { flipCompleted(t, 5) }\nfunc TestSweflipInflightInstanceBasic(t *testing.T) { flipInflight(t, 0) }\nfunc TestSweflipInflightInstanceAcceptable(t *testing.T) { flipInflight(t, 1) }\nfunc TestSweflipInflightNamedBasic(t *testing.T) { flipInflight(t, 2) }\nfunc TestSweflipInflightNamedAcceptable(t *testing.T) { flipInflight(t, 3) }\nfunc TestSweflipInflightNopBasic(t *testing.T) { flipInflight(t, 4) }\nfunc TestSweflipInflightNopAcceptable(t *testing.T) { flipInflight(t, 5) }\n\n// These probes wrap the completed baseline's real admission boundary and\n// delegate every admitted operation to its real implementation. They do not\n// substitute results or bypass production execution/accounting.\ntype flipObservedThrottle struct {\n\tthrottle\n\tentries int\n\tclassified int\n\tlast error\n}\n\nfunc (o *flipObservedThrottle) allow() (Promise, error) {\n\to.entries++\n\treturn o.throttle.allow()\n}\n\nfunc (o *flipObservedThrottle) doReq(req func() error, fallback Fallback, acceptable Acceptable) error {\n\to.entries++\n\treturn o.throttle.doReq(req, fallback, func(err error) bool {\n\t\to.classified++\n\t\to.last = err\n\t\treturn acceptable(err)\n\t})\n}\n\ntype flipEventTotals struct {\n\tsum, success, failure, drop int64\n}\n\nfunc flipRecordedEvents(buckets []*bucket) flipEventTotals {\n\tvar result flipEventTotals\n\tfor _, b := range buckets {\n\t\tresult.sum += b.Sum\n\t\tresult.success += b.Success\n\t\tresult.failure += b.Failure\n\t\tresult.drop += b.Drop\n\t}\n\treturn result\n}\n\nfunc flipAdmission(t *testing.T, named, acceptable bool) {\n\tt.Helper()\n\tb := NewBreaker()\n\tcb := b.(*circuitBreaker)\n\t// Capture real production buckets, not predicate calls or synthetic\n\t// accounting. A long window avoids expiration during this synchronous probe.\n\tgoogle := cb.throttle.(loggedThrottle).internalThrottle.(*googleBreaker)\n\tvar recorded []*bucket\n\tgoogle.stat = collection.NewRollingWindow[int64, *bucket](func() *bucket {\n\t\tb := new(bucket)\n\t\trecorded = append(recorded, b)\n\t\treturn b\n\t}, 10, time.Hour)\n\tobserved := &flipObservedThrottle{throttle: cb.throttle}\n\tcb.throttle = observed\n\tname := \"sweflip-admission-\" + t.Name()\n\tif named {\n\t\tlock.Lock()\n\t\tprevious, existed := breakers[name]\n\t\tbreakers[name] = b\n\t\tlock.Unlock()\n\t\tdefer func() {\n\t\t\tlock.Lock()\n\t\t\tif existed { breakers[name] = previous } else { delete(breakers, name) }\n\t\t\tlock.Unlock()\n\t\t}()\n\t}\n\tacceptRequest := false\n\tinvoke := func(ctx context.Context, req func() error, fallback Fallback) error {\n\t\tpredicate := func(error) bool { return acceptRequest }\n\t\tif named {\n\t\t\tif acceptable { return DoWithFallbackAcceptableCtx(ctx, name, req, fallback, predicate) }\n\t\t\treturn DoWithFallbackCtx(ctx, name, req, fallback)\n\t\t}\n\t\tif acceptable { return b.DoWithFallbackAcceptableCtx(ctx, req, fallback, predicate) }\n\t\treturn b.DoWithFallbackCtx(ctx, req, fallback)\n\t}\n\tctx, cancel := context.WithCancel(context.Background())\n\tcancel()\n\tcalls := 0\n\tif err := invoke(ctx, func() error { t.Error(\"completed request ran\"); return nil }, func(err error) error {\n\t\tcalls++\n\t\tif err != context.Canceled { t.Errorf(\"argument=%v\", err) }\n\t\tif got := flipRecordedEvents(recorded); got != (flipEventTotals{}) {\n\t\t\tt.Errorf(\"completed recovery recorded events before fallback: %+v\", got)\n\t\t}\n\t\treturn nil\n\t}); err != nil { t.Errorf(\"completed recovery result=%v\", err) }\n\tif calls != 1 || observed.entries != 0 || observed.classified != 0 {\n\t\tt.Fatalf(\"completed recovery touched admission/accounting: fallback=%d entries=%d classified=%d\", calls, observed.entries, observed.classified)\n\t}\n\tif got := flipRecordedEvents(recorded); got != (flipEventTotals{}) {\n\t\tt.Fatalf(\"completed recovery recorded events after return: %+v\", got)\n\t}\n\tclassifications := []bool{false}\n\tif acceptable { classifications = append(classifications, true) }\n\tfor _, accepted := range classifications {\n\t\tacceptRequest = accepted\n\t\tobserved.entries, observed.classified, observed.last = 0, 0, nil\n\t\tctx, cancel = context.WithCancel(context.Background())\n\t\tcalls = 0\n\t\twantEvents := flipRecordedEvents(recorded)\n\t\twantEvents.sum++\n\t\tif accepted { wantEvents.success++ } else { wantEvents.failure++ }\n\t\tresult := invoke(ctx, func() error {\n\t\t\tif ctx.Err() != nil { t.Error(\"accounting request did not start active\") }\n\t\t\tcancel()\n\t\t\treturn context.Canceled\n\t\t}, func(err error) error {\n\t\t\tcalls++\n\t\t\tif err != context.Canceled { t.Errorf(\"in-flight argument=%v\", err) }\n\t\t\tif observed.entries != 1 || observed.classified != 1 || observed.last != context.Canceled {\n\t\t\t\tt.Errorf(\"request not classified before recovery: accepted=%v entries=%d classifications=%d last=%v\", accepted, observed.entries, observed.classified, observed.last)\n\t\t\t}\n\t\t\tif got := flipRecordedEvents(recorded); got != wantEvents {\n\t\t\t\tt.Errorf(\"actual request outcome not recorded before recovery: accepted=%v got=%+v want=%+v\", accepted, got, wantEvents)\n\t\t\t}\n\t\t\treturn nil\n\t\t})\n\t\tcancel()\n\t\tif result != nil { t.Errorf(\"in-flight recovery result=%v\", result) }\n\t\tif calls != 1 || observed.entries != 1 || observed.classified != 1 || observed.last != context.Canceled {\n\t\t\tt.Fatalf(\"recovery replaced or repeated request classification: accepted=%v fallback=%d entries=%d classified=%d last=%v\", accepted, calls, observed.entries, observed.classified, observed.last)\n\t\t}\n\t\tif got := flipRecordedEvents(recorded); got != wantEvents {\n\t\t\tt.Fatalf(\"recovery changed request accounting or added an event: accepted=%v got=%+v want=%+v\", accepted, got, wantEvents)\n\t\t}\n\t}\n}\n\nfunc TestSweflipAdmissionInstanceBasic(t *testing.T) { flipAdmission(t, false, false) }\nfunc TestSweflipAdmissionInstanceAcceptable(t *testing.T) { flipAdmission(t, false, true) }\nfunc TestSweflipAdmissionNamedBasic(t *testing.T) { flipAdmission(t, true, false) }\nfunc TestSweflipAdmissionNamedAcceptable(t *testing.T) { flipAdmission(t, true, true) }\n",
+    "core/breaker/sweflip_preservation_test.go": "package breaker\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"time\"\n)\n\nvar flipNameSequence uint64\n\n// Every invocation uses fresh real breakers; package-level calls use distinct\n// names so failure history cannot leak between fixtures or selected groups.\nfunc flipSurface(t *testing.T, surface int, ctx context.Context, req func() error, fallback Fallback, acceptable Acceptable) error {\n\tt.Helper()\n\tswitch surface {\n\tcase 0:\n\t\treturn NewBreaker().DoWithFallbackCtx(ctx, req, fallback)\n\tcase 1:\n\t\treturn NewBreaker().DoWithFallbackAcceptableCtx(ctx, req, fallback, acceptable)\n\tcase 2:\n\t\treturn DoWithFallbackCtx(ctx, flipFreshName(t), req, fallback)\n\tcase 3:\n\t\treturn DoWithFallbackAcceptableCtx(ctx, flipFreshName(t), req, fallback, acceptable)\n\tcase 4:\n\t\treturn NopBreaker().DoWithFallbackCtx(ctx, req, fallback)\n\tcase 5:\n\t\treturn NopBreaker().DoWithFallbackAcceptableCtx(ctx, req, fallback, acceptable)\n\tdefault:\n\t\tt.Fatalf(\"invalid surface %d\", surface)\n\t\treturn nil\n\t}\n}\n\nfunc flipFreshName(t *testing.T) string {\n\treturn fmt.Sprintf(\"sweflip-%s-%d\", t.Name(), atomic.AddUint64(&flipNameSequence, 1))\n}\n\nfunc flipDoneContext(deadline bool) (context.Context, context.CancelFunc) {\n\tif deadline { return context.WithDeadline(context.Background(), time.Unix(1, 0)) }\n\tctx, cancel := context.WithCancel(context.Background())\n\tcancel()\n\treturn ctx, cancel\n}\n\nfunc TestSweflipPreserveNonfallbackPreflight(t *testing.T) {\n\tfor _, deadline := range []bool{false, true} {\n\t\tfor surface := 0; surface < 3; surface++ {\n\t\t\tctx, cancel := flipDoneContext(deadline)\n\t\t\tb := NewBreaker()\n\t\t\tif surface == 2 { b = NopBreaker() }\n\t\t\tname := flipFreshName(t)\n\t\t\trequests, predicates := 0, 0\n\t\t\treq := func() error { requests++; return nil }\n\t\t\tpredicate := func(error) bool { predicates++; return true }\n\t\t\tvar p Promise\n\t\t\tvar allowErr, doErr, acceptableErr error\n\t\t\tif surface == 1 {\n\t\t\t\tp, allowErr = AllowCtx(ctx, name)\n\t\t\t\tdoErr = DoCtx(ctx, name, req)\n\t\t\t\tacceptableErr = DoWithAcceptableCtx(ctx, name, req, predicate)\n\t\t\t} else {\n\t\t\t\tp, allowErr = b.AllowCtx(ctx)\n\t\t\t\tdoErr = b.DoCtx(ctx, req)\n\t\t\t\tacceptableErr = b.DoWithAcceptableCtx(ctx, req, predicate)\n\t\t\t}\n\t\t\tcancel()\n\t\t\tif p != nil || allowErr != ctx.Err() || doErr != ctx.Err() || acceptableErr != ctx.Err() || requests != 0 || predicates != 0 {\n\t\t\t\tt.Fatalf(\"surface=%d deadline=%v: promise=%v errors=(%v,%v,%v) callbacks=(%d,%d)\", surface, deadline, p, allowErr, doErr, acceptableErr, requests, predicates)\n\t\t\t}\n\t\t}\n\t}\n}\n\nfunc TestSweflipPreserveNilFallback(t *testing.T) {\n\tfor surface := 0; surface < 6; surface++ {\n\t\tfor _, deadline := range []bool{false, true} {\n\t\t\tctx, cancel := flipDoneContext(deadline)\n\t\t\trequests, predicates := 0, 0\n\t\t\terr := flipSurface(t, surface, ctx, func() error { requests++; return nil }, nil, func(error) bool { predicates++; return false })\n\t\t\tcancel()\n\t\t\tif err != ctx.Err() || requests != 0 || predicates != 0 {\n\t\t\t\tt.Fatalf(\"completed nil fallback surface=%d deadline=%v: error=%v callbacks=(%d,%d)\", surface, deadline, err, requests, predicates)\n\t\t\t}\n\t\t}\n\t\tctx, cancel := context.WithCancel(context.Background())\n\t\tactual := fmt.Errorf(\"wrapped interruption: %w\", context.Canceled)\n\t\trequests, predicates := 0, 0\n\t\terr := flipSurface(t, surface, ctx, func() error { requests++; cancel(); return actual }, nil, func(got error) bool {\n\t\t\tpredicates++\n\t\t\tif got != actual { t.Errorf(\"predicate got %v, want actual error\", got) }\n\t\t\treturn false\n\t\t})\n\t\tcancel()\n\t\tif err != actual || requests != 1 { t.Fatalf(\"in-flight nil fallback surface=%d: error=%v requests=%d\", surface, err, requests) }\n\t\twantPredicates := 0\n\t\tif surface < 4 && surface%2 == 1 { wantPredicates = 1 }\n\t\tif predicates != wantPredicates { t.Fatalf(\"surface=%d predicates=%d want=%d\", surface, predicates, wantPredicates) }\n\t}\n}\n\nfunc TestSweflipPreserveActiveResults(t *testing.T) {\n\t// Cancellation-shaped errors do not imply that this call's context is done.\n\tfor surface := 0; surface < 6; surface++ {\n\t\tfor _, completion := range []error{context.Canceled, context.DeadlineExceeded} {\n\t\t\tfor _, wrapped := range []bool{false, true} {\n\t\t\t\tctx, cancel := context.WithCancel(context.Background())\n\t\t\t\tactual := completion\n\t\t\t\tif wrapped { actual = fmt.Errorf(\"other operation interrupted: %w\", completion) }\n\t\t\t\trequests, predicates, fallbacks := 0, 0, 0\n\t\t\t\terr := flipSurface(t, surface, ctx, func() error {\n\t\t\t\t\trequests++\n\t\t\t\t\treturn actual\n\t\t\t\t}, func(error) error {\n\t\t\t\t\tfallbacks++\n\t\t\t\t\treturn nil\n\t\t\t\t}, func(got error) bool {\n\t\t\t\t\tpredicates++\n\t\t\t\t\tif got != actual { t.Errorf(\"classification replaced request error: %v\", got) }\n\t\t\t\t\treturn false\n\t\t\t\t})\n\t\t\t\tstillActive := ctx.Err() == nil\n\t\t\t\tcancel()\n\t\t\t\twantPredicates := 0\n\t\t\t\tif surface < 4 && surface%2 == 1 { wantPredicates = 1 }\n\t\t\t\tif !stillActive || err != actual || requests != 1 || fallbacks != 0 || predicates != wantPredicates {\n\t\t\t\t\tt.Fatalf(\"active cancellation-shaped result: surface=%d completion=%v wrapped=%v active=%v error=%v want=%v request=%d fallback=%d predicates=%d\", surface, completion, wrapped, stillActive, err, actual, requests, fallbacks, predicates)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t// A completed context is insufficient: the request error must match\n\t// this context's actual completion error, not merely either error class.\n\tfor surface := 0; surface < 6; surface++ {\n\t\tfor _, deadline := range []bool{false, true} {\n\t\t\tfor _, wrapped := range []bool{false, true} {\n\t\t\t\tctx, cancel := context.WithCancel(context.Background())\n\t\t\t\tvar actual error = context.DeadlineExceeded\n\t\t\t\tif deadline {\n\t\t\t\t\tcancel()\n\t\t\t\t\tctx, cancel = context.WithTimeout(context.Background(), time.Second)\n\t\t\t\t\tactual = context.Canceled\n\t\t\t\t}\n\t\t\t\tif wrapped { actual = fmt.Errorf(\"different operation interrupted: %w\", actual) }\n\t\t\t\trequests, predicates, fallbacks := 0, 0, 0\n\t\t\t\terr := flipSurface(t, surface, ctx, func() error {\n\t\t\t\t\trequests++\n\t\t\t\t\tif ctx.Err() != nil { t.Error(\"mismatch request did not start active\") }\n\t\t\t\t\tif deadline { <-ctx.Done() } else { cancel() }\n\t\t\t\t\tif ctx.Err() == nil || errors.Is(actual, ctx.Err()) {\n\t\t\t\t\t\tt.Errorf(\"invalid mismatched-error fixture: request=%v context=%v\", actual, ctx.Err())\n\t\t\t\t\t}\n\t\t\t\t\treturn actual\n\t\t\t\t}, func(error) error {\n\t\t\t\t\tfallbacks++\n\t\t\t\t\treturn nil\n\t\t\t\t}, func(got error) bool {\n\t\t\t\t\tpredicates++\n\t\t\t\t\tif got != actual { t.Errorf(\"mismatch classification replaced actual error: %v\", got) }\n\t\t\t\t\treturn false\n\t\t\t\t})\n\t\t\t\tcancel()\n\t\t\t\twantPredicates := 0\n\t\t\t\tif surface < 4 && surface%2 == 1 { wantPredicates = 1 }\n\t\t\t\tif err != actual || requests != 1 || fallbacks != 0 || predicates != wantPredicates {\n\t\t\t\t\tt.Fatalf(\"mismatched completion: surface=%d deadline=%v wrapped=%v error=%v want=%v request=%d fallback=%d predicates=%d\", surface, deadline, wrapped, err, actual, requests, fallbacks, predicates)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tapplicationError := errors.New(\"application validation failure\")\n\tfor surface := 0; surface < 6; surface++ {\n\t\tfor _, cancelDuring := range []bool{false, true} {\n\t\t\tfor _, failed := range []bool{false, true} {\n\t\t\t\tctx, cancel := context.WithCancel(context.Background())\n\t\t\t\tvar want error\n\t\t\t\tif failed { want = applicationError }\n\t\t\t\trequests, predicates, fallbacks := 0, 0, 0\n\t\t\t\terr := flipSurface(t, surface, ctx, func() error {\n\t\t\t\t\trequests++\n\t\t\t\t\tif ctx.Err() != nil { t.Error(\"request did not start active\") }\n\t\t\t\t\tif cancelDuring { cancel() }\n\t\t\t\t\treturn want\n\t\t\t\t}, func(error) error { fallbacks++; return nil }, func(got error) bool {\n\t\t\t\t\tpredicates++\n\t\t\t\t\tif got != want { t.Errorf(\"acceptable argument=%v want=%v\", got, want) }\n\t\t\t\t\treturn true\n\t\t\t\t})\n\t\t\t\tcancel()\n\t\t\t\tif err != want || requests != 1 || fallbacks != 0 {\n\t\t\t\t\tt.Fatalf(\"surface=%d canceled=%v failed=%v: error=%v want=%v requests=%d fallback=%d\", surface, cancelDuring, failed, err, want, requests, fallbacks)\n\t\t\t\t}\n\t\t\t\twantPredicates := 0\n\t\t\t\tif surface < 4 && surface%2 == 1 { wantPredicates = 1 }\n\t\t\t\tif predicates != wantPredicates { t.Fatalf(\"surface=%d predicates=%d want=%d\", surface, predicates, wantPredicates) }\n\t\t\t}\n\t\t}\n\t}\n}\n\nfunc TestSweflipPreserveDisabledBreaker(t *testing.T) {\n\tname := flipFreshName(t)\n\tNoBreakerFor(name)\n\tvar b Breaker = NopBreaker()\n\tif GetBreaker(name).Name() != b.Name() { t.Fatal(\"NoBreakerFor did not install a no-operation breaker\") }\n\tactual := errors.New(\"backend failure\")\n\trequests := 0\n\tfor i := 0; i < 200; i++ {\n\t\terr := DoWithFallbackAcceptableCtx(context.Background(), name, func() error { requests++; return actual }, func(error) error {\n\t\t\tt.Error(\"disabled breaker invoked fallback\")\n\t\t\treturn nil\n\t\t}, func(error) bool {\n\t\t\tt.Error(\"disabled breaker evaluated acceptable\")\n\t\t\treturn false\n\t\t})\n\t\tif err != actual { t.Fatalf(\"disabled breaker changed request result: %v\", err) }\n\t}\n\tif requests != 200 { t.Fatalf(\"disabled breaker blocked requests: %d\", requests) }\n\tfor _, named := range []bool{false, true} {\n\t\tfor _, acceptable := range []bool{false, true} {\n\t\t\tflipPreserveRejection(t, named, acceptable)\n\t\t}\n\t}\n}\n\n// Inject rejection at the same execution boundary used by the real context\n// methods. This makes rejection deterministic without probabilistic history.\n// Admitted execution/accounting is covered separately with real buckets.\ntype flipRejectingThrottle struct {\n\tthrottle\n\tentries int\n}\n\nfunc (r *flipRejectingThrottle) doReq(_ func() error, fallback Fallback, _ Acceptable) error {\n\tr.entries++\n\tif fallback != nil { return fallback(ErrServiceUnavailable) }\n\treturn ErrServiceUnavailable\n}\n\nfunc flipPreserveRejection(t *testing.T, named, acceptable bool) {\n\tt.Helper()\n\tfor _, outcome := range []int{0, 1, 2} {\n\t\tb := NewBreaker()\n\t\tcb := b.(*circuitBreaker)\n\t\trejecting := &flipRejectingThrottle{throttle: cb.throttle}\n\t\tcb.throttle = rejecting\n\t\tname := flipFreshName(t)\n\t\tif named {\n\t\t\tlock.Lock()\n\t\t\tbreakers[name] = b\n\t\t\tlock.Unlock()\n\t\t}\n\t\tctx, cancel := context.WithCancel(context.Background())\n\t\tvar want error\n\t\tif outcome == 1 { want = errors.New(\"rejection recovery sentinel\") }\n\t\tif outcome == 2 { want = fmt.Errorf(\"fallback interrupted: %w\", context.Canceled) }\n\t\trequests, predicates, fallbacks := 0, 0, 0\n\t\treq := func() error { requests++; return context.Canceled }\n\t\tpredicate := func(error) bool { predicates++; return false }\n\t\tfallback := func(got error) error {\n\t\t\tfallbacks++\n\t\t\tif got != ErrServiceUnavailable { t.Errorf(\"rejection argument=%v\", got) }\n\t\t\t// Completing the context here must not turn a rejection fallback\n\t\t\t// result into a second invocation of that same fallback.\n\t\t\tcancel()\n\t\t\treturn want\n\t\t}\n\t\tvar result error\n\t\tif named {\n\t\t\tif acceptable { result = DoWithFallbackAcceptableCtx(ctx, name, req, fallback, predicate) } else { result = DoWithFallbackCtx(ctx, name, req, fallback) }\n\t\t} else {\n\t\t\tif acceptable { result = b.DoWithFallbackAcceptableCtx(ctx, req, fallback, predicate) } else { result = b.DoWithFallbackCtx(ctx, req, fallback) }\n\t\t}\n\t\tcancel()\n\t\tif named {\n\t\t\tlock.Lock()\n\t\t\tdelete(breakers, name)\n\t\t\tlock.Unlock()\n\t\t}\n\t\tif result != want || requests != 0 || predicates != 0 || fallbacks != 1 || rejecting.entries != 1 {\n\t\t\tt.Fatalf(\"rejection changed: named=%v acceptable=%v outcome=%d result=%v want=%v request=%d predicate=%d fallback=%d entries=%d\", named, acceptable, outcome, result, want, requests, predicates, fallbacks, rejecting.entries)\n\t\t}\n\t}\n}\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "./core/breaker::TestSweflipLegacyInstanceBasic",
+        "./core/breaker::TestSweflipLegacyInstanceAcceptable",
+        "./core/breaker::TestSweflipLegacyNamedBasic",
+        "./core/breaker::TestSweflipLegacyNamedAcceptable",
+        "./core/breaker::TestSweflipLegacyNopBasic",
+        "./core/breaker::TestSweflipLegacyNopAcceptable"
+      ],
+      "tests": [
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipLegacyInstanceBasic",
+          "requirement_ids": [
+            "H1",
+            "R1"
+          ],
+          "description": "Freeze canceled-context suppression on an ordinary basic fallback method, with a counter-bearing sentinel fallback."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipLegacyInstanceAcceptable",
+          "requirement_ids": [
+            "H2",
+            "R1"
+          ],
+          "description": "Freeze expired-context suppression on the ordinary acceptable-aware method, including skipped request and predicate."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipLegacyNamedBasic",
+          "requirement_ids": [
+            "H3",
+            "R1"
+          ],
+          "description": "Freeze canceled-context fallback suppression through the named-breaker basic convenience function."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipLegacyNamedAcceptable",
+          "requirement_ids": [
+            "H4",
+            "R1"
+          ],
+          "description": "Freeze expired-context fallback suppression through the named acceptable-aware convenience function."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipLegacyNopBasic",
+          "requirement_ids": [
+            "H5",
+            "R1"
+          ],
+          "description": "Freeze canceled-context fallback suppression on the public no-operation breaker."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipLegacyNopAcceptable",
+          "requirement_ids": [
+            "H6",
+            "R1"
+          ],
+          "description": "Freeze expired-context suppression on the no-operation acceptable-aware method."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "./core/breaker::TestSweflipCompletedInstanceBasic",
+        "./core/breaker::TestSweflipCompletedInstanceAcceptable",
+        "./core/breaker::TestSweflipCompletedNamedBasic",
+        "./core/breaker::TestSweflipCompletedNamedAcceptable",
+        "./core/breaker::TestSweflipCompletedNopBasic",
+        "./core/breaker::TestSweflipCompletedNopAcceptable",
+        "./core/breaker::TestSweflipInflightInstanceBasic",
+        "./core/breaker::TestSweflipInflightInstanceAcceptable",
+        "./core/breaker::TestSweflipInflightNamedBasic",
+        "./core/breaker::TestSweflipInflightNamedAcceptable",
+        "./core/breaker::TestSweflipInflightNopBasic",
+        "./core/breaker::TestSweflipInflightNopAcceptable",
+        "./core/breaker::TestSweflipAdmissionInstanceBasic",
+        "./core/breaker::TestSweflipAdmissionInstanceAcceptable",
+        "./core/breaker::TestSweflipAdmissionNamedBasic",
+        "./core/breaker::TestSweflipAdmissionNamedAcceptable"
+      ],
+      "tests": [
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipCompletedInstanceBasic",
+          "requirement_ids": [
+            "R1",
+            "V2"
+          ],
+          "description": "Ordinary basic recovery for canceled and expired contexts: exact context error, one fallback, nil or sentinel result, and no request."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipCompletedInstanceAcceptable",
+          "requirement_ids": [
+            "R1",
+            "V2"
+          ],
+          "description": "Ordinary acceptable-aware completed-context recovery skips both request and predicate."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipCompletedNamedBasic",
+          "requirement_ids": [
+            "R1",
+            "V2"
+          ],
+          "description": "Named basic convenience recovery independently covers cancellation, expiration, nil recovery, and sentinel propagation."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipCompletedNamedAcceptable",
+          "requirement_ids": [
+            "R1",
+            "V2"
+          ],
+          "description": "Named acceptable-aware recovery returns fallback results without invoking request or acceptable."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipCompletedNopBasic",
+          "requirement_ids": [
+            "R1",
+            "V2"
+          ],
+          "description": "No-operation basic method explicitly recovers completed contexts rather than executing requests."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipCompletedNopAcceptable",
+          "requirement_ids": [
+            "R1",
+            "V2"
+          ],
+          "description": "No-operation acceptable-aware method supports completed-context recovery while ignoring acceptable."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipInflightInstanceBasic",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Genuine addition: an ordinary basic request cancels its initially active context; fallback receives the exact plain or wrapped request error."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipInflightInstanceAcceptable",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Ordinary acceptable-aware in-flight recovery occurs after classification of the actual request error."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipInflightNamedBasic",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Named basic convenience function supports in-flight cancellation recovery with nil and sentinel fallback results."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipInflightNamedAcceptable",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "Named acceptable-aware convenience function classifies the actual interruption before recovery."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipInflightNopBasic",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "No-operation basic method adds recovery after execution-time cancellation without breaker admission."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipInflightNopAcceptable",
+          "requirement_ids": [
+            "R3",
+            "R4"
+          ],
+          "description": "No-operation acceptable-aware method adds in-flight recovery, delivers wrapped errors unchanged, and never evaluates acceptable."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipAdmissionInstanceBasic",
+          "requirement_ids": [
+            "R2",
+            "R3"
+          ],
+          "description": "Observe the real ordinary basic throttle boundary: completed recovery bypasses it; in-flight recovery follows one request classification and does not reclassify the fallback result."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipAdmissionInstanceAcceptable",
+          "requirement_ids": [
+            "R2",
+            "R3"
+          ],
+          "description": "Observe admission bypass and classification-before-recovery independently for the ordinary acceptable-aware family."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipAdmissionNamedBasic",
+          "requirement_ids": [
+            "R2",
+            "R3"
+          ],
+          "description": "Install an isolated real named breaker with a delegating observer to verify basic convenience-path admission bypass and in-flight classification."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipAdmissionNamedAcceptable",
+          "requirement_ids": [
+            "R2",
+            "R3"
+          ],
+          "description": "Verify named acceptable-aware recovery bypasses completed-context admission and preserves the original request classification."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "./core/breaker::TestSweflipPreserveNonfallbackPreflight",
+        "./core/breaker::TestSweflipPreserveNilFallback",
+        "./core/breaker::TestSweflipPreserveActiveResults",
+        "./core/breaker::TestSweflipPreserveDisabledBreaker"
+      ],
+      "tests": [
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipPreserveNonfallbackPreflight",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Both completed-context error classes retain nil-Promise and callback-suppression behavior for AllowCtx, DoCtx, and DoWithAcceptableCtx across ordinary, named, and no-operation surfaces."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipPreserveNilFallback",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "All six fallback surfaces preserve completed-context preflight with absent fallback and return the actual wrapped in-flight error unchanged; ordinary predicates classify it and nop predicates remain unused."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipPreserveActiveResults",
+          "requirement_ids": [
+            "P3",
+            "P4"
+          ],
+          "description": "All six surfaces preserve successful and unrelated-error results, including requests that cancel their contexts. Plain and wrapped cancellation/deadline errors with a still-active context also remain unrecovered. Ordinary acceptable sees the actual result and nop ignores it."
+        },
+        {
+          "id": "github.com/zeromicro/go-zero/core/breaker/TestSweflipPreserveDisabledBreaker",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "The exact no-operation constructor and NoBreakerFor disabling behavior remain intact. Separately, deterministic rejection at the ordinary and named context-method boundaries skips request and acceptable, invokes fallback exactly once with ErrServiceUnavailable, and preserves nil, sentinel, and wrapped-cancellation fallback results even when fallback completes the context."
+        }
+      ]
+    }
+  }
+}

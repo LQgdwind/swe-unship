@@ -1,0 +1,307 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_export.py": "import os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\n@pytest.fixture(scope=\"session\")\ndef abs_executable(tmp_path_factory):\n    root = Path(\"/app\")\n    executable = tmp_path_factory.mktemp(\"sweflip-build\") / \"abs\"\n    environment = os.environ.copy()\n    environment[\"GOPROXY\"] = \"off\"\n    environment[\"GOSUMDB\"] = \"off\"\n    built = subprocess.run(\n        [\"go\", \"build\", \"-o\", str(executable), \".\"],\n        cwd=str(root), env=environment, capture_output=True, text=True,\n        timeout=180,\n    )\n    assert built.returncode == 0, built.stdout + built.stderr\n    return executable\n\n\ndef run_script(executable, directory, code):\n    script = directory / \"main.abs\"\n    script.write_text(code + \"\\n\", encoding=\"utf-8\")\n    environment = os.environ.copy()\n    environment[\"ABS_INIT_FILE\"] = str(directory / \"nonexistent-init.abs\")\n    environment.pop(\"ABS_MODULE_DEBUG\", None)\n    environment.pop(\"ABS_MODULE_PATH\", None)\n    return subprocess.run(\n        [str(executable), str(script)], cwd=str(directory), env=environment,\n        capture_output=True, text=True, timeout=20,\n    )\n\n\ndef assert_old(executable, directory, expression, expected):\n    result = run_script(executable, directory, \"echo(\" + expression + \")\")\n    assert result.returncode == 0, result.stdout + result.stderr\n    assert result.stdout == expected + \"\\n\"\n\n\ndef test_old_default_positional(abs_executable, tmp_path):\n    assert_old(abs_executable, tmp_path, 'tsv([[1, 2], [3, 4]])', '1\\t2\\n3\\t4')\n\n\ndef test_old_selected_delimiter(abs_executable, tmp_path):\n    assert_old(abs_executable, tmp_path, '[[1, 2], [3, 4]].tsv(\",\")', '1,2\\n3,4')\n\n\ndef test_old_positional_headers(abs_executable, tmp_path):\n    assert_old(abs_executable, tmp_path, '[[1, 2]].tsv(\"\\\\t\", [\"left\", \"right\"])', 'left\\tright\\n1\\t2')\n\n\ndef test_old_inferred_sparse_schema(abs_executable, tmp_path):\n    assert_old(abs_executable, tmp_path, '[{\"b\": 2, \"a\": 1}, {\"c\": 3, \"a\": 4}].tsv()', 'a\\tb\\tc\\n1\\t2\\tnull\\n4\\tnull\\t3')\n\n\ndef test_old_object_projection(abs_executable, tmp_path):\n    assert_old(abs_executable, tmp_path, '[{\"a\": 1, \"b\": 2, \"c\": 3}].tsv(\"\\\\t\", [\"c\", \"a\"])', 'c\\ta\\n3\\t1')\n\n\ndef test_old_csv_escaping(abs_executable, tmp_path):\n    expression = '''tsv([[\"a,b\", 'say \"hi\"']], \",\")'''\n    assert_old(abs_executable, tmp_path, expression, '\"a,b\",\"say \"\"hi\"\"\"')\n",
+    "tests/test_sweflip_export_retired.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\nEMBEDDING_SOURCE = r'''package main\n\nimport (\n    \"bytes\"\n    \"encoding/json\"\n    \"os\"\n    \"path/filepath\"\n\n    \"github.com/abs-lang/abs/object\"\n    \"github.com/abs-lang/abs/runner\"\n)\n\nfunc main() {\n    code, err := os.ReadFile(os.Args[1])\n    if err != nil {\n        panic(err)\n    }\n    stdout := bytes.NewBufferString(\"\")\n    stderr := bytes.NewBufferString(\"\")\n    env := object.NewEnvironment(&object.Stdio{\n        Stdin: bytes.NewBufferString(\"\"), Stdout: stdout, Stderr: stderr,\n    }, filepath.Dir(os.Args[1]), \"sweflip-embedding\", false)\n    result, ok, parseErrors := runner.Run(string(code), env)\n    _, isError := result.(*object.Error)\n    afterValue, found := env.Get(\"sweflip_after\")\n    afterNumber, isNumber := afterValue.(*object.Number)\n    afterUnchanged := found && isNumber && afterNumber.Value == 0\n    report := struct {\n        OK bool `json:\"ok\"`\n        Error bool `json:\"error\"`\n        ParserErrors int `json:\"parser_errors\"`\n        Stdout string `json:\"stdout\"`\n        Stderr string `json:\"stderr\"`\n        AfterUnchanged bool `json:\"after_unchanged\"`\n    }{ok, isError, len(parseErrors), stdout.String(), stderr.String(), afterUnchanged}\n    output, err := os.Create(os.Args[2])\n    if err != nil {\n        panic(err)\n    }\n    defer output.Close()\n    if err := json.NewEncoder(output).Encode(report); err != nil {\n        panic(err)\n    }\n}\n'''\n\n\n@pytest.fixture(scope=\"session\")\ndef abs_executable(tmp_path_factory):\n    root = Path(\"/app\")\n    build_dir = tmp_path_factory.mktemp(\"sweflip-build\")\n    executable = build_dir / \"abs\"\n    embedding = build_dir / \"embedding\"\n    source = build_dir / \"embedding.go\"\n    source.write_text(EMBEDDING_SOURCE, encoding=\"utf-8\")\n    environment = os.environ.copy()\n    environment[\"GOPROXY\"] = \"off\"\n    environment[\"GOSUMDB\"] = \"off\"\n    for target, input_path in ((executable, \".\"), (embedding, str(source))):\n        built = subprocess.run(\n            [\"go\", \"build\", \"-o\", str(target), input_path],\n            cwd=str(root), env=environment, capture_output=True, text=True,\n            timeout=180,\n        )\n        assert built.returncode == 0, built.stdout + built.stderr\n    return executable, embedding\n\n\ndef isolated_environment(directory):\n    environment = os.environ.copy()\n    environment[\"ABS_INIT_FILE\"] = str(directory / \"nonexistent-init.abs\")\n    environment.pop(\"ABS_MODULE_DEBUG\", None)\n    environment.pop(\"ABS_MODULE_PATH\", None)\n    return environment\n\n\ndef assert_retired(executables, directory, expression, before_marker, sentinel):\n    executable, embedding = executables\n    effect_path = directory / \"subsequent-effect.txt\"\n    code = (\n        'sweflip_after = 0;\\n'\n        + 'echo(\"' + before_marker + '\");\\n'\n        + expression + ';\\n'\n        + 'sweflip_after = 1;\\n'\n        + json.dumps(sentinel) + ' >> \"subsequent-effect.txt\";\\n'\n        + 'echo(\"' + sentinel + '\")\\n'\n    )\n    script = directory / \"main.abs\"\n    script.write_text(code, encoding=\"utf-8\")\n    environment = isolated_environment(directory)\n    result = subprocess.run(\n        [str(executable), str(script)], cwd=str(directory), env=environment,\n        capture_output=True, text=True, timeout=20,\n    )\n    assert before_marker in result.stdout.splitlines(), result.stdout + result.stderr\n    assert result.returncode == 99, result.stdout + result.stderr\n    assert not effect_path.exists(), result.stdout + result.stderr\n\n    # This report is written only after the public runner returns normally.\n    report_path = directory / \"embedding-report.json\"\n    embedded = subprocess.run(\n        [str(embedding), str(script), str(report_path)],\n        cwd=str(directory), env=environment, capture_output=True,\n        text=True, timeout=20,\n    )\n    assert embedded.returncode == 0, embedded.stdout + embedded.stderr\n    assert report_path.is_file(), embedded.stdout + embedded.stderr\n    report = json.loads(report_path.read_text(encoding=\"utf-8\"))\n    assert report[\"parser_errors\"] == 0, report\n    assert report[\"ok\"] is False, report\n    assert report[\"error\"] is True, report\n    assert before_marker in report[\"stdout\"].splitlines(), report\n    assert report[\"after_unchanged\"] is True, report\n    assert not effect_path.exists(), report\n\n\ndef test_reject_default_positional(abs_executable, tmp_path):\n    assert_retired(\n        abs_executable, tmp_path, 'tsv([[1, 2], [3, 4]])',\n        'SWEFLIP_R1_BEFORE', 'SWEFLIP_R1_REACHED',\n    )\n\n\ndef test_reject_selected_delimiter(abs_executable, tmp_path):\n    assert_retired(\n        abs_executable, tmp_path, '[[1, 2], [3, 4]].tsv(\",\")',\n        'SWEFLIP_R2_BEFORE', 'SWEFLIP_R2_REACHED',\n    )\n\n\ndef test_reject_positional_headers(abs_executable, tmp_path):\n    assert_retired(\n        abs_executable, tmp_path, '[[1, 2]].tsv(\"\\\\t\", [\"left\", \"right\"])',\n        'SWEFLIP_R3_BEFORE', 'SWEFLIP_R3_REACHED',\n    )\n\n\ndef test_reject_inferred_sparse_schema(abs_executable, tmp_path):\n    assert_retired(\n        abs_executable, tmp_path, '[{\"b\": 2, \"a\": 1}, {\"c\": 3, \"a\": 4}].tsv()',\n        'SWEFLIP_R4_BEFORE', 'SWEFLIP_R4_REACHED',\n    )\n\n\ndef test_reject_object_projection(abs_executable, tmp_path):\n    assert_retired(\n        abs_executable, tmp_path, '[{\"a\": 1, \"b\": 2, \"c\": 3}].tsv(\"\\\\t\", [\"c\", \"a\"])',\n        'SWEFLIP_R5_BEFORE', 'SWEFLIP_R5_REACHED',\n    )\n\n\ndef test_reject_csv_escaping(abs_executable, tmp_path):\n    expression = '''tsv([[\"a,b\", 'say \"hi\"']], \",\")'''\n    assert_retired(\n        abs_executable, tmp_path, expression,\n        'SWEFLIP_R6_BEFORE', 'SWEFLIP_R6_REACHED',\n    )\n",
+    "tests/test_sweflip_export_preserved.py": "import os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\n@pytest.fixture(scope=\"session\")\ndef abs_executable(tmp_path_factory):\n    root = Path(\"/app\")\n    executable = tmp_path_factory.mktemp(\"sweflip-build\") / \"abs\"\n    environment = os.environ.copy()\n    environment[\"GOPROXY\"] = \"off\"\n    environment[\"GOSUMDB\"] = \"off\"\n    built = subprocess.run(\n        [\"go\", \"build\", \"-o\", str(executable), \".\"],\n        cwd=str(root), env=environment, capture_output=True, text=True,\n        timeout=180,\n    )\n    assert built.returncode == 0, built.stdout + built.stderr\n    return executable\n\n\ndef run_script(executable, directory, code):\n    script = directory / \"main.abs\"\n    script.write_text(code + \"\\n\", encoding=\"utf-8\")\n    environment = os.environ.copy()\n    environment[\"ABS_INIT_FILE\"] = str(directory / \"nonexistent-init.abs\")\n    environment.pop(\"ABS_MODULE_DEBUG\", None)\n    environment.pop(\"ABS_MODULE_PATH\", None)\n    return subprocess.run(\n        [str(executable), str(script)], cwd=str(directory), env=environment,\n        capture_output=True, text=True, timeout=20,\n    )\n\n\ndef assert_preserved(executable, directory, script, expected):\n    result = run_script(executable, directory, script)\n    assert result.returncode == 0, result.stdout + result.stderr\n    assert result.stdout == expected + \"\\n\"\n\n\ndef test_preserve_array_join(abs_executable, tmp_path):\n    assert_preserved(abs_executable, tmp_path, 'echo([\"left\", \"right\"].join(\"-\"))', 'left-right')\n    assert_preserved(abs_executable, tmp_path, 'echo(join([\"left\", \"right\"], \"-\"))', 'left-right')\n\n\ndef test_preserve_explicit_split(abs_executable, tmp_path):\n    assert_preserved(abs_executable, tmp_path, 'echo(\"red,blue\".split(\",\").join(\"|\"))', 'red|blue')\n    assert_preserved(abs_executable, tmp_path, 'echo(join(split(\"red,blue\", \",\"), \"|\"))', 'red|blue')\n\n\ndef test_preserve_json_object(abs_executable, tmp_path):\n    script = '''echo('{\"count\": 7}'.json().count)'''\n    assert_preserved(abs_executable, tmp_path, script, '7')\n    script = '''echo(json('{\"count\": 7}').count)'''\n    assert_preserved(abs_executable, tmp_path, script, '7')\n    script = '''decoded = '{\"count\": 7}'.json(); echo(type(decoded)); echo(type(decoded.count)); echo(decoded.count == 7)'''\n    assert_preserved(abs_executable, tmp_path, script, 'HASH\\nNUMBER\\ntrue')\n    script = '''decoded = json('{\"count\": 7}'); echo(type(decoded)); echo(type(decoded.count)); echo(decoded.count == 7)'''\n    assert_preserved(abs_executable, tmp_path, script, 'HASH\\nNUMBER\\ntrue')\n\n\ndef test_preserve_string_format(abs_executable, tmp_path):\n    assert_preserved(abs_executable, tmp_path, 'echo(\"%s:%s\".fmt(\"left\", \"right\"))', 'left:right')\n    assert_preserved(abs_executable, tmp_path, 'echo(fmt(\"%s:%s\", \"left\", \"right\"))', 'left:right')\n\n\ndef test_preserve_cache_active_stack_and_reset(abs_executable, tmp_path):\n    (tmp_path / \"inner.abs\").write_text('return require_cache_info().inflight\\n', encoding=\"utf-8\")\n    (tmp_path / \"outer.abs\").write_text('return require(\"inner.abs\")\\n', encoding=\"utf-8\")\n    assert_preserved(\n        abs_executable, tmp_path,\n        'reset_require_cache(); echo(require(\"outer.abs\")); echo(require_cache_info().inflight)',\n        '2\\n0',\n    )\n    active_reset = (\n        'before = require_cache_info().inflight; reset_require_cache(); '\n        'after = require_cache_info(); '\n        'return [before, after.hits, after.misses, after.size, '\n        'after.inflight, require_cache_keys().len()].join(\"|\")\\n'\n    )\n    (tmp_path / \"active-reset.abs\").write_text(active_reset, encoding=\"utf-8\")\n    assert_preserved(\n        abs_executable, tmp_path,\n        'reset_require_cache(); require(\"inner.abs\"); require(\"inner.abs\"); '\n        'echo(require(\"active-reset.abs\")); echo(require_cache_info().inflight)',\n        '1|0|0|0|0|0\\n0',\n    )\n\n\ndef test_preserve_cache_numeric_fields(abs_executable, tmp_path):\n    (tmp_path / \"numeric.abs\").write_text('return 7\\n', encoding=\"utf-8\")\n    types = '[type(info.hits), type(info.misses), type(info.size), type(info.inflight)].join(\"|\")'\n    script = (\n        'reset_require_cache(); info = require_cache_info(); echo(' + types + '); '\n        'require(\"numeric.abs\"); require(\"numeric.abs\"); '\n        'info = require_cache_info(); echo(' + types + '); '\n        'echo([info.hits, info.misses, info.size, info.inflight].join(\"|\")); '\n        'reset_require_cache(); info = require_cache_info(); echo(' + types + ')'\n    )\n    expected = 'NUMBER|NUMBER|NUMBER|NUMBER'\n    assert_preserved(abs_executable, tmp_path, script, expected + '\\n' + expected + '\\n1|1|1|0\\n' + expected)\n",
+    "tests/test_sweflip_module_trace.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\nSOURCE = r'''package main\n\nimport (\n    \"bytes\"\n    \"encoding/json\"\n    \"os\"\n    \"path/filepath\"\n\n    \"github.com/abs-lang/abs/object\"\n    \"github.com/abs-lang/abs/runner\"\n)\n\ntype observation struct {\n    OK bool `json:\"ok\"`\n    ParserErrors int `json:\"parser_errors\"`\n    Value string `json:\"value\"`\n    Stdout string `json:\"stdout\"`\n    Stderr string `json:\"stderr\"`\n}\n\nfunc main() {\n    stdout := bytes.NewBufferString(\"\")\n    stderr := bytes.NewBufferString(\"\")\n    env := object.NewEnvironment(&object.Stdio{\n        Stdin: bytes.NewBufferString(\"\"), Stdout: stdout, Stderr: stderr,\n    }, filepath.Dir(os.Args[1]), \"sweflip\", false)\n    env.Set(\"ABS_MODULE_DEBUG\", &object.String{Value: \"1\"})\n    codes := []string{\n        `reset_require_cache()`,\n        `value = require(\"trace.abs\"); info = require_cache_info(); cold = str(value) + \"|\" + str(info.hits) + \"|\" + str(info.misses) + \"|\" + str(info.size); value = require(\"trace.abs\"); info = require_cache_info(); cold + \"\\n\" + str(value) + \"|\" + str(info.hits) + \"|\" + str(info.misses) + \"|\" + str(info.size)`,\n    }\n    observations := []observation{}\n    for _, code := range codes {\n        stdout.Reset()\n        stderr.Reset()\n        result, ok, errors := runner.Run(code, env)\n        value := \"\"\n        if result != nil {\n            value = result.Inspect()\n        }\n        observations = append(observations, observation{\n            ok, len(errors), value, stdout.String(), stderr.String(),\n        })\n    }\n    if err := json.NewEncoder(os.Stdout).Encode(observations); err != nil {\n        panic(err)\n    }\n}\n'''\n\n\n@pytest.fixture(scope=\"session\")\ndef embedding(tmp_path_factory):\n    root = Path(\"/app\")\n    directory = tmp_path_factory.mktemp(\"sweflip-trace-build\")\n    source = directory / \"embedding.go\"\n    source.write_text(SOURCE, encoding=\"utf-8\")\n    executable = directory / \"embedding\"\n    environment = os.environ.copy()\n    environment[\"GOPROXY\"] = \"off\"\n    environment[\"GOSUMDB\"] = \"off\"\n    built = subprocess.run(\n        [\"go\", \"build\", \"-o\", str(executable), str(source)],\n        cwd=str(root), env=environment, capture_output=True, text=True, timeout=180,\n    )\n    assert built.returncode == 0, built.stdout + built.stderr\n    return executable\n\n\ndef test_preserve_separate_cold_and_cached_traces(embedding, tmp_path):\n    module = tmp_path / \"trace.abs\"\n    module.write_text('return 7\\n', encoding=\"utf-8\")\n    environment = os.environ.copy()\n    environment.pop(\"ABS_MODULE_PATH\", None)\n    environment.pop(\"ABS_MODULE_DEBUG\", None)\n    result = subprocess.run(\n        [str(embedding), str(module)], cwd=str(tmp_path), env=environment,\n        capture_output=True, text=True, timeout=20,\n    )\n    assert result.returncode == 0, result.stdout + result.stderr\n    observations = json.loads(result.stdout)\n    print('SWEFLIP_MODULE_OBSERVATIONS:' + json.dumps(observations, sort_keys=True))\n    assert len(observations) == 2\n    for observation in observations:\n        assert observation['ok'] is True, observation\n        assert observation['parser_errors'] == 0, observation\n        assert observation['stdout'] == '', observation\n    combined = observations[1]\n    assert combined['value'] == '7|0|1|1\\n7|1|1|1', combined\n    # Reset output is excluded. Both requires execute in one public runner\n    # invocation; inspect diagnostics only after that invocation returns.\n    # Event packing, labels and intermediate delivery remain unrestricted.\n    assert combined['stderr'].strip(), combined\n    assert result.stderr == '', result.stderr\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "F2-evaluator-runtime-debug",
+      "root": "app",
+      "path": "evaluator/builtin_functions_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tlower := strings.ToLower(trace)\n\tfor _, term := range []string{\"resolve\", \"load\", \"cache\"} {\n\t\tif !strings.Contains(lower, term) {\n\t\t\tt.Fatalf(\"expected debug trace to include %q event semantics, got: %s\", term, trace)\n\t\t}\n\t}\n}\n\nfunc TestChallengeRequireOSEnvFallback(t *testing.T) {",
+      "new": "\tchallengeObserveTraceStates(t, env, stderr, fmt.Sprintf(`require(\"%s\")`, modulePathSlash), \"7\")\n}\n\n// Observe diagnostics after one complete evaluation containing cold loading\n// and cache reuse. Do not impose intermediate delivery or byte differences.\n// Event semantics are independently checked against the actual solver source.\nfunc challengeObserveTraceStates(t *testing.T, env *object.Environment, stderr *bytes.Buffer, expression, expected string) {\n\tt.Helper()\n\treset := challengeEvalWithEnvHarness(`reset_require_cache()`, env)\n\tif _, failed := reset.(*object.Error); failed {\n\t\tt.Fatalf(\"cache reset failed: %s\", reset.Inspect())\n\t}\n\tinput := `coldValue = ` + expression + `; stats = require_cache_info(); coldReport = str(coldValue) + \"|\" + str(stats.hits) + \"|\" + str(stats.misses) + \"|\" + str(stats.size); cachedValue = ` + expression + `; stats = require_cache_info(); coldReport + \"\\n\" + str(cachedValue) + \"|\" + str(stats.hits) + \"|\" + str(stats.misses) + \"|\" + str(stats.size)`\n\tstderr.Reset()\n\tvalue := challengeEvalWithEnvHarness(input, env)\n\ttestStringObject(t, value, expected+\"|0|1|1\\n\"+expected+\"|1|1|1\")\n\tcompletedTrace := strings.TrimSpace(stderr.String())\n\tif completedTrace == \"\" {\n\t\tt.Fatalf(\"expected runtime-stderr diagnostics after completed cold/reuse evaluation\")\n\t}\n\tt.Logf(\"completed cold/reuse diagnostics: %s\", completedTrace)\n}\n\nfunc TestChallengeRequireOSEnvFallback(t *testing.T) {",
+      "public_quote": "- Trace output includes resolve, load, and cache-hit events.\n- Exact trace text format and labels are implementation-defined.",
+      "reason": "Preserve the canonical fixture, result-category assertion, initial stderr assertion and complete surrounding execution context. Remove the unsupported English-label loop in both phases. The supplemental observer now performs cold loading and cache reuse within one evaluation, preserves both exact successful values and cache-stat snapshots, and observes runtime stderr only after that evaluation returns. It neither requires cold-only delivery nor compares diagnostic bytes. Concatenation and str avoid adding an array-join prerequisite to original tests. Actual resolution/loading/cache-hit semantics remain subject to the existing lineage-bound semantic review. The changed exact replacement requires fresh independent approval against complete canonical and jointly effective bodies before execution; the prior approval does not approve these new bytes."
+    },
+    {
+      "id": "F2-evaluator-os-fallback",
+      "root": "app",
+      "path": "evaluator/builtin_functions_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tlower := strings.ToLower(trace)\n\tfor _, term := range []string{\"resolve\", \"load\", \"cache\"} {\n\t\tif !strings.Contains(lower, term) {\n\t\t\tt.Fatalf(\"expected debug trace to include %q event semantics, got: %s\", term, trace)\n\t\t}\n\t}\n}\n\nfunc TestChallengeRequireRuntimeEnvPrecedenceOverOSEnvForModulePath(t *testing.T) {",
+      "new": "\tchallengeObserveTraceStates(t, env, stderr, `require(\"demo\").name`, \"os-env\")\n}\n\nfunc TestChallengeRequireRuntimeEnvPrecedenceOverOSEnvForModulePath(t *testing.T) {",
+      "public_quote": "- Runtime environment means ABS environment values first, with OS environment fallback.\n- Trace output includes resolve, load, and cache-hit events.\n- Exact trace text format and labels are implementation-defined.",
+      "reason": "Retain the entire original OS fallback fixture, successful STRING module-name assertion and initial stderr-presence assertion. Use the jointly supplied observer after completed evaluations under the same configuration. Both phases use concatenation and str, not array join. Required event semantics remain enforced by the actual-solver-pair semantic gate."
+    },
+    {
+      "id": "F2-repl-os-fallback",
+      "root": "app",
+      "path": "repl/repl_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tlower := strings.ToLower(trace)\n\tfor _, term := range []string{\"resolve\", \"load\", \"cache\"} {\n\t\tif !strings.Contains(lower, term) {\n\t\t\tt.Fatalf(\"expected debug trace to include %q event semantics, got: %s\", term, trace)\n\t\t}\n\t}\n}\n\nfunc TestChallengeBeginReplScriptModeWithModuleDebugFlag(t *testing.T) {",
+      "new": "\tchallengeObserveReplTraceStates(t, scriptPath, []string{\"abs\", scriptPath}, `require(\"demo\").name`, \"os-env\", stdout, stderr)\n}\n\n// Reset, cold loading and reuse occur in one real script invocation.\n// Inspect stderr only after BeginRepl returns: no stdout interception,\n// cross-stream delivery deadline or cache lifetime across invocations.\nfunc challengeObserveReplTraceStates(t *testing.T, scriptPath string, args []string, expression, expected string, stdout, stderr *bytes.Buffer) {\n\tt.Helper()\n\toperation := `value = ` + expression + `; stats = require_cache_info(); echo(str(value) + \"|\" + str(stats.hits) + \"|\" + str(stats.misses) + \"|\" + str(stats.size));` + \"\\n\"\n\tcode := \"reset_require_cache();\\n\" + operation + operation\n\tif err := os.WriteFile(scriptPath, []byte(code), 0644); err != nil {\n\t\tt.Fatalf(\"unable to write trace observation script: %s\", err)\n\t}\n\tstdout.Reset()\n\tstderr.Reset()\n\tBeginRepl(args, \"test-version\")\n\twant := expected + \"|0|1|1\\n\" + expected + \"|1|1|1\\n\"\n\tif got := stdout.String(); got != want {\n\t\tt.Fatalf(\"unexpected within-invocation values/statistics: got %q, want %q (stderr: %q)\", got, want, stderr.String())\n\t}\n\tcompletedTrace := strings.TrimSpace(stderr.String())\n\tif completedTrace == \"\" {\n\t\tt.Fatalf(\"expected runtime-stderr diagnostics after completed script invocation\")\n\t}\n\t// Presence is not proof of resolution/loading/cache-hit semantics.\n\t// The mandatory controller semantic review follows the actual execution\n\t// paths, including CLI routing, without prescribing labels or flush times.\n\tt.Logf(\"completed script diagnostics: %s\", completedTrace)\n}\n\nfunc TestChallengeBeginReplScriptModeWithModuleDebugFlag(t *testing.T) {",
+      "public_quote": "- `--module-path` and `--module-debug` work when running scripts.\n- Runtime environment means ABS environment values first, with OS environment fallback.\n- Trace output is written to runtime stderr (the environment stderr stream), not process-global stderr.\n- Trace output includes resolve, load, and cache-hit events.\n- Exact trace text format and labels are implementation-defined.",
+      "reason": "F1: eliminate the forwarding stdout capture, its callbacks and all intermediate stderr snapshots/resets. Original CLI execution, argv, module output, initial post-return stderr checks and outer restoration remain unchanged. The supplemental real BeginRepl invocation still verifies reset/cold/reuse statistics, but observes complete diagnostics only after return. Actual resolution/loading/cache-hit descriptions and routing must be established by the retained controller review of actual solver execution paths, not by nonempty text alone. F4: use the original scored concatenation/str operations in both phase copies. No immediate-flush promise is added."
+    },
+    {
+      "id": "F2-repl-debug-flag",
+      "root": "app",
+      "path": "repl/repl_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tlower := strings.ToLower(trace)\n\tfor _, term := range []string{\"resolve\", \"load\", \"cache\"} {\n\t\tif !strings.Contains(lower, term) {\n\t\t\tt.Fatalf(\"expected debug trace to include %q event semantics, got: %s\", term, trace)\n\t\t}\n\t}\n}\n\nfunc TestChallengeBeginReplScriptModeWithDoubleDashScriptPath(t *testing.T) {",
+      "new": "\tchallengeObserveReplTraceStates(t, scriptPath, []string{\"abs\", \"--module-debug\", scriptPath}, `require(\"`+modulePathSlash+`\").name`, \"trace\", stdout, stderr)\n}\n\nfunc TestChallengeBeginReplScriptModeWithDoubleDashScriptPath(t *testing.T) {",
+      "public_quote": "- Debug tracing is enabled when `ABS_MODULE_DEBUG` is truthy in the runtime environment, or when `--module-debug` is provided in CLI invocation.\n- Trace output includes resolve, load, and cache-hit events.\n- Exact trace text format and labels are implementation-defined.",
+      "reason": "Retain the original flag, full argv, module value, original post-return stderr observation and restoration. The revised shared helper checks one complete supplemental CLI execution without stdout interception or intermediate diagnostic deadlines. Both phases use concatenation/str. Semantic review of actual traced paths remains mandatory."
+    },
+    {
+      "id": "F2-repl-double-dash",
+      "root": "app",
+      "path": "repl/repl_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tlower := strings.ToLower(trace)\n\tfor _, term := range []string{\"resolve\", \"load\", \"cache\"} {\n\t\tif !strings.Contains(lower, term) {\n\t\t\tt.Fatalf(\"expected debug trace to include %q event semantics, got: %s\", term, trace)\n\t\t}\n\t}\n}\n\nfunc TestChallengeBeginReplScriptModeWithUnknownFlagBeforeScript(t *testing.T) {",
+      "new": "\tchallengeObserveReplTraceStates(t, scriptPath, []string{\"abs\", \"--module-debug\", \"--\", scriptPath}, `require(\"`+modulePathSlash+`\").name`, \"double-dash\", stdout, stderr)\n}\n\nfunc TestChallengeBeginReplScriptModeWithUnknownFlagBeforeScript(t *testing.T) {",
+      "public_quote": "- Trace output includes resolve, load, and cache-hit events.\n- Exact trace text format and labels are implementation-defined.\n- Invocation option parsing treats argv as full command arguments, including program name at index 0.",
+      "reason": "Preserve the original double-dash invocation, expected output, initial stderr assertion and setup/restoration. The revised shared helper observes complete script diagnostics after return, while retaining within-invocation reset/cold/reuse statistics with concatenation/str. No cross-invocation cache or cross-stream timing assumption remains. Required trace semantics are assessed by the mandatory actual-source semantic gate."
+    },
+    {
+      "id": "F2-scored-string-result-categories-v1",
+      "root": "app",
+      "path": "evaluator/builtin_functions_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\t\tcase string:\n\t\t\ts, ok := evaluated.(*object.String)\n\t\t\tif ok {\n\t\t\t\tif s.Value != tt.expected.(string) {\n\t\t\t\t\tt.Errorf(\"result is not the right string for '%s'. got='%s', want='%s'\", tt.input, s.Value, tt.expected)\n\t\t\t\t}\n\t\t\t\tcontinue\n\t\t\t}\n\n\t\t\terrObj, ok := evaluated.(*object.Error)\n\t\t\tif !ok {\n\t\t\t\tt.Errorf(\"object is not Error. got=%T (%+v)\", evaluated, evaluated)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tlogErrorWithPosition(t, errObj.Message, tt.expected)",
+      "new": "\t\tcase string:\n\t\t\t// Every string fixture in these scored parents expects successful\n\t\t\t// STRING evaluation, never an error-message prefix. Keep their\n\t\t\t// original inputs, order, values and numeric fixtures unchanged.\n\t\t\texpectedCategory := \"legacy-string-or-error\"\n\t\t\tswitch t.Name() {\n\t\t\tcase \"TestRequire\",\n\t\t\t\t\"TestChallengeRequireCanonicalPathCaching\",\n\t\t\t\t\"TestChallengeRequireModulePathResolutionAndCacheStats\",\n\t\t\t\t\"TestChallengeRequireCacheKeysSorted\",\n\t\t\t\t\"TestChallengeResetRequireCacheClearsState\":\n\t\t\t\texpectedCategory = \"STRING\"\n\t\t\t}\n\t\t\tif expectedCategory == \"STRING\" {\n\t\t\t\ts, ok := evaluated.(*object.String)\n\t\t\t\tif !ok {\n\t\t\t\t\tt.Errorf(\"expected successful STRING for '%s', got=%T (%+v)\", tt.input, evaluated, evaluated)\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif s.Value != expected {\n\t\t\t\t\tt.Errorf(\"result is not the right string for '%s'. got='%s', want='%s'\", tt.input, s.Value, expected)\n\t\t\t\t}\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\t// Unselected legacy fixtures and their genuine expected errors\n\t\t\t// retain their existing assertions; no new obligation is added.\n\t\t\ts, ok := evaluated.(*object.String)\n\t\t\tif ok {\n\t\t\t\tif s.Value != tt.expected.(string) {\n\t\t\t\t\tt.Errorf(\"result is not the right string for '%s'. got='%s', want='%s'\", tt.input, s.Value, tt.expected)\n\t\t\t\t}\n\t\t\t\tcontinue\n\t\t\t}\n\n\t\t\terrObj, ok := evaluated.(*object.Error)\n\t\t\tif !ok {\n\t\t\t\tt.Errorf(\"object is not Error. got=%T (%+v)\", evaluated, evaluated)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tlogErrorWithPosition(t, errObj.Message, tt.expected)",
+      "public_quote": "- Equivalent paths that point to the same module file should reuse a single cache entry.\n- Expose cache stats via `require_cache_info()` with numeric fields: `hits`, `misses`, `size`, and `inflight`.\n- Expose cached module keys via `require_cache_keys()` as sorted canonical absolute paths.\n- Expose `reset_require_cache()` to clear module cache and loader state.",
+      "reason": "Narrow shared-helper category correction for every affected scored table fixture. The complete canonical bodies establish that the string expectations in these five parents are exclusively successful values: TestRequire's xxx, canonical caching's 1|1|1|1, discovery/statistics' demo|1|1|1|1|NUMBER, sorted keys' 2|true|true, and reset's 1|0|0|0|0|0. None is an expected error. Explicitly classify those fixtures as STRING and compare exact Value; an Error with any matching prefix now fails. No fixture input, expected semantic value, ordering, numeric subcase, evaluation context, test identity or other assertion changes. Other scored module tests already use direct String, Number, Hash, Array or Error assertions; the cycle test retains its genuine Error/prefix assertion. The legacy branch for unselected repository fixtures is unchanged, avoiding new round-one obligations. This is assertion strengthening, not a whole-parent waiver or reclassification, and requires fresh independent full-body approval in both phases."
+    }
+  ],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_export.py::test_old_default_positional",
+        "tests/test_sweflip_export.py::test_old_selected_delimiter",
+        "tests/test_sweflip_export.py::test_old_positional_headers",
+        "tests/test_sweflip_export.py::test_old_inferred_sparse_schema",
+        "tests/test_sweflip_export.py::test_old_object_projection",
+        "tests/test_sweflip_export.py::test_old_csv_escaping"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_export.py::test_old_default_positional",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "Frozen default-tab positional export through the ordinary function."
+        },
+        {
+          "id": "tests/test_sweflip_export.py::test_old_selected_delimiter",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Frozen receiver export with a caller-selected comma delimiter."
+        },
+        {
+          "id": "tests/test_sweflip_export.py::test_old_positional_headers",
+          "requirement_ids": [
+            "R3",
+            "C1"
+          ],
+          "description": "Frozen explicit positional header followed by data."
+        },
+        {
+          "id": "tests/test_sweflip_export.py::test_old_inferred_sparse_schema",
+          "requirement_ids": [
+            "R4",
+            "C1"
+          ],
+          "description": "Frozen sorted schema, sparse alignment and null cells."
+        },
+        {
+          "id": "tests/test_sweflip_export.py::test_old_object_projection",
+          "requirement_ids": [
+            "R5",
+            "C1"
+          ],
+          "description": "Frozen explicit object projection and ordering."
+        },
+        {
+          "id": "tests/test_sweflip_export.py::test_old_csv_escaping",
+          "requirement_ids": [
+            "R6",
+            "C1"
+          ],
+          "description": "Frozen CSV quoting and actual embedded-quote doubling."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_export_retired.py::test_reject_default_positional",
+        "tests/test_sweflip_export_retired.py::test_reject_selected_delimiter",
+        "tests/test_sweflip_export_retired.py::test_reject_positional_headers",
+        "tests/test_sweflip_export_retired.py::test_reject_inferred_sparse_schema",
+        "tests/test_sweflip_export_retired.py::test_reject_object_projection",
+        "tests/test_sweflip_export_retired.py::test_reject_csv_escaping"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_export_retired.py::test_reject_default_positional",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "Ordinary returned error and CLI control-flow rejection of default positional export."
+        },
+        {
+          "id": "tests/test_sweflip_export_retired.py::test_reject_selected_delimiter",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Ordinary returned error and CLI rejection of selected-delimiter receiver export."
+        },
+        {
+          "id": "tests/test_sweflip_export_retired.py::test_reject_positional_headers",
+          "requirement_ids": [
+            "R3",
+            "C1"
+          ],
+          "description": "Ordinary returned error and CLI rejection of positional-header export."
+        },
+        {
+          "id": "tests/test_sweflip_export_retired.py::test_reject_inferred_sparse_schema",
+          "requirement_ids": [
+            "R4",
+            "C1"
+          ],
+          "description": "Ordinary returned error and CLI rejection of inferred sparse-schema export."
+        },
+        {
+          "id": "tests/test_sweflip_export_retired.py::test_reject_object_projection",
+          "requirement_ids": [
+            "R5",
+            "C1"
+          ],
+          "description": "Ordinary returned error and CLI rejection of explicit object projection."
+        },
+        {
+          "id": "tests/test_sweflip_export_retired.py::test_reject_csv_escaping",
+          "requirement_ids": [
+            "R6",
+            "C1"
+          ],
+          "description": "Ordinary returned error and CLI rejection of CSV-sensitive export."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_export_preserved.py::test_preserve_array_join",
+        "tests/test_sweflip_export_preserved.py::test_preserve_explicit_split",
+        "tests/test_sweflip_export_preserved.py::test_preserve_json_object",
+        "tests/test_sweflip_export_preserved.py::test_preserve_string_format",
+        "tests/test_sweflip_export_preserved.py::test_preserve_cache_active_stack_and_reset",
+        "tests/test_sweflip_export_preserved.py::test_preserve_cache_numeric_fields",
+        "tests/test_sweflip_module_trace.py::test_preserve_separate_cold_and_cached_traces"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_export_preserved.py::test_preserve_array_join",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Both explicit-glue array join call forms remain printable."
+        },
+        {
+          "id": "tests/test_sweflip_export_preserved.py::test_preserve_explicit_split",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Both explicit single-character split forms yield joinable fields."
+        },
+        {
+          "id": "tests/test_sweflip_export_preserved.py::test_preserve_json_object",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Both JSON-object decoding forms retain echo output and explicitly require HASH results, NUMBER count fields and numeric value 7."
+        },
+        {
+          "id": "tests/test_sweflip_export_preserved.py::test_preserve_string_format",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Both formatting forms preserve string-argument substitution."
+        },
+        {
+          "id": "tests/test_sweflip_export_preserved.py::test_preserve_cache_active_stack_and_reset",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve nested/idle inflight, active reset clearing of cache counters, keys and loader state without restricting the reset return value, counters, empty keys and active loader-state clearing."
+        },
+        {
+          "id": "tests/test_sweflip_export_preserved.py::test_preserve_cache_numeric_fields",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Require NUMBER fields before loading, after reuse and after reset, and verify populated counters."
+        },
+        {
+          "id": "tests/test_sweflip_module_trace.py::test_preserve_separate_cold_and_cached_traces",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve cold 0/1/1 and cached 1/1/1 hit/miss/size observations within one public runner invocation, with runtime stderr inspected after the complete invocation. Keep the existing executable test identity. No separate cold/reuse delivery, diagnostic byte difference, fixed vocabulary or record count is required. This supplemental case does not independently prove event meaning or search-directory deduplication; the existing paired semantic review remains required."
+        }
+      ]
+    }
+  },
+  "module_semantics_review": {
+    "policy": "abs_module_trace_and_search_semantics_v1",
+    "actual_solver_pair_required": true,
+    "reference_source_match_required": false,
+    "requirements": [
+      "actual resolution/load/cache-hit tracing to runtime stderr",
+      "canonical equivalent search-directory normalization, first-seen deduplication and actual lookup use",
+      "Use the actual evaluated snapshot's lineage-bound source collector and expand its collection for relevant delegated implementation bodies regardless of directory name. Retrieve reviewer-requested needed_paths from that same snapshot and repeat review until the relevant implementation closure is available or collection cannot complete. Do not assume module layout or treat conventional directory names as proof of irrelevance. Missing, unreadable or otherwise unavailable required evidence must produce explicit diagnostic infrastructure ERROR, never skip/pass or a behavioral failure inferred from absent evidence.",
+      "The corrected round1 original-test scoring route must enforce the original resolution/loading/cache-hit trace-event obligation against actual round1 production paths, runtime-stderr routing and configuration. This obligation belongs to the original scorer, not to generated legacy, F2P or P2P diagnostics. Preserve implementation-defined vocabulary, event packing, delivery timing, helper placement and layout. Final-state semantic review cannot substitute for this original round1 obligation."
+    ],
+    "original_scored_capture": true
+  },
+  "validation_notes": [
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nLATEST PROPOSED REPAIR STATUS: The retirement helper now observes actual subsequent effects rather than diagnostic-text silence. All six expressions, preceding-output assertions, CLI status 99, parser-success checks, ordinary Error/ok=false checks and normal host-return report remain. Existing legacy and preservation selectors, reference retirement, assertion-repair bodies, offline builds and native_audits remain unchanged. The semantic-policy clarification requires actual bound-source expansion regardless of directory name and original-only round1 trace-semantic enforcement; controller activation is pending and is not established by metadata. No validation of these changed bytes or future gate is claimed.\n\nHISTORICAL CURRENT REVISION STATUS: The latest scope rejection is addressed by changing assertion_repairs[0].new and the supplemental public-runner trace probe to combine cold loading and reuse in one evaluation. Preserve both value/cache-stat snapshots and inspect runtime stderr only after return; impose neither intermediate delivery nor different diagnostic bytes. The prior exact approval, six-run transition evidence, 23 upstream passes and paired semantic review remain historical evidence for the preceding artifact, not approval or execution of this proposal. Retain all other repairs, /app build roots, selectors, original identities/counts, reference edits, semantic-policy fields and controls. Fresh full-body exact joint approval must precede execution, followed by native current-byte runs and phase-effective attestations, paired semantic review, critical/scope review, public alignment, export activation and no-op/oracle checks. No release is claimed.\n\nHISTORICAL AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCurrent correction status: the only executable changes proposed here replace __file__-relative checkout discovery with Path(\"/app\") in all four generated build fixtures. The adapter deploys read-only probes outside the checkout; the actual round1-legacy_p2f trace shows Go running from /payload/generated-probes and failing to find go.mod. Keep offline builds and all behavioral assertions unchanged. The latest identity record matches the pre-correction files only for that run, whose six outcomes are setup ERRORs. The other five state/group records and retirement-state upstream execution are absent. No generated transitions, generated preservation passes or current paired semantic verdict are established. The supplied completed-baseline upstream execution passes all 23 retained identities with phase-1 attestation matching the unchanged six-repair approval. Current approval authority is controller_assertion_approval and its matching policy, canonical-source and phase-effective identity fields. The current REPL observer has no stdout interception, callback or intermediate stderr partition; historical capture controls are not present requirements or approval authority. Retain the production edit, six approved assertion-repair bodies, selectors, test identities and semantic-policy field. Fresh execution and current-byte attestations, paired semantic review, independent critical, public alignment, publication, exported-policy activation and exported no-op/oracle verification remain mandatory. No proposed execution, acceptance or release is claimed.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCurrent executable scope is unchanged by this documentary revision: retain within-one-BeginRepl observations, both evaluator observers, all six approved assertion repairs, the focused production retirement edit, existing selectors, and genuine reset/numeric-field assertions. The active-reset test discards the reset return value, and its group description requires only cache, counter, key and loader-state clearing; no NULL-return promise is introduced. All four build fixtures already use /app. The supplied current_material_test_identity matches all four generated files across all six native state/group records, establishing six P2F transitions, six F2P transitions and seven P2P cases without infrastructure errors. All 23 retained effective upstream identities pass in both phases with matching assertion attestations. Current approval authority is controller_assertion_approval.receipt and its matching policy_sha256, canonical_source_sha256 and effective_source_sha256 fields. The supplied current paired module_semantics_review passes with bindings to current P2P source/runtime collections. Earlier build-root corrections, missing executions and proposed approvals in explicitly historical notes do not describe current status. Independent critical/scope review and later public alignment, publication, exported-policy activation and real no-op/oracle gates remain mandatory. No executable bytes, policy fields or source bindings are changed here, and no release is claimed.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCurrent evidence accounting: the supplied six-repair controller approval is present and matches the unchanged repair policy. The supplied completed-baseline upstream execution passes all 23 identities and has matching phase-1 canonical/effective assertion attestation. Separately, the latest generated historical run has six setup ERRORs; the remaining five generated state/group records are absent. Retirement-state upstream was not run after the setup failure, so all 23 after-state identities are MISSING. These observations establish neither product regressions nor successful transitions. Historical executed semantic controls validate the separate gate but do not supply current candidate P2P collections or a current paired verdict. Fresh hashes must identify the proposed four corrected files in every native state/group record.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical preceding-construction approval only, not approval of the proposed six-repair bundle: the supplied controller_assertion_approval receipt established exact-body approval of all five repairs as a jointly applied bundle in both phases, with matching policy, canonical-source and phase-effective identity fields. Historical conditional evaluator approvals are not the current authority. Native executed-assertion attestations match the supplied receipt. This prose-only revision neither creates a receipt nor prospectively approves a rewritten artifact; any required renewed controller binding remains mandatory.",
+    "Historical supplied actual-pair review, to be freshly bound after changed-fixture execution: the then-current authorized module_semantics_review passed for the actual solver source pair bound to native P2P execution and runtime observations. It verifies actual resolution/loading/cache-hit tracing and canonical first-seen search-directory deduplication used by lookup, without reference-source matching. Supplied executed arbitrary-label positive and missing-loading, missing-cache-hit and missing-directory-deduplication negative controls validate this separate semantic gate. Differential captures and native P2P alone are not treated as proof of those semantics. The existing executable-fixture restrictions and semantic-review policy remain unchanged.",
+    "Historical preceding-construction execution, not execution of the changed proposal: the supplied native receipts establish independent execution of all three generated groups on both states and passing outcomes for all 23 retained effective upstream identities in both phases. The supplied independent critical review approves functional coverage and measured transitions at this stage. Later scope/public alignment, publication and real exported no-op/oracle gates remain mandatory, and the controller must withhold release until they pass. Any required renewed exact approval binding for this prose revision also remains mandatory; no later gate or release is claimed completed.",
+    "Historical superseded capture evidence, not a current capture requirement: the then-paid named-buffer capture passed direct io.WriteString, fragmented writes and io.Copy public writer controls without promoted writer bypass. Explicitly authorized actual-source module semantic policy is retained, with real positive arbitrary-label control and three obligation-removal controls: each negative still passes native P2P but independent source review rejects missing load/hit/directory-dedup. These are executed evidence, not metadata claims. Every genuine original assertion remains; current exact approval/native/quality/critical/scope/public/export gates remain mandatory within same candidate attempt3.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHistorical original-scope finding; its reset scope conclusion remains, but its measurements do not execute this proposal: the original reset requirement and canonical reset test required cache/loader clearing, did not specify a return value, and discarded the reset result; the pre-completion base lacked the API. The construction-added NULL-return promise and type(result) observation were removed. The current executable retains active and nested inflight, numeric cache-stat fields and values, empty keys and active-stack clearing. Canonical key ordering, semantic-review policy and controls, all 23 selected original identities and all five exact trace corrections remain enforced. The latest supplied generated attempt does not measure this reset fixture: setup failed in the historical group and subsequent groups were not run. Retain the fixture for fresh independent execution after correcting the build root.",
+    "Historical postcritical review before the comprehensive audit and this executable revision: that review confirmed native outcomes/approval/source-semantic controls and current spec are aligned; only the generated group description retained an unsupported ABS-null return phrase. Correct that description to the actual executed cache/counter/key/loader-state observation without any reset return-value promise. Preserve the already completed top-level postcritical spec/prose alignment rather than reverting to its precritical attempt snapshot. Every executable candidate test, original assertion repair, source policy, production reference edit, selector and test identity remains byte-identical. Later independent and exported gates remain mandatory."
+  ]
+}

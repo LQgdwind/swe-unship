@@ -1,0 +1,504 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_parameters.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\nGO_FIXTURE = r'''package main\n\nimport (\n    \"encoding/json\"\n    \"fmt\"\n    \"os\"\n\n    \"github.com/d5/tengo/v2\"\n)\n\ntype request struct {\n    Source string `json:\"source\"`\n    Execute bool `json:\"execute\"`\n    Names []string `json:\"names\"`\n}\n\ntype observation struct {\n    CompileFailed bool `json:\"compile_failed\"`\n    CompileError string `json:\"compile_error\"`\n    RuntimeFailed bool `json:\"runtime_failed\"`\n    RuntimeError string `json:\"runtime_error\"`\n    Values map[string]interface{} `json:\"values\"`\n}\n\nfunc main() {\n    var req request\n    if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {\n        fmt.Fprintln(os.Stderr, err)\n        os.Exit(2)\n    }\n    result := observation{Values: make(map[string]interface{})}\n    script := tengo.NewScript([]byte(req.Source))\n    compiled, err := script.Compile()\n    result.CompileFailed = err != nil\n    if err != nil {\n        result.CompileError = err.Error()\n    } else if req.Execute {\n        err = compiled.Run()\n        result.RuntimeFailed = err != nil\n        if err != nil {\n            result.RuntimeError = err.Error()\n        } else {\n            for _, name := range req.Names {\n                result.Values[name] = compiled.Get(name).Value()\n            }\n        }\n    }\n    if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {\n        fmt.Fprintln(os.Stderr, err)\n        os.Exit(2)\n    }\n}\n'''\n\n\nPOSITIONAL = 'sum := func([a, b]) { return a + b }; out := sum([1, 2])'\nKEYED = 'join := func({x, y}) { return x + y }; out := join({x: 10, y: 20})'\nNESTED = 'f := func([[a], {x: y}]) { return a + y }; out := f([[5], {x: 7}])'\nREST = 'f := func([head, ...tail]) { return head + len(tail) }; out := f([1, 2, 3, 4])'\nDEFAULT = 'f := func([a, b = a + 1]) { return b }; out := f([10])'\nEMPTY = 'f := func([]) { return \"ok\" }; out := f([1, 2])'\n\n\n# A fixed input for each explicit test, not parametrized test generation.\n# Observation transport is completed during setup; only language assertions\n# occur in the test call phase.\nCASES = {\n    'test_legacy_positional_parameter': (POSITIONAL, True, ('out',)),\n    'test_legacy_keyed_parameter': (KEYED, True, ('out',)),\n    'test_legacy_recursive_parameter': (NESTED, True, ('out',)),\n    'test_legacy_rest_parameter': (REST, True, ('out',)),\n    'test_legacy_order_dependent_default': (DEFAULT, True, ('out',)),\n    'test_legacy_zero_binding_parameter': (EMPTY, True, ('out',)),\n    'test_reject_positional_parameter': (POSITIONAL, False, ()),\n    'test_reject_keyed_parameter': (KEYED, False, ()),\n    'test_reject_recursive_parameter': (NESTED, False, ()),\n    'test_reject_rest_parameter': (REST, False, ()),\n    'test_reject_order_dependent_default': (DEFAULT, False, ()),\n    'test_reject_empty_array_parameter': (EMPTY, False, ()),\n    'test_reject_mixed_identifier_array_parameters': ('f := func(prefix, [a, b]) { return prefix + a + b }; out := f(10, [2, 3])', False, ()),\n    'test_reject_array_pattern_before_identifier': ('f := func([a], suffix) { return a + suffix }; out := f([2], 3)', False, ()),\n    'test_reject_map_pattern_before_identifier': ('f := func({x}, suffix) { return x + suffix }; out := f({x: 2}, 3)', False, ()),\n    'test_reject_renamed_map_parameter': ('f := func({x: renamed}) { return renamed }; out := f({x: 7})', False, ()),\n    'test_reject_nonfirst_map_parameter': ('f := func(prefix, {x}) { return prefix + x }; out := f(1, {x: 2})', False, ()),\n    'test_reject_default_referencing_identifier_parameter': ('f := func(base, [a = base + 1]) { return a }; out := f(20, [])', False, ()),\n    'test_reject_presence_sensitive_map_default_parameter': ('counter := 0; fallback := func() { counter = counter + 1; return 99 }; f := func({x = fallback()}) { return x }; out := f({x: undefined})', False, ()),\n    'test_reject_empty_map_parameter': ('f := func({}) { return \"ok\" }; out := f({x: 1})', False, ()),\n    'test_reject_unused_pattern_function': ('unused := func([a]) { return a }; out := 1', False, ()),\n    'test_reject_pattern_in_ignored_top_level_export': ('export func([a]) { return a }; out := 1', False, ()),\n    'test_reject_nested_map_pattern_in_ignored_export': ('export {factory: func(value) { return func({x}) { return x } }}; out := 1', False, ()),\n    'test_preserve_body_array_declaration': ('process := func(arr) { [first, second] := arr; return first * second }; out := process([3, 4])', True, ('out',)),\n    'test_preserve_map_declaration_rename': ('{x, y: renamed} := {x: 1, y: 2}; out := x + renamed', True, ('out',)),\n    'test_preserve_nested_rest_declaration': ('[[first, ...inner], outer] := [[1, 2, 3], 4]; out := first + len(inner) + outer', True, ('out',)),\n    'test_preserve_map_in_array_declaration': ('[{x}, {y}] := [{x: 1}, {y: 2}]; out := x + y', True, ('out',)),\n    'test_preserve_order_dependent_declaration_default': ('[a, b = a * 2] := [5]; out := a + b', True, ('out',)),\n    'test_preserve_present_undefined_lazy_default': ('counter := 0; fallback := func() { counter = counter + 1; return 99 }; {x = fallback()} := {x: undefined}; out := x', True, ('out', 'counter')),\n    'test_preserve_empty_declarations': ('[] := [1, 2, 3]; {} := {x: 1}; out := \"done\"', True, ('out',)),\n    'test_preserve_identifier_map_argument': ('getX := func(m) { return m.x }; out := getX({x: 42, y: 100})', True, ('out',)),\n    'test_preserve_ignored_top_level_export': ('a := 5; export func() { a = 10 }(); out := a', True, ('out', 'a')),\n    'test_preserve_identifier_function_missing_argument': ('f := func(a) { return a }; out := f()', True, ()),\n    'test_preserve_identifier_function_extra_argument': ('f := func(a) { return a }; out := f(1, 2)', True, ()),\n    'test_preserve_identifier_variadic_runtime': ('collect := func(prefix, ...rest) { return [prefix, rest] }; out := collect(10, 20, 30)', True, ('out',)),\n    'test_preserve_spread_call_runtime': ('add := func(a, b) { return a + b }; args := [2, 3]; out := add(args...)', True, ('out',)),\n}\n\n\ndef offline_environment():\n    env = dict(os.environ)\n    env['GOPROXY'] = 'off'\n    env['GOSUMDB'] = 'off'\n    return env\n\n\n@pytest.fixture(scope='session')\ndef observer_binary(tmp_path_factory):\n    root = Path.cwd()\n    directory = tmp_path_factory.mktemp('sweflip_parameters')\n    program = directory / 'main.go'\n    program.write_text(GO_FIXTURE, encoding='utf-8')\n    binary = directory / 'observe'\n    # Assertions and subprocess exceptions in fixtures are setup ERRORs,\n    # never old-contract semantic failures.\n    build = subprocess.run(\n        ['go', 'build', '-o', str(binary), str(program)],\n        cwd=root, env=offline_environment(), text=True,\n        capture_output=True, timeout=180,\n    )\n    assert build.returncode == 0, 'Go fixture build failed:\\n' + build.stdout + build.stderr\n    return binary\n\n\n@pytest.fixture\ndef observation(request, observer_binary):\n    source, execute, names = CASES[request.node.name]\n    root = Path.cwd()\n    run = subprocess.run(\n        [str(observer_binary)], cwd=root, env=offline_environment(),\n        input=json.dumps({'source': source, 'execute': execute, 'names': list(names)}),\n        text=True, capture_output=True, timeout=30,\n    )\n    assert run.returncode == 0, 'Go fixture execution failed:\\n' + run.stdout + run.stderr\n    result = json.loads(run.stdout)\n    assert isinstance(result, dict), 'Invalid fixture envelope'\n    assert set(result) == {'compile_failed', 'compile_error', 'runtime_failed', 'runtime_error', 'values'}\n    assert type(result['compile_failed']) is bool\n    assert type(result['runtime_failed']) is bool\n    assert isinstance(result['compile_error'], str)\n    assert isinstance(result['runtime_error'], str)\n    assert isinstance(result['values'], dict)\n    return result\n\n\ndef succeeds(result, expected):\n    assert result['compile_failed'] is False, result['compile_error']\n    assert result['runtime_failed'] is False, result['runtime_error']\n    assert result['values'] == expected\n\n\ndef rejected(result):\n    assert result['compile_failed'] is True, 'Retired parameter pattern compiled successfully'\n\n\ndef runtime_rejected(result):\n    assert result['compile_failed'] is False, result['compile_error']\n    assert result['runtime_failed'] is True, 'Invalid identifier-function argument count executed successfully'\n\n\n# Frozen old semantic obligations: compilation, execution, and values.\ndef test_legacy_positional_parameter(observation):\n    succeeds(observation, {'out': 3})\n\n\ndef test_legacy_keyed_parameter(observation):\n    succeeds(observation, {'out': 30})\n\n\ndef test_legacy_recursive_parameter(observation):\n    succeeds(observation, {'out': 12})\n\n\ndef test_legacy_rest_parameter(observation):\n    succeeds(observation, {'out': 4})\n\n\ndef test_legacy_order_dependent_default(observation):\n    succeeds(observation, {'out': 11})\n\n\ndef test_legacy_zero_binding_parameter(observation):\n    succeeds(observation, {'out': 'ok'})\n\n\n# New contract: Compile returns a non-nil error, without running Tengo.\ndef test_reject_positional_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_keyed_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_recursive_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_rest_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_order_dependent_default(observation):\n    rejected(observation)\n\n\ndef test_reject_empty_array_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_mixed_identifier_array_parameters(observation):\n    rejected(observation)\n\n\ndef test_reject_array_pattern_before_identifier(observation):\n    rejected(observation)\n\n\ndef test_reject_map_pattern_before_identifier(observation):\n    rejected(observation)\n\n\ndef test_reject_renamed_map_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_nonfirst_map_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_default_referencing_identifier_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_presence_sensitive_map_default_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_empty_map_parameter(observation):\n    rejected(observation)\n\n\ndef test_reject_unused_pattern_function(observation):\n    rejected(observation)\n\n\ndef test_reject_pattern_in_ignored_top_level_export(observation):\n    rejected(observation)\n\n\ndef test_reject_nested_map_pattern_in_ignored_export(observation):\n    rejected(observation)\n\n\n# Independently selectable adjacent preservation boundaries.\ndef test_preserve_body_array_declaration(observation):\n    succeeds(observation, {'out': 12})\n\n\ndef test_preserve_map_declaration_rename(observation):\n    succeeds(observation, {'out': 3})\n\n\ndef test_preserve_nested_rest_declaration(observation):\n    succeeds(observation, {'out': 7})\n\n\ndef test_preserve_map_in_array_declaration(observation):\n    succeeds(observation, {'out': 3})\n\n\ndef test_preserve_order_dependent_declaration_default(observation):\n    succeeds(observation, {'out': 15})\n\n\ndef test_preserve_present_undefined_lazy_default(observation):\n    succeeds(observation, {'out': None, 'counter': 0})\n\n\ndef test_preserve_empty_declarations(observation):\n    succeeds(observation, {'out': 'done'})\n\n\ndef test_preserve_identifier_map_argument(observation):\n    succeeds(observation, {'out': 42})\n\n\ndef test_preserve_ignored_top_level_export(observation):\n    succeeds(observation, {'out': 5, 'a': 5})\n\n\ndef test_preserve_identifier_function_missing_argument(observation):\n    runtime_rejected(observation)\n\n\ndef test_preserve_identifier_function_extra_argument(observation):\n    runtime_rejected(observation)\n\n\ndef test_preserve_identifier_variadic_runtime(observation):\n    succeeds(observation, {'out': [10, [20, 30]]})\n\n\ndef test_preserve_spread_call_runtime(observation):\n    succeeds(observation, {'out': 5})\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [],
+  "native_audits": [],
+  "upstream_subcase_retirements": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamArrayPattern",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The failed unchanged assertion directly requires successful compilation of positional array-pattern parameters expressly retired by R1.",
+      "assertion_evidence": "The original passes `sum := func([a, b]) { return a + b }; out := sum([1, 2])` to runDestructuring, which requires NoError from s.Compile(), NoError from c.Run(), and out equal to int64(3). before.statuses records PASSED; after.statuses records FAILED. Native RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :812: `Expected: no error`, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:15. Current before.executed_assertion_attestation and after.executed_assertion_attestation bind matching complete canonical manifests and canonical/effective/actually executed test-file identities, with verification before and after native execution; these current bindings are distinct from the older historical runs described in the notes."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamMapPattern",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The failed unchanged assertion directly requires shorthand map-pattern parameters expressly retired by R2.",
+      "assertion_evidence": "The original runs `join := func({x, y}) { return x + y }; out := join({x: 10, y: 20})` through runDestructuring, requiring successful compilation, successful execution, and out equal to int64(30). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records trace the compilation-success failure to destructuring_test.go:17 and :819, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:16. Both current executed_assertion_attestation records bind the unchanged original test file."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamNestedPattern",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires recursive mixed array/map extraction in a function parameter, expressly retired by R3; nested declarations are not waived.",
+      "assertion_evidence": "The original uses `f := func([[a], {x: y}]) { return a + y }; out := f([[5], {x: 7}])`, expecting int64(12) through runDestructuring and its initial NoError assertion after s.Compile(). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :826, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:13."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamRestPattern",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The failed unchanged assertion requires rest collection inside an array-pattern parameter, expressly retired by R4, rather than retained identifier-based variadic syntax.",
+      "assertion_evidence": "The original uses `f := func([head, ...tail]) { return head + len(tail) }; out := f([1, 2, 3, 4])`, expecting int64(4). runDestructuring first requires successful compilation. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :833, where compilation returns `Parse Error: destructuring function parameters are not supported` at (main):2:13."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamDefaultReferencesEarlierBinding",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires a parameter-pattern default referencing an earlier pattern binding, expressly retired by R5. Declaration-default semantics remain mandatory.",
+      "assertion_evidence": "The original uses `f := func([a, b = a + 1]) { return b }; out := f([10])`, expecting int64(11). runDestructuring requires NoError from s.Compile() before execution and value comparison. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :840, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:13."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamDefaultReferencesEarlierParameter",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires a default inside a parameter pattern to reference an earlier identifier parameter, expressly retired by R5.",
+      "assertion_evidence": "The original uses `f := func(base, [a = base + 1]) { return a }; out := f(20, [])`, expecting int64(21) through runDestructuring. Its initial assertion requires successful compilation. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :847, where compilation returns `Parse Error: destructuring function parameters are not supported` at (main):2:19."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamMapDefaultNotEvaluatedForUndefined",
+      "removed_requirement_ids": [
+        "R2",
+        "R5"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The actual failed assertion requires acceptance of a map-pattern parameter containing a presence-sensitive default, retired by R2 and R5. This does not waive presence-sensitive defaults in declarations.",
+      "assertion_evidence": "The original defines `counter := 0; fallback := func() { counter = counter + 1; return 99 }; f := func({x = fallback()}) { return x }; out := f({x: undefined})`. runDestructuringMulti requires successful compilation and execution, then counter equal to int64(0) and out equal to nil. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:26 and :854: the compilation-success assertion receives `Parse Error: destructuring function parameters are not supported` at (main):4:13. Execution and value assertions are not reached."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamMixedPlainAndPattern",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. R1 expressly retires array-pattern parameters mixed with identifiers. This body contains one retired signature, not independent retained and retired test cases.",
+      "assertion_evidence": "The original uses `f := func(prefix, [a, b]) { return prefix + a + b }; out := f(10, [2, 3])`, expecting int64(15). runDestructuring first requires NoError from s.Compile(). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :866, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:21."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamClosureCapture",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The actual failed assertion requires successful compilation of an array-pattern parameter retired by R1. Closures over retained declaration bindings remain mandatory.",
+      "assertion_evidence": "The original uses `make := func([a, b]) { return func() { return a * b } }; out := make([3, 4])()`, expecting int64(12). runDestructuring requires successful compilation before either function executes. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :873, where `Parse Error: destructuring function parameters are not supported` at (main):2:16 fails the compilation-success assertion."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamBodyVisibleImmediately",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged compilation-success assertion directly requires an array-pattern parameter retired by R1. Conditional execution and declaration-scope behavior are not retired.",
+      "assertion_evidence": "The original defines `f := func([a, b]) { if a > 0 { return a + b }; return 0 }`, calls `out := f([1, 5])`, and expects int64(6). runDestructuring first requires NoError from s.Compile(). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :880, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:13."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamWrongArgCount",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. Although the final assertion expects a runtime error, the actual failed unchanged assertion requires successful compilation of an array-pattern signature expressly retired by R1. Ordinary identifier-function arity checking remains mandatory.",
+      "assertion_evidence": "The original passes `f := func([a, b]) { return a + b }; out := f()` to expectDestructuringRuntimeErrorAny. That helper performs `c, err := s.Compile(); require.NoError(t, err)` before `err = c.Run(); require.Error(t, err)`. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:57 and :890: the compilation-success assertion receives `Parse Error: destructuring function parameters are not supported` at (main):2:13. The runtime assertion is not reached."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamWrongArgCountMixed",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The actual failed unchanged helper assertion requires successful compilation of a mixed identifier/array-pattern signature expressly retired by R1, before checking runtime arity. This does not waive ordinary identifier-function arity behavior.",
+      "assertion_evidence": "The original passes `f := func(prefix, [a, b]) { return prefix + a + b }; out := f(10)` to expectDestructuringRuntimeErrorAny. The helper requires NoError from s.Compile(), then an error from c.Run(). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:57 and :897, where `Parse Error: destructuring function parameters are not supported` at (main):2:21 fails the compilation-success assertion. The runtime assertion is not reached."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamNestedDefaultWithOuter",
+      "removed_requirement_ids": [
+        "R3",
+        "R5"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires a nested map-in-array parameter pattern with a default referencing an earlier identifier parameter, expressly retired by R3 and R5.",
+      "assertion_evidence": "The original uses `f := func(scale, [{x = scale}]) { return x }; out := f(7, [{}])`, expecting int64(7). runDestructuring first requires successful compilation. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :977, where the compilation-success assertion receives `Parse Error: destructuring function parameters are not supported` at (main):2:20."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamMapWithClosureAndDefault",
+      "removed_requirement_ids": [
+        "R2",
+        "R5"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires a map-pattern parameter with an earlier-binding-dependent default, retired by R2 and R5. Retained declaration defaults and closures remain mandatory.",
+      "assertion_evidence": "The original defines `make := func({x, y = x * 2}) { return func() { return x + y } }`, evaluates `out := make({x: 4})()`, and expects int64(12). runDestructuring first requires NoError from s.Compile(). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :1021, where that assertion receives `Parse Error: destructuring function parameters are not supported` at (main):2:16."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamEmptyArrayPattern",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires an empty array parameter pattern to compile and consume an argument, expressly retired by R6. Empty declaration patterns remain mandatory.",
+      "assertion_evidence": "The original uses `f := func([]) { return \"ok\" }; out := f([1, 2])`, expecting \"ok\" through runDestructuring and its initial compilation-success assertion. before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :1062: `Expected: no error`, receiving `Parse Error: destructuring function parameters are not supported` at (main):2:13."
+    },
+    {
+      "test_id": "github.com/d5/tengo/v2.TestDestructuring_ParamEmptyMapPattern",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Measured proposal awaiting subsequent independent critical review. The unchanged assertion directly requires an empty map parameter pattern to compile and consume an argument, expressly retired by R6. Empty map declarations remain mandatory.",
+      "assertion_evidence": "The original uses `f := func({}) { return \"ok\" }; out := f({x: 1})`, expecting \"ok\" through runDestructuring. Its first assertion requires NoError from s.Compile(). before.statuses records PASSED; after.statuses records FAILED. Native named RUN, timed FAIL, and fail-action records identify destructuring_test.go:17 and :1069, where the compilation-success assertion receives `Parse Error: destructuring function parameters are not supported` at (main):2:13."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_parameters.py::test_legacy_positional_parameter",
+        "tests/test_sweflip_parameters.py::test_legacy_keyed_parameter",
+        "tests/test_sweflip_parameters.py::test_legacy_recursive_parameter",
+        "tests/test_sweflip_parameters.py::test_legacy_rest_parameter",
+        "tests/test_sweflip_parameters.py::test_legacy_order_dependent_default",
+        "tests/test_sweflip_parameters.py::test_legacy_zero_binding_parameter"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_parameters.py::test_legacy_positional_parameter",
+          "requirement_ids": [
+            "R1",
+            "C2"
+          ],
+          "description": "Frozen successful positional extraction with out 3."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_legacy_keyed_parameter",
+          "requirement_ids": [
+            "R2",
+            "C2"
+          ],
+          "description": "Frozen successful keyed extraction with out 30."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_legacy_recursive_parameter",
+          "requirement_ids": [
+            "R3",
+            "C2"
+          ],
+          "description": "Frozen successful recursive mixed extraction with out 12."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_legacy_rest_parameter",
+          "requirement_ids": [
+            "R4",
+            "C2"
+          ],
+          "description": "Frozen successful remainder collection with out 4."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_legacy_order_dependent_default",
+          "requirement_ids": [
+            "R5",
+            "C2"
+          ],
+          "description": "Frozen missing-position fallback depending on an earlier binding, with out 11."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_legacy_zero_binding_parameter",
+          "requirement_ids": [
+            "R6",
+            "C2"
+          ],
+          "description": "Frozen argument-consuming zero-binding signature returning \"ok\"."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_parameters.py::test_reject_positional_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_keyed_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_recursive_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_rest_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_order_dependent_default",
+        "tests/test_sweflip_parameters.py::test_reject_empty_array_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_mixed_identifier_array_parameters",
+        "tests/test_sweflip_parameters.py::test_reject_array_pattern_before_identifier",
+        "tests/test_sweflip_parameters.py::test_reject_map_pattern_before_identifier",
+        "tests/test_sweflip_parameters.py::test_reject_renamed_map_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_nonfirst_map_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_default_referencing_identifier_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_presence_sensitive_map_default_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_empty_map_parameter",
+        "tests/test_sweflip_parameters.py::test_reject_unused_pattern_function",
+        "tests/test_sweflip_parameters.py::test_reject_pattern_in_ignored_top_level_export",
+        "tests/test_sweflip_parameters.py::test_reject_nested_map_pattern_in_ignored_export"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_positional_parameter",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "Compile rejects the positional historical signature."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_keyed_parameter",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Compile rejects a shorthand map parameter."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_recursive_parameter",
+          "requirement_ids": [
+            "R3",
+            "C1"
+          ],
+          "description": "Compile rejects a recursive mixed parameter pattern."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_rest_parameter",
+          "requirement_ids": [
+            "R4",
+            "C1"
+          ],
+          "description": "Compile rejects rest collection inside a parameter pattern."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_order_dependent_default",
+          "requirement_ids": [
+            "R5",
+            "C1"
+          ],
+          "description": "Compile rejects a parameter default referencing an earlier pattern binding."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_empty_array_parameter",
+          "requirement_ids": [
+            "R6",
+            "C1"
+          ],
+          "description": "Compile rejects an empty array parameter pattern."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_mixed_identifier_array_parameters",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "An earlier identifier does not exempt a later array pattern."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_array_pattern_before_identifier",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "Compile rejects an array-pattern parameter followed by an ordinary identifier; rejecting only final parameter patterns is insufficient."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_map_pattern_before_identifier",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Compile rejects a map-pattern parameter followed by an ordinary identifier; rejecting only final parameter patterns is insufficient."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_renamed_map_parameter",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Compile rejects renamed map fields in signatures."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_nonfirst_map_parameter",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Compile rejects a map pattern after an identifier parameter."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_default_referencing_identifier_parameter",
+          "requirement_ids": [
+            "R5",
+            "C1"
+          ],
+          "description": "Compile rejects pattern defaults referencing earlier ordinary parameters."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_presence_sensitive_map_default_parameter",
+          "requirement_ids": [
+            "R5",
+            "C1"
+          ],
+          "description": "Compile rejects the presence-sensitive default signature without executing it."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_empty_map_parameter",
+          "requirement_ids": [
+            "R6",
+            "C1"
+          ],
+          "description": "Compile rejects an empty map parameter pattern."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_unused_pattern_function",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "Signature rejection does not depend on invocation."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_pattern_in_ignored_top_level_export",
+          "requirement_ids": [
+            "R1",
+            "C1"
+          ],
+          "description": "Compile rejects an array-pattern signature even though the surrounding top-level export expression is ignored for execution."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_reject_nested_map_pattern_in_ignored_export",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Compile rejects a map-pattern signature nested in a function and map value within an ignored export expression."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_parameters.py::test_preserve_body_array_declaration",
+        "tests/test_sweflip_parameters.py::test_preserve_map_declaration_rename",
+        "tests/test_sweflip_parameters.py::test_preserve_nested_rest_declaration",
+        "tests/test_sweflip_parameters.py::test_preserve_map_in_array_declaration",
+        "tests/test_sweflip_parameters.py::test_preserve_order_dependent_declaration_default",
+        "tests/test_sweflip_parameters.py::test_preserve_present_undefined_lazy_default",
+        "tests/test_sweflip_parameters.py::test_preserve_empty_declarations",
+        "tests/test_sweflip_parameters.py::test_preserve_identifier_map_argument",
+        "tests/test_sweflip_parameters.py::test_preserve_ignored_top_level_export",
+        "tests/test_sweflip_parameters.py::test_preserve_identifier_function_missing_argument",
+        "tests/test_sweflip_parameters.py::test_preserve_identifier_function_extra_argument",
+        "tests/test_sweflip_parameters.py::test_preserve_identifier_variadic_runtime",
+        "tests/test_sweflip_parameters.py::test_preserve_spread_call_runtime"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_body_array_declaration",
+          "requirement_ids": [
+            "P1",
+            "C3"
+          ],
+          "description": "Identifier function explicitly destructures its array argument in the body and produces 12."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_map_declaration_rename",
+          "requirement_ids": [
+            "P2",
+            "C3"
+          ],
+          "description": "Map declaration retains shorthand and renaming and produces 3."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_nested_rest_declaration",
+          "requirement_ids": [
+            "P3",
+            "C3"
+          ],
+          "description": "Nested declaration rest collection produces 7."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_map_in_array_declaration",
+          "requirement_ids": [
+            "P3",
+            "C3"
+          ],
+          "description": "Recursive keyed extraction from maps inside an array produces 3."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_order_dependent_declaration_default",
+          "requirement_ids": [
+            "P4",
+            "C3"
+          ],
+          "description": "Missing-position declaration default accesses an earlier binding and produces 15."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_present_undefined_lazy_default",
+          "requirement_ids": [
+            "P4",
+            "C3"
+          ],
+          "description": "Present undefined suppresses fallback side effects, preserving null out and counter zero."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_empty_declarations",
+          "requirement_ids": [
+            "P5",
+            "C3"
+          ],
+          "description": "Both empty declaration forms remain executable and produce \"done\"."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_identifier_map_argument",
+          "requirement_ids": [
+            "P6",
+            "C3"
+          ],
+          "description": "An ordinary identifier parameter accepts a map literal and produces 42."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_ignored_top_level_export",
+          "requirement_ids": [
+            "P8",
+            "C3"
+          ],
+          "description": "The proven BASE ignored-export fixture leaves a and out equal to 5, without executing the exported call."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_identifier_function_missing_argument",
+          "requirement_ids": [
+            "P6",
+            "C1",
+            "C3"
+          ],
+          "description": "An ordinary identifier-function call with a missing argument compiles successfully, then returns a runtime error; no diagnostic text is prescribed."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_identifier_function_extra_argument",
+          "requirement_ids": [
+            "P6",
+            "C1",
+            "C3"
+          ],
+          "description": "An ordinary identifier-function call with an extra argument compiles successfully, then returns a runtime error; compilation rejection cannot satisfy the test."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_identifier_variadic_runtime",
+          "requirement_ids": [
+            "P6",
+            "C1",
+            "C3"
+          ],
+          "description": "Execute an identifier-based variadic function and verify the fixed argument and collected remaining arguments through the public value [10, [20, 30]]."
+        },
+        {
+          "id": "tests/test_sweflip_parameters.py::test_preserve_spread_call_runtime",
+          "requirement_ids": [
+            "P6",
+            "C1",
+            "C3"
+          ],
+          "description": "Execute an array spread call to an ordinary two-identifier function and verify out equals 5, independently of variadic collection."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "Leave the parser/parser.go reference edit and all existing generated cases and assertions unchanged. Add four CASES entries, four explicit runtime preservation tests, and runtime_rejected; register all four tests in P2P selectors and metadata. The arity checks require successful public compilation followed by a runtime error. The variadic and spread checks require successful compilation, execution, and observed values. All use the existing setup-phase public-API fixture with execute true. No diagnostic text, private implementation layout, production change, or frozen original artifact change is proposed.",
+    "The immutable production baseline, frozen original tests, original identities and counts, runner, grader, dependencies/configuration, conftest.py, and setup/test.sh remain untouched. assertion_repairs and upstream_subcase_retirements remain empty.",
+    "F1 executable evidence is the Go fixture's CompileFailed = err != nil, the boolean envelope validation, and rejected(result)'s compile_failed is True assertion. Error text is diagnostic only. The latest attempt measured all 15 rejection cases FAILED-to-PASSED.",
+    "F2 executable evidence is test_reject_pattern_in_ignored_top_level_export, test_reject_nested_map_pattern_in_ignored_export, and the parseParam reference edit. Both rejection cases measured FAILED-to-PASSED. test_preserve_ignored_top_level_export measured PASSED-to-PASSED and supplies executed coverage of ignored-export behavior; canonical TestUserModules is source grounding, not a claim that it belongs to the executed whitelist.",
+    "F3 executable evidence is observer_binary and observation: build, subprocess execution, timeouts, JSON decoding, and envelope validation occur during fixture setup. Only returned language observations reach call-phase semantic assertions. The latest six removal-state legacy failures occurred at compile_failed is False after successful setup; no native infrastructure errors were reported.",
+    "Preserve attempt-1's measured matrix of six semantic P2F, 15 F2P, and nine P2P cases, its full 223-identity original-preservation audit, raw diagnostics, quality approval, and independent approval of all 16 declared retirement mappings. These are supplied historical results, not newly executed results.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nRetain the supplied prior independent approval history for the 16 unchanged retirement mappings and the F1–F3 fixes. The latest quality review additionally requires executable rejection coverage when a pattern precedes an ordinary identifier; the two added checks address that core gap without narrowing the public restriction. Fresh review and measurement of the revised artifact remain necessary. Pending later controller stages do not justify weakening tests or retained obligations.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nC5 remains a controller validation obligation: independently review the complete revised effective artifacts before new execution, complete the required native validation within the existing budget of at most three correction attempts, and obtain fresh final critical review. Subsequent final scope, coverage, public-alignment, publication, and real exported no-op/oracle gates remain mandatory; withhold release until they actually pass. Preserve earlier history and record actual outputs and artifact identities. No later-stage completion or approval receipt is invented.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nAll 32 existing selectors and their executable assertions remain unchanged; four independently selectable runtime preservation cases are added, yielding six legacy, 17 rejection, and 13 preservation cases. Review the complete effective module before execution, then validate the three groups independently on both states. Each new preservation case must produce a named PASSED-to-PASSED result on the solver's compliant completed before-state and the removal state. Record the revised artifact's own canonical and phase-effective identities rather than reusing an earlier test-file hash. Retain all six semantic P2F transitions, all 17 F2P transitions, all nine existing P2P outcomes, and every nonretired original passing identity. Build, collection, setup, process, timeout, or transport failures cannot establish a semantic transition. Current evidence reconciliation: the supplied current_material_test_identity receipt identifies the current generated artifact's six semantic P2F, 17 F2P, and 13 P2P outcomes. supplemental_contract_evidence['native-protocol-control-evidence-v1.json'].material_test_sha256 and its control_result.records[*].current_test_hashes now identify those same current material.test_files bytes, including the Path.cwd() setup captured in its protocol fault tracebacks. This current record supersedes, rather than relabels, the historical mismatched control artifact described by latest_quality. Its named empty-diagnostic and ordinary-compilation controls distinguish semantic FAILED/PASSED outcomes, while all seven infrastructure fault records report setup ERROR for both positional selectors and retain exact disposable-copy rollback checks. These supplied records require independent reconciliation; this proposal performs no execution and grants no approval or acceptance. No executable change is indicated. material.assertion_repairs remains empty; refer to controller_assertion_approval for its repair-specific applicability determination, not as upstream execution identity evidence. supplemental_contract_evidence.shared_canonical_upstream_assertion_controller_native_controls.receipt demonstrates the implemented canonical attestation boundary and its native tamper controls, including an attested round1 upstream execution. It neither retroactively attests older runs with empty identity fields nor supplies the removal-state upstream execution. Fresh full upstream execution and canonical/phase-effective attestation remain pending controller execution, not author-unimplemented code. Generated-file hashes, diagnostic source manifests, and preservation outcome rows cannot substitute for those bindings. The supplied critical_review.retired_upstream_tests records individual approval of all 16 unchanged mappings; that history does not substitute for fresh final critical review. No execution, approval, acceptance, or release completion is performed or granted by this proposal."
+  ]
+}

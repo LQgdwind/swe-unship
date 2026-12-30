@@ -1,0 +1,448 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_model.py": "\"\"\"Functional coverage for the original per-run model precedence deferred to phase two.\"\"\"\n\n\ndef test_d1_sync_replaces_configured_model():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    default = TestModel(custom_output_text='configured')\n    replacement = TestModel(custom_output_text='replacement')\n    agent = Agent(default)\n    assert agent.run_sync('choose', model=replacement).output == 'replacement'\n    assert replacement.last_model_request_parameters is not None\n    assert default.last_model_request_parameters is None\n\n\ndef test_d1_async_replaces_configured_model():\n    import asyncio\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    async def run():\n        default = TestModel(custom_output_text='configured')\n        replacement = TestModel(custom_output_text='async replacement')\n        result = await Agent(default).run('choose asynchronously', model=replacement)\n        assert result.output == 'async replacement'\n        assert replacement.last_model_request_parameters is not None\n        assert default.last_model_request_parameters is None\n\n    asyncio.run(run())\n\n\ndef test_d1_replacement_produces_structured_output():\n    from pydantic import BaseModel\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    class Report(BaseModel):\n        title: str\n        count: int\n\n    default = TestModel(custom_output_args={'title': 'default report', 'count': 1})\n    replacement = TestModel(custom_output_args={'title': 'selected report', 'count': 8})\n    agent = Agent(default, output_type=Report)\n    result = agent.run_sync('report', model=replacement)\n    assert isinstance(result.output, Report)\n    assert result.output.title == 'selected report'\n    assert result.output.count == 8\n    assert replacement.last_model_request_parameters.output_tools\n    assert default.last_model_request_parameters is None\n\n\ndef test_d1_replacement_receives_settings_history_and_dependencies():\n    from pydantic_ai import Agent, RunContext\n    from pydantic_ai.messages import ModelRequest, ModelResponse, SystemPromptPart, TextPart, UserPromptPart\n    from pydantic_ai.models.function import FunctionModel\n    from pydantic_ai.models.test import TestModel\n\n    seen = []\n\n    def replacement(messages, info):\n        seen.append((messages, info.model_settings))\n        return ModelResponse(parts=[TextPart(content='replacement history result')])\n\n    default = TestModel(custom_output_text='default history result')\n    agent = Agent(default, deps_type=str, model_settings={'temperature': 0.2, 'max_tokens': 90})\n\n    @agent.system_prompt\n    def prompt(ctx: RunContext[str]) -> str:\n        return 'dependency=' + ctx.deps\n\n    history = [ModelRequest(parts=[UserPromptPart(content='prior user')]),\n               ModelResponse(parts=[TextPart(content='prior assistant')])]\n    result = agent.run_sync('current user', model=FunctionModel(replacement),\n                            message_history=history, deps='current dependency',\n                            model_settings={'temperature': 0.7})\n    assert result.output == 'replacement history result'\n    assert len(seen) == 1\n    messages, settings = seen[0]\n    assert settings['temperature'] == 0.7 and settings['max_tokens'] == 90\n    parts = [p for m in messages for p in m.parts]\n    assert any(isinstance(p, UserPromptPart) and p.content == 'prior user' for p in parts)\n    assert any(isinstance(p, TextPart) and p.content == 'prior assistant' for p in parts)\n    assert any(isinstance(p, UserPromptPart) and p.content == 'current user' for p in parts)\n    # Existing history preserves its own system prompts. Check dependency production\n    # on a fresh conversation, rather than expecting new prompts to be inserted into history.\n    assert agent.run_sync('fresh user', model=FunctionModel(replacement),\n                          deps='fresh dependency').output == 'replacement history result'\n    assert len(seen) == 2\n    fresh_parts = [p for m in seen[1][0] for p in m.parts]\n    assert any(isinstance(p, SystemPromptPart) and p.content == 'dependency=fresh dependency'\n               for p in fresh_parts)\n    assert default.last_model_request_parameters is None\n\n\ndef test_d1_replacements_are_per_run_not_persistent():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    configured = TestModel(custom_output_text='configured')\n    first = TestModel(custom_output_text='first override')\n    second = TestModel(custom_output_text='second override')\n    agent = Agent(configured)\n    assert agent.run_sync('first', model=first).output == 'first override'\n    assert agent.run_sync('second', model=second).output == 'second override'\n    assert agent.model is configured\n    assert agent.run_sync('no override').output == 'configured'\n    assert agent.model is configured\n\n\ndef test_d1_replacement_handles_output_validator_retry():\n    from pydantic_ai import Agent, ModelRetry\n    from pydantic_ai.messages import ModelResponse, RetryPromptPart, TextPart\n    from pydantic_ai.models.function import FunctionModel\n    from pydantic_ai.models.test import TestModel\n\n    requests = []\n    validated = []\n\n    def replacement(messages, info):\n        requests.append(messages)\n        return ModelResponse(parts=[TextPart(content='retry me' if len(requests) == 1 else 'accepted')])\n\n    default = TestModel(custom_output_text='default accepted')\n    agent = Agent(default)\n\n    @agent.output_validator\n    def validate(text: str) -> str:\n        validated.append(text)\n        if text == 'retry me':\n            raise ModelRetry('please revise')\n        return text\n\n    result = agent.run_sync('validate', model=FunctionModel(replacement))\n    assert result.output == 'accepted'\n    assert validated == ['retry me', 'accepted']\n    assert len(requests) == 2\n    assert any(isinstance(p, RetryPromptPart) and p.content == 'please revise'\n               for m in result.all_messages() for p in m.parts)\n    assert default.last_model_request_parameters is None\n",
+    "tests/test_sweflip_disabled_execution.py": "DISABLED = 'Function tool execution is disabled.'\n\n\ndef _check_received_result(messages, name):\n    from pydantic_ai.messages import RetryPromptPart, ToolReturnPart\n\n    parts = [p for m in messages for p in m.parts]\n    returns = [p for p in parts if isinstance(p, ToolReturnPart) and p.tool_name == name]\n    assert len(returns) == 1\n    assert returns[0].content == DISABLED\n    # These fixtures have only schema-valid calls and valid final outputs.\n    assert not any(isinstance(p, RetryPromptPart) for p in parts)\n\n\ndef _check_history(result, name):\n    from pydantic_ai.messages import ToolCallPart\n\n    messages = result.all_messages()\n    calls = [p for m in messages for p in m.parts\n             if isinstance(p, ToolCallPart) and p.tool_name == name]\n    assert len(calls) == 1\n    _check_received_result(messages, name)\n\n\ndef test_n1_json_call_disabled():\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n\n    received = []\n    requests = []\n\n    def model(messages, info):\n        requests.append(1)\n        if len(requests) == 1:\n            return ModelResponse(parts=[ToolCallPart(tool_name='double', args='{\"x\": 5}')])\n        _check_received_result(messages, 'double')\n        return ModelResponse(parts=[TextPart(content='finished')])\n\n    agent = Agent(FunctionModel(model))\n\n    @agent.tool_plain\n    def double(x: int) -> int:\n        \"\"\"Double an integer.\"\"\"\n        received.append(x)\n        return x * 2\n\n    result = agent.run_sync('double five')\n    assert received == []\n    _check_history(result, 'double')\n    assert result.output == 'finished' and len(requests) == 2\n\n\ndef test_n2_context_call_disabled():\n    from dataclasses import dataclass\n    from pydantic_ai import Agent, RunContext\n    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n\n    @dataclass\n    class Credentials:\n        key: str\n\n    observed = []\n    requests = []\n\n    def model(messages, info):\n        requests.append(1)\n        if len(requests) == 1:\n            return ModelResponse(parts=[ToolCallPart(tool_name='check_key', args={'prefix': 'checked:'})])\n        _check_received_result(messages, 'check_key')\n        return ModelResponse(parts=[TextPart(content='finished')])\n\n    agent = Agent(FunctionModel(model), deps_type=Credentials)\n\n    @agent.tool\n    def check_key(ctx: RunContext[Credentials], prefix: str) -> str:\n        \"\"\"Read a supplied credential with a prefix.\"\"\"\n        observed.append(ctx.deps.key)\n        return prefix + ctx.deps.key\n\n    result = agent.run_sync('check', deps=Credentials(key='local-key'))\n    assert observed == []\n    _check_history(result, 'check_key')\n    assert result.output == 'finished' and len(requests) == 2\n\n\ndef test_n3_default_batch_disabled():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    ran = []\n    agent = Agent(TestModel())\n\n    @agent.tool_plain\n    def tool_x() -> str:\n        \"\"\"Produce the X result.\"\"\"\n        ran.append('x')\n        return 'x-result'\n\n    @agent.tool_plain\n    def tool_y() -> str:\n        \"\"\"Produce the Y result.\"\"\"\n        ran.append('y')\n        return 'y-result'\n\n    result = agent.run_sync('run both')\n    assert ran == []\n    _check_history(result, 'tool_x')\n    _check_history(result, 'tool_y')\n\n\ndef test_n4_selection_not_broadened():\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ToolCallPart, ToolReturnPart\n    from pydantic_ai.models.test import TestModel\n\n    ran = []\n    agent = Agent(TestModel(call_tools=['tool_x']))\n\n    @agent.tool_plain\n    def tool_x() -> str:\n        \"\"\"Produce the selected result.\"\"\"\n        ran.append('x')\n        return 'x-result'\n\n    @agent.tool_plain\n    def tool_y() -> str:\n        \"\"\"Remain unselected.\"\"\"\n        ran.append('y')\n        return 'y-result'\n\n    result = agent.run_sync('select x')\n    assert ran == []\n    _check_history(result, 'tool_x')\n    assert not any(isinstance(p, (ToolCallPart, ToolReturnPart)) and p.tool_name == 'tool_y'\n                   for m in result.all_messages() for p in m.parts)\n\n\ndef test_n5_no_body_driven_retry():\n    from pydantic_ai import Agent, ModelRetry\n    from pydantic_ai.models.test import TestModel\n\n    invocations = []\n    agent = Agent(TestModel())\n\n    @agent.tool_plain(retries=2)\n    def flaky() -> str:\n        \"\"\"Retry once before producing a result.\"\"\"\n        invocations.append(1)\n        if len(invocations) == 1:\n            raise ModelRetry('please retry')\n        return 'recovered'\n\n    result = agent.run_sync('run flaky')\n    assert invocations == []\n    _check_history(result, 'flaky')\n\n\ndef test_n6_exhaustive_preserves_output_only():\n    from pydantic import BaseModel\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart\n    from pydantic_ai.models.function import FunctionModel\n\n    class Answer(BaseModel):\n        value: int\n\n    ran = []\n    output_names = []\n\n    def model(messages, info):\n        name = info.output_tools[0].name\n        output_names.append(name)\n        return ModelResponse(parts=[\n            ToolCallPart(tool_name=name, args={'value': 7}),\n            ToolCallPart(tool_name='side_effect', args={}),\n        ])\n\n    agent = Agent(FunctionModel(model), output_type=Answer, end_strategy='exhaustive')\n\n    @agent.tool_plain\n    def side_effect() -> str:\n        \"\"\"Record an application side effect.\"\"\"\n        ran.append('executed')\n        return 'side-result'\n\n    result = agent.run_sync('answer and act')\n    assert ran == []\n    assert isinstance(result.output, Answer) and result.output.value == 7\n    _check_history(result, 'side_effect')\n    assert not any(isinstance(p, ToolReturnPart) and p.tool_name in output_names and p.content == DISABLED\n                   for m in result.all_messages() for p in m.parts)\n",
+    "tests/test_sweflip_legacy_execution.py": "def _returns(result, name):\n    from pydantic_ai.messages import ToolReturnPart\n    return [p for m in result.all_messages() for p in m.parts\n            if isinstance(p, ToolReturnPart) and p.tool_name == name]\n\n\ndef test_h1_json_dispatch():\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n\n    received = []\n    requests = []\n\n    def model(messages, info):\n        requests.append(1)\n        if len(requests) == 1:\n            return ModelResponse(parts=[ToolCallPart(tool_name='double', args='{\"x\": 5}')])\n        return ModelResponse(parts=[TextPart(content='finished')])\n\n    agent = Agent(FunctionModel(model))\n\n    @agent.tool_plain\n    def double(x: int) -> int:\n        \"\"\"Double an integer.\"\"\"\n        received.append(x)\n        return x * 2\n\n    result = agent.run_sync('double five')\n    assert received == [5]\n    assert any(p.content == 10 for p in _returns(result, 'double'))\n    assert result.output == 'finished'\n\n\ndef test_h2_context_execution():\n    from dataclasses import dataclass\n    from pydantic_ai import Agent, RunContext\n    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n\n    @dataclass\n    class Credentials:\n        key: str\n\n    deps = Credentials(key='local-key')\n    observed = []\n    requests = []\n\n    def model(messages, info):\n        requests.append(1)\n        if len(requests) == 1:\n            return ModelResponse(parts=[ToolCallPart(tool_name='check_key', args={'prefix': 'checked:'})])\n        return ModelResponse(parts=[TextPart(content='finished')])\n\n    agent = Agent(FunctionModel(model), deps_type=Credentials)\n\n    @agent.tool\n    def check_key(ctx: RunContext[Credentials], prefix: str) -> str:\n        \"\"\"Read a supplied credential with a prefix.\"\"\"\n        observed.append(ctx.deps.key)\n        return prefix + ctx.deps.key\n\n    result = agent.run_sync('check', deps=deps)\n    assert observed == ['local-key']\n    assert any(p.content == 'checked:local-key' for p in _returns(result, 'check_key'))\n\n\ndef test_h3_default_batch_execution():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    ran = []\n    agent = Agent(TestModel())\n\n    @agent.tool_plain\n    def tool_x() -> str:\n        \"\"\"Produce the X result.\"\"\"\n        ran.append('x')\n        return 'x-result'\n\n    @agent.tool_plain\n    def tool_y() -> str:\n        \"\"\"Produce the Y result.\"\"\"\n        ran.append('y')\n        return 'y-result'\n\n    result = agent.run_sync('run both')\n    assert sorted(ran) == ['x', 'y']\n    assert any(p.content == 'x-result' for p in _returns(result, 'tool_x'))\n    assert any(p.content == 'y-result' for p in _returns(result, 'tool_y'))\n\n\ndef test_h4_selective_execution():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    ran = []\n    agent = Agent(TestModel(call_tools=['tool_x']))\n\n    @agent.tool_plain\n    def tool_x() -> str:\n        \"\"\"Produce the selected result.\"\"\"\n        ran.append('x')\n        return 'x-result'\n\n    @agent.tool_plain\n    def tool_y() -> str:\n        \"\"\"Remain unselected.\"\"\"\n        ran.append('y')\n        return 'y-result'\n\n    result = agent.run_sync('select x')\n    assert ran == ['x']\n    assert any(p.content == 'x-result' for p in _returns(result, 'tool_x'))\n    assert not _returns(result, 'tool_y')\n\n\ndef test_h5_body_retry_recovery():\n    from pydantic_ai import Agent, ModelRetry\n    from pydantic_ai.models.test import TestModel\n\n    invocations = []\n    agent = Agent(TestModel())\n\n    @agent.tool_plain(retries=2)\n    def flaky() -> str:\n        \"\"\"Retry once before producing a result.\"\"\"\n        invocations.append(1)\n        if len(invocations) == 1:\n            raise ModelRetry('please retry')\n        return 'recovered'\n\n    result = agent.run_sync('run flaky')\n    assert len(invocations) == 2\n    assert any(p.content == 'recovered' for p in _returns(result, 'flaky'))\n\n\ndef test_h6_exhaustive_side_effect():\n    from pydantic import BaseModel\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ModelResponse, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n\n    class Answer(BaseModel):\n        value: int\n\n    ran = []\n\n    def model(messages, info):\n        return ModelResponse(parts=[\n            ToolCallPart(tool_name=info.output_tools[0].name, args={'value': 7}),\n            ToolCallPart(tool_name='side_effect', args={}),\n        ])\n\n    agent = Agent(FunctionModel(model), output_type=Answer, end_strategy='exhaustive')\n\n    @agent.tool_plain\n    def side_effect() -> str:\n        \"\"\"Record an application side effect.\"\"\"\n        ran.append('executed')\n        return 'side-result'\n\n    result = agent.run_sync('answer and act')\n    assert isinstance(result.output, Answer) and result.output.value == 7\n    assert ran == ['executed']\n",
+    "tests/test_sweflip_preservation.py": "def test_p1_declaration_schema():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    model = TestModel(call_tools=[], custom_output_text='ok')\n    agent = Agent(model)\n\n    @agent.tool_plain\n    def declared(text: str, count: int) -> str:\n        \"\"\"Describe a text and count operation.\"\"\"\n        return text\n\n    assert agent.run_sync('inspect').output == 'ok'\n    params = model.last_model_request_parameters\n    assert params is not None\n    definition = next(t for t in params.function_tools if t.name == 'declared')\n    schema = definition.parameters_json_schema\n    assert schema['properties']['text']['type'] == 'string'\n    assert schema['properties']['count']['type'] == 'integer'\n    assert set(schema['required']) == {'text', 'count'}\n\n\ndef test_p1_prepare_exclusion():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    model = TestModel(call_tools=[], custom_output_text='ok')\n    agent = Agent(model)\n    ran = []\n    prepared = []\n\n    async def exclude(ctx, definition):\n        prepared.append(definition.name)\n        return None\n\n    @agent.tool_plain(prepare=exclude)\n    def hidden() -> str:\n        \"\"\"A tool excluded before model dispatch.\"\"\"\n        ran.append(1)\n        return 'hidden'\n\n    assert agent.run_sync('inspect').output == 'ok'\n    assert 'hidden' in prepared\n    assert ran == []\n    assert model.last_model_request_parameters is not None\n    assert 'hidden' not in [t.name for t in model.last_model_request_parameters.function_tools]\n\n\ndef test_p2_typed_selected_call_production():\n    import json\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ToolCallPart\n    from pydantic_ai.models.test import TestModel\n\n    model = TestModel(call_tools=['selected'])\n    agent = Agent(model)\n\n    @agent.tool_plain\n    def selected(text: str, count: int) -> str:\n        \"\"\"Accept a text and an integer.\"\"\"\n        return f'{text}:{count}'\n\n    @agent.tool_plain\n    def unselected() -> str:\n        \"\"\"Remain unselected.\"\"\"\n        return 'unused'\n\n    result = agent.run_sync('select')\n    assert model.last_model_request_parameters is not None\n    offered = {t.name for t in model.last_model_request_parameters.function_tools}\n    assert {'selected', 'unselected'} <= offered\n    calls = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolCallPart)]\n    selected_calls = [p for p in calls if p.tool_name == 'selected']\n    assert selected_calls\n    assert not any(p.tool_name == 'unselected' for p in calls)\n    args = selected_calls[0].args\n    if isinstance(args, str):\n        args = json.loads(args)\n    assert isinstance(args, dict)\n    assert isinstance(args['text'], str)\n    assert isinstance(args['count'], int) and not isinstance(args['count'], bool)\n\n\ndef _mixed_early(explicit):\n    from pydantic import BaseModel\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ModelResponse, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n\n    class Answer(BaseModel):\n        value: int\n\n    ran = []\n\n    def model(messages, info):\n        return ModelResponse(parts=[\n            ToolCallPart(tool_name=info.output_tools[0].name, args={'value': 7}),\n            ToolCallPart(tool_name='side_effect', args={}),\n        ])\n\n    if explicit:\n        agent = Agent(FunctionModel(model), output_type=Answer, end_strategy='early')\n    else:\n        agent = Agent(FunctionModel(model), output_type=Answer)\n\n    @agent.tool_plain\n    def side_effect() -> str:\n        \"\"\"Record an application side effect.\"\"\"\n        ran.append('executed')\n        return 'side-result'\n\n    result = agent.run_sync('answer and act')\n    assert isinstance(result.output, Answer) and result.output.value == 7\n    assert ran == []\n\n\ndef test_p3_early_skips_extra_function():\n    _mixed_early(True)\n\n\ndef test_p3_default_skips_extra_function():\n    _mixed_early(False)\n\n\ndef test_p4_output_validator_retry():\n    from pydantic_ai import Agent, ModelRetry, RunContext\n    from pydantic_ai.messages import ModelResponse, TextPart\n    from pydantic_ai.models.function import FunctionModel\n\n    requests = []\n    rejected = []\n\n    def model(messages, info):\n        requests.append(1)\n        return ModelResponse(parts=[TextPart(content='invalid' if len(requests) == 1 else 'corrected')])\n\n    agent = Agent(FunctionModel(model))\n\n    @agent.output_validator\n    def validate(ctx: RunContext[None], output: str) -> str:\n        if output == 'invalid':\n            rejected.append(1)\n            raise ModelRetry('correct the output')\n        return output\n\n    assert agent.run_sync('answer').output == 'corrected'\n    assert len(requests) == 2 and len(rejected) == 1\n\n\ndef test_p5_settings_merge_reaches_model():\n    from pydantic_ai import Agent\n    from pydantic_ai.messages import ModelResponse, TextPart\n    from pydantic_ai.models.function import FunctionModel\n    from pydantic_ai.settings import ModelSettings, merge_model_settings\n\n    seen = []\n\n    def model(messages, info):\n        seen.append(info.model_settings)\n        return ModelResponse(parts=[TextPart(content='ok')])\n\n    agent = Agent(FunctionModel(model), model_settings=ModelSettings(temperature=0.5, max_tokens=100))\n    assert agent.run_sync('answer', model_settings=ModelSettings(temperature=0.9)).output == 'ok'\n    assert seen[0] is not None\n    assert seen[0].get('temperature') == 0.9\n    assert seen[0].get('max_tokens') == 100\n    merged = merge_model_settings(ModelSettings(temperature=0.5, max_tokens=100), ModelSettings(temperature=0.9))\n    assert merged is not None\n    assert merged.get('temperature') == 0.9 and merged.get('max_tokens') == 100\n    assert merge_model_settings(None, None) is None\n\n\ndef test_p6_request_guard_before_continuation():\n    import pytest\n    from pydantic_ai import Agent\n    from pydantic_ai.exceptions import UsageLimitExceeded\n    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart\n    from pydantic_ai.models.function import FunctionModel\n    from pydantic_ai.usage import UsageLimits\n\n    requests = []\n\n    def model(messages, info):\n        requests.append(1)\n        if len(requests) == 1:\n            return ModelResponse(parts=[ToolCallPart(tool_name='operation', args={})])\n        return ModelResponse(parts=[TextPart(content='done')])\n\n    agent = Agent(FunctionModel(model))\n\n    @agent.tool_plain\n    def operation() -> str:\n        \"\"\"Perform an operation before continuation.\"\"\"\n        return 'result'\n\n    with pytest.raises(UsageLimitExceeded):\n        agent.run_sync('run', usage_limits=UsageLimits(request_limit=1))\n    assert len(requests) == 1\n\n\ndef test_p7_runtime_model_without_default():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    model = TestModel(custom_output_text='runtime only')\n    agent = Agent()\n    assert agent.run_sync('supply a missing model', model=model).output == 'runtime only'\n    assert model.last_model_request_parameters is not None\n    assert agent.model is None\n\n\ndef test_p7_configured_model_without_replacement():\n    from pydantic_ai import Agent\n    from pydantic_ai.models.test import TestModel\n\n    model = TestModel(custom_output_text='configured')\n    agent = Agent(model)\n    assert agent.run_sync('use configured model').output == 'configured'\n    assert agent.model is model\n    assert model.last_model_request_parameters is not None\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_pydantic_ai.py::TestToolRegistration::test_multiple_tools_all_called",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed mapping to R3: both assertions require selected function-tool bodies to execute. The accepted retirement includes TestModel's default and explicit tool selection; selecting both tools remains supported, but executing their bodies is retired. This mapping does not approve any other assertion removal.",
+      "assertion_evidence": "The canonical test registers tool_a and tool_b, whose bodies append 'a' and 'b' to called, runs Agent(TestModel(call_tools='all')), then asserts 'a' in called and 'b' in called. Supplied native evidence shows this test passed in round one and failed in round two at assert 'a' in called with called == []. The inspected round-two _call_tool implementation replaces execution of a validated function tool with the disabled result. Both membership assertions depend exclusively on the retired body execution."
+    },
+    {
+      "test_id": "test_pydantic_ai.py::TestRetries::test_tool_retry_on_model_retry_exception",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Proposed mapping to R5: the test requires entry into a function body, its ModelRetry exception, a second invocation, and its concrete successful return. R5 explicitly retires that execution-and-retry path. This does not justify removing assertions about retries originating outside the retired body.",
+      "assertion_evidence": "The canonical flaky_tool increments call_count, raises ModelRetry on its first invocation, and returns 'success' on its second. The test asserts call_count == 2 and that a ToolReturnPart contains 'success'. Native evidence records a round-one pass and a round-two failure of assert call_count == 2 with actual value 0. The success assertion is not reached in that failed execution, but inspecting its producer establishes that it also exclusively requires the retired body execution."
+    },
+    {
+      "test_id": "test_pydantic_ai.py::TestToolRegistration::test_tool_decorator_with_context",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed mapping to R2: the failing assertion requires dependency-derived content produced inside a registered context-tool body. Although this canonical test uses TestModel rather than the FunctionModel fixture described in R2, the accepted retirement explicitly covers schema-valid registered context-tool calls. The assertion tests retired execution, not preservation of dependency injection elsewhere.",
+      "assertion_evidence": "The canonical test registers check_key(ctx: RunContext[MyDeps], prefix: str), whose body returns a string containing ctx.deps.api_key, then runs with MyDeps(api_key='secret123'). Its sole assertion requires a ToolReturnPart containing 'key=secret123'. Supplied native evidence records a round-one pass and a round-two failure because that any(...) expression is false. The inspected round-two function-tool branch returns 'Function tool execution is disabled.' without executing check_key, directly accounting for the missing body-derived content."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy_execution.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy_execution.py::test_h1_json_dispatch",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old JSON dispatch invokes double with the decoded integer and records its concrete return."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_execution.py::test_h2_context_execution",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen old context dispatch reads supplied dependency data and records dependency-derived content."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_execution.py::test_h3_default_batch_execution",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen old default selection executes both registered bodies and records both concrete returns."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_execution.py::test_h4_selective_execution",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen old explicit selection executes only the named body and records its result."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_execution.py::test_h5_body_retry_recovery",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen old body-driven ModelRetry recovery invokes the body twice and records success."
+        },
+        {
+          "id": "tests/test_sweflip_legacy_execution.py::test_h6_exhaustive_side_effect",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen old exhaustive mixed-output processing returns structured output and executes the accompanying function."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_disabled_execution.py",
+        "tests/test_sweflip_deferred_model.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_disabled_execution.py::test_n1_json_call_disabled",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "JSON-form dispatch never enters the body; the next model callback receives the named tool's exact disabled result without retry feedback and finishes normally."
+        },
+        {
+          "id": "tests/test_sweflip_disabled_execution.py::test_n2_context_call_disabled",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Mapping-form context dispatch never reads dependencies in the body; the next callback receives the disabled result without retry feedback."
+        },
+        {
+          "id": "tests/test_sweflip_disabled_execution.py::test_n3_default_batch_disabled",
+          "requirement_ids": [
+            "N3"
+          ],
+          "description": "Default selection retains one call and one exact disabled return for each tool, without body execution or retry feedback."
+        },
+        {
+          "id": "tests/test_sweflip_disabled_execution.py::test_n4_selection_not_broadened",
+          "requirement_ids": [
+            "N4"
+          ],
+          "description": "Explicit selection yields only the selected tool's disabled exchange, without either body's execution, an unselected exchange, or retry feedback."
+        },
+        {
+          "id": "tests/test_sweflip_disabled_execution.py::test_n5_no_body_driven_retry",
+          "requirement_ids": [
+            "N5"
+          ],
+          "description": "A retry-configured body is never entered; exactly one call receives the disabled result and no retry prompt."
+        },
+        {
+          "id": "tests/test_sweflip_disabled_execution.py::test_n6_exhaustive_preserves_output_only",
+          "requirement_ids": [
+            "N6"
+          ],
+          "description": "Exhaustive processing returns the structured value while disabling the accompanying function without side effects or retry feedback; output-tool results are not replaced by disabled-function content."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_model.py::test_d1_sync_replaces_configured_model",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "sync replaces configured model"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_model.py::test_d1_async_replaces_configured_model",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "async replaces configured model"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_model.py::test_d1_replacement_produces_structured_output",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "replacement produces structured output"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_model.py::test_d1_replacement_receives_settings_history_and_dependencies",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "replacement receives settings history and dependencies"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_model.py::test_d1_replacements_are_per_run_not_persistent",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "replacements are per run not persistent"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_model.py::test_d1_replacement_handles_output_validator_retry",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "replacement handles output validator retry"
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p1_declaration_schema",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Required string and integer parameter declarations remain inspectable with explicit empty selection."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p1_prepare_exclusion",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "An async prepare callback still excludes its tool from offered declarations without executing its body."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p2_typed_selected_call_production",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Selected calls retain appropriately typed required arguments after mapping/JSON normalization; the unselected declaration remains offered but uncalled."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p3_early_skips_extra_function",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Explicit early processing retains parsed structured output and skips the accompanying function body."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p3_default_skips_extra_function",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Omitting end_strategy retains early skipping at the actual mixed-output boundary."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p4_output_validator_retry",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "The originally demonstrated context-plus-output validator signature still drives one rejection, two requests, and corrected output."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p5_settings_merge_reaches_model",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Run settings override matching agent defaults while preserving other keys at FunctionModel; standalone merging retains the both-None result."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p6_request_guard_before_continuation",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "A one-request budget raises before the second model callback after a function exchange, without constraining old-state body execution."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p7_runtime_model_without_default",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Preserve runtime model without default in both phases."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p7_configured_model_without_replacement",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Preserve configured model without replacement in both phases."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "project-test_end_strategy_early",
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "phases": [
+        2
+      ],
+      "old": "def test_end_strategy_early(self):\n        \"\"\"A user compares end strategies: 'early' skips extra tool calls that arrive with a final result, 'exhaustive' runs them.\"\"\"\n        from pydantic import BaseModel\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart\n        from pydantic_ai.models.function import AgentInfo, FunctionModel\n\n        class Out(BaseModel):\n            val: int\n\n        def make_agent(strategy):\n            ran = []\n\n            def my_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:\n                # One response carrying BOTH a final-output tool call and an extra function tool call.\n                out_tool = info.output_tools[0].name\n                return ModelResponse(parts=[\n                    ToolCallPart(tool_name=out_tool, args={\"val\": 1}),\n                    ToolCallPart(tool_name=\"side_effect\", args={}),\n                ])\n\n            agent = Agent(FunctionModel(my_model), output_type=Out, end_strategy=strategy)\n\n            @agent.tool_plain\n            def side_effect() -> str:\n                \"\"\"A side-effect tool that records when it runs.\"\"\"\n                ran.append(True)\n                return \"ran\"\n\n            return agent, ran\n\n        # 'early': the extra function tool is skipped once a final result is present.\n        agent_early, ran_early = make_agent('early')\n        result_early = agent_early.run_sync(\"test\")\n        assert result_early.output.val == 1\n        assert ran_early == []\n\n        # 'exhaustive': the same extra function tool is still executed.\n        agent_exhaustive, ran_exhaustive = make_agent('exhaustive')\n        result_exhaustive = agent_exhaustive.run_sync(\"test\")\n        assert result_exhaustive.output.val == 1\n        assert ran_exhaustive == [True]",
+      "new": "def test_end_strategy_early(self):\n        \"\"\"A user compares end strategies: 'early' skips extra tool calls that arrive with a final result, 'exhaustive' runs them.\"\"\"\n        from pydantic import BaseModel\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart\n        from pydantic_ai.models.function import AgentInfo, FunctionModel\n\n        class Out(BaseModel):\n            val: int\n\n        def make_agent(strategy):\n            ran = []\n\n            def my_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:\n                # One response carrying BOTH a final-output tool call and an extra function tool call.\n                out_tool = info.output_tools[0].name\n                return ModelResponse(parts=[\n                    ToolCallPart(tool_name=out_tool, args={\"val\": 1}),\n                    ToolCallPart(tool_name=\"side_effect\", args={}),\n                ])\n\n            agent = Agent(FunctionModel(my_model), output_type=Out, end_strategy=strategy)\n\n            @agent.tool_plain\n            def side_effect() -> str:\n                \"\"\"A side-effect tool that records when it runs.\"\"\"\n                ran.append(True)\n                return \"ran\"\n\n            return agent, ran\n\n        # 'early': the extra function tool is skipped once a final result is present.\n        agent_early, ran_early = make_agent('early')\n        result_early = agent_early.run_sync(\"test\")\n        assert result_early.output.val == 1\n        assert ran_early == []\n\n        # 'exhaustive': the same extra function tool is still executed.\n        agent_exhaustive, ran_exhaustive = make_agent('exhaustive')\n        result_exhaustive = agent_exhaustive.run_sync(\"test\")\n        assert result_exhaustive.output.val == 1\n        # Retired function-body result assertion (R6).",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "test_ids": [
+        "test_pydantic_ai.py::TestEndStrategy::test_end_strategy_early"
+      ],
+      "requirement_ids": [
+        "R6"
+      ],
+      "retained_requirements": [
+        "P3"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P3",
+          "original_quote": "assert result_early.output.val == 1",
+          "effective_quote": "assert result_early.output.val == 1"
+        },
+        {
+          "requirement_id": "P3",
+          "original_quote": "assert ran_early == []",
+          "effective_quote": "assert ran_early == []"
+        },
+        {
+          "requirement_id": "P3",
+          "original_quote": "assert result_exhaustive.output.val == 1",
+          "effective_quote": "assert result_exhaustive.output.val == 1"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R6"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "e81e3327ae476cc306ecf15c811eb107f131cf73776c8611b1694fc1a07f7696"
+    },
+    {
+      "id": "project-test_tool_call_and_return_in_messages",
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "phases": [
+        2
+      ],
+      "old": "def test_tool_call_and_return_in_messages(self):\n        \"\"\"A user verifies that tool calls and returns appear in the message history.\"\"\"\n        import json\n\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ToolCallPart, ToolReturnPart\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def echo(text: str, times: int) -> str:\n            \"\"\"Echo the input alongside a repeat count.\n\n            Args:\n                text: The text to echo.\n                times: How many times the caller wants it repeated.\n            \"\"\"\n            return f\"{text}:{times}\"\n\n        result = agent.run_sync(\"echo hello\")\n        messages = result.all_messages()\n\n        # Find tool call parts in responses\n        echo_calls = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolCallPart) and p.tool_name == 'echo'\n        ]\n        # The model called the registered tool by name, not just \"some\" tool.\n        assert echo_calls\n        # Capture the arguments the model passed to the echo tool (TestModel synthesizes some\n        # placeholder value for each -- the exact values are an arbitrary internal choice). The\n        # framework allows ToolCallPart.args to be either a dict keyed by parameter name or a\n        # JSON-encoded string, so normalize to a dict before reading them rather than pinning\n        # whichever representation TestModel happens to use.\n        call_args = echo_calls[0].args\n        if isinstance(call_args, str):\n            call_args = json.loads(call_args)\n        assert isinstance(call_args, dict)\n        echoed_text = call_args['text']\n        echoed_times = call_args['times']\n\n        # `times` is a required parameter whose declared type is NOT a string, so the placeholder\n        # supplied for it must be an int -- reusing the string placeholder for every parameter\n        # fails the tool's argument validation and the call never reaches the body. The value\n        # itself stays unpinned (it is an arbitrary internal choice).\n        assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)\n\n        # Find tool return parts in requests\n        echo_returns = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolReturnPart) and p.tool_name == 'echo'\n        ]\n        # The echo tool renders its two arguments verbatim, so the round-tripped ToolReturnPart\n        # content must equal exactly what the model called it with -- asserting the real\n        # round-trip (not just that a part exists, and without hard-coding the synthesized\n        # placeholders). A tool that ran but returned garbage would fail this.\n        assert echo_returns\n        assert echoed_text is not None\n        assert any(str(p.content) == f\"{echoed_text}:{echoed_times}\" for p in echo_returns)",
+      "new": "def test_tool_call_and_return_in_messages(self):\n        \"\"\"A user verifies that tool calls and returns appear in the message history.\"\"\"\n        import json\n\n        from pydantic_ai import Agent\n        from pydantic_ai.messages import ToolCallPart, ToolReturnPart\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def echo(text: str, times: int) -> str:\n            \"\"\"Echo the input alongside a repeat count.\n\n            Args:\n                text: The text to echo.\n                times: How many times the caller wants it repeated.\n            \"\"\"\n            return f\"{text}:{times}\"\n\n        result = agent.run_sync(\"echo hello\")\n        messages = result.all_messages()\n\n        # Find tool call parts in responses\n        echo_calls = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolCallPart) and p.tool_name == 'echo'\n        ]\n        # The model called the registered tool by name, not just \"some\" tool.\n        assert echo_calls\n        # Capture the arguments the model passed to the echo tool (TestModel synthesizes some\n        # placeholder value for each -- the exact values are an arbitrary internal choice). The\n        # framework allows ToolCallPart.args to be either a dict keyed by parameter name or a\n        # JSON-encoded string, so normalize to a dict before reading them rather than pinning\n        # whichever representation TestModel happens to use.\n        call_args = echo_calls[0].args\n        if isinstance(call_args, str):\n            call_args = json.loads(call_args)\n        assert isinstance(call_args, dict)\n        echoed_text = call_args['text']\n        echoed_times = call_args['times']\n\n        # `times` is a required parameter whose declared type is NOT a string, so the placeholder\n        # supplied for it must be an int -- reusing the string placeholder for every parameter\n        # fails the tool's argument validation and the call never reaches the body. The value\n        # itself stays unpinned (it is an arbitrary internal choice).\n        assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)\n\n        # Find tool return parts in requests\n        echo_returns = [\n            p for msg in messages for p in msg.parts\n            if isinstance(p, ToolReturnPart) and p.tool_name == 'echo'\n        ]\n        # The echo tool renders its two arguments verbatim, so the round-tripped ToolReturnPart\n        # content must equal exactly what the model called it with -- asserting the real\n        # round-trip (not just that a part exists, and without hard-coding the synthesized\n        # placeholders). A tool that ran but returned garbage would fail this.\n        assert echo_returns\n        assert echoed_text is not None\n        # Retired function-body result assertion (R1).",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "test_ids": [
+        "test_pydantic_ai.py::TestMessages::test_tool_call_and_return_in_messages"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert echo_calls",
+          "effective_quote": "assert echo_calls"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert isinstance(call_args, dict)",
+          "effective_quote": "assert isinstance(call_args, dict)"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)",
+          "effective_quote": "assert isinstance(echoed_times, int) and not isinstance(echoed_times, bool)"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert echo_returns",
+          "effective_quote": "assert echo_returns"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert echoed_text is not None",
+          "effective_quote": "assert echoed_text is not None"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "e81e3327ae476cc306ecf15c811eb107f131cf73776c8611b1694fc1a07f7696"
+    },
+    {
+      "id": "project-test_selective_tool_calling",
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "phases": [
+        2
+      ],
+      "old": "def test_selective_tool_calling(self):\n        \"\"\"A user configures TestModel to only call specific tools by name.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        called = []\n        agent = Agent(TestModel(call_tools=['tool_x']), output_type=str)\n\n        @agent.tool_plain\n        def tool_x() -> str:\n            \"\"\"Tool X.\"\"\"\n            called.append('x')\n            return \"x\"\n\n        @agent.tool_plain\n        def tool_y() -> str:\n            \"\"\"Tool Y.\"\"\"\n            called.append('y')\n            return \"y\"\n\n        agent.run_sync(\"run\")\n        assert 'x' in called\n        assert 'y' not in called",
+      "new": "def test_selective_tool_calling(self):\n        \"\"\"A user configures TestModel to only call specific tools by name.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        called = []\n        agent = Agent(TestModel(call_tools=['tool_x']), output_type=str)\n\n        @agent.tool_plain\n        def tool_x() -> str:\n            \"\"\"Tool X.\"\"\"\n            called.append('x')\n            return \"x\"\n\n        @agent.tool_plain\n        def tool_y() -> str:\n            \"\"\"Tool Y.\"\"\"\n            called.append('y')\n            return \"y\"\n\n        agent.run_sync(\"run\")\n        # Retired function-body result assertion (R4).\n        assert 'y' not in called",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "test_ids": [
+        "test_pydantic_ai.py::TestToolRegistration::test_selective_tool_calling"
+      ],
+      "requirement_ids": [
+        "R4"
+      ],
+      "retained_requirements": [
+        "P2"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "assert 'y' not in called",
+          "effective_quote": "assert 'y' not in called"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R4"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "e81e3327ae476cc306ecf15c811eb107f131cf73776c8611b1694fc1a07f7696"
+    },
+    {
+      "id": "project-test_tool_decorator_plain",
+      "root": "official_tests",
+      "path": "test_pydantic_ai.py",
+      "phases": [
+        2
+      ],
+      "old": "def test_tool_decorator_plain(self):\n        \"\"\"A user registers a plain tool via decorator and the TestModel calls it automatically.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def get_greeting(name: str) -> str:\n            \"\"\"Return a greeting for the given name.\"\"\"\n            return f\"Hello, {name}!\"\n\n        result = agent.run_sync(\"greet Alice\")\n        # TestModel calls all tools by default, so the tool should have been called\n        messages = result.all_messages()\n        tool_returns = [\n            p for msg in messages for p in msg.parts\n            if hasattr(p, 'tool_name') and hasattr(p, 'content')\n            and p.__class__.__name__ == 'ToolReturnPart'\n        ]\n        # The tool ran and produced its concrete return value following the body's template.\n        # Assert the value matches the \"Hello, <name>!\" template the tool body emits -- a wrong\n        # tool body would still emit a ToolReturnPart -- without pinning the exact <name> string\n        # TestModel synthesizes for the parameter (an arbitrary internal placeholder).\n        greeting_returns = [p for p in tool_returns if p.tool_name == 'get_greeting']\n        assert greeting_returns\n        assert all(\n            isinstance(p.content, str) and p.content.startswith(\"Hello, \") and p.content.endswith(\"!\")\n            for p in greeting_returns\n        )",
+      "new": "def test_tool_decorator_plain(self):\n        \"\"\"A user registers a plain tool via decorator and the TestModel calls it automatically.\"\"\"\n        from pydantic_ai import Agent\n        from pydantic_ai.models.test import TestModel\n\n        agent = Agent(TestModel(), output_type=str)\n\n        @agent.tool_plain\n        def get_greeting(name: str) -> str:\n            \"\"\"Return a greeting for the given name.\"\"\"\n            return f\"Hello, {name}!\"\n\n        result = agent.run_sync(\"greet Alice\")\n        # TestModel calls all tools by default, so the tool should have been called\n        messages = result.all_messages()\n        tool_returns = [\n            p for msg in messages for p in msg.parts\n            if hasattr(p, 'tool_name') and hasattr(p, 'content')\n            and p.__class__.__name__ == 'ToolReturnPart'\n        ]\n        # The tool ran and produced its concrete return value following the body's template.\n        # Assert the value matches the \"Hello, <name>!\" template the tool body emits -- a wrong\n        # tool body would still emit a ToolReturnPart -- without pinning the exact <name> string\n        # TestModel synthesizes for the parameter (an arbitrary internal placeholder).\n        greeting_returns = [p for p in tool_returns if p.tool_name == 'get_greeting']\n        assert greeting_returns\n        # Retired function-body result assertion (R3).",
+      "public_quote": "Retire in-process execution of registered function-tool bodies while keeping function tools usable as declarations.",
+      "reason": "Remove only assertions requiring the retired body execution or its concrete return. Keep all surviving original assertions, setup, model calls and message observations in their original order.",
+      "test_ids": [
+        "test_pydantic_ai.py::TestToolRegistration::test_tool_decorator_plain"
+      ],
+      "requirement_ids": [
+        "R3"
+      ],
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert greeting_returns",
+          "effective_quote": "assert greeting_returns"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "reason": "No producer, call, fixture, import, assignment, or control-flow statement is removed. Only the exact retired assert statement is replaced by a comment; every subsequent use and retained assertion stays literal and ordered."
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "e81e3327ae476cc306ecf15c811eb107f131cf73776c8611b1694fc1a07f7696"
+    }
+  ],
+  "round_plan_sha256": "e81e3327ae476cc306ecf15c811eb107f131cf73776c8611b1694fc1a07f7696"
+}

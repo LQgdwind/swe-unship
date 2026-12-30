@@ -1,0 +1,280 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_group_monitor.py": "\"\"\"Functional restoration of the delayed original ServiceAccountWithGroup monitor.\"\"\"\nimport json\nimport os\nimport subprocess\n\nfrom test_sweflip_review_inventory import _fixture, _group, ACCOUNT, IDLE\n\n\ndef _audit(tmp_path, data, rules=None, extra=()):\n    realm = tmp_path / 'group-realm.json'\n    realm.write_text(json.dumps(data), encoding='utf-8')\n    command = [os.environ.get('KCWARDEN_BIN', 'kcwarden'), 'audit', str(realm),\n               '--format', 'json', '--auditors', 'ServiceAccountWithGroup']\n    if rules is not None:\n        config = tmp_path / 'group-config.json'\n        # JSON is also valid YAML and keeps this test independent of a YAML writer.\n        config.write_text(json.dumps({'auditors': [], 'monitors': [{'monitor': 'ServiceAccountWithGroup', 'config': rules}]}), encoding='utf-8')\n        command += ['--config', str(config)]\n    proc = subprocess.run(command + list(extra), capture_output=True, text=True, timeout=30)\n    assert proc.returncode == 0, proc.stderr\n    findings = json.loads(proc.stdout)\n    assert isinstance(findings, list)\n    assert all(f['reporting_auditor'] == 'ServiceAccountWithGroup' for f in findings)\n    return findings\n\n\ndef _data(groups=('/team',), enabled=True):\n    data = _fixture('group')\n    data['clients'][0]['enabled'] = enabled\n    data['users'][0]['groups'] = list(groups)\n    # Define each membership and its parents in the export, not just in user strings.\n    nodes = {}\n    for path in list(groups) + ['/elsewhere']:\n        parent = None\n        for index, part in enumerate(path.strip('/').split('/')):\n            current = '/' + '/'.join(path.strip('/').split('/')[:index + 1])\n            if current not in nodes:\n                nodes[current] = _group(part, current)\n                if parent is not None:\n                    nodes[parent]['subGroups'].append(nodes[current])\n            parent = current\n    data['groups'] = [node for path, node in nodes.items() if path.count('/') == 1]\n    return data\n\n\ndef _rule(**overrides):\n    return {'group': '/team', 'allow_no_group': True, 'allowed': [],\n            'severity': 'Medium', 'note': ''} | overrides\n\n\ndef _one(findings):\n    assert len(findings) == 1, findings\n    assert findings[0]['entity'] == ACCOUNT\n    assert findings[0]['entity_type'] == 'ServiceAccount'\n    return findings[0]\n\n\ndef test_deferred_group_exact_path(tmp_path):\n    _one(_audit(tmp_path, _data(), [_rule()]))\n    # Exact group matches are distinct from nonmatching memberships.\n    assert _audit(tmp_path, _data(('/elsewhere',)), [_rule()]) == []\n\n\ndef test_deferred_group_regex(tmp_path):\n    _one(_audit(tmp_path, _data(('/division/team',)), [_rule(group='/division/.*')]))\n    assert _audit(tmp_path, _data(('/elsewhere',)), [_rule(group='/division/.*')]) == []\n\n\ndef test_deferred_group_missing_membership(tmp_path):\n    data = _data(())\n    # Keep the other account grouped, so only the intended account violates the rule.\n    data['users'][1]['groups'] = ['/elsewhere']\n    _one(_audit(tmp_path, data, [_rule(allow_no_group=False)]))\n    assert _audit(tmp_path, data, [_rule(allow_no_group=True)]) == []\n\n\ndef test_deferred_group_allowlist(tmp_path):\n    data = _data()\n    data['users'][1]['groups'] = ['/team']\n    # Both accounts match, but the exact and regex exceptions independently suppress IDLE.\n    for allowed in ([IDLE], ['service-account-oth.*']):\n        _one(_audit(tmp_path, data, [_rule(allowed=allowed)]))\n    assert _audit(tmp_path, data, [_rule(allowed=['service-account-.*'])]) == []\n\n\ndef test_deferred_group_severity_and_filter(tmp_path):\n    f = _one(_audit(tmp_path, _data(), [_rule(severity='High')], ['--min-severity', 'HIGH']))\n    assert f['severity'] == 'High'\n    assert _audit(tmp_path, _data(), [_rule(severity='Low')], ['--min-severity', 'HIGH']) == []\n\n\ndef test_deferred_group_note_and_once(tmp_path):\n    # Two memberships match one rule: each object still produces a single finding.\n    f = _one(_audit(tmp_path, _data(('/team', '/team/sub')), [_rule(group='/team.*', note='group policy')]))\n    assert 'group policy' in f['long_description']\n    # Multiple matching entries must not duplicate the same monitored object either.\n    _one(_audit(tmp_path, _data(), [_rule(), _rule(group='/t.*')]))\n\n\ndef test_deferred_group_activation_and_disabled_boundary(tmp_path):\n    data = _data(enabled=False)\n    _one(_audit(tmp_path, data, [_rule()]))\n    assert _audit(tmp_path, data, [_rule()], ['--ignore-disabled-clients']) == []\n    assert _audit(tmp_path, _data()) == []\n    assert _audit(tmp_path, _data(), []) == []\n    assert _audit(tmp_path, _data(), [_rule(group='/group path or regular expression')]) == []\n",
+    "tests/test_sweflip_review_inventory.py": "import csv\nimport io\nimport json\nimport os\nimport subprocess\n\nACCOUNT = 'service-account-worker'\nIDLE = 'service-account-other'\n\n\ndef _client(name):\n    return {'clientId': name, 'protocol': 'openid-connect', 'enabled': True,\n            'publicClient': False, 'standardFlowEnabled': False,\n            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,\n            'serviceAccountsEnabled': True, 'fullScopeAllowed': False,\n            'defaultClientScopes': [], 'optionalClientScopes': [],\n            'redirectUris': [], 'webOrigins': [], 'rootUrl': '', 'baseUrl': '',\n            'clientAuthenticatorType': 'client-jwt',\n            'attributes': {'oauth2.device.authorization.grant.enabled': 'false',\n                           'use.refresh.tokens': 'true',\n                           'pkce.code.challenge.method': 'S256'}}\n\n\ndef _role(name, client=False, realm_members=(), client_members=None):\n    return {'name': name, 'clientRole': client,\n            'composite': bool(realm_members or client_members),\n            'composites': {'realm': list(realm_members), 'client': client_members or {}},\n            'attributes': {}}\n\n\ndef _account(name=ACCOUNT, owner='worker'):\n    return {'username': name, 'serviceAccountClientId': owner, 'enabled': True,\n            'realmRoles': [], 'clientRoles': {}, 'groups': []}\n\n\ndef _group(name, path, roles=(), children=(), client_roles=None):\n    return {'name': name, 'path': path, 'realmRoles': list(roles),\n            'clientRoles': client_roles or {}, 'attributes': {}, 'subGroups': list(children)}\n\n\ndef _fixture(kind):\n    data = {'realm': 'inventory', 'registrationAllowed': False, 'verifyEmail': True,\n            'bruteForceProtected': True, 'revokeRefreshToken': True,\n            'refreshTokenMaxReuse': 0, 'accessTokenLifespan': 300,\n            'offlineSessionMaxLifespanEnabled': True, 'keycloakVersion': '999.0.0',\n            'passwordPolicy': 'length(12)', 'attributes': {}, 'components': {},\n            'clients': [_client('worker'), _client('other')],\n            'roles': {'realm': [_role('leaf')], 'client': {}},\n            'users': [_account(), _account(IDLE, 'other')],\n            'groups': [], 'clientScopes': [], 'scopeMappings': [], 'clientScopeMappings': {},\n            'identityProviders': [], 'identityProviderMappers': []}\n    account = data['users'][0]\n    if kind == 'composite':\n        data['roles']['realm'].append(_role('bundle', realm_members=['leaf']))\n        account['realmRoles'] = ['bundle']\n    elif kind == 'recursive':\n        data['roles']['realm'] += [_role('middle', realm_members=['leaf']),\n                                   _role('outer', realm_members=['middle'])]\n        account['realmRoles'] = ['outer']\n    elif kind == 'cross':\n        data['roles']['client'] = {'worker': [_role('bundle', True, ['leaf'])]}\n        account['clientRoles'] = {'worker': ['bundle']}\n    elif kind == 'group':\n        data['groups'] = [_group('team', '/team', ['leaf'])]\n        account['groups'] = ['/team']\n    elif kind == 'ancestor':\n        child = _group('child', '/parent/child')\n        data['groups'] = [_group('parent', '/parent', ['leaf'], [child])]\n        account['groups'] = ['/parent/child']\n    elif kind == 'group_composite':\n        data['roles']['realm'].append(_role('bundle', realm_members=['leaf']))\n        data['groups'] = [_group('team', '/team', ['bundle'])]\n        account['groups'] = ['/team']\n    elif kind == 'precedence':\n        account['realmRoles'] = ['leaf']\n        data['groups'] = [_group('team', '/team', ['leaf'])]\n        account['groups'] = ['/team']\n    elif kind == 'client_composite':\n        data['roles']['realm'].append(\n            _role('bundle', client_members={'worker': ['reader']}))\n        data['roles']['client'] = {'worker': [_role('reader', True)],\n                                    'other': [_role('reader', True)]}\n        account['realmRoles'] = ['bundle']\n    elif kind == 'client_group':\n        data['roles']['client'] = {\n            'worker': [_role('reader', True), _role('editor', True)],\n            'other': [_role('reader', True)]}\n        account['clientRoles'] = {'worker': ['editor']}\n        data['groups'] = [_group('team', '/team', client_roles={'worker': ['reader']})]\n        account['groups'] = ['/team']\n    else:\n        raise AssertionError('Unknown test fixture')\n    return data\n\n\ndef _review(tmp_path, kind):\n    path = tmp_path / 'realm.json'\n    path.write_text(json.dumps(_fixture(kind)), encoding='utf-8')\n    proc = subprocess.run([os.environ.get('KCWARDEN_BIN', 'kcwarden'), 'review', str(path)],\n                          capture_output=True, text=True, timeout=30)\n    assert proc.returncode == 0, proc.stderr\n    reader = csv.DictReader(io.StringIO(proc.stdout))\n    rows = list(reader)\n    assert reader.fieldnames and reader.fieldnames[0] == 'role'\n    assert rows\n    assert all(None not in row and all(v is not None for v in row.values()) for row in rows)\n    matrix = {row['role']: {k: v for k, v in row.items() if k != 'role'} for row in rows}\n    assert set(reader.fieldnames[1:]) == {ACCOUNT, IDLE}\n    assert all(row[IDLE] == '' for row in matrix.values())\n    return matrix\n\n\ndef _no_groups(matrix):\n    assert all(value in ('', 'role') for row in matrix.values() for value in row.values())\n\n\ndef test_inventory_realm_composite(tmp_path):\n    matrix = _review(tmp_path, 'composite')\n    assert matrix['realm.leaf'][ACCOUNT] == ''\n    assert matrix['realm.bundle'][ACCOUNT] == 'role'\n    _no_groups(matrix)\n\n\ndef test_inventory_recursive_composite(tmp_path):\n    matrix = _review(tmp_path, 'recursive')\n    assert matrix['realm.leaf'][ACCOUNT] == ''\n    assert matrix['realm.middle'][ACCOUNT] == ''\n    assert matrix['realm.outer'][ACCOUNT] == 'role'\n    _no_groups(matrix)\n\n\ndef test_inventory_cross_namespace(tmp_path):\n    matrix = _review(tmp_path, 'cross')\n    assert matrix['realm.leaf'][ACCOUNT] == ''\n    assert matrix['worker.bundle'][ACCOUNT] == 'role'\n    _no_groups(matrix)\n\n\ndef test_inventory_group_grant(tmp_path):\n    matrix = _review(tmp_path, 'group')\n    assert matrix['realm.leaf'][ACCOUNT] == ''\n    _no_groups(matrix)\n\n\ndef test_inventory_ancestor_grant(tmp_path):\n    matrix = _review(tmp_path, 'ancestor')\n    assert matrix['realm.leaf'][ACCOUNT] == ''\n    _no_groups(matrix)\n\n\ndef test_inventory_group_composite(tmp_path):\n    matrix = _review(tmp_path, 'group_composite')\n    assert matrix['realm.leaf'][ACCOUNT] == ''\n    assert matrix['realm.bundle'][ACCOUNT] == ''\n    _no_groups(matrix)\n\n\ndef test_inventory_explicit_assignment_wins(tmp_path):\n    matrix = _review(tmp_path, 'precedence')\n    assert matrix['realm.leaf'][ACCOUNT] == 'role'\n    _no_groups(matrix)\n\n\ndef test_inventory_client_composite_member(tmp_path):\n    matrix = _review(tmp_path, 'client_composite')\n    assert matrix['worker.reader'][ACCOUNT] == ''\n    assert matrix['realm.bundle'][ACCOUNT] == 'role'\n    assert matrix['other.reader'][ACCOUNT] == ''\n    _no_groups(matrix)\n\n\ndef test_inventory_client_group_grant(tmp_path):\n    matrix = _review(tmp_path, 'client_group')\n    assert matrix['worker.reader'][ACCOUNT] == ''\n    assert matrix['worker.editor'][ACCOUNT] == 'role'\n    assert matrix['other.reader'][ACCOUNT] == ''\n    _no_groups(matrix)\n",
+    "tests/test_sweflip_review_legacy.py": "import csv\nimport io\nimport json\nimport os\nimport subprocess\n\nACCOUNT = 'service-account-worker'\n\n\ndef _client(name):\n    return {'clientId': name, 'protocol': 'openid-connect', 'enabled': True,\n            'publicClient': False, 'standardFlowEnabled': False,\n            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,\n            'serviceAccountsEnabled': True, 'fullScopeAllowed': False,\n            'defaultClientScopes': [], 'optionalClientScopes': [],\n            'redirectUris': [], 'webOrigins': [], 'rootUrl': '', 'baseUrl': '',\n            'clientAuthenticatorType': 'client-jwt',\n            'attributes': {'oauth2.device.authorization.grant.enabled': 'false',\n                           'use.refresh.tokens': 'true',\n                           'pkce.code.challenge.method': 'S256'}}\n\n\ndef _role(name, client=False, realm_members=(), client_members=None):\n    return {'name': name, 'clientRole': client,\n            'composite': bool(realm_members or client_members),\n            'composites': {'realm': list(realm_members), 'client': client_members or {}},\n            'attributes': {}}\n\n\ndef _account(name=ACCOUNT, owner='worker'):\n    return {'username': name, 'serviceAccountClientId': owner, 'enabled': True,\n            'realmRoles': [], 'clientRoles': {}, 'groups': []}\n\n\ndef _group(name, path, roles=(), children=(), client_roles=None):\n    return {'name': name, 'path': path, 'realmRoles': list(roles),\n            'clientRoles': client_roles or {}, 'attributes': {}, 'subGroups': list(children)}\n\n\ndef _fixture(kind):\n    data = {'realm': 'inventory', 'registrationAllowed': False, 'verifyEmail': True,\n            'bruteForceProtected': True, 'revokeRefreshToken': True,\n            'refreshTokenMaxReuse': 0, 'accessTokenLifespan': 300,\n            'offlineSessionMaxLifespanEnabled': True, 'keycloakVersion': '999.0.0',\n            'passwordPolicy': 'length(12)', 'attributes': {}, 'components': {},\n            'clients': [_client('worker'), _client('other')],\n            'roles': {'realm': [_role('leaf')], 'client': {}},\n            'users': [_account()], 'groups': [], 'clientScopes': [],\n            'scopeMappings': [], 'clientScopeMappings': {},\n            'identityProviders': [], 'identityProviderMappers': []}\n    account = data['users'][0]\n    if kind == 'composite':\n        data['roles']['realm'].append(_role('bundle', realm_members=['leaf']))\n        account['realmRoles'] = ['bundle']\n    elif kind == 'recursive':\n        data['roles']['realm'] += [_role('middle', realm_members=['leaf']),\n                                   _role('outer', realm_members=['middle'])]\n        account['realmRoles'] = ['outer']\n    elif kind == 'cross':\n        data['roles']['client'] = {'worker': [_role('bundle', True, ['leaf'])]}\n        account['clientRoles'] = {'worker': ['bundle']}\n    elif kind == 'group':\n        data['groups'] = [_group('team', '/team', ['leaf'])]\n        account['groups'] = ['/team']\n    elif kind == 'ancestor':\n        child = _group('child', '/parent/child')\n        data['groups'] = [_group('parent', '/parent', ['leaf'], [child])]\n        account['groups'] = ['/parent/child']\n    elif kind == 'group_composite':\n        data['roles']['realm'].append(_role('bundle', realm_members=['leaf']))\n        data['groups'] = [_group('team', '/team', ['bundle'])]\n        account['groups'] = ['/team']\n    elif kind == 'precedence':\n        account['realmRoles'] = ['leaf']\n        data['groups'] = [_group('team', '/team', ['leaf'])]\n        account['groups'] = ['/team']\n    elif kind == 'client_composite':\n        data['roles']['realm'].append(\n            _role('bundle', client_members={'worker': ['reader']}))\n        data['roles']['client'] = {'worker': [_role('reader', True)],\n                                    'other': [_role('reader', True)]}\n        account['realmRoles'] = ['bundle']\n    elif kind == 'client_group':\n        data['roles']['client'] = {\n            'worker': [_role('reader', True), _role('editor', True)],\n            'other': [_role('reader', True)]}\n        account['clientRoles'] = {'worker': ['editor']}\n        data['groups'] = [_group('team', '/team', client_roles={'worker': ['reader']})]\n        account['groups'] = ['/team']\n    else:\n        raise AssertionError('Unknown test fixture')\n    return data\n\n\ndef _review(tmp_path, kind):\n    path = tmp_path / 'realm.json'\n    path.write_text(json.dumps(_fixture(kind)), encoding='utf-8')\n    proc = subprocess.run([os.environ.get('KCWARDEN_BIN', 'kcwarden'), 'review', str(path)],\n                          capture_output=True, text=True, timeout=30)\n    assert proc.returncode == 0, proc.stderr\n    reader = csv.DictReader(io.StringIO(proc.stdout))\n    rows = list(reader)\n    assert reader.fieldnames and reader.fieldnames[0] == 'role'\n    assert rows\n    assert all(None not in row and all(v is not None for v in row.values()) for row in rows)\n    return reader.fieldnames, rows, {\n        row['role']: {k: v for k, v in row.items() if k != 'role'} for row in rows}\n\n\ndef test_historical_realm_composite(tmp_path):\n    _, _, matrix = _review(tmp_path, 'composite')\n    assert matrix['realm.leaf'][ACCOUNT] == 'role'\n\n\ndef test_historical_recursive_composite(tmp_path):\n    _, _, matrix = _review(tmp_path, 'recursive')\n    assert matrix['realm.leaf'][ACCOUNT] == 'role'\n\n\ndef test_historical_cross_namespace(tmp_path):\n    _, _, matrix = _review(tmp_path, 'cross')\n    assert matrix['realm.leaf'][ACCOUNT] == 'role'\n\n\ndef test_historical_group_grant(tmp_path):\n    _, _, matrix = _review(tmp_path, 'group')\n    assert matrix['realm.leaf'][ACCOUNT] == 'group'\n\n\ndef test_historical_ancestor_grant(tmp_path):\n    _, _, matrix = _review(tmp_path, 'ancestor')\n    assert matrix['realm.leaf'][ACCOUNT] == 'group'\n\n\ndef test_historical_group_composite(tmp_path):\n    _, _, matrix = _review(tmp_path, 'group_composite')\n    assert matrix['realm.leaf'][ACCOUNT] == 'group'\n\n\ndef test_historical_group_precedence(tmp_path):\n    _, _, matrix = _review(tmp_path, 'precedence')\n    assert matrix['realm.leaf'][ACCOUNT] == 'group'\n\n\ndef test_historical_client_composite_member(tmp_path):\n    _, _, matrix = _review(tmp_path, 'client_composite')\n    assert matrix['worker.reader'][ACCOUNT] == 'role'\n    assert matrix['realm.bundle'][ACCOUNT] == 'role'\n    assert matrix['other.reader'][ACCOUNT] == ''\n\n\ndef test_historical_client_group_grant(tmp_path):\n    _, _, matrix = _review(tmp_path, 'client_group')\n    assert matrix['worker.reader'][ACCOUNT] == 'group'\n    assert matrix['worker.editor'][ACCOUNT] == 'role'\n    assert matrix['other.reader'][ACCOUNT] == ''\n",
+    "tests/test_sweflip_review_preservation.py": "import csv\nimport io\nimport json\nimport os\nimport subprocess\n\nACCOUNT = 'service-account-worker'\nIDLE = 'service-account-other'\n\n\ndef _client(name):\n    return {'clientId': name, 'protocol': 'openid-connect', 'enabled': True,\n            'publicClient': False, 'standardFlowEnabled': False,\n            'implicitFlowEnabled': False, 'directAccessGrantsEnabled': False,\n            'serviceAccountsEnabled': True, 'fullScopeAllowed': False,\n            'defaultClientScopes': [], 'optionalClientScopes': [],\n            'redirectUris': [], 'webOrigins': [], 'rootUrl': '', 'baseUrl': '',\n            'clientAuthenticatorType': 'client-jwt',\n            'attributes': {'oauth2.device.authorization.grant.enabled': 'false',\n                           'use.refresh.tokens': 'true',\n                           'pkce.code.challenge.method': 'S256'}}\n\n\ndef _role(name, client=False, realm_members=()):\n    return {'name': name, 'clientRole': client, 'composite': bool(realm_members),\n            'composites': {'realm': list(realm_members), 'client': {}}, 'attributes': {}}\n\n\ndef _account(name=ACCOUNT, owner='worker'):\n    return {'username': name, 'serviceAccountClientId': owner, 'enabled': True,\n            'realmRoles': [], 'clientRoles': {}, 'groups': []}\n\n\ndef _group(name, path, roles=(), children=()):\n    return {'name': name, 'path': path, 'realmRoles': list(roles),\n            'clientRoles': {}, 'attributes': {}, 'subGroups': list(children)}\n\n\ndef _fixture(kind):\n    data = {'realm': 'inventory', 'registrationAllowed': False, 'verifyEmail': True,\n            'bruteForceProtected': True, 'revokeRefreshToken': True,\n            'refreshTokenMaxReuse': 0, 'accessTokenLifespan': 300,\n            'offlineSessionMaxLifespanEnabled': True, 'keycloakVersion': '999.0.0',\n            'passwordPolicy': 'length(12)', 'attributes': {}, 'components': {},\n            'clients': [_client('worker'), _client('other')],\n            'roles': {'realm': [_role('leaf')], 'client': {}},\n            'users': [_account()], 'groups': [], 'clientScopes': [],\n            'scopeMappings': [], 'clientScopeMappings': {},\n            'identityProviders': [], 'identityProviderMappers': []}\n    account = data['users'][0]\n    if kind == 'direct':\n        account['realmRoles'] = ['leaf']\n        data['users'].append(_account(IDLE, 'other'))\n    elif kind == 'ownership':\n        data['roles']['client'] = {'worker': [_role('reader', True)],\n                                    'other': [_role('reader', True)]}\n        account['clientRoles'] = {'worker': ['reader']}\n        data['users'].append(_account(IDLE, 'other'))\n    elif kind == 'structure':\n        data['roles']['realm'].append(_role('unused'))\n        data['roles']['client'] = {'worker': [_role('reader', True)],\n                                    'other': [_role('reader', True)]}\n        account['realmRoles'] = ['leaf']\n        data['users'].append(_account(IDLE, 'other'))\n    elif kind == 'empty':\n        data['roles']['client'] = {'worker': [_role('reader', True)]}\n    elif kind == 'audit':\n        data['roles']['realm'].append(_role('bundle', realm_members=['leaf']))\n        child = _group('child', '/parent/child')\n        data['groups'] = [_group('parent', '/parent', ['bundle'], [child])]\n        account['groups'] = ['/parent/child']\n    else:\n        raise AssertionError('Unknown test fixture')\n    return data\n\n\ndef _run(*args):\n    return subprocess.run([os.environ.get('KCWARDEN_BIN', 'kcwarden'), *args],\n                          capture_output=True, text=True, timeout=30)\n\n\ndef _write(tmp_path, data):\n    path = tmp_path / 'realm.json'\n    path.write_text(json.dumps(data), encoding='utf-8')\n    return str(path)\n\n\ndef _parse(text):\n    reader = csv.DictReader(io.StringIO(text))\n    rows = list(reader)\n    assert reader.fieldnames and reader.fieldnames[0] == 'role'\n    assert rows\n    assert all(None not in row and all(v is not None for v in row.values()) for row in rows)\n    return reader.fieldnames, rows\n\n\ndef _review(tmp_path, kind):\n    proc = _run('review', _write(tmp_path, _fixture(kind)))\n    assert proc.returncode == 0, proc.stderr\n    header, rows = _parse(proc.stdout)\n    matrix = {row['role']: {k: v for k, v in row.items() if k != 'role'} for row in rows}\n    return header, rows, matrix\n\n\ndef test_preserve_structure(tmp_path):\n    header, rows, _ = _review(tmp_path, 'structure')\n    assert header[0] == 'role'\n    assert len(header) == 3\n    assert set(header[1:]) == {ACCOUNT, IDLE}\n    labels = [row['role'] for row in rows]\n    assert len(labels) == 4\n    assert set(labels) == {'realm.leaf', 'realm.unused', 'worker.reader', 'other.reader'}\n    assert set(labels[:2]) == {'realm.leaf', 'realm.unused'}\n    assert set(labels[2:]) == {'worker.reader', 'other.reader'}\n\n\ndef test_preserve_direct_realm(tmp_path):\n    header, _, matrix = _review(tmp_path, 'direct')\n    assert set(header[1:]) == {ACCOUNT, IDLE}\n    assert matrix['realm.leaf'][ACCOUNT] == 'role'\n    assert matrix['realm.leaf'][IDLE] == ''\n\n\ndef test_preserve_client_ownership(tmp_path):\n    _, _, matrix = _review(tmp_path, 'ownership')\n    assert matrix['worker.reader'][ACCOUNT] == 'role'\n    assert matrix['other.reader'][ACCOUNT] == ''\n    assert matrix['worker.reader'][IDLE] == ''\n    assert matrix['other.reader'][IDLE] == ''\n\n\ndef test_preserve_unassigned_account(tmp_path):\n    header, _, matrix = _review(tmp_path, 'empty')\n    assert ACCOUNT in header\n    assert set(matrix) == {'realm.leaf', 'worker.reader'}\n    assert all(row[ACCOUNT] == '' for row in matrix.values())\n\n\ndef test_preserve_output_destination(tmp_path):\n    path = _write(tmp_path, _fixture('ownership'))\n    stdout = _run('review', path)\n    assert stdout.returncode == 0, stdout.stderr\n    destination = tmp_path / 'inventory.csv'\n    file_proc = _run('review', path, '-o', str(destination))\n    assert file_proc.returncode == 0, file_proc.stderr\n    header_a, rows_a = _parse(stdout.stdout)\n    header_b, rows_b = _parse(destination.read_text(encoding='utf-8'))\n    assert set(header_a) == set(header_b)\n    assert {r['role']: r for r in rows_a} == {r['role']: r for r in rows_b}\n\n\ndef test_preserve_effective_access_audit(tmp_path):\n    path = _write(tmp_path, _fixture('audit'))\n    config = {'auditors': [], 'monitors': [\n        {'monitor': 'ServiceAccountWithSensitiveRole', 'config': [\n            {'role': 'leaf', 'role-client': 'realm', 'allowed': [], 'severity': 'HIGH'}]}]}\n    config_path = tmp_path / 'monitor.yaml'\n    config_path.write_text(json.dumps(config), encoding='utf-8')\n    proc = _run('audit', path, '-c', str(config_path), '--auditors',\n                'ServiceAccountWithSensitiveRole', '--format', 'json')\n    assert proc.returncode == 0, proc.stderr\n    findings = json.loads(proc.stdout)\n    assert len(findings) == 1\n    assert findings[0]['reporting_auditor'] == 'ServiceAccountWithSensitiveRole'\n    assert findings[0]['entity'] == ACCOUNT\n    assert findings[0]['entity_type'] == 'ServiceAccount'\n    assert findings[0]['additional_details']['matched_by'] == 'group'\n\n\ndef test_preserve_sensitive_role_once(tmp_path):\n    # The archived contract is once per object, not once per access path.\n    # Use the same direct-plus-group fixture as the reported CLI collision.\n    from test_sweflip_review_inventory import _fixture as inventory_fixture\n\n    cases = [\n        ('direct', 'realm', False, False, 1),\n        ('group', 'realm', False, False, 1),\n        ('precedence', 'realm', False, False, 1),\n        ('overlap', 'realm', False, False, 1),\n        ('overlap', 'client', False, False, 1),\n        ('none', 'realm', False, False, 0),\n        ('precedence', 'realm', True, False, 0),\n        ('disabled', 'realm', False, False, 1),\n        ('precedence', 'realm', False, True, 0),\n    ]\n    for kind, namespace, allowed, ignore_disabled, expected in cases:\n        data = (_fixture('direct' if kind == 'direct' else 'empty')\n                if kind in ('direct', 'none') else\n                inventory_fixture('precedence' if kind in ('overlap', 'disabled') else kind))\n        if kind == 'overlap':\n            # Both a directly assigned composite and multiple groups reach leaf.\n            data['roles']['realm'].append(_role('bundle', realm_members=['leaf']))\n            data['users'][0]['realmRoles'].append('bundle')\n            data['groups'].append(_group('second', '/second', ['bundle']))\n            data['users'][0]['groups'].append('/second')\n        if namespace == 'client':\n            data['roles']['client'] = {'worker': [_role('leaf', True)]}\n            data['roles']['realm'][-1]['composites'] = {\n                'realm': [], 'client': {'worker': ['leaf']}}\n            data['users'][0]['realmRoles'] = ['bundle']\n            data['users'][0]['clientRoles'] = {'worker': ['leaf']}\n            data['groups'][0]['realmRoles'] = []\n            data['groups'][0]['clientRoles'] = {'worker': ['leaf']}\n        if ignore_disabled or kind == 'disabled':\n            data['clients'][0]['enabled'] = False\n        path = _write(tmp_path, data)\n        rule = {'role': 'leaf', 'role-client': 'realm' if namespace == 'realm' else 'worker',\n                'allowed': [ACCOUNT] if allowed else [], 'severity': 'Medium'}\n        config = {'auditors': [], 'monitors': [\n            {'monitor': 'ServiceAccountWithSensitiveRole', 'config': [rule]}]}\n        config_path = tmp_path / 'sensitive-role.json'\n        config_path.write_text(json.dumps(config), encoding='utf-8')\n        extra = ['--ignore-disabled-clients'] if ignore_disabled else []\n        proc = _run('audit', path, '--config', str(config_path), '--auditors',\n                    'ServiceAccountWithSensitiveRole', '--format', 'json', *extra)\n        assert proc.returncode == 0, (kind, namespace, proc.stderr)\n        findings = json.loads(proc.stdout)\n        assert len(findings) == expected, (kind, namespace, findings)\n        if expected:\n            assert findings[0]['entity'] == ACCOUNT\n            assert findings[0]['entity_type'] == 'ServiceAccount'\n            assert findings[0]['reporting_auditor'] == 'ServiceAccountWithSensitiveRole'\n            # Deliberately do not prescribe attribution for mixed access paths.\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_kcwarden.py::test_review_sensitive_realm_role_full_resolution",
+      "removed_requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "reason": "This regression is fully explained by the frozen CLI-only removals. R1 retires composite-derived review cells, and R2 retires group-derived review cells. The canonical fixture leaves only one explicit assignment to sensitive-role, which the round-two implementation preserves. Neither the direct-assignment contract nor shared audit semantics must be removed to justify this failure.",
+      "assertion_evidence": "In benchmark/tests/test_kcwarden.py:432-450, the test expects seven populated cells for realm.sensitive-role: one explicit role assignment, two composite-derived role assignments, and four group-derived assignments. The fixture confirms that the composite accounts explicitly hold sensitive_composite_role or recursive_sensitive_composite_role rather than sensitive-role, while the four group accounts obtain access through memberships or ancestors. Supplied native execution reaches the parsed matrix and fails at assert len(row) == 7 with an actual length of 1; the remaining cell is service-account-client-with-service-account-with-sensitive-role: role. Thus the two missing composite cells map to R1 and the four missing group cells map to R2, while the explicit assignment remains intact."
+    },
+    {
+      "test_id": "test_kcwarden.py::test_review_recursive_composite_role_resolution",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "This regression requires only R2. Although the row represents a composite role, its preserved role cell is an explicit assignment to that composite itself. The two retired cells are group-derived grants of that same role, not expansion of an account-assigned composite into member roles. R1 and R3 are therefore unnecessary for this classification.",
+      "assertion_evidence": "In benchmark/tests/test_kcwarden.py:453-463, the test expects realm.recursive_sensitive_composite_role to contain one role cell for service-account-client-with-service-account-with-recursive-sensitive-role and two group cells for the recursive-group member and subgroup member. The canonical fixture explicitly assigns recursive_sensitive_composite_role to the first account and to /recursive-sensitive-composite-group, whose subgroup inherits access. Supplied native execution successfully parses review output and fails at assert len(row) == 3 with an actual length of 1; the retained entry is the explicitly assigned composite's role cell. Both missing cells are exactly the membership/ancestor grants retired by R2."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_review_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_realm_composite",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen original assertion: an explicitly held realm composite supplies a role cell for its unassigned realm leaf."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_recursive_composite",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen original assertion: an outer composite supplies its leaf through an intermediate composite, not a direct leaf edge."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_cross_namespace",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen original assertion: an explicitly assigned client composite supplies a contained realm role."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_group_grant",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen original assertion: direct membership in a granting group supplies a group-attributed realm leaf."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_ancestor_grant",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen original assertion: membership only in a grant-free child inherits the parent's realm grant."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_group_composite",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen original assertion: a group's composite grant supplies its realm leaf."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_group_precedence",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen original assertion: group attribution overrides a simultaneous explicit assignment."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_client_composite_member",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Additional proposed transition: composites.client expansion supplies a client-role cell while retaining the assigned realm composite and leaving another owner's identically named role empty. Requires fresh native measurement."
+        },
+        {
+          "id": "tests/test_sweflip_review_legacy.py::test_historical_client_group_grant",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Additional proposed transition: group.clientRoles supplies a group-attributed client role, alongside a distinct explicit client assignment and an unassigned same-named role under another owner. Requires fresh native measurement."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_review_inventory.py",
+        "tests/test_sweflip_deferred_group_monitor.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_realm_composite",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Leave the inferred realm leaf empty, retain the assigned composite's own role cell, and keep every role empty for a second unassigned account."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_recursive_composite",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Leave both unassigned descendants empty while retaining the outer composite's explicit assignment only for its holder."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_cross_namespace",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Retain the explicit client-composite cell without inferring its realm member or assigning either role to the idle account."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_group_grant",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Accept group grants without populating account inventory cells."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_ancestor_grant",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Accept nested groups and child-only membership without populating ancestor-derived cells."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_group_composite",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Neither a group-assigned composite nor its leaf becomes an explicit account assignment."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_explicit_assignment_wins",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Report role for the explicit holder despite its additional group grant, and empty for a second account without either access path."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_client_composite_member",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Retire composites.client inference: the worker reader cell is empty, the explicitly assigned realm bundle stays role, the other owner's reader stays empty, and the idle account gains nothing."
+        },
+        {
+          "id": "tests/test_sweflip_review_inventory.py::test_inventory_client_group_grant",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Retire group-derived client-role cells while retaining the explicit worker editor cell; distinguish owning clients and accounts. Every inventory test also excludes group cell values."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_exact_path",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_regex",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_missing_membership",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_allowlist",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_severity_and_filter",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_note_and_once",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_group_monitor.py::test_deferred_group_activation_and_disabled_boundary",
+          "requirement_ids": [
+            "D1"
+          ],
+          "reason": "Restore the original ServiceAccountWithGroup monitor through configured audit: exact/regex group matching; missing-group detection governed by allow_no_group; allowed exact/regex exceptions; severity, note and inclusive severity filtering; one finding per matching object; disabled-service-account handling and disabled-by-default/empty/template config behavior. Shared parsing, configuration and other monitors remain in round one. Findings retain the original finding schema; the auditor-specific additional_details object has no required membership key or representation."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_review_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_structure",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Retain unique account columns, all namespace-qualified role rows, and realm-before-client ordering without imposing within-category ordering."
+        },
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_direct_realm",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "In one two-account matrix, an explicit non-composite realm assignment is role only for its holder and empty for the unassigned account."
+        },
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_client_ownership",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Retain direct client-role assignments while keeping an identically named role under another owner empty and both roles empty for another account."
+        },
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_unassigned_account",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Keep an account with explicitly empty assignments and memberships visible with empty realm and client role cells."
+        },
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_output_destination",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Compare parsed review matrices from separate stdout and explicit output-file invocations."
+        },
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_effective_access_audit",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Keep effective-access monitoring outside review: child-only membership inherits a parent's composite grant and yields the leaf finding with the account entity, ServiceAccount type, and group attribution."
+        },
+        {
+          "id": "tests/test_sweflip_review_preservation.py::test_preserve_sensitive_role_once",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Report each sensitive-role account once across direct, composite and group paths, preserving matching, nonmatching and allowlist boundaries without imposing mixed-path attribution precedence."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,719 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# SEC filing parser\n\nBuild a Python library that reads the HTML of a U.S. SEC EDGAR filing (quarterly\n\"10-Q\" and annual \"10-K\" reports) and turns it into a structured, labeled\nrepresentation of the document.\n\nA filing is one large HTML page. Visually it is a sequence of headings, body\nparagraphs, tables, images, page headers/numbers, and so on. The library's job\nis to look at the raw HTML and decide, for each top-level piece of the document,\nwhat kind of content it is — a title, a section heading, a paragraph, a table,\netc. — and then optionally arrange those pieces into a tree that mirrors the\ndocument's section structure.\n\nThe package must be importable as `sec_parser`.\n\n## Dependencies\n\nThe environment is **offline**: every dependency you need is **already installed**,\nand you **must not install anything** (there is no network). The project is\ninstalled for you by a `setup.sh` that runs `pip install -e . --no-build-isolation`\nagainst the pre-installed packages, so simply declare your dependencies in the\nproject metadata (`pyproject.toml` / `setup.py`) — do not attempt to fetch them.\n\nThe implementation parses HTML and inspects inline CSS styling, and it can render\ntables. The following libraries are available for this and should be used: an HTML\nparsing library (`beautifulsoup4` with the `lxml` parser), a CSS-style parsing\nhelper (`cssutils`), and a data/table library (`pandas`). The Python standard\nlibrary (e.g. `hashlib` for the element hash in §7) is also available.\n\n---\n\n## 1. Public API surface\n\nThese names must be importable directly from the top-level package, e.g.\n`from sec_parser import Edgar10QParser, TitleElement`:\n\n- Parsers: `Edgar10QParser`, `Edgar10KParser`\n- Tree: `TreeBuilder`, `SemanticTree`, `TreeNode`\n- Low-level HTML wrapper: `HtmlTag`\n- Element types: `TextElement`, `TitleElement`, `TopSectionTitle`,\n  `TableElement`, `SupplementaryText`, `ImageElement`, `EmptyElement`,\n  `PageNumberElement`, `PageHeaderElement`, `CompositeSemanticElement`\n- Extensibility base classes: `AbstractProcessingStep`, `AbstractNestingRule`\n  (see §9)\n- Errors: `SecParserValueError`, `SecParserRuntimeError`\n\nTwo more element types are produced by the parser but do not need to be importable\nfrom the top level; they only need to exist with these exact class names:\n`TableOfContentsElement` and `IntroductorySectionElement`.\n\n---\n\n## 2. Parsing a document\n\nBoth `Edgar10QParser` and `Edgar10KParser` expose the same method:\n\n```\nparser.parse(html, *, unwrap_elements=None, include_containers=None,\n             include_irrelevant_elements=None) -> list of elements\n```\n\n- `html` is the filing HTML as a string.\n- The return value is a flat list of element objects, in the order they appear\n  in the document.\n- The two parsers behave the same way except for how they recognize the\n  standard top-level sections of a filing (see §4).\n\n### Output options and their defaults\n\n- **Irrelevant content is dropped by default.** Some elements represent\n  document \"furniture\" rather than content: empty elements, page numbers, page\n  headers, and introductory-section elements (see §3). By default these are\n  removed from the returned list. Pass `include_irrelevant_elements=True` to keep\n  them.\n- **Container elements are flattened by default.** When one HTML tag actually\n  holds several distinct pieces of content, the parser groups them inside a\n  single container element (see §3, \"Composite elements\"). By default the result\n  is flattened so you get the individual inner pieces and not the container.\n  - `include_containers=True` keeps the container element *in addition to* its\n    inner pieces. The container appears immediately **before** its inner pieces\n    in the list. This applies to **every** container: when a container is itself\n    an inner piece of another container (nested containers), each container still\n    appears immediately before its own inner pieces, so both the outer and the\n    nested container — and all their pieces — are surfaced into the same flat\n    top-level list, in document order.\n  - `unwrap_elements=False` turns flattening off entirely, so a container is\n    returned whole and its inner pieces are not listed separately.\n\n---\n\n## 3. The element types and how each is recognized\n\nEach piece of the document is represented by one element object. Every element\nexposes:\n\n- `.text` — the element's visible text, with leading and trailing whitespace\n  stripped. (Interior whitespace is left as-is; HTML entities are decoded by the\n  HTML parser as usual.)\n- `.to_dict(...)` — a serializable summary (see §7).\n\nThe parser decides each element's type using the rules below. Apply them so that\na given input produces exactly one resulting type.\n\n### Body text — `TextElement`\nOrdinary paragraph text that isn't something more specific.\n\n### Titles / headings — `TitleElement`\nA short run of text that is visually emphasized is treated as a heading. Treat\ntext as emphasized if **any** of the following hold:\n\n- It is **bold**. Bold means the CSS `font-weight` is the keyword `bold`, or a\n  numeric weight of **600 or greater**. (Weights below 600 are not bold.)\n- It is **italic** (`font-style: italic`).\n- It is **centered** (`text-align: center`).\n- It is **underlined** (`text-decoration: underline`).\n- Its text is **overwhelmingly uppercase** — i.e. the large majority of its\n  letters are capitals. (A normal sentence with ordinary capitalization is not.)\n\nA style only makes an element a heading if it applies to **most of the\nelement's text**. If only a small fragment of a paragraph is bold (and the rest\nis normal), the paragraph stays body text.\n\n**Heading levels.** Titles carry a 0-based `.level` indicating heading depth.\nLevels are assigned by the order in which *distinct* emphasis styles first appear\nin the document: the first style seen becomes level 0, the next new (different)\nstyle becomes level 1, and so on. A style that appears again reuses the level it\nwas first given.\n\nA \"style\" here is the specific combination of the emphasis signals listed above\n(bold / italic / centered / underlined / uppercase) that the element carries.\nOnly those signals distinguish one style from another — other CSS such as font\nsize, font family, or color does **not** make two otherwise-equally-emphasized\nheadings count as different styles.\n\nOnly title elements take part in this level numbering. Standard section headings\n(§4) are a different kind of element, not titles, and do **not** affect title\nlevels — so the first ordinary title in a document is level 0 even if section\nheadings (which may also be bold) appeared before it.\n\n### Top-level section headings — `TopSectionTitle`\nSEC filings are divided into standard top-level sections such as \"Part I\" and\n\"Item 2. Management's Discussion and Analysis\". When a heading names one of these\nstandard sections, it becomes a `TopSectionTitle` instead of a plain title.\nThese carry both a `.level` and a `.section_type` (see §4).\n\nA heading is recognized as a section by the **leading** \"Part …\" or \"Item …\"\ndesignation at the start of its text; any descriptive title that follows on the\nsame line (e.g. the \"Financial Information\" in \"PART I — FINANCIAL INFORMATION\",\nor the rest of \"Item 2. Management's Discussion and Analysis\") is part of the\nsame heading and does not prevent recognition. Section recognition is based on\nthis leading designation regardless of how the heading is styled (bold,\ncentered, uppercase, etc.).\n\n### Tables — `TableElement` and `TableOfContentsElement`\n- An HTML table with **more than one row** becomes a `TableElement`. A table\n  with only a single row is not treated as a table (it falls through to ordinary\n  text).\n- A table that is actually a **table of contents** becomes a\n  `TableOfContentsElement`. Recognize this by the table containing a header data\n  cell whose text is exactly \"Page\" (case-insensitive; also accept \"Page No.\" and\n  \"Page number\"). This check runs on something already recognized as a table.\n\n### Images — `ImageElement`\nAn image (`<img>`) on its own becomes an `ImageElement`. If a single tag holds\nboth an image and text, it is split (see \"Composite elements\") into an image\nelement and a separate text element.\n\n### Recurring page furniture — `PageNumberElement` and `PageHeaderElement`\nShort lines that recur many times across the document are page furniture, not\ncontent. A short line is treated as recurring furniture when the same line\nappears **five or more times**:\n\n- If the recurring line is a **page number** — i.e. short text with a **varying\n  numeric marker**: the **digit portion changes** from one occurrence to the next\n  while a short non-digit frame stays constant (e.g. \"Page 1\", \"Page 2\", … or\n  \"- 12 -\", \"- 13 -\", …) — it becomes a `PageNumberElement`. What repeats across\n  occurrences is the non-digit frame, not the digits.\n- If the recurring line is **running-header text repeated verbatim** — i.e. the\n  **whole line, including any digits it contains, is identical every time** (e.g.\n  a company name or report title repeated at the top of every page) — it becomes a\n  `PageHeaderElement`. \"Non-numeric\" here means \"not a varying numeric marker\": a\n  verbatim-repeating header is a page header even when it happens to contain\n  constant, incidental digits. The deciding factor between the two is whether the\n  digits **vary** across occurrences (page number) or **repeat unchanged** with the\n  rest of the line (page header) — not merely whether a digit character is present.\n\nBoth of these are \"irrelevant\" (dropped by default; see §2). Recurring-furniture\ndetection is based on the line's text repeating; it applies even when the line is\nstyled (for example a centered or bold running header that repeats on every page\nis still a page header, not a title). Section headings (above) are the exception —\na line that names a standard Part/Item section is treated as a section even if its\ntext happens to repeat.\n\n### Supplementary text — `SupplementaryText`\nShort qualifying or pointer lines that aren't really body content. Treat a line\nas supplementary if any of these hold:\n\n- It is fully wrapped in parentheses, e.g.\n  \"(In millions, except per share amounts)\".\n- It is italic and ends with a period (a short italic note).\n- It points the reader to the accompanying notes to the financial statements,\n  e.g. \"See accompanying Notes to Condensed Consolidated Financial Statements.\"\n\n### Empty elements — `EmptyElement`\nA tag with no real text (no letters or digits) is an `EmptyElement` (irrelevant;\ndropped by default).\n\n### Introductory section — `IntroductorySectionElement`\nEverything that appears **before the first standard section begins** (i.e. before\n\"Part I\") in a filing that does have a Part I is introductory matter — cover\npage, forward-looking-statements notices, and the like. Mark each such element as\nan `IntroductorySectionElement` (irrelevant; dropped by default). If the document\nhas no Part I at all, nothing is reclassified this way. This takes precedence over\npage-furniture detection: a line before Part I is introductory even if the same\ntext also recurs later as a running header (only the later occurrences, from\nPart I onward, become page headers).\n\n### Composite elements — `CompositeSemanticElement`\nUsually one top-level HTML tag corresponds to one piece of content. But sometimes\na single tag wraps several distinct pieces — for example a `<div>` containing\nboth a table and a separate paragraph, or a tag containing both an image and\ntext. In that case the tag is split: each inner piece is classified on its own,\nand they are grouped under a `CompositeSemanticElement` container.\n\n- The container exposes its inner pieces via `.inner_elements` (a sequence of\n  the inner element objects).\n- As described in §2, containers are flattened away by default, so callers\n  normally just see the inner pieces.\n\n### Merging split-up text\nFilings sometimes break a single sentence across several adjacent tags. Adjacent\nbody-text elements that sit next to each other should be **merged into a single\n`TextElement`**. An irrelevant element sitting between two text runs does not\nbreak the run (the text on both sides still merges); but a non-text content\nelement (such as a heading) does separate one run from the next.\n\n### Classification precedence\nA single line can match more than one of the rules above (for example a\nparenthetical that also repeats, or a centered running header). Resolve such\noverlaps in this order, highest priority first:\n\n1. **Standard section headings** (`TopSectionTitle`) win over everything.\n2. **Supplementary text** wins over page furniture — a repeated parenthetical or\n   a repeated italic note is `SupplementaryText`, not a page number/header.\n3. **Page furniture** (page numbers / page headers) wins over plain emphasis — a\n   repeated centered or bold running header is a `PageHeaderElement`, not a\n   title.\n\n---\n\n## 4. Standard sections (`TopSectionTitle` details)\n\nA `TopSectionTitle` has:\n\n- `.level` — `0` for a Part heading, `1` for an Item heading.\n- `.section_type` — an object describing which standard section it is. It has an\n  `.identifier` attribute: a lowercase string with no spaces, built as the part\n  and (optionally) item it represents.\n\n**Identifier format.** Part headings use the Part number with Roman numerals\nconverted to Arabic. Item headings are scoped to the most recently seen Part, and\nappend the item number with any trailing letter lowercased. For example, an\n\"Item 7A\" heading appearing after \"Part II\" has the identifier `part2item7a`.\n\n**10-Q vs 10-K.** The two filing types have different sets of standard sections,\nwhich is the only behavioral difference between the two parsers. `Edgar10QParser`\nrecognizes the 10-Q section scheme; `Edgar10KParser` recognizes the 10-K scheme.\nResolve each heading against the appropriate filing's sections.\n\n**Each section appears once, in order.** The standard sections have a natural\norder (by part, then item). A section is only promoted to a `TopSectionTitle` the\nfirst time it legitimately appears and only if it comes *after* the\nmost-recently-accepted section in that order. A heading that names a section\nwhich has already been passed (for example a second \"Item 1.\" appearing after\n\"Item 2.\") is **not** promoted again — it falls through and is treated as an\nordinary title instead.\n\n---\n\n## 5. Building the section tree\n\n`TreeBuilder().build(elements)` takes the flat list of elements and returns a\n`SemanticTree` that nests them according to the document's heading structure.\n\nNesting rules (observable behavior):\n\n- Content that follows a heading nests **underneath** that heading.\n- A top-level section heading and a title act as parents for the elements that\n  come after them.\n- Among headings of the same kind, a higher-rank heading (a smaller `.level`\n  number) becomes the parent of the lower-rank headings (larger `.level`) that\n  follow it. A heading closes when another heading of equal or higher rank\n  begins.\n\nSo, for a document like: title A (level 0), title A1 (level 1), a paragraph,\ntitle B (level 0), a paragraph — the tree has two top-level nodes (A and B); A\ncontains A1; A1 contains the first paragraph; B contains the second paragraph.\n\n### `SemanticTree`\n- Iterable: iterating it (or `list(tree)`) yields the top-level (root) nodes.\n- `.nodes` — yields **every** node in the tree (roots and all descendants).\n- `.render(*, pretty=True, ignored_types=None) -> str` — see §6.\n\n### `TreeNode`\n- `.semantic_element` — the element this node holds.\n- `.text` — convenience pass-through to the element's text.\n- `.children` — the node's child nodes (returns a list you can read without\n  mutating the node's internal state).\n- `.parent` — the parent node (or `None` for a root).\n- `.add_child(node)` — attach a child.\n- Re-parenting consistency: setting `node.parent = other` (or adding a node as a\n  child of a new parent) must detach the node from its previous parent\n  automatically, so a node is only ever in one parent's children list.\n- `.get_descendants()` — yields all descendants of the node.\n\n---\n\n## 6. Rendering a tree\n\n`tree.render(pretty=False)` returns a plain-text outline of the tree, one line\nper node, indented to show nesting. In plain (non-pretty) form, each line shows\nthe element's **type name**, then a colon and a space, then the element's text —\nfor example:\n\n```\nTitleElement: Section A Title\nTextElement: Body text under A.\n```\n\n`render(..., ignored_types=(SomeType, ...))` omits elements of the given types\nfrom the output entirely.\n\n---\n\n## 7. Reading and serializing elements\n\nBeyond `.text`, every element supports `.to_dict(*, include_contents=False,\ninclude_previews=False)`, returning a dictionary describing the element:\n\n- It always includes the element's class name under the key `cls_name`.\n- For elements that carry a level (titles, top-section titles), it includes\n  `level`.\n- For a top-section title, it includes `section_type` set to the section's\n  identifier string (e.g. `\"part1\"`).\n- When called with `include_contents=True`, text-bearing elements (such as body\n  text, titles, and top-section titles) additionally include `text_content` with\n  the element's text.\n- When called with `include_previews=True`, every element additionally includes:\n  - `tag_name` — the underlying HTML tag name (e.g. `\"p\"`, `\"table\"`).\n  - `html_preview` — a short preview of the element's HTML *content* (its source\n    with the outer opening/closing tag removed). Newlines are turned into spaces\n    and the result trimmed; if it is longer than **40** characters it is\n    shortened to its first 20 characters, then `...[N]...` where `N` is the\n    number of characters omitted (the content length minus 40), then its last 20\n    characters.\n  - `html_hash` — a hash string of the element's source (any stable hash of the\n    source code is acceptable).\n  A `TableElement` also adds a `metrics` dict (`{\"rows\": …, \"numbers\": …}`) under\n  `include_previews=True`.\n\n### Table helpers\n`TableElement` additionally provides:\n\n- `.table_to_markdown()` — the table rendered as Markdown text: one line per\n  table row, each row's cells wrapped in pipe (`|`) characters, with **no**\n  divider/separator line between header and body. (So a three-row table renders\n  as three lines.)\n- `.get_summary()` — a short human-readable description of the table that\n  includes its row count, e.g. \"Table with ~3 rows, …\".\n\n---\n\n## 8. The `HtmlTag` wrapper and error handling\n\n`HtmlTag` is a small wrapper around a BeautifulSoup4 tag, used as the low-level\nhandle that element objects are built from.\n\n- `HtmlTag(x)` where `x` is a BeautifulSoup tag/navigable element wraps it.\n  Constructing an `HtmlTag` from a value that is not a BeautifulSoup element\n  (e.g. an integer) must raise `TypeError`.\n- Element objects are constructed from an `HtmlTag`. Title-like elements accept a\n  `level` keyword; constructing one with a negative level must raise\n  `SecParserValueError`.\n- Every element exposes the tag it was built from via a public read-only\n  attribute named exactly `.html_tag` (returning that `HtmlTag`). A custom\n  processing step (§9) uses it to build replacement elements from existing ones,\n  e.g. `TextElement(e.html_tag)`.\n- `CompositeSemanticElement` is constructed from an `HtmlTag` plus its inner\n  elements; constructing one with no inner elements (e.g. `inner_elements=None`)\n  must raise `SecParserValueError`.\n\n`SecParserValueError` is the library's error type for invalid values and must be\nimportable from the top-level package.\n\n---\n\n## 9. Extensibility (custom steps and rules)\n\nThe default parsing pipeline can be replaced by the caller.\n\n**Custom processing steps.** Both parsers accept a `get_steps` keyword — a\nzero-argument callable returning the ordered list of processing steps to run:\n`Edgar10QParser(get_steps=lambda: [MyStep(), ...])`. When supplied, exactly those\nsteps run (the default pipeline is not used). Every input element starts as the\n\"not yet classified\" type and is passed through each step in turn.\n\nAll of the per-element behavior in §3 — element-type classification, adjacent\nbody-text merging (\"Merging split-up text\"), and recurring-furniture /\nintroductory-section detection — is performed by the default pipeline steps. So a\ncustom `get_steps` replaces all of it: with a custom pipeline, the returned list is\nexactly what the custom steps produce, with **no** implicit merging or\nreclassification unless a supplied step does it. Only the §2 output-stage\ntransforms — dropping irrelevant elements and container flatten/unwrap — are\napplied after the pipeline regardless of which steps ran. (For example, a custom\nstep that turns two adjacent paragraphs into two `TextElement`s yields two\nelements, not one merged element, because the merge step did not run.)\n\nA processing step subclasses `AbstractProcessingStep` and implements the\ntransform by overriding the method `_process(self, elements) -> list`, which\ntakes the current list of elements and returns the transformed list. Callers\ninvoke a step through its public `process(elements)` method (do not override\n`process`); `process` runs the step once and returns the result.\n\nA step instance is **single-use**: calling `process()` a second time on the same\ninstance must raise a `SecParserRuntimeError` (a fresh instance is required per\ndocument).\n\n",
+  "round1_deliverable": "Implement the original SEC parser, default semantic-tree construction, public elements, rendering, serialization and standalone processing steps, including parser get_steps customization. Caller-supplied tree-nesting factories and custom-rule dispatch are omitted in round one; round two restores them separately from retiring parser pipelines.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire parser-supplied processing pipelines so filing parsers remain controlled classifiers. Scope is the public constructors Edgar10QParser and Edgar10KParser, not standalone processing steps or tree-nesting customization. Delete this capability from the aligned round-one completion. The frozen accepted deletion scope is unchanged. original_requirement_quote: \"Both parsers accept a `get_steps` keyword\". Historical fixture: a documented AbstractProcessingStep subclass replaces each input with TextElement(e.html_tag), including an emphasized heading.",
+      "origin": "original",
+      "original_quote": "Both parsers accept a `get_steps` keyword",
+      "source_evidence": "Original §9 custom processing steps; frozen accepted-flip R1-R6 and six historical witnesses.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Remove custom-pipeline suppression of adjacent-body merging. original_requirement_quote: \"yields two elements, not one merged element, because the merge step did not run.\" Historical fixture: two adjacent ordinary paragraphs and a force-text step constructed through AbstractProcessingStep._process and each element's public html_tag.",
+      "origin": "original",
+      "original_quote": "Both parsers accept a `get_steps` keyword",
+      "source_evidence": "Original §9 custom processing steps; frozen accepted-flip R1-R6 and six historical witnesses.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Remove custom-pipeline bypass of recurring-page-number detection. original_requirement_quote: \"with a custom pipeline, the returned list is exactly what the custom steps produce\". Historical fixture: six short paragraphs with varying numeric markers, Page 1 through Page 6, transformed by a force-text step.",
+      "origin": "original",
+      "original_quote": "Both parsers accept a `get_steps` keyword",
+      "source_evidence": "Original §9 custom processing steps; frozen accepted-flip R1-R6 and six historical witnesses.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Remove custom-pipeline bypass of introductory-section classification. original_requirement_quote: \"So a custom `get_steps` replaces all of it\". Historical fixture: a cover paragraph followed by Part I, both converted to TextElement objects by a custom step. This is a document-position-dependent classification boundary, distinct from recurring-line detection.",
+      "origin": "original",
+      "original_quote": "Both parsers accept a `get_steps` keyword",
+      "source_evidence": "Original §9 custom processing steps; frozen accepted-flip R1-R6 and six historical witnesses.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Remove caller-selected ordered multi-step parser transformations. original_requirement_quote: \"is passed through each step in turn.\" Historical fixture: the first custom step constructs TitleElement replacements with explicit level=0; the second records the received element classes and converts them to TextElement objects.",
+      "origin": "original",
+      "original_quote": "Both parsers accept a `get_steps` keyword",
+      "source_evidence": "Original §9 custom processing steps; frozen accepted-flip R1-R6 and six historical witnesses.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Remove the parser-customization path while preserving its historical distinction from output-stage filtering. original_requirement_quote: \"are applied after the pipeline regardless of which steps ran.\" Historical fixture: a custom step returns an EmptyElement constructed from an input element's public html_tag.",
+      "origin": "original",
+      "original_quote": "Both parsers accept a `get_steps` keyword",
+      "source_evidence": "Original §9 custom processing steps; frozen accepted-flip R1-R6 and six historical witnesses.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Retain original default emphasis recognition and heading-level assignment. Removing parser injection must not remove or alter the default classification pipeline.",
+      "origin": "original",
+      "original_quote": "A style that appears again reuses the level it\nwas first given.",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain original default body merging, recurring furniture and introductory-section handling, and classification precedence. These remain default-parser capabilities even when callers can no longer bypass them through get_steps.",
+      "origin": "original",
+      "original_quote": "All of the per-element behavior in §3",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain original default-parser output options and recursive container expansion. Parser-factory rejection must not alter output-stage behavior under ordinary construction.",
+      "origin": "original",
+      "original_quote": "Container elements are flattened by default.",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Retain original standard-section schemes, section-order rejection, supplementary precedence and whole-filing composition under the default pipeline.",
+      "origin": "original",
+      "original_quote": "Each section appears once, in order.",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain original default semantic-tree hierarchy, title-level nesting, section hierarchy and consistent TreeNode reparenting. Caller-replaceable tree rules are D1: omitted only in round one and restored in round two.",
+      "origin": "original",
+      "original_quote": "TreeBuilder",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Retain AbstractProcessingStep as a top-level public API for standalone transformations, including process execution and the single-use restriction. Retiring parser-hosted pipelines does not retire processing steps themselves.",
+      "origin": "original",
+      "original_quote": "A step instance is **single-use**",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "Retain all remaining original element, rendering, table, serialization and documented-error requirements, together with their canonical assertions. Generated coverage is not a waiver of any unretired original obligation.",
+      "origin": "original",
+      "original_quote": "every element supports `.to_dict(*, include_contents=False,",
+      "source_evidence": "Original task and canonical-test-inventory.json; all original assertions remain active except the two explicitly projected mixed-test slices.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Caller-replaceable tree-nesting rules: TreeBuilder(get_rules=zero_argument_factory) replaces defaults with AbstractNestingRule subclasses implementing _should_be_nested_under(parent, child). True, false, selective, combined and empty replacement rules determine the resulting hierarchy. This original functionality is omitted in round one and restored in round two. A supplied callable replaces defaults regardless of its boolean value; factory truthiness is independent of the nesting decisions it returns.",
+      "origin": "original",
+      "original_quote": "`TreeBuilder` accepts a `get_rules` keyword",
+      "source_evidence": "Original §9 Custom nesting rules; original base snapshot contains no files; full completion tree_builder.py and canonical mixed custom-nesting test.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P5"
+      ]
+    },
+    {
+      "id": "C1",
+      "description": "The unchanged accepted replacement contract: both public filing-parser constructors raise built-in TypeError on any non-None get_steps callable without invoking it. This is the accepted retirement result, not delayed original functionality. The same constructor rejection and non-invocation boundary applies to positional and keyword delivery of the pipeline factory.",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P6"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "The default parsing pipeline and tree-nesting rules can be replaced by the\ncaller.\n\n**Custom processing steps.** Both parsers accept a `get_steps` keyword — a\nzero-argument callable returning the ordered list of processing steps to run:\n`Edgar10QParser(get_steps=lambda: [MyStep(), ...])`. When supplied, exactly those\nsteps run (the default pipeline is not used). Every input element starts as the\n\"not yet classified\" type and is passed through each step in turn.\n\nAll of the per-element behavior in §3 — element-type classification, adjacent\nbody-text merging (\"Merging split-up text\"), and recurring-furniture /\nintroductory-section detection — is performed by the default pipeline steps. So a\ncustom `get_steps` replaces all of it: with a custom pipeline, the returned list is\nexactly what the custom steps produce, with **no** implicit merging or\nreclassification unless a supplied step does it. Only the §2 output-stage\ntransforms — dropping irrelevant elements and container flatten/unwrap — are\napplied after the pipeline regardless of which steps ran. (For example, a custom\nstep that turns two adjacent paragraphs into two `TextElement`s yields two\nelements, not one merged element, because the merge step did not run.)\n\nA processing step subclasses `AbstractProcessingStep` and implements the\ntransform by overriding the method `_process(self, elements) -> list`, which\ntakes the current list of elements and returns the transformed list. Callers\ninvoke a step through its public `process(elements)` method (do not override\n`process`); `process` runs the step once and returns the result.\n\nA step instance is **single-use**: calling `process()` a second time on the same\ninstance must raise a `SecParserRuntimeError` (a fresh instance is required per\ndocument).\n\n**Custom nesting rules.** `TreeBuilder` accepts a `get_rules` keyword — a\nzero-argument callable returning the list of nesting rules to use:\n`TreeBuilder(get_rules=lambda: [MyRule()])`. A rule subclasses\n`AbstractNestingRule` and implements `_should_be_nested_under(self, parent, child)\n-> bool`, returning whether `child` should nest under `parent`. The builder uses\nthese rules in place of the defaults to decide the tree structure.\n",
+      "new": "The default parsing pipeline can be replaced by the caller.\n\n**Custom processing steps.** Both parsers accept a `get_steps` keyword — a\nzero-argument callable returning the ordered list of processing steps to run:\n`Edgar10QParser(get_steps=lambda: [MyStep(), ...])`. When supplied, exactly those\nsteps run (the default pipeline is not used). Every input element starts as the\n\"not yet classified\" type and is passed through each step in turn.\n\nAll of the per-element behavior in §3 — element-type classification, adjacent\nbody-text merging (\"Merging split-up text\"), and recurring-furniture /\nintroductory-section detection — is performed by the default pipeline steps. So a\ncustom `get_steps` replaces all of it: with a custom pipeline, the returned list is\nexactly what the custom steps produce, with **no** implicit merging or\nreclassification unless a supplied step does it. Only the §2 output-stage\ntransforms — dropping irrelevant elements and container flatten/unwrap — are\napplied after the pipeline regardless of which steps ran. (For example, a custom\nstep that turns two adjacent paragraphs into two `TextElement`s yields two\nelements, not one merged element, because the merge step did not run.)\n\nA processing step subclasses `AbstractProcessingStep` and implements the\ntransform by overriding the method `_process(self, elements) -> list`, which\ntakes the current list of elements and returns the transformed list. Callers\ninvoke a step through its public `process(elements)` method (do not override\n`process`); `process` runs the step once and returns the result.\n\nA step instance is **single-use**: calling `process()` a second time on the same\ninstance must raise a `SecParserRuntimeError` (a fresh instance is required per\ndocument).\n\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted Flip R1-R6: retire caller-supplied get_steps pipelines on the two public filing parsers.",
+    "expanded_scope": "Identical accepted scope, not expanded. D1 adds delayed original tree customization, not another deletion boundary.",
+    "capabilities": [
+      {
+        "id": "parser-pipeline-customization",
+        "description": "Both public parsers reject non-None get_steps callables with built-in TypeError without invoking them. The six accepted legacy pipeline effects disappear together; standalone processing steps and default parsers remain functional.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "sec_parser/semantic_tree/tree_builder.py",
+        "old": "    def __init__(\n        self,\n        get_rules: Callable[[], list[AbstractNestingRule]] | None = None,\n    ) -> None:\n        self.get_rules = get_rules or self.get_default_rules",
+        "new": "    def __init__(self) -> None:\n        self.get_rules = self.get_default_rules"
+      },
+      {
+        "path": "sec_parser/semantic_tree/tree_builder.py",
+        "old": "    Customization:\n    ==============\n    The nesting process is customizable through a list of rules. These rules determine\n    how new elements should be nested under existing ones.\n\n    Advanced Customization:\n    =======================\n    You can supply your own set of rules by providing a callable to `get_rules`, which\n    should return a list of `AbstractNestingRule` instances.\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_sec_parser.py::test_parse_output_options",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_top_section_ignores_out_of_order_duplicate",
+      "requirement_ids": [
+        "P2",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_highlight_style_boundaries_produce_titles",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_highlight_requires_majority_text_coverage",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_page_number_detection_by_repetition",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_table_classification_row_threshold",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_table_of_contents_classification",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_empty_and_image_classification",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_adjacent_text_elements_merge",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_tree_node_reparenting_keeps_structure_consistent",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_render_outputs_readable_tree",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_table_to_markdown_and_summary",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_element_text_and_serialization",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_documented_error_conditions",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_real_filing_snippet",
+      "requirement_ids": [
+        "P2",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_recurring_page_header_and_introductory_section",
+      "requirement_ids": [
+        "P2",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_realistic_10k_section_sequence",
+      "requirement_ids": [
+        "P2",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_nested_composite_recursion",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_supplementary_and_section_precedence",
+      "requirement_ids": [
+        "P2",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_tree_deep_section_and_title_hierarchy",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_tree_title_level_nesting",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_heading_level_assignment",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_custom_processing_step_replaces_pipeline",
+      "requirement_ids": [
+        "R1",
+        "P1",
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-parser-pipeline-slice"
+        ]
+      }
+    },
+    {
+      "id": "test_sec_parser.py::test_custom_nesting_rule_replaces_defaults",
+      "requirement_ids": [
+        "P5",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "omit-deferred-custom-tree"
+        ]
+      }
+    },
+    {
+      "id": "test_sec_parser.py::test_classification_precedence",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_messy_table_markdown_and_metrics",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_full_filing_integration",
+      "requirement_ids": [
+        "P2",
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_sec_parser.py::test_element_preview_serialization",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_pipeline_history.py::test_classification_replacement",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_history.py::test_no_implicit_merging",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_history.py::test_page_number_detection_bypass",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_history.py::test_introductory_matter_bypass",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_history.py::test_ordered_transformations",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_history.py::test_filtering_after_custom_pipeline",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_contract.py::test_reject_function_and_empty_pipeline",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_contract.py::test_reject_falsey_callable",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_contract.py::test_reject_bound_method_factory",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_contract.py::test_reject_partial_factory",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_contract.py::test_reject_ordered_transformations",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_contract.py::test_reject_callable_object_custom_output",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "C1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_nesting.py::test_custom_rule_chain",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_nesting.py::test_false_rule_replaces_default_parenting",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_nesting.py::test_custom_rule_selects_earlier_parent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_nesting.py::test_custom_rule_selects_children",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_nesting.py::test_custom_rules_use_disjunction",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_nesting.py::test_empty_custom_rules_disable_default_parenting",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_preservation.py::test_default_heading_levels",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_preservation.py::test_default_tree_rules_remain_available",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_pipeline_preservation.py::test_standalone_processing_step_and_single_use",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "omit-deferred-custom-tree",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "root": "official_tests",
+      "path": "test_sec_parser.py",
+      "test_ids": [
+        "test_sec_parser.py::test_custom_nesting_rule_replaces_defaults"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "    custom = TreeBuilder(get_rules=lambda: [_NestEverythingRule()]).build(elements)\n    assert tree_shape(list(custom)[0]) == (\n        \"TitleElement#0\",\n        [(\"TitleElement#0\", [\"TitleElement#0\"])],\n    )\n",
+      "new": "",
+      "public_quote": "`TreeBuilder` accepts a `get_rules` keyword",
+      "reason": "Remove only the setup and behavioral assertion exclusively belonging to the inactive capability; retain all default and standalone lifecycle assertions unchanged.",
+      "retained_requirements": [
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert [e.level for e in elements] == [0, 0, 0]",
+          "effective_quote": "assert [e.level for e in elements] == [0, 0, 0]"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert len(default_roots) == 3  # siblings",
+          "effective_quote": "assert len(default_roots) == 3  # siblings"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "custom = TreeBuilder(get_rules=lambda: [_NestEverythingRule()]).build(elements)"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "retire-parser-pipeline-slice",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_sec_parser.py",
+      "test_ids": [
+        "test_sec_parser.py::test_custom_processing_step_replaces_pipeline"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "    custom = Edgar10QParser(get_steps=lambda: [_ForceTextStep()])\n    assert kinds(custom.parse(html)) == [\"TextElement\", \"TextElement\"]\n",
+      "new": "",
+      "public_quote": "Both parsers accept a `get_steps` keyword",
+      "reason": "Remove only the setup and behavioral assertion exclusively belonging to the inactive capability; retain all default and standalone lifecycle assertions unchanged.",
+      "retained_requirements": [
+        "P1",
+        "P6"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert kinds(Edgar10QParser().parse(html)) == [\"TitleElement\", \"TextElement\"]",
+          "effective_quote": "assert kinds(Edgar10QParser().parse(html)) == [\"TitleElement\", \"TextElement\"]"
+        },
+        {
+          "requirement_id": "P6",
+          "original_quote": "with pytest.raises(SecParserRuntimeError):\n        step.process([])",
+          "effective_quote": "with pytest.raises(SecParserRuntimeError):\n        step.process([])"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "custom = Edgar10QParser(get_steps=lambda: [_ForceTextStep()])"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+## Task Description
+
+Make strings read-only through plain indexed assignment with `=`. This removes a mutation surface while retaining string-variable rebinding, readable Unicode indexing and slicing, and mutable arrays. This is a runtime change, not a syntax removal.
+
+## Requirement Changes
+
+A syntactically valid plain indexed assignment whose receiver evaluates to a string must return the existing ordinary evaluator error, *object.Error, instead of replacing characters or silently succeeding. Apply this boundary according to runtime receiver type, including another variable holding the string.
+
+Reject positive and negative single-index writes, including out-of-range indexes and empty string receivers; two-part and stepped range writes; omitted bounds; forward and backward traversal; Unicode writes; and writes selecting no positions. An empty selection paired with an empty replacement must also reject. Replacement type or length, including an empty replacement string, does not make an indexed string write permissible. Leave the receiver binding present with its original string value.
+
+The former string-mutation replacement-length and replacement-type validation messages are no longer preservation obligations. No exact new rejection wording or new rejection type is required. Compound assignment is not an additional removal requirement. No pointer-identity, alias-representation, or storage change is required.
+
+## Features to Preserve
+
+Preserve the supplied scalar, two-part, and stepped read assertions for arrays and strings. String access uses Unicode runes, not byte offsets. Preserve the tested negative scalar-index behavior and out-of-range results: an empty string for strings and null for arrays. Retain exclusive range ends, omitted bounds, and forward and backward traversal. In `value[start::step]`, an explicit in-range start remains effective when the end is omitted, for both array and string reads and retained array writes. Two-part ranges retain their existing semantics, including BASE-established negative and out-of-range bound behavior, negative ends relative to sequence length, and null-valued ends acting as open ends. This Flip adds no particular normalization or selected absolute result for negative or oversized numeric bounds in three-part slices. Retained array range writes must use the solver's compliant read-slice index selection, not a reference helper's otherwise unspecified normalization choices.
+
+Preserve array single-index and range mutation. After successful replacement, expansion, or broadcasting, reading the receiver must still yield an array with the required typed elements and length, not its displayed string. Two-part and stepped assignments use read-slice index selection. Array replacements must exactly match the selected position count, apply in selection order, and leave unselected positions unchanged. Non-array values broadcast across selected positions; preservation covers numeric, string, boolean, null, and hash values. Empty selections accept an empty replacement array or a non-array broadcast without changing elements; a nonempty replacement array produces the existing mismatch error. Preserve tested single-index replacement, expansion with null-filled gaps, and negative scalar-index rejection.
+
+Preserve ordinary string-variable rebinding. Preserve parser acceptance of single indexes, two-part ranges, stepped ranges, omitted components, and syntactically valid indexed string assignments. Preserve the original required AST stringification examples, including normalized spacing, third components, omitted bounds, parenthesized negative expressions, and the existing zero representation of an omitted two-part start. No additional AST fields or internal layout are required.
+
+Preserve the retained behaviors described here without imposing an additional whole-module compatibility promise.
+
+## API Contract
+
+Keep the existing signatures and return types of parser.New, ParseProgram, Errors, and evaluator.BeginEval. Valid indexed string assignments must parse without errors and reject during evaluation.
+
+Preserve validation for reads and retained array range writes. Preserve the existing numeric-component validation of string range assignments as well: invalid nonnumeric starts, ends and explicit steps retain their established evaluator errors, and zero steps retain the existing zero-step error prefix, before the generic read-only rejection boundary. An explicit null step must return an ordinary evaluator error, without a new exact diagnostic requirement. This does not restore string mutation. Zero steps produce evaluator errors beginning with `slice step cannot be 0`. Nonnumeric starts retain `index operator not supported: <inspect> on ARRAY` or STRING. Invalid nonnumeric ends, excluding the existing null open-end case, and nonnumeric explicit steps retain `index ranges can only be numerical: got "<inspect>" (type <TYPE>)`. An explicit null step is nonnumeric and must reject; it is not an omitted/default step. Array replacement-length errors retain `range assignment size mismatch: target=<X> value=<Y>`. Where an evaluator diagnostic includes a source location, retain its existing formatting; this does not require attaching a location to every newly introduced slice error. Successful results and evaluator errors are distinct outcomes; a successful string containing error text is not an error.
+
+Do not change public syntax outside index brackets or replace the existing parsing and evaluation interfaces. Implementation helper names, internal structure, object identity, and storage representation are not contractual.

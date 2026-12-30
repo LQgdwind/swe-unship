@@ -1,0 +1,1006 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# organize — File Management Automation Tool\n\nBuild a Python library called `organize` that runs YAML rules to organize files: each rule scans locations, matches resources with filters, and runs actions on the matches.\n\n## Packaging\n\nThe package must be pip-installable via `pip install -e .` with a setuptools `pyproject.toml`.\n\nThe environment is **offline**: there is no network access, and every dependency is **already installed** — do **not** install anything (no `pip install`, no `apt-get`). The project is installed for you by a `setup.sh` that runs `pip install -e . --no-build-isolation` against the pre-installed packages. Your `pyproject.toml` must declare its dependencies (so the editable install resolves them), but they are all present in the environment already.\n\nThe following runtime libraries are pre-installed and available to import: `arrow`, `docopt-ng`, `docx2txt`, `exifread`, `jinja2`, `natsort`, `pdfminer.six`, `platformdirs`, `pydantic`, `pyyaml`, `rich`, `send2trash`, and `simplematch`. Build your implementation using these; do not rely on any library outside this set.\n\n## Python API\n\n`from organize import Config, ConfigError`. `Config.from_string(yaml_string)` parses a config and returns a `Config`, raising `ConfigError` on an invalid config structure. `Config.execute(simulate=True, output=Default(), tags=set(), skip_tags=set())` runs all rules.\n\n`from organize.output import SavingOutput` — an output handler whose `messages` property returns the list of message strings emitted during execution. The default `output` is `Default` (also importable from `organize.output`), a console output handler.\n\nTop-level YAML keys outside `rules` are silently ignored.\n\nA minimal end-to-end usage:\n\n```python\nfrom organize import Config\nfrom organize.output import SavingOutput\n\nconfig = \"\"\"\nrules:\n  - locations: /inbox\n    filters:\n      - extension: pdf\n    actions:\n      - echo: \"Found {path}\"\n\"\"\"\nout = SavingOutput()\nConfig.from_string(config).execute(simulate=False, output=out)\n# out.messages -> [\"Found /inbox/report.pdf\", ...] (one per matched file)\n```\n\n## Config Structure\n\nA config has a `rules` list. Each rule has: `locations` (single path string or list; each entry a string or an object with `path` and `exclude_dirs`), `subfolders` (bool, default false), `targets` (`\"files\"` or `\"dirs\"`, default `\"files\"`), `filters` (list; empty/omitted matches everything), `actions` (list), `filter_mode` (`\"all\"`/`\"any\"`/`\"none\"`, default `\"all\"` — a rule matches a resource only when every filter passes; individual filters can be negated, see **Negated filters** below), `tags` (list of selector labels).\n\nRule selection by tags: the `execute(tags=..., skip_tags=...)` selectors decide which rules run. When `tags` is empty, every rule runs except those tagged `never`. When `tags` is **non-empty**, only rules carrying at least one of the requested tags run — all other rules, **including untagged ones, are skipped**. The two special tags override this: a rule tagged `always` runs even when it would otherwise be filtered out, and a rule tagged `never` is skipped unless `never` is explicitly in `tags`. `skip_tags` excludes any rule carrying a listed tag.\n\n## Template Engine\n\nTemplates use **single-brace** Jinja2 syntax: `{variable}`, with full attribute access, method calls, and expressions. Built-in variables include `{path}` (the full path of the matched resource) and `{relative_path}` (the matched resource's path relative to the root of the location that yielded it, **including the resource's own name**).\n\n`{path}` is a `pathlib.Path` object (not a bare string): its `str()` is the full path (so `echo: \"{path}\"` renders `/inbox/report.pdf`), and it exposes the usual `pathlib.Path` attributes — `.name` (filename), `.stem` (filename without the final suffix), `.suffix` (the final suffix **including** the leading dot, e.g. `.txt`), and `.parent`. `{relative_path}` is likewise a `pathlib.Path`.\n\nEach filter exposes its results under a template variable matching the filter name; access structured fields with dot notation. Filter variables accumulate across the pipeline.\n\n## Walker\n\nFiles and directories are yielded in **case-insensitive natural sort order** (equivalent to `natsort.natsorted(..., alg=ns.IGNORECASE)`): names are compared case-folded, so e.g. `apple.txt` sorts before `Banana.txt`, and numeric runs sort numerically (`file2` before `file10`).\n\nRecursion is **breadth-first**: within a location the walker yields that directory's own matched entries (sorted as above) before descending, and only then walks into each subdirectory in the same order. So a directory's own files are all yielded before the contents of any of its subdirectories. This ordering is observable whenever the first-seen resource decides an outcome — e.g. which file becomes a duplicate's original, which file claims an unsuffixed conflict destination, or the order of a conflict-counter cascade.\n\nA location object's `exclude_dirs` is a list of directory **names** (basenames): during the walk, any subdirectory whose own name matches a listed entry is skipped along with all of its contents (it is neither yielded nor descended into). Matching is by directory name alone, not by a path relative to the location or an absolute path.\n\n## Filters\n\n- **name** — matches against the file stem. Supports simplematch patterns with named wildcards, and the criteria `startswith`, `contains`, `endswith` (each a string or list) plus `case_sensitive` (default `true`). When a criterion's value is a list, that criterion passes if the stem satisfies **any** item in the list (OR within a criterion); when several criteria are given, the stem must satisfy **all** of them (AND across criteria).\n- **extension** — matches by file extension, case-insensitive. Accepts a list. The exposed value is the extension without the leading dot.\n- **regex** — regex search on the full filename (matches anywhere, not anchored). Named groups exposed via dot notation; multiple regex filters deep-merge their groups.\n- **size** — conditions like `\">= 100b, < 1kb\"` (comparison operators; byte units). For directories, the recursive sum of all contained files. Exposes the size as `{size.bytes}` (int) plus three human-readable strings: `{size.traditional}` and `{size.binary}` (both base 1024, with JDEC `KB`/`MB`/… and IEC `KiB`/`MiB`/… suffixes respectively) and `{size.decimal}` (base 1000, SI `kB`/`MB`/… suffixes). Each string renders as `\"1 byte\"` for exactly one byte, `\"<n> bytes\"` (thousands-separated) below one unit, and otherwise one decimal place plus the unit.\n- **duplicate** — detects duplicate files by content. `detect_original_by` chooses which of a duplicate pair is the original: `first_seen` (default; first in walk order) or `name` (alphabetically first). Only the non-original is matched. Stateful across all locations. Exposes `{duplicate.original}`.\n- **empty** — matches empty files or empty directories.\n- **filecontent** — regex over file text content, matching across multiple lines. Named groups exposed via dot notation.\n- **python** — runs inline Python code with resource variables as locals. `path` is the same `pathlib.Path` object as the template `{path}` (so code can call `path.stem`, `path.name`, `path.read_text()`, etc.). Each prior filter's results are exposed as a dict-like local named after the filter, so earlier captures are read with subscript syntax inside the code (e.g. `regex[\"num\"]`, `filecontent[\"total\"]`) — distinct from the `{regex.num}` dot-notation used in templates. Return `False`/`None` to exclude; return a dict to expose values downstream.\n- **lastmodified** — filters by modification time via `days`, `hours`, etc. and `mode` (`\"older\"`/`\"newer\"`). The age criteria are optional: a config-less `- lastmodified` (no `days`/`hours`/`mode`) is a valid filter that matches every file, and any omitted age narrows nothing. Captures a datetime.\n\n### Negated filters\n\nAny filter is negated by prefixing `not ` (the word `not` followed by a single space) to the filter's **own name in the YAML key** — not by wrapping it in a `not:` mapping. The prefixed entry is otherwise the underlying filter with the same config; the leading `not ` is stripped to recover the filter name, and its boolean result is inverted. All three filter-config forms accept the prefix:\n\n- bare (no config): `- not empty`, `- not duplicate`\n- scalar config: `- not extension: jpg`\n- mapping config: `- not name:` followed by the indented config block (e.g. `startswith: ignore`)\n\nA negated filter participates in `filter_mode` combination exactly like a positive one, contributing its inverted pass/fail (so `filter_mode: any` passes a resource when **any** listed filter — negated or not — is true). A negated filter does not expose template variables.\n\n## Actions\n\nActions run sequentially. File-modifying actions are skipped in simulation mode.\n\n- **copy** — copies to `dest` (template). If `dest` ends with `/`, copies into that directory; copying to its own location is a no-op. Supports `on_conflict` and `continue_with` (`\"copy\"` default or `\"original\"`).\n- **move** — moves to destination, removing the source and updating the resource path for downstream actions.\n- **rename** — renames in place. Takes a `new_name` template (the bare-string shorthand sets `new_name`) giving the new filename within the same directory; it must not contain a slash. Like `move`, rename updates the matched resource's path, so subsequent actions in the same rule operate on the renamed file.\n- **delete** — permanently deletes files or directories.\n- **echo** — prints a templated message.\n- **shell** — runs a shell command given as `cmd` (the bare-string shorthand sets `cmd`). Supports `ignore_errors`. Exposes `{shell.returncode}`.\n- **python** — runs inline code; its `print()` routes through the output handler. Prior filter results are exposed as dict-like locals read by subscript (e.g. `regex[\"num\"]`), as in the `python` filter. Return a dict to expose values downstream.\n- **write** — writes text to `outfile` (both templated). `mode` is `\"append\"`/`\"prepend\"`/`\"overwrite\"`; `newline` (default true) appends `\\n`; `clear_before_first_write` clears the file on the first write only.\n\n## Conflict Resolution\n\nCopy, move, and rename accept `on_conflict`: `skip` (leave both), `overwrite` (replace existing), `rename_new` (default — rename the incoming file via the rename template), `rename_existing` (rename the existing file with the rename template, place the incoming file at the original destination), `deduplicate` (skip if byte-identical, else behave like `rename_new`).\n\nThe rename template is configurable per action via `rename_template` (default `{name} {counter}{extension}`). Its placeholders are: `{name}` — the destination's stem (filename without suffix); `{extension}` — the destination's suffix **including** the leading dot (e.g. `.txt`), so the default template reconstructs `name N.ext` (note this differs from the `extension` filter's exposed value, which omits the dot); and `{counter}` — an integer that starts at 2 and increments until the name is free (e.g. `dst.txt` becomes `dst 2.txt`).\n\nFiles created by these actions are tracked so the walker does not re-process them within the same rule.\n",
+  "round1_deliverable": "A pip-installable organize library satisfying the complete revised original prompt: location-based scans, all original filters including inline Python predicates, ordered actions, templates, tags, simulation, file/conflict handling and CLI. No no-location standalone dispatch is required or implemented in this phase.",
+  "requirements": [
+    {
+      "id": "P0",
+      "description": "All remaining original packaging, configuration, scanning, filtering, action and conflict-resolution obligations; only D1 is deferred and only the accepted inline Python filter capability is retired.",
+      "origin": "original",
+      "original_quote": "Build a Python library called `organize` that runs YAML rules to organize files: each rule scans locations, matches resources with filters, and runs actions on the matches.",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R1",
+      "description": "Accepted removal: inline scalar python / not python YAML resource predicates are usable in round one only; round two requires ConfigError during Config.from_string, including skipped rules and before execution.",
+      "origin": "original",
+      "original_quote": "**python** — runs inline Python code with resource variables as locals.",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Keep historical Python-filter selection/publication assertions frozen; their Python-filter dependency is retired in round two, not ordinary capture or action channels.",
+      "origin": "original",
+      "original_quote": "Return `False`/`None` to exclude; return a dict to expose values downstream.",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "In round two, rules without locations dispatch compatible actions once with no file context, retaining sequential output/publication, rule selectors, file writes and simulation semantics. Simulation must not consume clear_before_first_write: the first real write still clears existing content, and subsequent writes do not clear it again.",
+      "origin": "original",
+      "original_quote": "Rules without `locations` run their actions once with no file context (standalone mode).",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P0",
+        "P1",
+        "P4"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Explicit Python actions still execute, route prints and publish returned data.",
+      "origin": "original",
+      "original_quote": "**python** — runs inline code; its `print()` routes through the output handler.",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P2",
+      "description": "Prior filter captures remain usable by Python actions.",
+      "origin": "original",
+      "original_quote": "Prior filter results are exposed as dict-like locals read by subscript (e.g. `regex[\"num\"]`), as in the `python` filter.",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0",
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P0",
+        "P1"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Non-Python filter modes and negation remain usable.",
+      "origin": "original",
+      "original_quote": "Any filter is negated by prefixing `not `",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Ordered action chains, templates and filesystem effects remain usable.",
+      "origin": "original",
+      "original_quote": "Actions run sequentially. File-modifying actions are skipped in simulation mode.",
+      "source_evidence": "original-task.txt; snapshots/original has no source files (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "N0",
+      "description": "Unchanged accepted replacement error: Config.from_string rejects inline python and not python filters with ConfigError before execution, across modes and rule-selection contexts.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json R1; accepted generated parse rejection probes.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P0"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "Rules without `locations` run their actions once with no file context (standalone mode).\n\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1 and R2: inline Python filter retirement at YAML Config.from_string; six historical assertions remain frozen.",
+    "expanded_scope": "Identical accepted deletion scope. No new removal boundaries or internal-call bans. D1 restores an unrelated original execution mode, not a retirement error.",
+    "capabilities": [
+      {
+        "id": "inline_python_filters",
+        "description": "Retire YAML scalar python and not python filters with ConfigError during Config.from_string, regardless of rule selection/filter mode. Explicit Python actions and other filters remain.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "organize/rule.py",
+        "old": "        # standalone mode\n        if not self.locations:\n            if self.filters:\n                raise ValueError(\"Filters are present but no locations are given!\")\n            for action in self.actions:\n                if not action.action_config.standalone:\n                    raise ValueError(\n                        f'Action \"{action.action_config.name}\" does not support '\n                        \"standalone mode (no rule.locations specified).\"\n                    )\n",
+        "new": "        if not self.locations:\n            raise ValueError(\"Rules require locations in this phase.\")\n"
+      },
+      {
+        "path": "organize/rule.py",
+        "old": "        # standalone mode\n        if not self.locations:\n            res = Resource(path=None, rule_nr=rule_nr)\n            try:\n                for current_action in action_pipeline(\n                    actions=self.actions,\n                    res=res,\n                    simulate=simulate,\n                    output=output,\n                ):\n                    pass\n                return ReportSummary(success=1)\n            except Exception as e:\n                output.msg(\n                    res=res,\n                    msg=str(e),\n                    level=\"error\",\n                    sender=\"rule\" if current_action is None else current_action,\n                )\n                logger.exception(e)\n                return ReportSummary(errors=1)\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_organize.py::test_config_yaml_anchors_and_execution",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_config_error_on_invalid_structure",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_recursive_walking_with_subfolders",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_walker_exclude_directories",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_multiple_locations_in_one_rule",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_targets_dirs",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_name_filter_simplematch_groups",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_name_filter_criteria_with_case_insensitive",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_extension_filter_case_insensitive",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_regex_filter_named_groups_in_rename",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_size_filter_with_conditions",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_duplicate_filter_detection",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_empty_filter_files_and_dirs",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_filecontent_filter_regex_extraction",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_python_filter_with_return_value",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_organize.py::test_lastmodified_filter_older_mode",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_lastmodified_filter_newer_mode",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_multiple_filters_with_template_vars",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_into_directory",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_conflict_skip",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_conflict_overwrite",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_conflict_rename_new",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_conflict_rename_existing",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_deduplicate_conflict",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_move_with_template_destination",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_move_conflict_removes_source",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_move_conflict_overwrite_replaces_and_removes_source",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_size_traditional_template_var",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_echo_with_template_vars",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_shell_action_output_capture",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_python_action_with_return_dict",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_write_action_all_modes",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_filter_mode_any",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_filter_mode_none",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_not_filter_prefix",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_tag_filtering_with_always_and_never",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_simulation_does_not_modify_files",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_multi_rule_dependent_pipeline",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_standalone_echo_without_locations",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_preserving_folder_structure",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_move_prevents_reprocessing_via_walker_skip",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_continue_with_original",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_multiple_regex_filters_deep_merge",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_duplicate_detect_original_by_name",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_write_clear_before_first_write",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_size_filter_on_directories",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_python_filter_with_import_and_nested_dict",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_organize.py::test_complex_multi_filter_action_pipeline",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_not_combined_with_filter_mode_any",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_move_then_echo_shows_updated_path",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_lastmodified_strftime_in_move_destination",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_cascading_conflict_rename_multiple_files",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_natsort_ordering_in_walker",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_copy_onto_itself_is_noop",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_name_filter_list_criteria_or_within_and_across",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_duplicate_across_multiple_locations",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_write_with_per_file_templated_outfile",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_shell_ignore_errors_continues_pipeline",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_empty_filters_matches_all_files",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_duplicate_large_files_full_hash",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_python_action_print_routes_to_output",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_filecontent_multiline_dotall",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_duplicate_original_template_var",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_move_deduplicate_conflict",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_rename_conflict_rename_new",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_python_filter_uses_prior_filter_variables",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_organize.py::test_invoice_processing_workflow",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_organize.py::test_dedup_then_manifest_workflow",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_download_sorter_workflow",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_content_router_workflow",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_action_chaining_workflow",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_python_action_categorize_then_move_workflow",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_cleanup_pipeline_workflow",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_template_conditional_expression",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_template_slicing_and_methods",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_rename_existing_cascade",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_custom_rename_template",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_mega_photo_library_reorg",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_mega_document_intake",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_organize.py::test_mega_size_tiering_with_conflict",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_mega_backup_then_dedup",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_mega_filename_normalization",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_organize.py::test_mega_tag_driven_batch",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_historical_conditional_publication",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_historical_imports_nested_statistics",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_historical_prior_regex_selection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_historical_content_driven_rename",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_historical_python_or_selection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_historical_negated_python_selection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_reject_positive_python_during_parse",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_reject_negated_python_during_parse",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_reject_python_in_any_mode",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_reject_python_in_none_mode",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_reject_python_in_never_tagged_rule",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_reject_python_in_later_rule",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N0"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_standalone.py::test_standalone_echo_once",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_standalone.py::test_standalone_ordered_actions",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_standalone.py::test_standalone_python_publication",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_standalone.py::test_standalone_write_effect",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_standalone.py::test_standalone_tagged_and_resource_rules",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_standalone.py::test_standalone_simulation_then_execution",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_preserve_python_action_execution",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_preserve_python_action_prior_captures",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_preserve_allowed_filter_negation_and_any",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_python_filters.py::test_preserve_captured_value_action_chain",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

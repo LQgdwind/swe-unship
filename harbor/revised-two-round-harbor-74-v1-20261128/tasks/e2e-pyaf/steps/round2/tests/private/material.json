@@ -1,0 +1,288 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_rectifier.py": "\"\"\"Functional coverage for the original deferred forecast-rectifier option.\n\nNo private helper inspection: all assertions compare public forecast results.\n\"\"\"\nimport dill\nimport numpy as np\nimport pandas as pd\n\n\ndef frame():\n    t = np.arange(80, dtype=float)\n    return pd.DataFrame({'Time': pd.date_range('2021-01-01', periods=80),\n                         'Signal': -50.0 + np.sin(t / 4.0)})\n\n\ndef engine(transform='None', trend='ConstantTrend', intervals=False):\n    from pyaf.ForecastEngine import cForecastEngine\n    e = cForecastEngine()\n    o = e.mOptions\n    o.mParallelMode = False\n    o.mNbCores = 1\n    o.mAddPredictionIntervals = intervals\n    o.set_active_transformations([transform])\n    o.set_active_trends([trend])\n    o.set_active_periodics(['NoCycle'])\n    o.set_active_decomposition_types(['T+S+R'])\n    o.set_active_autoregressions([])\n    return e\n\n\ndef compare_rectification(e, df, horizon, signals=('Signal',)):\n    # None is the original opt-out; setting it explicitly also lets the reduced\n    # reference reach a behavioral assertion rather than fail on an attribute read.\n    e.mOptions.mForecastRectifier = None\n    raw = e.forecast(df, horizon)\n    e.mOptions.mForecastRectifier = 'relu'\n    # Options configure training; trained models may hold their own copy.\n    if len(signals) == 1:\n        e.train(df, 'Time', signals[0], 6)\n    else:\n        e.train(df, {signal: 'Time' for signal in signals}, list(signals),\n                {signal: 6 for signal in signals})\n    actual = e.forecast(df, horizon)\n    assert actual.shape == raw.shape\n    assert list(actual.columns) == list(raw.columns)\n    pd.testing.assert_series_equal(actual['Time'], raw['Time'])\n    for signal in signals:\n        column = signal + '_Forecast'\n        values = raw[column].to_numpy()\n        assert np.isfinite(values).all()\n        # All compared signals contain real negative outputs, so deleting the\n        # deferred clamp cannot produce a vacuous pass.\n        assert (values < 0).any()\n        np.testing.assert_allclose(actual[column], np.maximum(values, 0.0), rtol=1e-10, atol=1e-10)\n    return raw, actual\n\n\ndef test_relu_negative_plain_forecast():\n    df = frame()\n    e = engine()\n    e.train(df, 'Time', 'Signal', 6)\n    raw, actual = compare_rectification(e, df, 6)\n    assert (raw['Signal_Forecast'].tail(6) < 0).all()\n    assert (actual['Signal_Forecast'].tail(6) == 0).all()\n\n\ndef test_relu_preserves_positive_points_in_mixed_sign_forecast():\n    df = frame()\n    df['Signal'] = -10.0 + np.arange(len(df)) * 0.1\n    e = engine(trend='LinearTrend')\n    e.train(df, 'Time', 'Signal', 6)\n    raw, actual = compare_rectification(e, df, 40)\n    future = raw['Signal_Forecast'].tail(40)\n    assert (future < 0).any() and (future > 0).any()\n    positive = raw['Signal_Forecast'] > 0\n    np.testing.assert_allclose(actual.loc[positive, 'Signal_Forecast'], raw.loc[positive, 'Signal_Forecast'])\n\n\ndef test_relu_is_applied_after_difference_inverse_transform():\n    df = frame()\n    df['Signal'] = -100.0 + np.arange(len(df)) * 0.2\n    e = engine(transform='Difference')\n    e.train(df, 'Time', 'Signal', 6)\n    raw, actual = compare_rectification(e, df, 6)\n    assert (raw['Signal_Forecast'].tail(6) < -70).all()\n    assert (actual['Signal_Forecast'].tail(6) == 0).all()\n\n\ndef test_relu_prediction_intervals_still_contain_point_forecast():\n    df = frame()\n    e = engine(intervals=True)\n    e.train(df, 'Time', 'Signal', 6)\n    raw, actual = compare_rectification(e, df, 6)\n    tail = actual.tail(6)\n    lower = tail['Signal_Forecast_Lower_Bound'].to_numpy()\n    upper = tail['Signal_Forecast_Upper_Bound'].to_numpy()\n    point = tail['Signal_Forecast'].to_numpy()\n    assert np.isfinite(lower).all() and np.isfinite(upper).all()\n    assert (lower <= point).all() and (point <= upper).all()\n\n\ndef test_relu_multi_signal_forecasting():\n    df = frame()\n    df['Other'] = -20.0 + np.cos(np.arange(len(df)) / 5.0)\n    e = engine()\n    e.train(df, {'Signal': 'Time', 'Other': 'Time'}, ['Signal', 'Other'], {'Signal': 6, 'Other': 6})\n    compare_rectification(e, df, {'Signal': 6, 'Other': 6}, ('Signal', 'Other'))\n\n\ndef test_relu_survives_engine_serialization():\n    df = frame()\n    e = engine()\n    e.train(df, 'Time', 'Signal', 6)\n    raw = e.forecast(df, 6)\n    e.mOptions.mForecastRectifier = 'relu'\n    e.train(df, 'Time', 'Signal', 6)\n    restored = dill.loads(dill.dumps(e))\n    assert restored.mOptions.mForecastRectifier == 'relu'\n    actual = restored.forecast(df, 6)\n    assert (raw['Signal_Forecast'].tail(6) < 0).all()\n    np.testing.assert_allclose(actual['Signal_Forecast'], np.maximum(raw['Signal_Forecast'], 0.0))\n\n\ndef test_unrectified_negative_forecasts_remain_available():\n    df = frame()\n    e = engine()\n    e.train(df, 'Time', 'Signal', 6)\n    # Default ordinary forecasting is a valid product in both phases.\n    actual = e.forecast(df, 6)\n    assert len(actual) == len(df) + 6\n    assert (actual['Signal_Forecast'].tail(6) < 0).all()\n\n\ndef assert_future_intervals(out, horizon):\n    future = out.tail(horizon)\n    point = future['Signal_Forecast'].to_numpy()\n    lower = future['Signal_Forecast_Lower_Bound'].to_numpy()\n    upper = future['Signal_Forecast_Upper_Bound'].to_numpy()\n    assert len(future) == horizon\n    assert np.isfinite(point).all()\n    assert np.isfinite(lower).all()\n    assert np.isfinite(upper).all()\n    assert (lower <= point).all()\n    assert (point <= upper).all()\n\n\ndef test_relu_intervals_beyond_training_horizon():\n    df = frame()\n    e = engine(intervals=True)\n    e.train(df, 'Time', 'Signal', 6)\n    raw, out = compare_rectification(e, df, 40)\n    # The delayed functionality must actually clamp negative future points.\n    assert (raw['Signal_Forecast'].tail(40) < 0).all()\n    np.testing.assert_allclose(out['Signal_Forecast'].tail(40), 0.0)\n    assert_future_intervals(out, 40)\n    # Containment uses non-strict ordering: zero-width intervals are valid.\n\n\ndef test_unrectified_intervals_beyond_training_horizon():\n    df = frame()\n    e = engine(intervals=True)\n    e.train(df, 'Time', 'Signal', 6)\n    out = e.forecast(df, 40)\n    assert (out['Signal_Forecast'].tail(40) < 0).all()\n    assert_future_intervals(out, 40)\n",
+    "tests/test_sweflip_options_preserved.py": "TRANSFORMATIONS = ['None', 'Difference', 'RelativeDifference', 'Integration', 'BoxCox', 'Quantization', 'Logit', 'Fisher', 'Anscombe']\nTRENDS = ['ConstantTrend', 'Lag1Trend', 'LinearTrend', 'PolyTrend', 'MovingAverage', 'MovingMedian']\nPERIODICS = ['NoCycle', 'BestCycle', 'Seasonal_MonthOfYear', 'Seasonal_Second', 'Seasonal_Minute', 'Seasonal_Hour', 'Seasonal_HourOfWeek', 'Seasonal_TwoHourOfWeek', 'Seasonal_ThreeHourOfWeek', 'Seasonal_FourHourOfWeek', 'Seasonal_SixHourOfWeek', 'Seasonal_EightHourOfWeek', 'Seasonal_TwelveHourOfWeek', 'Seasonal_DayOfWeek', 'Seasonal_DayOfMonth', 'Seasonal_DayOfYear', 'Seasonal_WeekOfMonth', 'Seasonal_DayOfNthWeekOfMonth', 'Seasonal_WeekOfYear']\nAUTOREGRESSIONS = ['NoAR', 'AR', 'ARX', 'SVR', 'SVRX', 'MLP', 'MLPX', 'LSTM', 'LSTMX', 'XGB', 'XGBX', 'CROSTON', 'LGB', 'LGBX']\nDECOMPOSITIONS = ['T+S+R', 'TS+R', 'TSR']\n\n\ndef _active(mapping):\n    return {name for name, enabled in mapping.items() if enabled}\n\n\ndef _nondefaults(options):\n    options.set_active_transformations(['Difference'])\n    options.set_active_trends(['LinearTrend'])\n    options.set_active_periodics(['BestCycle'])\n    options.set_active_decomposition_types(['TSR'])\n\n\ndef _mapping(mapping, known, selected):\n    assert isinstance(mapping, dict)\n    assert set(mapping) == set(known)\n    assert all(type(flag) is bool for flag in mapping.values())\n    assert mapping == {name: name in selected for name in known}\n\n\ndef _structural_mappings(options, transformations, trends, periodics, decompositions):\n    _mapping(options.mActiveTransformations, TRANSFORMATIONS, transformations)\n    _mapping(options.mActiveTrends, TRENDS, trends)\n    _mapping(options.mActivePeriodics, PERIODICS, periodics)\n    _mapping(options.mActiveDecompositionTypes, DECOMPOSITIONS, decompositions)\n\n\ndef test_p1_explicit_nondefault_selections():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    _nondefaults(options)\n    assert _active(options.mActiveTransformations) == {'Difference'}\n    assert _active(options.mActiveTrends) == {'LinearTrend'}\n    assert _active(options.mActivePeriodics) == {'BestCycle'}\n    assert _active(options.mActiveDecompositionTypes) == {'TSR'}\n\n\ndef test_p2_explicit_baselines_replace_nondefaults():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    _nondefaults(options)\n    options.set_active_transformations(['None'])\n    options.set_active_trends(['ConstantTrend'])\n    options.set_active_periodics(['NoCycle'])\n    options.set_active_decomposition_types(['T+S+R'])\n    assert _active(options.mActiveTransformations) == {'None'}\n    assert _active(options.mActiveTrends) == {'ConstantTrend'}\n    assert _active(options.mActivePeriodics) == {'NoCycle'}\n    assert _active(options.mActiveDecompositionTypes) == {'T+S+R'}\n\n\ndef test_p3_empty_autoregressions_remain_optout():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_autoregressions(['AR'])\n    assert _active(options.mActiveAutoRegressions) == {'AR'}\n    options.set_active_autoregressions([])\n    assert _active(options.mActiveAutoRegressions) == {'NoAR'}\n\n\ndef test_p4_autoregression_shortcut_remains_optout():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_autoregressions(['AR'])\n    options.disable_all_autoregressions()\n    assert _active(options.mActiveAutoRegressions) == {'NoAR'}\n\n\ndef test_p5_explicit_multi_model_competition():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_transformations(['None', 'Difference'])\n    options.set_active_trends(['ConstantTrend', 'LinearTrend'])\n    options.set_active_periodics(['NoCycle', 'BestCycle'])\n    options.set_active_decomposition_types(['T+S+R', 'TSR'])\n    assert _active(options.mActiveTransformations) == {'None', 'Difference'}\n    assert _active(options.mActiveTrends) == {'ConstantTrend', 'LinearTrend'}\n    assert _active(options.mActivePeriodics) == {'NoCycle', 'BestCycle'}\n    assert _active(options.mActiveDecompositionTypes) == {'T+S+R', 'TSR'}\n\n\ndef test_complete_explicit_structural_mappings():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    _nondefaults(options)\n    _structural_mappings(options, ['Difference'], ['LinearTrend'], ['BestCycle'], ['TSR'])\n    options.set_active_transformations(['None'])\n    options.set_active_trends(['ConstantTrend'])\n    options.set_active_periodics(['NoCycle'])\n    options.set_active_decomposition_types(['T+S+R'])\n    _structural_mappings(options, ['None'], ['ConstantTrend'], ['NoCycle'], ['T+S+R'])\n    options.set_active_transformations(['None', 'Difference'])\n    options.set_active_trends(['ConstantTrend', 'LinearTrend'])\n    options.set_active_periodics(['NoCycle', 'BestCycle'])\n    options.set_active_decomposition_types(['T+S+R', 'TSR'])\n    _structural_mappings(options, ['None', 'Difference'], ['ConstantTrend', 'LinearTrend'], ['NoCycle', 'BestCycle'], ['T+S+R', 'TSR'])\n\n\ndef test_complete_autoregression_optout_mappings():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_autoregressions(['AR'])\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, ['AR'])\n    options.set_active_autoregressions([])\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, ['NoAR'])\n    options.set_active_autoregressions(['AR'])\n    options.disable_all_autoregressions()\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, ['NoAR'])\n\n\ndef test_default_and_explicit_fast_mode():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    _structural_mappings(options, TRANSFORMATIONS[:4], TRENDS[:4], PERIODICS, ['T+S+R'])\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, ['NoAR', 'AR', 'ARX'])\n    assert options.mQuantiles == [20]\n    assert options.mCycleLengths == [5, 7, 12, 24, 30, 60]\n    assert options.mMaxAROrder == 64\n    assert options.mFilterSeasonals is True\n    options.enable_slow_mode()\n    options.enable_fast_mode()\n    _structural_mappings(options, TRANSFORMATIONS[:4], TRENDS[:4], PERIODICS, ['T+S+R'])\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, ['NoAR', 'AR', 'ARX'])\n    assert options.mQuantiles == [20]\n    assert options.mCycleLengths == [5, 7, 12, 24, 30, 60]\n    assert options.mMaxAROrder == 64\n    assert options.mFilterSeasonals is True\n\n\ndef test_slow_mode_complete_selection():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    _nondefaults(options)\n    options.enable_slow_mode()\n    _structural_mappings(options, TRANSFORMATIONS, TRENDS, PERIODICS, DECOMPOSITIONS)\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, AUTOREGRESSIONS)\n    assert options.mCycleLengths is None\n    assert options.mFilterSeasonals is False\n    assert options.mActivateSampling is False\n\n\ndef test_low_memory_mode_complete_selection():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.enable_slow_mode()\n    options.enable_low_memory_mode()\n    _structural_mappings(options, ['None'], TRENDS[:4], PERIODICS, ['T+S+R'])\n    _mapping(options.mActiveAutoRegressions, AUTOREGRESSIONS, ['NoAR', 'AR', 'ARX'])\n    assert options.mMaxAROrder == 7\n    assert options.mParallelMode is False\n    assert options.mFilterSeasonals is True\n",
+    "tests/test_sweflip_reset_rejections.py": "import pytest\n\n\ndef test_n1_empty_transformations_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_transformations(['Difference'])\n    before = dict(options.mActiveTransformations)\n    with pytest.raises(PyAF_Error) as error:\n        options.set_active_transformations([])\n    assert error.value.mReason == \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'Transformation'\"\n    assert options.mActiveTransformations == before\n\n\ndef test_n2_empty_trends_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_trends(['LinearTrend'])\n    before = dict(options.mActiveTrends)\n    with pytest.raises(PyAF_Error) as error:\n        options.set_active_trends([])\n    assert error.value.mReason == \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'Trend'\"\n    assert options.mActiveTrends == before\n\n\ndef test_n3_empty_periodics_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_periodics(['BestCycle'])\n    before = dict(options.mActivePeriodics)\n    with pytest.raises(PyAF_Error) as error:\n        options.set_active_periodics([])\n    assert error.value.mReason == \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'Periodic'\"\n    assert options.mActivePeriodics == before\n\n\ndef test_n4_empty_decompositions_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_decomposition_types(['TSR'])\n    before = dict(options.mActiveDecompositionTypes)\n    with pytest.raises(PyAF_Error) as error:\n        options.set_active_decomposition_types([])\n    assert error.value.mReason == \"PYAF_ERROR_EXPLICIT_MODEL_SELECTION_REQUIRED 'DecompositionType'\"\n    assert options.mActiveDecompositionTypes == before\n\n\ndef test_n5_transformation_shortcut_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_transformations(['Difference'])\n    before = dict(options.mActiveTransformations)\n    with pytest.raises(PyAF_Error) as error:\n        options.disable_all_transformations()\n    assert error.value.mReason == \"PYAF_ERROR_RETIRED_MODEL_RESET 'disable_all_transformations'\"\n    assert options.mActiveTransformations == before\n\n\ndef test_n6_trend_shortcut_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_trends(['LinearTrend'])\n    before = dict(options.mActiveTrends)\n    with pytest.raises(PyAF_Error) as error:\n        options.disable_all_trends()\n    assert error.value.mReason == \"PYAF_ERROR_RETIRED_MODEL_RESET 'disable_all_trends'\"\n    assert options.mActiveTrends == before\n\n\ndef test_n7_periodic_shortcut_rejected_atomically():\n    from pyaf.ForecastEngine import cForecastEngine\n    from pyaf.TS.Utils import PyAF_Error\n    options = cForecastEngine().mOptions\n    options.set_active_periodics(['BestCycle'])\n    before = dict(options.mActivePeriodics)\n    with pytest.raises(PyAF_Error) as error:\n        options.disable_all_periodics()\n    assert error.value.mReason == \"PYAF_ERROR_RETIRED_MODEL_RESET 'disable_all_periodics'\"\n    assert options.mActivePeriodics == before\n",
+    "tests/test_sweflip_structural_resets.py": "def _active(mapping):\n    return {name for name, enabled in mapping.items() if enabled}\n\n\ndef test_h1_empty_transformations_reset():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_transformations(['Difference'])\n    options.set_active_transformations([])\n    assert _active(options.mActiveTransformations) == {'None'}\n\n\ndef test_h2_empty_trends_reset():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_trends(['LinearTrend'])\n    options.set_active_trends([])\n    assert _active(options.mActiveTrends) == {'ConstantTrend'}\n\n\ndef test_h3_empty_periodics_reset():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_periodics(['BestCycle'])\n    options.set_active_periodics([])\n    assert _active(options.mActivePeriodics) == {'NoCycle'}\n\n\ndef test_h4_empty_decompositions_reset():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_decomposition_types(['TSR'])\n    options.set_active_decomposition_types([])\n    assert _active(options.mActiveDecompositionTypes) == {'T+S+R'}\n\n\ndef test_h5_transformation_shortcut_resets():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_transformations(['Difference'])\n    options.disable_all_transformations()\n    assert _active(options.mActiveTransformations) == {'None'}\n\n\ndef test_h6_trend_shortcut_resets():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_trends(['LinearTrend'])\n    options.disable_all_trends()\n    assert _active(options.mActiveTrends) == {'ConstantTrend'}\n\n\ndef test_h7_periodic_shortcut_resets():\n    from pyaf.ForecastEngine import cForecastEngine\n    options = cForecastEngine().mOptions\n    options.set_active_periodics(['BestCycle'])\n    options.disable_all_periodics()\n    assert _active(options.mActivePeriodics) == {'NoCycle'}\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_structural_resets.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h1_empty_transformations_reset",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze the historical empty transformation selection fallback from Difference to None."
+        },
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h2_empty_trends_reset",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze the historical empty trend selection fallback from LinearTrend to ConstantTrend."
+        },
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h3_empty_periodics_reset",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Freeze the historical empty periodic selection fallback from BestCycle to NoCycle."
+        },
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h4_empty_decompositions_reset",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Freeze the historical empty decomposition selection fallback from TSR to additive decomposition."
+        },
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h5_transformation_shortcut_resets",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Freeze successful reset through the separately documented transformation shortcut."
+        },
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h6_trend_shortcut_resets",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Freeze successful reset through the separately documented trend shortcut."
+        },
+        {
+          "id": "tests/test_sweflip_structural_resets.py::test_h7_periodic_shortcut_resets",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Freeze successful reset through the separately documented periodic shortcut."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_reset_rejections.py::test_n1_empty_transformations_rejected_atomically",
+        "tests/test_sweflip_reset_rejections.py::test_n2_empty_trends_rejected_atomically",
+        "tests/test_sweflip_reset_rejections.py::test_n3_empty_periodics_rejected_atomically",
+        "tests/test_sweflip_reset_rejections.py::test_n4_empty_decompositions_rejected_atomically",
+        "tests/test_sweflip_reset_rejections.py::test_n5_transformation_shortcut_rejected_atomically",
+        "tests/test_sweflip_reset_rejections.py::test_n6_trend_shortcut_rejected_atomically",
+        "tests/test_sweflip_reset_rejections.py::test_n7_periodic_shortcut_rejected_atomically",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_negative_plain_forecast",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_preserves_positive_points_in_mixed_sign_forecast",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_is_applied_after_difference_inverse_transform",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_prediction_intervals_still_contain_point_forecast",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_multi_signal_forecasting",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_survives_engine_serialization",
+        "tests/test_sweflip_deferred_rectifier.py::test_relu_intervals_beyond_training_horizon"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n1_empty_transformations_rejected_atomically",
+          "requirement_ids": [
+            "R1_NEW"
+          ],
+          "description": "Require PyAF_Error, exact Transformation diagnostic, and unchanged transformation mapping."
+        },
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n2_empty_trends_rejected_atomically",
+          "requirement_ids": [
+            "R2_NEW"
+          ],
+          "description": "Require PyAF_Error, exact Trend diagnostic, and unchanged trend mapping."
+        },
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n3_empty_periodics_rejected_atomically",
+          "requirement_ids": [
+            "R3_NEW"
+          ],
+          "description": "Require PyAF_Error, exact Periodic diagnostic, and unchanged periodic mapping."
+        },
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n4_empty_decompositions_rejected_atomically",
+          "requirement_ids": [
+            "R4_NEW"
+          ],
+          "description": "Require PyAF_Error, exact DecompositionType diagnostic, and unchanged decomposition mapping."
+        },
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n5_transformation_shortcut_rejected_atomically",
+          "requirement_ids": [
+            "R5_NEW"
+          ],
+          "description": "Require callable transformation shortcut rejection with exact retirement diagnostic and unchanged state."
+        },
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n6_trend_shortcut_rejected_atomically",
+          "requirement_ids": [
+            "R6_NEW"
+          ],
+          "description": "Require callable trend shortcut rejection with exact retirement diagnostic and unchanged state."
+        },
+        {
+          "id": "tests/test_sweflip_reset_rejections.py::test_n7_periodic_shortcut_rejected_atomically",
+          "requirement_ids": [
+            "R7_NEW"
+          ],
+          "description": "Require callable periodic shortcut rejection with exact retirement diagnostic and unchanged state."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_negative_plain_forecast",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_preserves_positive_points_in_mixed_sign_forecast",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_is_applied_after_difference_inverse_transform",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_prediction_intervals_still_contain_point_forecast",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_multi_signal_forecasting",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_survives_engine_serialization",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_relu_intervals_beyond_training_horizon",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Restore rectification with finite containing prediction intervals even when the requested forecast horizon exceeds the training horizon."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_options_preserved.py::test_p1_explicit_nondefault_selections",
+        "tests/test_sweflip_options_preserved.py::test_p2_explicit_baselines_replace_nondefaults",
+        "tests/test_sweflip_options_preserved.py::test_p3_empty_autoregressions_remain_optout",
+        "tests/test_sweflip_options_preserved.py::test_p4_autoregression_shortcut_remains_optout",
+        "tests/test_sweflip_options_preserved.py::test_p5_explicit_multi_model_competition",
+        "tests/test_sweflip_options_preserved.py::test_complete_explicit_structural_mappings",
+        "tests/test_sweflip_options_preserved.py::test_complete_autoregression_optout_mappings",
+        "tests/test_sweflip_options_preserved.py::test_default_and_explicit_fast_mode",
+        "tests/test_sweflip_options_preserved.py::test_slow_mode_complete_selection",
+        "tests/test_sweflip_options_preserved.py::test_low_memory_mode_complete_selection",
+        "tests/test_sweflip_deferred_rectifier.py::test_unrectified_negative_forecasts_remain_available",
+        "tests/test_sweflip_deferred_rectifier.py::test_unrectified_intervals_beyond_training_horizon"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_p1_explicit_nondefault_selections",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Preserve explicit supported non-default selections across all four structural categories."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_p2_explicit_baselines_replace_nondefaults",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Preserve explicit baseline choices replacing previous non-default choices."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_p3_empty_autoregressions_remain_optout",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Preserve empty autoregression selection as the intentional NoAR opt-out."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_p4_autoregression_shortcut_remains_optout",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Preserve the successful disable_all_autoregressions shortcut."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_p5_explicit_multi_model_competition",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve explicit multi-model activation rather than reducing competitions to singleton selections."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_complete_explicit_structural_mappings",
+          "requirement_ids": [
+            "P1",
+            "P2",
+            "P5"
+          ],
+          "description": "Check complete documented known-name key sets, actual boolean flags, and exact activation values after non-default, baseline, and competing structural selections."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_complete_autoregression_optout_mappings",
+          "requirement_ids": [
+            "P3",
+            "P4"
+          ],
+          "description": "Check complete autoregression mappings and boolean flags after explicit AR selection and both retained NoAR opt-outs."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_default_and_explicit_fast_mode",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check exact default and explicitly restored fast-mode activation mappings for all five categories, plus documented quantiles, cycle lengths, AR order, and seasonal filtering. Do not require fast mode to reset sampling or parallel settings."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_slow_mode_complete_selection",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check all known models are active with complete boolean mappings in slow mode, unlimited cycle lengths, disabled seasonal filtering, and disabled sampling."
+        },
+        {
+          "id": "tests/test_sweflip_options_preserved.py::test_low_memory_mode_complete_selection",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check low-memory mode restores fast model selections except for identity-only transformations, uses AR order 7, disables parallel mode, and enables seasonal filtering. The unchanged original 30-test suite remains separately selected through official test.sh, including unknown-name rejection and low-memory forecasting; no upstream reclassification is proposed."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_unrectified_negative_forecasts_remain_available",
+          "requirement_ids": [
+            "P7"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_rectifier.py::test_unrectified_intervals_beyond_training_horizon",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Retain unrectified negative forecasts and finite containing intervals beyond the training horizon in both phases."
+        }
+      ]
+    }
+  }
+}

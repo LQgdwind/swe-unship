@@ -1,0 +1,474 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_recovery.py": "import importlib\nimport os\nimport re\nimport subprocess\nimport sys\nfrom collections import Counter\nfrom collections.abc import Mapping\nfrom contextlib import contextmanager\n\nimport pytest\n\n\nMODEL_SOURCE = '''from django.db import models\nfrom computedfields.models import ComputedField, ComputedFieldsModel, computed, precomputed\n\ncalls = []\nflex_depends = [('self', ['seed'])]\nflex_changed = False\n\nclass Author(ComputedFieldsModel):\n    forename = models.CharField(max_length=64)\n    surname = models.CharField(max_length=64)\n    @computed(models.CharField(max_length=130, default=''), depends=[('self', ['forename', 'surname'])])\n    def full_name(self):\n        calls.append('full_name')\n        return f'{self.surname}, {self.forename}'\n    @computed(models.CharField(max_length=160, default=''), depends=[('self', ['full_name'])])\n    def label(self):\n        calls.append('label')\n        return f'Author: {self.full_name}'\n\nclass Blog(ComputedFieldsModel):\n    title = models.CharField(max_length=64)\n    @computed(models.CharField(max_length=255, default=''), depends=[('entries', ['headline'])])\n    def headlines(self):\n        calls.append('headlines')\n        return ', '.join(self.entries.order_by('pk').values_list('headline', flat=True)) if self.pk else ''\n    @computed(models.IntegerField(default=0), depends=[('entries', ['headline'])])\n    def entry_count(self):\n        calls.append('entry_count')\n        return self.entries.count() if self.pk else 0\n\nclass Entry(ComputedFieldsModel):\n    headline = models.CharField(max_length=64)\n    views = models.IntegerField(default=0)\n    blog = models.ForeignKey(Blog, related_name='entries', on_delete=models.CASCADE)\n\nclass Tag(ComputedFieldsModel):\n    label = models.CharField(max_length=32)\n    @computed(models.CharField(max_length=255, default=''), depends=[('articles', ['title'])])\n    def article_titles(self):\n        calls.append('article_titles')\n        return ','.join(self.articles.order_by('pk').values_list('title', flat=True)) if self.pk else ''\n\nclass Article(ComputedFieldsModel):\n    title = models.CharField(max_length=64)\n    tags = models.ManyToManyField(Tag, related_name='articles')\n    @computed(models.CharField(max_length=255, default=''), depends=[('tags', ['label'])])\n    def tag_labels(self):\n        calls.append('tag_labels')\n        return ','.join(self.tags.order_by('pk').values_list('label', flat=True)) if self.pk else ''\n\nclass Continent(ComputedFieldsModel):\n    name = models.CharField(max_length=64)\n\nclass Country(ComputedFieldsModel):\n    name = models.CharField(max_length=64)\n    continent = models.ForeignKey(Continent, related_name='countries', on_delete=models.CASCADE)\n\nclass City(ComputedFieldsModel):\n    name = models.CharField(max_length=64)\n    country = models.ForeignKey(Country, related_name='cities', null=True, on_delete=models.SET_NULL)\n    @computed(models.CharField(max_length=200, default=''), depends=[('country', ['name']), ('country.continent', ['name'])])\n    def location(self):\n        calls.append('location')\n        return f'{self.name}, {self.country.name}, {self.country.continent.name}' if self.country else self.name\n\nclass Defaults(ComputedFieldsModel):\n    source = models.IntegerField(default=0)\n    @computed(models.IntegerField(default=17), depends=[('self', ['source'])], default_on_create=True)\n    def value(self):\n        calls.append('default_value')\n        return self.source * 2\n\nclass BodyEditReceipt(ComputedFieldsModel):\n    amount = models.IntegerField(default=0)\n    seen_during_save = models.IntegerField(default=-1)\n    @computed(models.IntegerField(default=0), depends=[('self', ['amount'])])\n    def doubled(self):\n        calls.append('body_edit_doubled')\n        return self.amount * 2\n    @precomputed\n    def save(self, *args, **kwargs):\n        self.seen_during_save = self.doubled\n        self.amount += 1\n        return super().save(*args, **kwargs)\n\nclass Declarative(ComputedFieldsModel):\n    source = models.IntegerField(default=0)\n    value = ComputedField(models.IntegerField(default=0), depends=[('self', ['source'])], compute=lambda obj: obj.source + 1)\n\nclass Flex(ComputedFieldsModel):\n    seed = models.IntegerField(default=1)\n    @computed(models.IntegerField(default=0), depends=flex_depends)\n    def a(self):\n        calls.append('flex_a')\n        return self.b + 1 if flex_changed else self.seed + 1\n    @computed(models.IntegerField(default=0), depends=[('self', ['seed'])])\n    def b(self):\n        calls.append('flex_b')\n        return self.seed * 2\n\nclass Team(ComputedFieldsModel):\n    region = models.ForeignKey(Country, related_name='teams', on_delete=models.CASCADE)\n    @computed(models.CharField(max_length=255, default=''), depends=[('members', ['name'])], select_related=['region'], prefetch_related=['members'], querysize=5)\n    def roster(self):\n        calls.append('roster')\n        return ','.join(x.name for x in sorted(self.members.all(), key=lambda x: x.pk)) if self.pk else ''\n    @computed(models.IntegerField(default=0), depends=[('members', ['name'])], select_related=['region__continent'], prefetch_related=['members__team'], querysize=7)\n    def member_count(self):\n        calls.append('member_count')\n        return len(self.members.all()) if self.pk else 0\n\nclass Member(ComputedFieldsModel):\n    name = models.CharField(max_length=32)\n    team = models.ForeignKey(Team, related_name='members', on_delete=models.CASCADE)\n\nclass Warehouse(ComputedFieldsModel):\n    code = models.CharField(max_length=16)\n\nclass Shipment(ComputedFieldsModel):\n    code = models.CharField(max_length=16)\n    @computed(models.ForeignKey(Warehouse, null=True, related_name='shipments', on_delete=models.CASCADE), depends=[('self', ['code'])])\n    def warehouse(self):\n        return Warehouse.objects.filter(code=self.code).first()\n\nclass HighQuerysize(ComputedFieldsModel):\n    @computed(models.IntegerField(default=0), querysize=20000)\n    def value(self):\n        return 1\n'''\n\n\n@pytest.fixture(scope='session')\ndef boot(tmp_path_factory):\n    from django.conf import settings\n    root = tmp_path_factory.mktemp('recovery_fixture')\n    package = root / 'sweflip_recovery_app'\n    package.mkdir()\n    (package / '__init__.py').write_text('')\n    (package / 'models.py').write_text(MODEL_SOURCE)\n    sys.path.insert(0, str(root))\n    settings.configure(\n        SECRET_KEY='standalone-recovery-probes',\n        INSTALLED_APPS=['django.contrib.contenttypes', 'computedfields', 'sweflip_recovery_app'],\n        DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n        DEFAULT_AUTO_FIELD='django.db.models.AutoField',\n        USE_TZ=True,\n    )\n    import django\n    django.setup()\n    from django.apps import apps\n    from django.db import connection\n    from django.contrib.contenttypes.models import ContentType\n    m = importlib.import_module('sweflip_recovery_app.models')\n    with connection.schema_editor() as editor:\n        editor.create_model(ContentType)\n        for model in apps.get_app_config('sweflip_recovery_app').get_models():\n            editor.create_model(model)\n    return m\n\n\n@pytest.fixture\ndef records(boot):\n    from django.core.management import call_command\n    call_command('flush', interactive=False, verbosity=0)\n    boot.calls.clear()\n    return boot\n\n\n# Lex quoted tokens and comments rather than classifying the first raw word.\n_SQL_TOKEN = re.compile(r'''--[^\\n]*(?:\\n|$)|/\\*[\\s\\S]*?\\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\\[[^\\]]*\\]|[A-Za-z_][A-Za-z_0-9$]*|[^\\s]''')\n_MUTATIONS = {'INSERT', 'UPDATE', 'DELETE', 'REPLACE'}\n\n\ndef sql_kind(sql):\n    tokens = [t for t in _SQL_TOKEN.findall(sql) if not t.startswith('--') and not t.startswith('/*')]\n    if not tokens:\n        return None\n    i = 0\n    while i < len(tokens) and tokens[i] == ';':\n        i += 1\n    if i == len(tokens):\n        return None\n    if tokens[i].upper() != 'WITH':\n        return tokens[i].upper()\n    i += 1\n    if i < len(tokens) and tokens[i].upper() == 'RECURSIVE':\n        i += 1\n\n    def after_group(pos):\n        assert tokens[pos] == '(', 'Malformed SQL observation'\n        depth = 1\n        pos += 1\n        while depth and pos < len(tokens):\n            if tokens[pos] == '(':\n                depth += 1\n            elif tokens[pos] == ')':\n                depth -= 1\n            pos += 1\n        assert depth == 0, 'Unbalanced SQL observation'\n        return pos\n\n    while True:\n        i += 1  # CTE name, including a quoted name.\n        if tokens[i] == '(':\n            i = after_group(i)\n        assert tokens[i].upper() == 'AS', 'Unrecognized CTE observation'\n        i += 1\n        if tokens[i].upper() == 'NOT':\n            i += 1\n        if tokens[i].upper() == 'MATERIALIZED':\n            i += 1\n        i = after_group(i)\n        if tokens[i] != ',':\n            return tokens[i].upper()\n        i += 1\n\n\n@contextmanager\ndef observe_writes(writes):\n    from django.db import connection\n    def capture(execute, sql, params, many, context):\n        if sql_kind(sql) in _MUTATIONS:\n            writes.append(sql)\n        return execute(sql, params, many, context)\n    with connection.execute_wrapper(capture):\n        yield\n\n\n@contextmanager\ndef recovering(m, observations):\n    from computedfields.models import not_computed\n    scope = not_computed(recover=True)\n    inside_before = list(m.calls)\n    scope.__enter__()\n    try:\n        yield\n        assert m.calls == inside_before, 'Automatic computation occurred during suppression'\n    except BaseException:\n        scope.__exit__(*sys.exc_info())\n        raise\n    else:\n        before = len(m.calls)\n        writes = []\n        with observe_writes(writes):\n            scope.__exit__(None, None, None)\n        observations.append((m.calls[before:], writes))\n\n\ndef quiet(observations):\n    assert observations\n    for computations, writes in observations:\n        assert computations == [], 'Exit invoked fixture compute functions'\n        assert writes == [], 'Exit performed database mutation statements'\n\n\ndef parent_values(parent):\n    parent.refresh_from_db()\n    return parent.headlines, parent.entry_count\n\n\ndef local_save(m):\n    observations = []\n    a = m.Author.objects.create(forename='John', surname='Doe')\n    assert (a.full_name, a.label) == ('Doe, John', 'Author: Doe, John')\n    with recovering(m, observations):\n        a.surname = 'Roe'\n        a.save()\n        a.refresh_from_db()\n        assert a.surname == 'Roe'\n        assert (a.full_name, a.label) == ('Doe, John', 'Author: Doe, John')\n    a.refresh_from_db()\n    return a, observations\n\n\ndef child_create(m):\n    observations = []\n    b = m.Blog.objects.create(title='b')\n    assert parent_values(b) == ('', 0)\n    with recovering(m, observations):\n        e = m.Entry.objects.create(headline='x', blog=b)\n        assert parent_values(b) == ('', 0)\n    return b, e, observations\n\n\ndef child_delete(m):\n    observations = []\n    b = m.Blog.objects.create(title='b')\n    e = m.Entry.objects.create(headline='x', blog=b)\n    pk = e.pk\n    assert parent_values(b) == ('x', 1)\n    with recovering(m, observations):\n        e.delete()\n        assert parent_values(b) == ('x', 1)\n    return b, pk, observations\n\n\ndef m2m_add(m):\n    observations = []\n    a = m.Article.objects.create(title='A')\n    t = m.Tag.objects.create(label='python')\n    assert (a.tag_labels, t.article_titles) == ('', '')\n    with recovering(m, observations):\n        a.tags.add(t)\n        a.refresh_from_db()\n        t.refresh_from_db()\n        assert (a.tag_labels, t.article_titles) == ('', '')\n    a.refresh_from_db()\n    t.refresh_from_db()\n    return a, t, observations\n\n\ndef upstream_save(m):\n    observations = []\n    continent = m.Continent.objects.create(name='Europe')\n    country = m.Country.objects.create(name='France', continent=continent)\n    city = m.City.objects.create(name='Paris', country=country)\n    city.refresh_from_db()\n    assert city.location == 'Paris, France, Europe'\n    with recovering(m, observations):\n        continent.name = 'EU'\n        continent.save()\n        continent.refresh_from_db()\n        city.refresh_from_db()\n        assert continent.name == 'EU'\n        assert city.location == 'Paris, France, Europe'\n    city.refresh_from_db()\n    continent.refresh_from_db()\n    return continent, city, observations\n\n\ndef instance_move(m):\n    observations = []\n    old = m.Blog.objects.create(title='old')\n    new = m.Blog.objects.create(title='new')\n    e = m.Entry.objects.create(headline='x', blog=old)\n    assert parent_values(old) == ('x', 1)\n    assert parent_values(new) == ('', 0)\n    with recovering(m, observations):\n        e.blog = new\n        e.save()\n        e.refresh_from_db()\n        assert e.blog_id == new.pk\n        assert parent_values(old) == ('x', 1)\n        assert parent_values(new) == ('', 0)\n    return old, new, e, observations\n\n\ndef test_history_local_chain(records):\n    a, observations = local_save(records)\n    assert (a.full_name, a.label) == ('Roe, John', 'Author: Roe, John')\n\n\ndef test_history_child_creation(records):\n    b, e, observations = child_create(records)\n    assert parent_values(b) == ('x', 1)\n\n\ndef test_history_child_deletion(records):\n    b, pk, observations = child_delete(records)\n    assert parent_values(b) == ('', 0)\n\n\ndef test_history_m2m_addition(records):\n    a, t, observations = m2m_add(records)\n    assert (a.tag_labels, t.article_titles) == ('python', 'A')\n\n\ndef test_history_multihop_save(records):\n    continent, city, observations = upstream_save(records)\n    assert city.location == 'Paris, France, EU'\n\n\ndef test_history_instance_fk_move(records):\n    old, new, e, observations = instance_move(records)\n    assert (parent_values(old), parent_values(new)) == (('', 0), ('x', 1))\n\n\ndef test_contract_local_chain(records):\n    a, observations = local_save(records)\n    assert a.surname == 'Roe'\n    assert (a.full_name, a.label) == ('Doe, John', 'Author: Doe, John')\n    quiet(observations)\n\n\ndef test_contract_child_creation(records):\n    b, e, observations = child_create(records)\n    assert records.Entry.objects.filter(pk=e.pk, blog_id=b.pk, headline='x').exists()\n    assert parent_values(b) == ('', 0)\n    quiet(observations)\n\n\ndef test_contract_child_deletion(records):\n    b, pk, observations = child_delete(records)\n    assert not records.Entry.objects.filter(pk=pk).exists()\n    assert parent_values(b) == ('x', 1)\n    quiet(observations)\n\n\ndef test_contract_m2m_addition(records):\n    a, t, observations = m2m_add(records)\n    assert a.tags.filter(pk=t.pk).exists()\n    assert t.articles.filter(pk=a.pk).exists()\n    assert (a.tag_labels, t.article_titles) == ('', '')\n    quiet(observations)\n\n\ndef test_contract_multihop_save(records):\n    continent, city, observations = upstream_save(records)\n    assert continent.name == 'EU'\n    assert city.location == 'Paris, France, Europe'\n    quiet(observations)\n\n\ndef test_contract_instance_fk_move(records):\n    old, new, e, observations = instance_move(records)\n    e.refresh_from_db()\n    assert e.blog_id == new.pk\n    assert (parent_values(old), parent_values(new)) == (('x', 1), ('', 0))\n    quiet(observations)\n\n\ndef test_contract_nested_recovery(records):\n    observations = []\n    b = records.Blog.objects.create(title='b')\n    with recovering(records, observations):\n        records.Entry.objects.create(headline='a', blog=b)\n        with recovering(records, observations):\n            records.Entry.objects.create(headline='b', blog=b)\n        assert parent_values(b) == ('', 0)\n        records.Entry.objects.create(headline='c', blog=b)\n        assert parent_values(b) == ('', 0)\n    assert records.Entry.objects.filter(blog=b).count() == 3\n    assert parent_values(b) == ('', 0)\n    quiet(observations)\n    records.Entry.objects.create(headline='d', blog=b)\n    assert parent_values(b) == ('a, b, c, d', 4)\n\n\n@contextmanager\ndef observed_suppression(m, scope, observations):\n    inside_before = list(m.calls)\n    scope.__enter__()\n    try:\n        yield\n        assert m.calls == inside_before, 'Automatic computation occurred during suppression'\n    except BaseException:\n        scope.__exit__(*sys.exc_info())\n        raise\n    else:\n        before_exit = len(m.calls)\n        writes = []\n        with observe_writes(writes):\n            scope.__exit__(None, None, None)\n        observations.append((m.calls[before_exit:], writes))\n\n\ndef suppression_case(m, scope):\n    a = m.Author.objects.create(forename='John', surname='Doe')\n    b = m.Blog.objects.create(title='b')\n    before = list(m.calls)\n    observations = []\n    with observed_suppression(m, scope, observations):\n        a.surname = 'Roe'\n        a.save()\n        e = m.Entry.objects.create(headline='x', blog=b)\n        a.refresh_from_db()\n        assert a.surname == 'Roe'\n        assert (a.full_name, a.label) == ('Doe, John', 'Author: Doe, John')\n        assert parent_values(b) == ('', 0)\n        assert m.calls == before, 'Suppressed operations calculated discarded results'\n    assert m.calls == before, 'Non-recovering exit calculated values'\n    quiet(observations)\n    a.refresh_from_db()\n    assert a.surname == 'Roe'\n    assert (a.full_name, a.label) == ('Doe, John', 'Author: Doe, John')\n    assert m.Entry.objects.filter(pk=e.pk, blog_id=b.pk).exists()\n    assert parent_values(b) == ('', 0)\n\n\ndef test_preserve_default_suppression(records):\n    from computedfields.models import not_computed\n    suppression_case(records, not_computed())\n\n\ndef test_preserve_explicit_suppression(records):\n    from computedfields.models import not_computed\n    suppression_case(records, not_computed(recover=False))\n\n\ndef test_preserve_nested_lifetime(records):\n    from computedfields.models import not_computed\n    b = records.Blog.objects.create(title='b')\n    before = list(records.calls)\n    observations = []\n    with observed_suppression(records, not_computed(recover=False), observations):\n        with observed_suppression(records, not_computed(recover=False), observations):\n            records.Entry.objects.create(headline='a', blog=b)\n        assert parent_values(b) == ('', 0)\n        records.Entry.objects.create(headline='b', blog=b)\n        assert parent_values(b) == ('', 0)\n        assert records.calls == before\n    assert records.calls == before\n    assert records.Entry.objects.filter(blog=b).count() == 2\n    assert parent_values(b) == ('', 0)\n    assert len(observations) == 2\n    quiet(observations)\n\n\ndef test_preserve_propagation_resumes(records):\n    from computedfields.models import not_computed\n    b = records.Blog.objects.create(title='b')\n    with not_computed(recover=False):\n        records.Entry.objects.create(headline='a', blog=b)\n    assert parent_values(b) == ('', 0)\n    records.Entry.objects.create(headline='b', blog=b)\n    assert parent_values(b) == ('a, b', 2)\n\n\ndef test_preserve_bulk_text_repair(records):\n    from computedfields.models import update_dependent\n    b = records.Blog.objects.create(title='b')\n    e = records.Entry.objects.create(headline='old', blog=b)\n    records.Entry.objects.filter(pk=e.pk).update(headline='new')\n    assert parent_values(b) == ('old', 1)\n    update_dependent(records.Entry.objects.filter(pk=e.pk), update_fields=['headline'])\n    assert parent_values(b) == ('new', 1)\n\n    # An unrelated partial save must not calculate the parent's aggregates.\n    before = list(records.calls)\n    e.headline = 'not-written'\n    e.views = 99\n    e.save(update_fields=['views'])\n    e.refresh_from_db()\n    assert (e.headline, e.views) == ('new', 99)\n    assert parent_values(b) == ('new', 1)\n    assert records.calls == before, 'Unrelated partial save recalculated dependents'\n\n    # Explicit notification must honor the same changed-source narrowing.\n    qs = records.Entry.objects.filter(pk=e.pk)\n    qs.update(views=100)\n    before = list(records.calls)\n    update_dependent(records.Entry.objects.filter(pk=e.pk), update_fields=['views'])\n    e.refresh_from_db()\n    assert (e.headline, e.views) == ('new', 100)\n    assert parent_values(b) == ('new', 1)\n    assert records.calls == before, 'Unrelated explicit notification recalculated dependents'\n\n\ndef test_preserve_bulk_fk_repair(records):\n    from computedfields.models import preupdate_dependent, update_dependent\n    old = records.Blog.objects.create(title='old')\n    new = records.Blog.objects.create(title='new')\n    e = records.Entry.objects.create(headline='x', blog=old)\n    qs = records.Entry.objects.filter(pk=e.pk)\n    capture = preupdate_dependent(qs)\n    assert isinstance(capture, Mapping)\n    qs.update(blog=new)\n    assert (parent_values(old), parent_values(new)) == (('x', 1), ('', 0))\n    update_dependent(records.Entry.objects.filter(pk=e.pk), old=capture)\n    assert (parent_values(old), parent_values(new)) == (('', 0), ('x', 1))\n\n\ndef test_preserve_sql_observer(records):\n    from django.db import connection\n    b = records.Blog.objects.create(title='unchanged')\n    table = connection.ops.quote_name(records.Blog._meta.db_table)\n    writes = []\n    statements = [\n        f'/* harmless leading comment */ UPDATE {table} SET title=title WHERE id=%s',\n        f'-- leading line comment\\n UPDATE {table} SET title=title WHERE id=%s',\n        f'WITH chosen AS (SELECT %s AS id) UPDATE {table} SET title=title WHERE id IN (SELECT id FROM chosen)',\n        f'/* prefix */ WITH RECURSIVE chosen(id) AS (SELECT %s) UPDATE {table} SET title=title WHERE id IN (SELECT id FROM chosen)',\n    ]\n    with observe_writes(writes):\n        with connection.cursor() as cursor:\n            for sql in statements:\n                cursor.execute(sql, [b.pk])\n            cursor.execute(\"SELECT 'UPDATE', '/* not a comment */', 'REPLACE'\")\n            cursor.execute('WITH \"replace\" AS (SELECT 1) SELECT * FROM \"replace\"')\n    assert writes == statements\n    b.refresh_from_db()\n    assert b.title == 'unchanged'\n    assert sql_kind('/* c */ INSERT INTO t VALUES (1)') == 'INSERT'\n    assert sql_kind('-- c\\n REPLACE INTO t VALUES (1)') == 'REPLACE'\n    assert sql_kind('WITH c AS (SELECT 1) DELETE FROM t') == 'DELETE'\n    assert sql_kind('WITH c AS (SELECT 1), d AS (SELECT 2) INSERT INTO t SELECT * FROM d') == 'INSERT'\n    assert sql_kind('WITH c AS (SELECT 1) SELECT * FROM c') == 'SELECT'\n\n\ndef test_preserve_helper_types(records):\n    from computedfields.models import has_computedfields, get_computedfields, is_computedfield, get_contributing_fks\n    assert has_computedfields(records.Author) is True\n    assert has_computedfields(records.Continent) is False\n    assert is_computedfield(records.Author, 'full_name') is True\n    assert is_computedfield(records.Author, 'surname') is False\n    assert set(get_computedfields(records.Author)) == {'full_name', 'label'}\n    mapping = get_contributing_fks()\n    assert isinstance(mapping, Mapping)\n    assert records.Entry in mapping\n    assert all(isinstance(names, set) for names in mapping.values())\n    assert 'blog' in mapping[records.Entry]\n\n\ndef test_preserve_raw_signal_contract(records):\n    from computedfields.signals import resolver_start, resolver_exit, resolver_update\n    b = records.Blog.objects.create(title='signals')\n    events = []\n    def start(sender, **kwargs):\n        events.append(('start', sender, None))\n    def end(sender, **kwargs):\n        events.append(('exit', sender, None))\n    def update(sender, model, fields, pks, **kwargs):\n        # Validate the delivered protocol before copying mutable payloads.\n        assert isinstance(fields, set)\n        assert isinstance(pks, list)\n        assert model is records.Blog\n        assert fields and fields <= {'headlines', 'entry_count'}\n        assert pks == [b.pk]\n        events.append(('update', sender, (model, set(fields), list(pks))))\n    resolver_start.connect(start, weak=False)\n    resolver_exit.connect(end, weak=False)\n    resolver_update.connect(update, weak=False)\n    try:\n        records.Entry.objects.create(headline='x', blog=b)\n    finally:\n        resolver_start.disconnect(start)\n        resolver_exit.disconnect(end)\n        resolver_update.disconnect(update)\n    depth = 0\n    updates = []\n    assert events\n    for kind, sender, payload in events:\n        # Receivers require sender, but its value is not prescribed by the public API.\n        if kind == 'start':\n            depth += 1\n        elif kind == 'exit':\n            assert depth > 0\n            depth -= 1\n        else:\n            assert depth > 0, 'Update outside resolver start/exit bracket'\n            model, fields, pks = payload\n            assert isinstance(fields, set)\n            assert isinstance(pks, list)\n            assert model is records.Blog\n            assert fields and fields <= {'headlines', 'entry_count'}\n            assert pks == [b.pk]\n            updates.append(payload)\n    assert depth == 0\n    assert updates\n    assert set().union(*(fields for _, fields, _ in updates)) == {'headlines', 'entry_count'}\n    assert parent_values(b) == ('x', 1)\n\n\ndef test_preserve_declarations_and_save_control(records):\n    a = records.Author.objects.create(forename='John', surname='Doe')\n    d = records.Declarative.objects.create(source=4)\n    assert d.value == 5\n    for model, names in [(records.Author, ['full_name', 'label']), (records.Declarative, ['value'])]:\n        for name in names:\n            assert model._meta.get_field(name).editable is False\n    before = list(records.calls)\n    a.surname = 'Roe'\n    a.save(skip_computedfields=True)\n    a.refresh_from_db()\n    assert a.surname == 'Roe'\n    assert (a.full_name, a.label) == ('Doe, John', 'Author: Doe, John')\n    assert records.calls == before\n    a.save()\n    a.refresh_from_db()\n    assert (a.full_name, a.label) == ('Roe, John', 'Author: Roe, John')\n\n    receipt = records.BodyEditReceipt.objects.create(amount=5)\n    receipt.refresh_from_db()\n    assert (receipt.seen_during_save, receipt.amount, receipt.doubled) == (10, 6, 12)\n    receipt.amount = 8\n    receipt.save()\n    receipt.refresh_from_db()\n    assert (receipt.seen_during_save, receipt.amount, receipt.doubled) == (16, 9, 18)\n\n\ndef test_preserve_default_on_create_clone(records):\n    before = list(records.calls)\n    d = records.Defaults.objects.create(source=3)\n    d.refresh_from_db()\n    assert d.value == 17\n    assert records.calls == before\n    d.save()\n    d.refresh_from_db()\n    assert d.value == 6\n    assert 'default_value' in records.calls[len(before):]\n    original_pk = d.pk\n    d.pk = None\n    d.source = 8\n    before_clone = list(records.calls)\n    d.save()\n    assert d.pk != original_pk\n    d.refresh_from_db()\n    assert d.value == 17\n    assert records.calls == before_clone\n    assert records.Defaults.objects.get(pk=original_pk).value == 6\n    d.save()\n    d.refresh_from_db()\n    assert d.value == 16\n\n\ndef test_preserve_chained_preview(records):\n    from computedfields.models import compute\n    a = records.Author.objects.create(forename='John', surname='Doe')\n    a.surname = 'Roe'\n    old = (a.full_name, a.label)\n    assert compute(a, 'label') == 'Author: Roe, John'\n    assert (a.full_name, a.label) == old\n    stored = records.Author.objects.get(pk=a.pk)\n    assert (stored.surname, stored.full_name, stored.label) == ('Doe', 'Doe, John', 'Author: Doe, John')\n\n\ndef test_preserve_m2m_all_endpoints(records):\n    a1 = records.Article.objects.create(title='A1')\n    a2 = records.Article.objects.create(title='A2')\n    t1 = records.Tag.objects.create(label='one')\n    t2 = records.Tag.objects.create(label='two')\n    def state():\n        for obj in (a1, a2, t1, t2):\n            obj.refresh_from_db()\n        return a1.tag_labels, a2.tag_labels, t1.article_titles, t2.article_titles\n    a1.tags.add(t1, t2)\n    a2.tags.add(t1)\n    assert state() == ('one,two', 'one', 'A1,A2', 'A1')\n    a1.tags.remove(t1)\n    assert state() == ('two', 'one', 'A2', 'A1')\n    a2.tags.clear()\n    assert state() == ('two', '', '', 'A1')\n    a1.tags.set([t1])\n    assert state() == ('one', '', 'A1', '')\n    a1.tags.set([t1, t2])\n    assert state() == ('one,two', '', 'A1', 'A1')\n    a1.title = 'renamed'\n    a1.save()\n    assert state() == ('one,two', '', 'renamed', 'renamed')\n    t1.label = 'first'\n    t1.save()\n    assert state() == ('first,two', '', 'renamed', 'renamed')\n\n\ndef test_preserve_optimization_aggregation_and_batches(records):\n    from computedfields.models import active_resolver, update_dependent\n    select = active_resolver.get_select_related(records.Team)\n    prefetch = active_resolver.get_prefetch_related(records.Team)\n    size = active_resolver.get_querysize(records.Team)\n    assert isinstance(select, set)\n    assert select == {'region', 'region__continent'}\n    assert isinstance(prefetch, list)\n    assert Counter(prefetch) == Counter(['members', 'members__team'])\n    assert isinstance(size, int)\n    assert size == 5\n    assert active_resolver.get_querysize(records.Blog) == 10000\n    continent = records.Continent.objects.create(name='Europe')\n    country = records.Country.objects.create(name='France', continent=continent)\n    teams = [records.Team.objects.create(region=country) for _ in range(7)]\n    for team in teams:\n        records.Member.objects.create(team=team, name='a')\n        records.Member.objects.create(team=team, name='b')\n    records.Member.objects.all().update(name='z')\n    assert len(teams) > size\n    update_dependent(records.Member.objects.all(), update_fields=['name'])\n    for team in teams:\n        team.refresh_from_db()\n        assert (team.roster, team.member_count) == ('z,z', 2)\n\n\ndef test_preserve_global_querysize_cap(records):\n    from computedfields.models import active_resolver\n    assert active_resolver.get_querysize(records.HighQuerysize) == 10000\n\n\ndef test_preserve_graph_primitives(records):\n    from computedfields.graph import Graph, Node, Edge, ComputedFieldsException, CycleException, CycleEdgeException, CycleNodeException\n    from computedfields.models import active_resolver\n    a, b, c = Node('preserve_a'), Node('preserve_b'), Node('preserve_c')\n    assert Node('preserve_a') is a\n    ab = Edge(a, b)\n    assert Edge(a, b) is ab\n    g = Graph()\n    g.add_edge(ab)\n    g.add_edge(Edge(b, c))\n    assert g.is_cyclefree is True\n    assert any(tuple(path) == (a, b, c) for path in g.get_nodepaths())\n    g.add_edge(Edge(c, a))\n    assert g.is_cyclefree is False\n    assert issubclass(CycleException, ComputedFieldsException)\n    assert issubclass(CycleEdgeException, CycleException)\n    assert issubclass(CycleNodeException, CycleException)\n    with pytest.raises(CycleEdgeException):\n        g.get_edgepaths()\n    with pytest.raises(CycleNodeException):\n        g.get_nodepaths()\n    intermodel, local, union = active_resolver.get_graphs()\n    assert isinstance(intermodel, Graph)\n    assert isinstance(local, Mapping)\n    assert isinstance(union, Graph)\n    assert intermodel.is_cyclefree and union.is_cyclefree\n    assert all(isinstance(x, Graph) and x.is_cyclefree for x in local.values())\n\n\ndef test_preserve_load_maps_rebuild(records):\n    from computedfields.models import active_resolver\n    obj = records.Flex.objects.create(seed=4)\n    obj.refresh_from_db()\n    assert (obj.a, obj.b) == (5, 8)\n\n    active_resolver.load_maps()\n    mro = active_resolver.get_local_mro(records.Author)\n    assert isinstance(mro, list)\n    assert mro.index('full_name') < mro.index('label')\n    obj.seed = 5\n    obj.save(update_fields=['seed'])\n    obj.refresh_from_db()\n    assert (obj.a, obj.b) == (6, 10)\n\n    active_resolver.load_maps()\n    author = records.Author.objects.create(forename='John', surname='Doe')\n    author.surname = 'Roe'\n    author.save(update_fields=['surname'])\n    author.refresh_from_db()\n    assert (author.full_name, author.label) == ('Roe, John', 'Author: Roe, John')\n    intermodel, local, union = active_resolver.get_graphs()\n    assert intermodel.is_cyclefree\n    assert union.is_cyclefree\n    assert all(graph.is_cyclefree for graph in local.values())\n\n\nLOCAL_CYCLE = '''from django.db import models\nfrom computedfields.models import ComputedFieldsModel, computed\nclass Loop(ComputedFieldsModel):\n    @computed(models.IntegerField(default=0), depends=[('self', ['b'])])\n    def a(self):\n        return self.b + 1\n    @computed(models.IntegerField(default=0), depends=[('self', ['a'])])\n    def b(self):\n        return self.a + 1\n'''\n\nINTERMODEL_CYCLE = '''from django.db import models\nfrom computedfields.models import ComputedFieldsModel, computed\nclass Left(ComputedFieldsModel):\n    right = models.ForeignKey('Right', null=True, on_delete=models.SET_NULL)\n    @computed(models.IntegerField(default=0), depends=[('right', ['value'])])\n    def value(self):\n        return self.right.value + 1 if self.right else 0\nclass Right(ComputedFieldsModel):\n    left = models.ForeignKey(Left, null=True, on_delete=models.SET_NULL)\n    @computed(models.IntegerField(default=0), depends=[('left', ['value'])])\n    def value(self):\n        return self.left.value + 1 if self.left else 0\n'''\n\n\ndef assert_startup_cycle(tmp_path, source):\n    package = tmp_path / 'cycle_probe_app'\n    package.mkdir()\n    (package / '__init__.py').write_text('')\n    (package / 'models.py').write_text(source)\n    script = '''import sys\nfrom django.conf import settings\nsys.path.insert(0, sys.argv[1])\nsettings.configure(SECRET_KEY='cycle-probe', INSTALLED_APPS=['django.contrib.contenttypes', 'computedfields', 'cycle_probe_app'], DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}, DEFAULT_AUTO_FIELD='django.db.models.AutoField', COMPUTEDFIELDS_ALLOW_RECURSION=False)\nfrom computedfields.graph import CycleException\nimport django\ntry:\n    django.setup()\nexcept CycleException:\n    print('EXPECTED_CYCLE_REJECTION')\nelse:\n    raise AssertionError('Cyclic computed-field declarations were accepted at startup')\n'''\n    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], cwd=os.getcwd(), text=True, capture_output=True, timeout=60)\n    assert result.returncode == 0, result.stdout + result.stderr\n    assert 'EXPECTED_CYCLE_REJECTION' in result.stdout\n\n\ndef test_preserve_local_cycle_startup(tmp_path):\n    assert_startup_cycle(tmp_path, LOCAL_CYCLE)\n\n\ndef test_preserve_intermodel_cycle_startup(tmp_path):\n    assert_startup_cycle(tmp_path, INTERMODEL_CYCLE)\n\n\ndef test_preserve_computed_fk_row_identity(records):\n    warehouse = records.Warehouse.objects.create(code='W1')\n    shipment = records.Shipment.objects.create(code='W1')\n    shipment.refresh_from_db()\n    assert shipment.warehouse == warehouse\n    assert shipment.warehouse_id == warehouse.pk\n    warehouse.delete()\n    assert not records.Shipment.objects.filter(pk=shipment.pk).exists()\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "AR1",
+      "root": "official_tests",
+      "path": "test_django_computedfields.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertEqual(blog2.headlines, \"x, y\")\n        self.assertEqual(blog2.entry_count, 2)\n",
+      "new": "",
+      "public_quote": "Automatic updates suppressed within a scope must not be replayed when that scope exits.",
+      "reason": "Remove only the two ordinary recovering-exit assertions. Keep the original parent identity, default-suppression assertion, all setup and operations, and the later nested retained assertion executable."
+    },
+    {
+      "id": "AR2",
+      "root": "official_tests",
+      "path": "test_django_computedfields.py",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "        self.assertEqual(blog3.headlines, \"x, y\")\n        self.assertEqual(blog3.entry_count, 2)\n",
+      "new": "",
+      "public_quote": "Neither inner nor outer exit repairs suppressed changes, including when both scopes explicitly request `recover=True`.",
+      "reason": "Remove only the two outermost nested recovering-exit assertions. Preserve the inner-exit suppression assertion verbatim in its original nested context, including every surrounding operation and reload."
+    },
+    {
+      "id": "AR3",
+      "root": "official_tests",
+      "path": "test_django_computedfields.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        def on_update(sender, model, fields, pks, **kw):\n            updates.append((model, set(fields), list(pks)))\n",
+      "new": "        def on_update(sender, model, fields, pks, **kw):\n            events.append(\"update\")\n            updates.append((model, set(fields), list(pks)))\n",
+      "public_quote": "Each automatic update of the dependency tree is bracketed by `resolver_start` and\n`resolver_exit` (both send only `sender`).",
+      "reason": "Record update positions so the semantic replacement in AR4 can verify actual bracketing. Preserve receiver arguments, payload collection, connections, operations, cleanup, and original test identity. Apply only to approved evaluation copies."
+    },
+    {
+      "id": "AR4",
+      "root": "official_tests",
+      "path": "test_django_computedfields.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        model, fields, pks = blog_updates[0]\n        self.assertIn(\"headlines\", fields)\n        self.assertEqual(pks, [blog.pk])\n",
+      "new": "        covered_fields = set()\n        for model, fields, pks in blog_updates:\n            covered_fields.update(fields)\n            self.assertEqual(pks, [blog.pk])\n        self.assertIn(\"headlines\", covered_fields)\n        depth = 0\n        for event in events:\n            if event == \"start\":\n                depth += 1\n            elif event == \"exit\":\n                self.assertGreater(depth, 0)\n                depth -= 1\n            else:\n                self.assertGreater(depth, 0)\n        self.assertEqual(depth, 0)\n",
+      "public_quote": "Between them, `resolver_update` is sent\nfor each model whose computed fields were written, with keyword arguments\n`sender`, `model` (the model class), `fields` (a set of computed-field names), and\n`pks` (a list of updated primary keys).",
+      "reason": "Replace the unsupported requirement that the first Blog event contain headlines with field coverage across delivered Blog events. Retain Blog delivery, headlines coverage, correct primary keys, the existing first/last boundary assertions, and executable bracketing. Do not prescribe field-event ordering, batching, or sender identity."
+    }
+  ],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "upstream_subcase_retirements": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_recovery.py::test_history_local_chain",
+        "tests/test_sweflip_recovery.py::test_history_child_creation",
+        "tests/test_sweflip_recovery.py::test_history_child_deletion",
+        "tests/test_sweflip_recovery.py::test_history_m2m_addition",
+        "tests/test_sweflip_recovery.py::test_history_multihop_save",
+        "tests/test_sweflip_recovery.py::test_history_instance_fk_move"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_recovery.py::test_history_local_chain",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "H1"
+          ],
+          "description": "Old recovering exit repairs a saved local dependency chain."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_history_child_creation",
+          "requirement_ids": [
+            "R2",
+            "C1",
+            "H2"
+          ],
+          "description": "Old recovering exit incorporates a new reverse-FK contributor."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_history_child_deletion",
+          "requirement_ids": [
+            "R3",
+            "C1",
+            "H3"
+          ],
+          "description": "Old recovering exit removes a deleted contributor from parent values."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_history_m2m_addition",
+          "requirement_ids": [
+            "R4",
+            "C1",
+            "H4"
+          ],
+          "description": "Old recovering exit updates both M2M endpoints."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_history_multihop_save",
+          "requirement_ids": [
+            "R5",
+            "C1",
+            "H5"
+          ],
+          "description": "Old recovering exit propagates an ordinary upstream save through a multi-hop path."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_history_instance_fk_move",
+          "requirement_ids": [
+            "R6",
+            "C1",
+            "H6"
+          ],
+          "description": "Old recovering exit repairs old and new parents after ordinary instance FK displacement."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_recovery.py::test_contract_local_chain",
+        "tests/test_sweflip_recovery.py::test_contract_child_creation",
+        "tests/test_sweflip_recovery.py::test_contract_child_deletion",
+        "tests/test_sweflip_recovery.py::test_contract_m2m_addition",
+        "tests/test_sweflip_recovery.py::test_contract_multihop_save",
+        "tests/test_sweflip_recovery.py::test_contract_instance_fk_move",
+        "tests/test_sweflip_recovery.py::test_contract_nested_recovery"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_local_chain",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "N1"
+          ],
+          "description": "Persist source edit, preserve both stale chain columns, and observe quiet exit."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_child_creation",
+          "requirement_ids": [
+            "R2",
+            "C1",
+            "N2"
+          ],
+          "description": "Persist child and FK without exit repair of parent aggregate/count."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_child_deletion",
+          "requirement_ids": [
+            "R3",
+            "C1",
+            "N3"
+          ],
+          "description": "Persist deletion while retaining parent pre-deletion computed values."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_m2m_addition",
+          "requirement_ids": [
+            "R4",
+            "C1",
+            "N4"
+          ],
+          "description": "Persist both-sided link visibility with stale endpoint aggregates."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_multihop_save",
+          "requirement_ids": [
+            "R5",
+            "C1",
+            "N5"
+          ],
+          "description": "Persist ordinary upstream edit without exit repair of downstream location."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_instance_fk_move",
+          "requirement_ids": [
+            "R6",
+            "C1",
+            "N6"
+          ],
+          "description": "Persist ordinary FK reassignment while both parent aggregates/counts remain stale."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_contract_nested_recovery",
+          "requirement_ids": [
+            "R7",
+            "C1",
+            "C2",
+            "C3",
+            "N7"
+          ],
+          "description": "Preserve nested lifetime, quiet exits, stale outer-exit values, and later normal propagation."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_recovery.py::test_preserve_default_suppression",
+        "tests/test_sweflip_recovery.py::test_preserve_explicit_suppression",
+        "tests/test_sweflip_recovery.py::test_preserve_nested_lifetime",
+        "tests/test_sweflip_recovery.py::test_preserve_propagation_resumes",
+        "tests/test_sweflip_recovery.py::test_preserve_bulk_text_repair",
+        "tests/test_sweflip_recovery.py::test_preserve_bulk_fk_repair",
+        "tests/test_sweflip_recovery.py::test_preserve_sql_observer",
+        "tests/test_sweflip_recovery.py::test_preserve_helper_types",
+        "tests/test_sweflip_recovery.py::test_preserve_raw_signal_contract",
+        "tests/test_sweflip_recovery.py::test_preserve_declarations_and_save_control",
+        "tests/test_sweflip_recovery.py::test_preserve_default_on_create_clone",
+        "tests/test_sweflip_recovery.py::test_preserve_chained_preview",
+        "tests/test_sweflip_recovery.py::test_preserve_m2m_all_endpoints",
+        "tests/test_sweflip_recovery.py::test_preserve_optimization_aggregation_and_batches",
+        "tests/test_sweflip_recovery.py::test_preserve_graph_primitives",
+        "tests/test_sweflip_recovery.py::test_preserve_load_maps_rebuild",
+        "tests/test_sweflip_recovery.py::test_preserve_local_cycle_startup",
+        "tests/test_sweflip_recovery.py::test_preserve_intermodel_cycle_startup",
+        "tests/test_sweflip_recovery.py::test_preserve_computed_fk_row_identity",
+        "tests/test_sweflip_recovery.py::test_preserve_global_querysize_cap"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_default_suppression",
+          "requirement_ids": [
+            "P1",
+            "C1"
+          ],
+          "description": "Default scope persists operations without calculation or recovery; observe only its exit for forbidden computation and mutation SQL."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_explicit_suppression",
+          "requirement_ids": [
+            "P1",
+            "C1"
+          ],
+          "description": "Explicit recover=False persists operations without calculation or recovery; observe only its exit for forbidden computation and mutation SQL."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_nested_lifetime",
+          "requirement_ids": [
+            "P2",
+            "C2"
+          ],
+          "description": "Inner exit does not end outer non-recovering suppression; independently observe both False exits for forbidden computation and mutation SQL."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_propagation_resumes",
+          "requirement_ids": [
+            "P3",
+            "C3"
+          ],
+          "description": "An ordinary later save recomputes current aggregate and count."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_bulk_text_repair",
+          "requirement_ids": [
+            "P4",
+            "C4"
+          ],
+          "description": "Check narrowed text repair and exclusion of unrelated aggregate calculations after both a views-only ordinary save and an explicitly views-narrowed bulk notification; do not constrain return identity."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_bulk_fk_repair",
+          "requirement_ids": [
+            "P5",
+            "C4"
+          ],
+          "description": "Opaque Mapping capture round-trip repairs old and new parents."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_sql_observer",
+          "requirement_ids": [
+            "C1"
+          ],
+          "description": "Evaluator regression: detect comment-prefixed and WITH-prefixed mutations without misclassifying read-only quoted words."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_helper_types",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Check public boolean, iterable, Mapping, and FK-name-set boundaries."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_raw_signal_contract",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Check raw set/list payload types, model, field membership, and primary keys inside the synchronous receiver. Snapshot delivered values for subsequent complete field coverage and bracketing assertions, permitting payload reuse or clearing after delivery without prescribing sender value, field-event order, or multi-field batching."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_declarations_and_save_control",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check non-editable declaration forms, direct skip_computedfields behavior, and default @precomputed timing with a source-changing save body: record the pre-body value and persist the distinct post-body calculation."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_default_on_create_clone",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check create and pk-less-clone defaults without invoking the compute function, followed by normal updates."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_chained_preview",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Preview a chained value while restoring intermediate instance values and leaving database state unchanged."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_m2m_all_endpoints",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check both endpoints after add, remove, clear, set, and edits from either side."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_optimization_aggregation_and_batches",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Check declared optimization aggregation, integer-compatible query size, global-default fallback, Team's declared per-field minimum of five, and complete aggregates for seven target rows with querysize five. The separate test_preserve_global_querysize_cap case checks a real declared size above the global default through get_querysize(model)."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_global_querysize_cap",
+          "requirement_ids": [
+            "P7",
+            "C6",
+            "C7"
+          ],
+          "description": "Use a real declared computed field with querysize 20000 and verify the ordinary public get_querysize call returns the global default 10000."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_graph_primitives",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Check interning, path semantics, exception flavors and inheritance, and graph return structure."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_load_maps_rebuild",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Repeatedly rebuild maps through the public API without mutating caller-owned declaration inputs; verify local ordering, persisted computation after partial saves, and healthy dependency graphs."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_local_cycle_startup",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Fresh-process public startup rejects a local computed-field declaration cycle."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_intermodel_cycle_startup",
+          "requirement_ids": [
+            "P7",
+            "C6"
+          ],
+          "description": "Fresh-process public startup rejects a relational computed-field declaration cycle."
+        },
+        {
+          "id": "tests/test_sweflip_recovery.py::test_preserve_computed_fk_row_identity",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Check referenced database-row identity by equality and PK, plus cascade deletion, not Python object reuse. The group also includes the separate public global-querysize-cap case."
+        }
+      ]
+    }
+  },
+  "upstream_preservation": {
+    "original_count": 18,
+    "phase_1": "All 18 original identities; AR3 and AR4 correct only unsupported signal-event ordering and add semantic bracketing observation in evaluation copies. The mixed context body remains unchanged in phase 1.",
+    "phase_2": "All 18 original identities, with AR1/AR2 removing exactly four retired recovery assertions and AR3/AR4 correcting the unsupported signal-event assumption in the evaluation copy. No parent is reclassified.",
+    "selectors": [
+      "test_django_computedfields.py::AdminHelperTests::test_admin_helper_querysets",
+      "test_django_computedfields.py::BulkUpdateTests::test_bulk_update_and_fk_reassignment",
+      "test_django_computedfields.py::ComputePreviewTests::test_compute_previews_without_mutating",
+      "test_django_computedfields.py::ComputedForeignKeyTests::test_computed_fk",
+      "test_django_computedfields.py::DeclarativeAndDefaultTests::test_declarative_form_and_default_on_create",
+      "test_django_computedfields.py::ForwardFkTests::test_multihop_propagation_and_nullable_fallback",
+      "test_django_computedfields.py::GraphTests::test_cyclic_dependency_rejected",
+      "test_django_computedfields.py::HelperApiTests::test_resolver_helpers",
+      "test_django_computedfields.py::InheritanceTests::test_inheritance_strategies",
+      "test_django_computedfields.py::LocalComputedFieldTests::test_local_save_mro_and_update_fields",
+      "test_django_computedfields.py::M2MTests::test_m2m_lifecycle",
+      "test_django_computedfields.py::ManagementCommandTests::test_management_commands",
+      "test_django_computedfields.py::NotComputedContextTests::test_not_computed_context",
+      "test_django_computedfields.py::OneToOneTests::test_o2o_lifecycle",
+      "test_django_computedfields.py::OptimizationTests::test_optimization_rules",
+      "test_django_computedfields.py::PrecomputedTests::test_precomputed_behaviour",
+      "test_django_computedfields.py::ReverseFkTests::test_reverse_fk_lifecycle_and_update_fields",
+      "test_django_computedfields.py::SignalTests::test_resolver_signals_emitted"
+    ]
+  },
+  "history": [
+    {
+      "stage": "initial audited candidate",
+      "observations": "Supplied measurements established six historical transitions, seven new-contract transitions, and six generated preservation passes in both states. The original mixed context parent was improperly retired as a whole."
+    },
+    {
+      "stage": "prior authorized repair",
+      "status": "rejected_baseline_contract",
+      "attempts": 1,
+      "observations": "Latest supplied evidence reports six historical transitions, seven new-contract transitions, eleven preservation passes, and appropriately narrow AR1/AR2 repairs. Critical review nevertheless rejected the global-querysize conflict, unsupported exact-None return requirement, and remaining preservation gaps."
+    },
+    {
+      "stage": "current user-authorized candidate",
+      "authorization_id": "audit-directed-20261121",
+      "maximum_quality_rounds": 3,
+      "observations": "Concrete evaluator repairs and additional semantic probes proposed here. No fresh execution or approval is claimed."
+    },
+    {
+      "stage": "latest candidate semantic routing",
+      "status": "quarantined_semantic",
+      "finding_id": "routing:0",
+      "observations": "The supplied routing review rejected the newly added above-default query-size probe as an unsatisfiable mandatory P2P gate. It identified AR1/AR2, SQL observation, suppression call-log checks, and removal of the exact-None promise as substantively addressed. No last-attempt native execution diagnostics were supplied."
+    },
+    {
+      "stage": "current authorized scope correction",
+      "authorization_id": "continuous-20261121-1795201037627940300",
+      "maximum_quality_rounds": 3,
+      "observations": "Remove only the unsupported added ancillary Flip global-cap promise, fixture, probe, and matching group entries. Retain all other existing fixes, all six historical cases, all seven new-contract cases, nineteen generated preservation cases, the retirement-only production reference edit, and all eighteen original test identities. Original instructions and genuine original obligations are not amended or waived. Independent patch approval, native execution, final critical review, and exported checks remain pending; none is invented."
+    },
+    {
+      "stage": "last-attempt independent scope rejection",
+      "status": "rejected_scope",
+      "observations": "Supplied last-attempt native evidence reports six historical transitions, seven new-contract transitions, nineteen generated preservation PASS/PASS results, and all eighteen phase-effective original identities passing without infrastructure errors. The supplied functional-coverage review accepted that artifact, but the subsequent original-scope review rejected two unsupported restrictions: singleton resolver identity as signal sender and exact built-in int identity for query size. These successful reference measurements and the earlier critical acceptance do not establish implementation independence."
+    },
+    {
+      "stage": "current authorized exactness repair",
+      "authorization_id": "continuous-20261121-1795211572213486100",
+      "maximum_quality_rounds": 3,
+      "observations": "Propose minimal generated-test edits removing singleton-sender coupling and accepting int subclasses while retaining semantic signal and query-size checks. Preserve all previous correct repairs, six historical cases, seven new-contract cases, nineteen preservation identities, eighteen original identities, AR1/AR2, public headings, original obligations, and the production-only retirement reference edit. No new reclassification, baseline edit, fresh execution, independent approval, or exported verification success is claimed. Subsequent supplied measurements passed those groups, but the final publication audit rejected remaining original signal-event coupling, precomputed and dependency-narrowing coverage gaps, unobserved False-exit SQL, ancillary startup-scope overstatement, and unchecked setup scoring. The present user-directed follow-up proposes AR3/AR4 and focused extensions of existing cases, retains all earlier correct fixes and this history, and reports the infrastructure issue unresolved. No execution or approval of this follow-up is claimed."
+    }
+  ],
+  "validation_notes": [
+    "Before execution, require independent exact approval of AR1-AR4 against canonical_original_test_files and the complete effective bodies in both phases. The supplied controller_assertion_approval receipt is the current authority only when its policy_sha256, canonical_source_sha256, and phase-specific effective_source_sha256 fields match the proposed artifact and its executed_assertion_attestation identities. Verify unique anchors; AR1/AR2 remove exactly four retired recovery assertions only in phase 2, preserving both retained mixed-parent assertions and all context. AR3/AR4 operate in both evaluation phases, retain signal delivery and PK obligations, and replace only unsupported first-event coupling with field coverage and bracketing. ORIGINAL artifacts remain byte-identical. Historical AR1/AR2-only approval is not authority for the expanded policy, and this prose-only proposal does not itself grant fresh approval.",
+    "No source-grounded subcase proposal was supplied: subcase_policy_proposal is empty. Do not invent scorer support or modify scoring code.",
+    "CURRENT PROPOSAL STATUS: Read the following retained authoring narratives as historical, not as the status of this successor. latest_failed_review.result.reason reports that the preceding bound artifact established six historical transitions, seven new-contract transitions, twenty preservation PASS/PASS outcomes, and eighteen passing phase-effective upstream identities in each state. This proposal changes generated signal instrumentation, so those results must not be relabeled as successor execution. Required current-byte negative-control revalidation is not established by the older nineteen-case diagnostic receipt and remains a blocking evidence gap until actual execution. Require fresh exact approval through controller_assertion_approval.receipt with matching policy_sha256, canonical_source_sha256, and phase-specific effective_source_sha256 identities, followed by independent state/group runs, upstream attestations, isolated negative controls, and the remaining independent release gates. No execution or approval is claimed here.\n\nHISTORICAL AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nUse the frozen native gates within at most three correction attempts, not three required successful repetitions. Independently measure all six historical, seven new-contract, twenty generated preservation cases, and eighteen phase-effective original identities on both current comparison states. Before execution, require exact-patch and complete-effective-body approval for AR1-AR4 through controller_assertion_approval.receipt and its matching policy_sha256, canonical_source_sha256, and phase-specific effective_source_sha256 fields; obtain fresh exact approval if bindings change. Preserve separate group execution, current UTF-8 generated-file identities, completed source identities, checked setup receipts, policy identities, named assertion tracebacks, and post-execution assertion attestations. Current comparison execution is missing and must not be inferred from prospective approval or older runs. The earlier overall assertion-correction rejection documents the querysize authority contradiction corrected by this proposal; preserve it as historical evidence, not as a replacement for a matching prospective receipt or actual execution. The supplemental offline-setup controls separately close the historical unchecked-setup path; require the active checked gate in each new run. Independent critical coverage, original-scope, and public-alignment review, followed by export and no-op/oracle checks, remain mandatory. No approval or certification is granted here; release must be withheld until the required gates actually pass.",
+    "Verify every generated selector collects exactly one matching executable case. Preserve all 18 original test identities and count.",
+    "The SQL regression uses real harmless comment-prefixed and WITH-prefixed UPDATE statements assigning a column to itself. Its reads exercise quoted mutation words and a quoted CTE name to guard against false positives.",
+    "Within-block call-log assertions are separate from exit-only compute and SQL observations. Broad exception suppression, skips, xfails, and early-return bypasses are absent.",
+    "The startup subprocesses are isolated public Django lifecycle probes, not replacement runners or parsers. Unexpected startup errors must fail with their captured diagnostics.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nRetain all preceding executable fixes unchanged: public rebuild and cycle-startup probes, sender-independent raw signal checks, isinstance query-size checks, SQL lexer regression, within-block calculation observations, default precomputed pre-body/post-body distinctions on create and update, unrelated ordinary-save and explicit-notification exclusions, and exit-only SQL observations for default, False, and both nested False scopes. Recheck split signal delivery in either field order against AR3/AR4 while retaining raw payload checks. The supplied supplemental_contract_evidence.native-protocol-control-evidence-v1.json is historical diagnostic execution for a different generated-file identity and the nineteen-preservation-case artifact. Preserve its original receipt and material_test_sha256 binding; do not relabel it as evidence for the current twenty-case body. Revalidate unconditional_precomputed_skip_after, unrelated_source_recalculates_aggregate, outer_exit_unstored_aggregate, inner_exit_unstored_aggregate, outer_successful_exit_noop_mutation_sql, and inner_successful_exit_noop_mutation_sql against the exact current generated bytes and corrected comparison source in isolated diagnostic clones. Require named semantic assertion failures, no collection/setup errors or skips, unchanged tests, exact rollback, and restored positive outcomes. Passing reference runs or the SQL-observer regression alone do not satisfy these negative controls. Current historical/new-contract transitions also remain unverified; require failures at the versioned recovery-disagreement assertions rather than setup or accounting failures. No execution or approval is claimed here.",
+    "The earlier routing scope-removal disposition is historical and superseded: the above-default global-querysize minimum is a genuine original obligation, not an ancillary promise eligible for removal. Retain the actual HighQuerysize declaration, test_preserve_global_querysize_cap, its existing selector and group metadata, and all other executable tests; the successor changes only the generated signal receiver's delivery-time validation and independent payload snapshots. Retain the adjacent optimization, default-fallback, and batching checks and all original optimization assertions. The current authorized comparison uses the separately versioned corrected completion identified by baseline_evidence.round1 and supplemental_contract_evidence.versioned_reference_completion_correction; the historical resolver hash in spec.source_contract.baseline continues to identify the immutable archive. Do not attribute the correction to historical gold, modify the original problem/start image or old scores, add a production repair here, or patch solver code during scoring. Require all six historical tests, seven new-contract tests, twenty generated preservation cases, and eighteen phase-effective original identities to undergo the normal native gates. No successful current execution is claimed.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nThe production-only reference edit remains the original suppression-only change in computedfields/resolver.py. No baseline production fix, dependency/configuration change, conftest edit, setup/test.sh edit, grader edit, or runner edit is proposed. Historical publication finding F5 concerned acceptance after unchecked setup failure. The supplied current evidence supersedes that status: e2e_offline_setup_v1 is active, and supplemental_contract_evidence.offline-setup-native-controls-v1.json records unchanged setup executing exactly once before the driver, failed setup invalidating infrastructure despite an installed product, and timeout invalidating infrastructure. This is evidence of the trusted gate, not an inference from a successful setup log and not a model-authored infrastructure repair. Do not invent a gate, approval, or corrected-score receipt. Publication alignment and exported no-op/oracle checks remain subsequent mandatory controller gates, with release withheld until they actually pass. The added startup/registry lifecycle enumeration is removed from ancillary Flip prose, not from the original task; no original obligation or official assertion is waived.",
+    "The trusted adapter now enables e2e_offline_setup_v1 for this repaired task on every source-state/solver clone. Actual offline-setup-native-controls-v1 proves unchanged setup succeeds exactly once, a failed setup cannot use installed product, and timeout invalidates infrastructure. Historical statements that this gate is merely optional/inactive are superseded. Every actual candidate native/critical/publication/exported smoke gate remains required."
+  ]
+}

@@ -1,0 +1,621 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# import_tracker\n\nBuild a Python library called `import_tracker` that tracks third-party dependencies of Python modules by analyzing their bytecode. The library identifies which third-party packages each module and submodule depends on, classifies dependencies as direct or transitive, detects optional dependencies guarded by try/except blocks, and can generate `install_requires` / `extras_require` mappings for `setup.py`.\n\nThe package has zero runtime dependencies — it uses only the Python standard library.\n\n## Dependencies and environment\n\nThe environment is **offline**: there is no network access, and every dependency you need is\n**already installed**. Do **not** attempt to install anything (no `pip install`, no network\nfetches) — installation will fail.\n\n`import_tracker` itself has **zero runtime dependencies** (Python standard library only). The build\ntoolchain (`setuptools`, `wheel`) and the test-time libraries that the test fixtures rely on\n(`alchemy-logging`, `PyYAML`) are pre-installed in the environment.\n\n## Installation\n\nThe package must be installable via `pip install -e .` and requires a `RELEASE_VERSION` environment\nvariable to be set (any value, e.g. `0.0.0`). Provide a `setup.py` using setuptools. The project is\ninstalled by a `setup.sh` script that runs **offline** against the pre-installed dependencies (it\ninvokes `pip install -e . --no-build-isolation`, since the build backend is already present and the\nenvironment has no package index).\n\n## Public API\n\nThe package exposes three names at the top level:\n\n```python\nfrom import_tracker import track_module\nfrom import_tracker import lazy_import_errors\nfrom import_tracker import setup_tools\n```\n\n### `track_module`\n\n```python\ndef track_module(\n    module_name: str,\n    package_name: Optional[str] = None,\n    submodules: Union[List[str], bool] = False,\n    track_import_stack: bool = False,\n    full_depth: bool = False,\n    detect_transitive: bool = False,\n    show_optional: bool = False,\n) -> Union[Dict[str, List[str]], Dict[str, Dict[str, Dict[str, Any]]]]:\n```\n\nTracks the third-party dependencies of a Python module by importing it and analyzing its bytecode.\n\n**Core behavior (observable contract):**\n\n1. Import the target module (relative names such as `.submod1` are resolved against `package_name` when it is given).\n2. Discover the imports performed by each module's own source.\n3. Classify each discovered import as standard-library or third-party; standard-library modules and the `import_tracker` package itself are excluded, so only third-party packages appear in the output. Imported names that cannot be resolved to an on-disk module (e.g. an import guarded by try/except that raises `ModuleNotFoundError`) are skipped and never appear in the dependency output.\n4. Recursively follow imports that belong to the same root package as the target module (e.g. when tracking `mylib`, follow `mylib.submod1` → `mylib.submod2`) but stop at third-party boundaries unless `full_depth` is set.\n5. For each output module, collect all third-party dependencies reachable through those internal imports, as a sorted list of names.\n6. Return a dict mapping fully-qualified module names to their dependency information.\n\n**Parameters:**\n\n- `module_name`: The module to track. May be relative (e.g., `.submod1`) if `package_name` is provided.\n- `package_name`: Parent package for relative imports.\n- `submodules`: Controls which submodules are added to the output **in addition to** the target module. The queried top-level module is **always** present in the output regardless of this flag; `submodules` only governs which (if any) of its submodules are added: `True` adds all submodules of the target, a list of strings adds only those listed submodules, and `False` adds none (so the output contains just the target module itself).\n- `track_import_stack`: Include a `\"stack\"` key for each dependency with the list of module chains through which the dependency is reached. Each chain is itself a list of fully-qualified module names, ordered from the module that performs the import down to (and including) the queried module. A dependency imported directly in a module's own source therefore yields the single-element chain `[<that module's fully-qualified name>]`.\n- `full_depth`: Also recursively follow imports into third-party packages (not just same-package modules).\n- `detect_transitive`: Include a `\"type\"` key for each dependency: `\"direct\"` if the dependency is imported directly in the module's own source (stack length == 1), `\"transitive\"` otherwise.\n- `show_optional`: Include an `\"optional\"` key for each dependency: `True` if every import path to the dependency passes through a try/except block, `False` otherwise.\n\n**Return value:**\n\n- When none of `detect_transitive`, `track_import_stack`, or `show_optional` are enabled: `Dict[str, List[str]]` — module name → sorted list of third-party dependency names.\n- When any info flag is enabled: `Dict[str, Dict[str, Dict[str, Any]]]` — module name → dep name → info dict with the requested keys (`\"type\"`, `\"stack\"`, `\"optional\"`).\n\n**Direct vs transitive:** A dependency is \"direct\" for a module if any of its import stack paths has length 1 (imported directly in that module's source). Otherwise it is \"transitive.\"\n\n### `lazy_import_errors`\n\n```python\ndef lazy_import_errors(\n    *,\n    get_extras_modules: Optional[Callable[[], Set[str]]] = None,\n    make_error_message: Optional[Callable[[str], str]] = None,\n):\n```\n\nEnables lazy import errors: imports that would raise `ModuleNotFoundError` are deferred until the imported name is actually used. Returns a context manager that disables lazy errors on exit.\n\nCan also be called as a plain function (without `with`) to enable lazy errors globally until explicitly disabled.\n\n**How it behaves (observable contract):**\n\nWhile lazy errors are enabled, an import that would raise `ModuleNotFoundError` does not raise at import time; the name instead binds to a proxy object, and the error is deferred until the imported name is used in a meaningful way. Reading further attributes off the proxy keeps returning proxies (so chained attribute access never raises). Any meaningful operation on a proxy after import — calling it, indexing (`[]`), iteration, containment (`in`), arithmetic (`+`, `-`, `*`), bitwise (`~`), unary negation, comparison (`==`, `>`, `<`), and `str` / `int` / `float` / `abs` / `hash` / `next` — raises `ModuleNotFoundError`.\n\nAs an exception, *while the import is being processed at import time* (i.e. while the module that performs the import is still being loaded, inside the enabling `with` block), a proxy attribute may be called (to support decorators from a missing module) and may be used as a base class (`class Sub(proxy_attr): ...` defines successfully); the deferred `ModuleNotFoundError` is then raised only when the resulting object is actually called or the subclass is instantiated (e.g. `Sub(...)`). Equality (`==`) and `hash` on a proxy likewise behave as identity **only** during this import-time processing (they are used by the import machinery). This import-time carve-out for equality and hashing does **not** persist afterwards: once a proxy is used as an ordinary value after its import completes — in particular after the enabling `with` block has exited — `==` and `hash`, like every other meaningful operation above, raise `ModuleNotFoundError`.\n\nOn context-manager exit, new imports are no longer intercepted, while proxies already created remain deferred: they keep raising on the meaningful operations above (including `==`, comparison, and `hash`), and only the base-class exemption still holds. In particular, subclassing such a proxy defines the class successfully whether the `class Sub(proxy_attr): ...` statement runs inside or after the `with` block, with the deferred `ModuleNotFoundError` raised only when `Sub(...)` is instantiated.\n\nWhen `lazy_import_errors()` contexts are nested, the import-time carve-out for a given proxy is scoped to the specific (innermost) context that was active at *that* proxy's import: \"the enabling `with` block\" for a proxy is the block in which its import was made. Once that block exits, the proxy leaves import-time mode and any meaningful operation on it — including **calling** it — raises `ModuleNotFoundError`, even if an enclosing (outer) `lazy_import_errors()` context is still open. A proxy created by an import made in the outer context keeps deferring until the outer context itself exits. (As above, only the base-class exemption survives a context's exit.)\n\nThe interception applies only to imports that originate from the same package that called `lazy_import_errors`; imports coming from any other package are left to the normal import machinery (they are not masked with lazy errors).\n\n**Parameters are mutually exclusive** — passing both `get_extras_modules` and `make_error_message` raises `TypeError`.\n\n- `make_error_message`: A callable taking the missing module name and returning a custom error string. If it returns `None`, the default message `\"No module named '<name>'\"` is used.\n- `get_extras_modules`: A callable returning a `Set[str]` of module names managed as extras. When provided, the error message includes a `pip install <root_package>[<extras_module>]` hint if the import originates from one of those modules.\n\n### `setup_tools.parse_requirements`\n\n```python\ndef parse_requirements(\n    requirements: Union[List[str], str],\n    library_name: str,\n    extras_modules: Optional[List[str]] = None,\n    full_depth: bool = True,\n    keep_optional: Union[bool, Dict[str, List[str]]] = False,\n    **kwargs,\n) -> Tuple[List[str], Dict[str, List[str]]]:\n```\n\nGenerates `install_requires` and `extras_require` for `setup.py` by combining a requirements list with tracked import data.\n\n**Parameters:**\n\n- `requirements`: Either a list of requirement strings (e.g., `[\"PyYaml>=6.0\", \"alog\"]`) or a file path to a `requirements.txt`. Comment lines (starting with `#`) and blank lines are ignored.\n- `library_name`: The top-level package name to track.\n- `extras_modules`: List of submodule names to generate extras for. If not provided, all tracked submodules are used.\n- `full_depth`: Passed through to `track_module`. Defaults to `True`.\n- `keep_optional`: Controls whether optional dependencies (behind try/except) are kept. `True` keeps all, `False` drops all, or a dict mapping module names to lists of optional dep names to keep selectively.\n\n**Returns:** A tuple of `(install_requires, extras_require)`.\n\nThe whole library is tracked first by running `track_module(library_name, submodules=True, full_depth=full_depth, ...)`, which yields a dependency set for every tracked submodule (including `library_name` itself and any nested submodules), **independent of** which subset is requested via `extras_modules`. `extras_modules` only selects which modules get their own `extras_require` entry; it does not restrict which modules participate in the common-dependency computation.\n\n- `install_requires` is the sorted list of requirement strings for the **common** dependency set. The common set is the union of two parts:\n  1. the **intersection** of the dependency sets across **all** tracked modules, and\n  2. the **union** of the dependency sets of every tracked module that is **not** covered by `extras_modules` (a module is \"covered\" if it is one of the `extras_modules` entries or an ancestor/descendant of one along the dotted path).\n\n  Consequently, when `extras_modules` is a strict subset, a dependency that is *not* common to literally every module can still land in `install_requires` because it appears in a non-extra module. (Special case: if exactly one module is requested as an extra, the intersection part is treated as empty.)\n- `extras_require[<module>]`, for each module in `extras_modules`, is that module's own dependency set **minus** the common set (i.e. only its residual, non-common requirements). A module whose dependencies are all common therefore gets `[]`.\n- `extras_require[\"all\"]` is the union of all tracked modules' requirements (every dependency the library can pull in).\n- Every `extras_require` list — each per-module entry **and** the `\"all\"` entry — is a **sorted** list of requirement strings, the same as `install_requires`.\n- The original requirement strings — including version specifiers (e.g. `PyYaml>=6.0`) — are preserved verbatim in the output; the requirements list/file is only used to map a discovered import name back to its declared string.\n\nThe function resolves each discovered import name to the name of the installed distribution (pip package) that provides it, as recorded in the installed packages' distribution metadata. Package names are standardized (lowercased, hyphens → underscores) and matched case-insensitively, so an imported module such as `alog` is matched back to a declared requirement such as `alchemy-logging`.\n\nRaises `ValueError` if `requirements` is not a string, list, tuple, or set.\n\n",
+  "round1_deliverable": "Build the original standard-library-only installable library, including all track_module and lazy_import_errors functionality and the full packaging-generation API. CLI dependency inspection alone is deferred; no CLI implementation is required in round one.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "parse_requirements returns an install_requires/extras_require tuple. When extras_modules=None, all tracked modules receive extras entries, including the root, and the \"all\" entry contains the complete requirement union.",
+      "origin": "original",
+      "original_quote": "Generates `install_requires` and `extras_require` for `setup.py` by combining a requirements list with tracked import data.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Dependencies belonging to an uncovered module enter install_requires even when they are not shared by every tracked module. Selected extras contain their residual dependencies after common requirements are removed.",
+      "origin": "original",
+      "original_quote": "  2. the **union** of the dependency sets of every tracked module that is **not** covered by `extras_modules` (a module is \"covered\" if it is one of the `extras_modules` entries or an ancestor/descendant of one along the dotted path).",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "A dependency shared by every tracked module enters install_requires and is removed from each selected module's residual extras list.",
+      "origin": "original",
+      "original_quote": "  1. the **intersection** of the dependency sets across **all** tracked modules, and",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "When only the root is requested as an extra and all tracked modules are covered by it, a dependency shared throughout the package remains in that root extra rather than entering install_requires through the intersection.",
+      "origin": "original",
+      "original_quote": "  Consequently, when `extras_modules` is a strict subset, a dependency that is *not* common to literally every module can still land in `install_requires` because it appears in a non-extra module. (Special case: if exactly one module is requested as an extra, the intersection part is treated as empty.)",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Imports of yaml and alog resolve to the installed PyYAML and alchemy-logging distributions, match declared names case-insensitively, and produce the original declared requirement strings with their version text.",
+      "origin": "original",
+      "original_quote": "- The original requirement strings — including version specifiers (e.g. `PyYaml>=6.0`) — are preserved verbatim in the output; the requirements list/file is only used to map a discovered import name back to its declared string.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "A readable requirements file is parsed, comments and blank lines are ignored, and its declared strings are used in the generated packaging tuple.",
+      "origin": "original",
+      "original_quote": "- `requirements`: Either a list of requirement strings (e.g., `[\"PyYaml>=6.0\", \"alog\"]`) or a file path to a `requirements.txt`. Comment lines (starting with `#`) and blank lines are ignored.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R7",
+      "description": "Passing a dict as requirements raises ValueError.",
+      "origin": "original",
+      "original_quote": "Raises `ValueError` if `requirements` is not a string, list, tuple, or set.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R8",
+      "description": "Packaging generation imports and tracks the requested library as part of producing its mappings.",
+      "origin": "original",
+      "original_quote": "Generates `install_requires` and `extras_require` for `setup.py` by combining a requirements list with tracked import data.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Preserve ordinary absolute/relative bytecode dependency discovery and third-party-only sorted results.",
+      "origin": "original",
+      "original_quote": "Tracks the third-party dependencies of a Python module by importing it and analyzing its bytecode.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Preserve guarded missing-import exclusion and optional metadata.",
+      "origin": "original",
+      "original_quote": "`show_optional`: Include an `\"optional\"` key",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Preserve internal sibling traversal, target retention and all/subset/no submodule selection.",
+      "origin": "original",
+      "original_quote": "- `submodules`: Controls which submodules",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Preserve full-depth traversal, direct/transitive classification and import-stack metadata.",
+      "origin": "original",
+      "original_quote": "- `full_depth`: Also recursively follow imports into third-party packages",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1",
+        "P3"
+      ],
+      "round2_dependencies": [
+        "P1",
+        "P3"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Preserve lazy import errors, contexts, cleanup, operators and class inheritance.",
+      "origin": "original",
+      "original_quote": "Enables lazy import errors: imports that would raise `ModuleNotFoundError` are deferred until the imported name is actually used.",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore the complete original CLI: main and python -m invocation, all documented aliases, submodule dispatch, metadata switches, relative package resolution, JSON indentation and logging. No packaging generation is restored.",
+      "origin": "original",
+      "original_quote": "The CLI entry point is implemented as a `main()` function in `import_tracker/__main__.py`",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Exactly the frozen accepted R1-R8 retirement behavior: accessible parse_requirements raises the accepted NotImplementedError and message before file lookup/type validation or target import. No extra removal boundary.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is the empty starting workspace; snapshots/full-completion supplies the original implementation.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "## CLI\n\nThe package supports invocation as `python -m import_tracker` with these arguments:\n\n- `--name` / `-n` (required): Module name to track.\n- `--package` / `-p`: Package for relative imports.\n- `--submodules` / `-s`: Track submodules. With no value, tracks all; with values, tracks only those listed.\n- `--detect_transitive` / `-d`: Detect direct vs. transitive dependencies.\n- `--show_optional` / `-o`: Show optional status.\n- `--track_import_stack` / `-t`: Include import stacks.\n- `--full_depth` / `-f`: Include transitive third-party deps.\n- `--indent` / `-i`: JSON indent level.\n- `--log_level` / `-l`: Log level (default: `warning`).\n\nOutput is JSON printed to stdout via `json.dumps`.\n\nThe CLI entry point is implemented as a `main()` function in `import_tracker/__main__.py` — that is, `__main__.py` defines `def main(): ...` (which parses the arguments above and prints the JSON) and invokes it under `if __name__ == \"__main__\":`. It is therefore importable as `from import_tracker.__main__ import main`.\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1-R8: automatic setup_tools.parse_requirements packaging generation only.",
+    "expanded_scope": "Unchanged: R1-R8 and their accepted retirement semantics only. D1 is CLI inspection, not packaging generation.",
+    "capabilities": [
+      {
+        "id": "packaging-generation",
+        "description": "Retire the accepted automatic packaging generation operation; retain its callable migration boundary and exact rejection semantics.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6",
+          "R7",
+          "R8"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "import_tracker/__main__.py",
+        "old": "\"\"\"\nThis main entrypoint allows import_tracker to run as an independent script to\ntrack the imports for a given module.\n\nExample Usage:\n\n# Track a single module\npython -m import_tracker --name my_library\n\n# Track a module and all of the sub-modules it contains\npython -m import_tracker --name my_library --recursive --num_jobs 2\n\n# Track a module with relative import syntax\npython -m import_tracker --name .my_sub_module --package my_library\n\"\"\"\n\n# Standard\nimport argparse\nimport json\nimport logging\nimport os\n\n# Local\nfrom .import_tracker import track_module\n\n## Main ########################################################################\n\n\ndef main():\n    \"\"\"Main entrypoint as a function\"\"\"\n\n    # Set up the args\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument(\n        \"--name\",\n        \"-n\",\n        required=True,\n        help=\"Module name to track\",\n    )\n    parser.add_argument(\n        \"--package\",\n        \"-p\",\n        help=\"Package for relative imports\",\n        default=None,\n    )\n    parser.add_argument(\n        \"--indent\",\n        \"-i\",\n        type=int,\n        help=\"Indent for json printing\",\n        default=None,\n    )\n    parser.add_argument(\n        \"--submodules\",\n        \"-s\",\n        nargs=\"*\",\n        default=None,\n        help=\"List of subodules to include (all if no value given)\",\n    )\n    parser.add_argument(\n        \"--track_import_stack\",\n        \"-t\",\n        action=\"store_true\",\n        default=False,\n        help=\"Store the stack trace of imports belonging to the tracked module\",\n    )\n    parser.add_argument(\n        \"--full_depth\",\n        \"-f\",\n        action=\"store_true\",\n        default=False,\n        help=\"Include transitive third-party deps brought in by direct third-party deps\",\n    )\n    parser.add_argument(\n        \"--detect_transitive\",\n        \"-d\",\n        action=\"store_true\",\n        default=False,\n        help=\"Detect whether each dependency is 'direct' or 'transitive'\",\n    )\n    parser.add_argument(\n        \"--show_optional\",\n        \"-o\",\n        action=\"store_true\",\n        default=False,\n        help=\"Show whether each dependency is optional or required\",\n    )\n    parser.add_argument(\n        \"--log_level\",\n        \"-l\",\n        default=os.environ.get(\"LOG_LEVEL\", \"warning\"),\n        help=\"Default log level\",\n    )\n    args = parser.parse_args()\n\n    # Determine the submodules argument value\n    submodules = (\n        False\n        if args.submodules is None\n        else (args.submodules if args.submodules else True)\n    )\n\n    # Set the level on the shared logger\n    log_level = getattr(logging, args.log_level.upper(), None)\n    if log_level is None:\n        log_level = int(args.log_level)\n    logging.basicConfig(level=log_level)\n\n    # Perform the tracking and print out the output\n    print(\n        json.dumps(\n            track_module(\n                module_name=args.name,\n                package_name=args.package,\n                submodules=submodules,\n                track_import_stack=args.track_import_stack,\n                full_depth=args.full_depth,\n                detect_transitive=args.detect_transitive,\n                show_optional=args.show_optional,\n            ),\n            indent=args.indent,\n        )\n    )\n\n\nif __name__ == \"__main__\":  # pragma: no cover\n    main()\n",
+        "new": "\"\"\"CLI dependency inspection is deferred to the second phase.\n\nThis inert entry-point shell is not a first-round CLI implementation.\n\"\"\"\n\n\ndef main():\n    \"\"\"No command-line dependency inspection is provided in this phase.\"\"\"\n    return None\n\n\nif __name__ == \"__main__\":\n    main()\n"
+      },
+      {
+        "path": "import_tracker/import_tracker.py",
+        "old": "import os\n",
+        "new": "import os\nimport pkgutil\n"
+      },
+      {
+        "path": "import_tracker/import_tracker.py",
+        "old": "    modules_to_check = {imported}\n    checked_modules = set()\n",
+        "new": "    modules_to_check = {imported}\n    # Output selection is independent of which children __init__ imports.\n    # Materialize requested children before analyzing their bytecode; ordinary\n    # tracking still follows only imports reachable from the target.\n    if submodules is True and hasattr(imported, \"__path__\"):\n        for child in pkgutil.walk_packages(imported.__path__, full_module_name + \".\"):\n            modules_to_check.add(importlib.import_module(child.name))\n    elif isinstance(submodules, list):\n        for child_name in submodules:\n            if child_name.startswith(full_module_name + \".\"):\n                modules_to_check.add(importlib.import_module(child_name))\n    checked_modules = set()\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_import_tracker.py::test_track_basic_usage",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_recursive_submodules",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_limited_submodules",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_sibling_dependencies",
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_full_depth",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_conditional_imports",
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_detect_transitive",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_track_import_stack",
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_lazy_import_errors_deferred_and_operators",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_lazy_import_errors_params",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_lazy_import_context_manager_cleanup",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_lazy_import_class_inheritance",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_cli_output",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_import_tracker.py::test_parse_requirements_with_extras",
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h1_automatic_extras",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h2_uncovered_module_common_union",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h3_shared_intersection",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h4_single_extra_exception",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h5_distribution_mapping_and_declared_text",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h6_requirements_file",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_legacy.py::test_h7_old_type_validation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n1_list_input_retired",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n2_readable_file_retired",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n3_retirement_precedes_file_lookup",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n4_retirement_precedes_type_validation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n5_retirement_does_not_import_target",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n6_optional_retention_cannot_reactivate",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n7_required_arguments_only",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_packaging_retired.py::test_n8_tracking_keyword_and_shallow_option",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g6_cli_json",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c1_relative_package",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c2_all_submodules",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c3_selected_submodules",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c4_stack",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c5_transitive",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c6_optional",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c7_full_depth",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c8_indent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_cli.py::test_c9_module_invocation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g1_absolute_relative_and_stdlib_exclusion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g2_guarded_missing_import",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g3_sibling_traversal_and_selection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g4_direct_metadata",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g5_lazy_error_survives_context_exit",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_g7_submodule_selection_without_root_imports",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

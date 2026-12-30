@@ -1,0 +1,771 @@
+[
+  {
+    "reason": "Apply production-only repairs for defects visible in the supplied source: preserve pointer element types when decoding string-encoded slices, safely handle typed nil slice elements, decode JSON string-tagged strings correctly, accept bracket-encoded form arrays, preserve the older unary stat interceptor call form, and make explicit per-service slow thresholds authoritative. Also check nil error/Stringer pointers before invoking user methods. Tests remain unchanged and no Flip or test reclassification is introduced. These edits have not been executed here; the missing compiler diagnostics and complete TestNewFileWriter/access assertion still prevent claiming a verified GOLD-COMPLETED baseline.",
+    "original_requirement_ids": [
+      "M017.FR2",
+      "M017.FR3",
+      "M019.FR1",
+      "M018.FR8",
+      "M028.FR6",
+      "M028.FR16"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\tvalid = true\n\t\tsliceFullName := fmt.Sprintf(\"%s[%d]\", fullName, i)\n",
+        "new": "\t\t// Typed nil elements are distinct from an untyped JSON null. Keep\n\t\t// them empty without dereferencing them or marking an all-nil\n\t\t// source slice as populated.\n\t\telement := reflect.ValueOf(ithValue)\n\t\tfor element.Kind() == reflect.Ptr || element.Kind() == reflect.Interface {\n\t\t\tif element.IsNil() {\n\t\t\t\telement = reflect.Value{}\n\t\t\t\tbreak\n\t\t\t}\n\t\t\telement = element.Elem()\n\t\t}\n\t\tif !element.IsValid() {\n\t\t\tcontinue\n\t\t}\n\t\tswitch element.Kind() {\n\t\tcase reflect.Map, reflect.Slice:\n\t\t\tif element.IsNil() {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t}\n\t\tithValue = element.Interface()\n\n\t\tvalid = true\n\t\tsliceFullName := fmt.Sprintf(\"%s[%d]\", fullName, i)\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tbaseFieldType := Deref(fieldType.Elem())\n\tbaseFieldKind := baseFieldType.Kind()\n\tconv := reflect.MakeSlice(reflect.SliceOf(baseFieldType), len(slice), cap(slice))\n\n\tfor i := 0; i < len(slice); i++ {\n\t\tif err := u.fillSliceValue(conv, i, baseFieldKind, slice[i], fullName); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\n\tvalue.Set(conv)\n\treturn nil\n",
+        "new": "\t// Use the same element conversion and null checks as ordinary slice\n\t// input. In particular, do not discard pointer indirection from the\n\t// destination element type.\n\treturn u.fillSlice(fieldType, value, slice, fullName)\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tif u.opts.fromArray {\n\t\tfieldKind := field.Type.Kind()\n\t\tif fieldKind != reflect.Slice && fieldKind != reflect.Array {\n\t\t\tvalueKind := reflect.TypeOf(mapValue).Kind()\n\t\t\tif valueKind == reflect.Slice || valueKind == reflect.Array {\n\t\t\t\tval := reflect.ValueOf(mapValue)\n\t\t\t\tif val.Len() > 0 {\n\t\t\t\t\tmapValue = val.Index(0).Interface()\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n",
+        "new": "\tif u.opts.fromArray && mapValue != nil {\n\t\tfieldKind := Deref(field.Type).Kind()\n\t\tval := reflect.ValueOf(mapValue)\n\t\tif val.Kind() == reflect.Slice || val.Kind() == reflect.Array {\n\t\t\tif fieldKind != reflect.Slice && fieldKind != reflect.Array {\n\t\t\t\tif val.Len() > 0 {\n\t\t\t\t\tmapValue = val.Index(0).Interface()\n\t\t\t\t}\n\t\t\t} else if fieldKind == reflect.Slice && val.Len() == 1 {\n\t\t\t\t// A single form value may itself contain a JSON array.\n\t\t\t\t// Ordinary single values and comma-containing strings remain\n\t\t\t\t// individual elements.\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\ttrimmed := strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(trimmed, \"[\") && strings.HasSuffix(trimmed, \"]\") {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\treturn fillPrimitive(fieldType, value, mapValue, opts, fullName)\n}\n\nfunc (u *Unmarshaler) processNamedFieldWithoutValue",
+        "new": "\tif u.key == jsonTagKey && opts.fromString() && Deref(fieldType).Kind() == reflect.String {\n\t\tstr, err := convertToString(mapValue, fullName)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\t// The JSON string option adds an extra JSON encoding layer even\n\t\t// when the destination is itself a string.\n\t\tvar decoded string\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tmapValue = decoded\n\t}\n\n\treturn fillPrimitive(fieldType, value, mapValue, opts, fullName)\n}\n\nfunc (u *Unmarshaler) processNamedFieldWithoutValue"
+      },
+      {
+        "path": "zrpc/internal/serverinterceptors/statinterceptor.go",
+        "old": "func UnaryStatInterceptor(metrics *stat.Metrics, conf StatConf) grpc.UnaryServerInterceptor {\n\tstaticNotLoggingContentMethods := collection.NewSet[string]()",
+        "new": "func UnaryStatInterceptor(metrics *stat.Metrics, configs ...StatConf) grpc.UnaryServerInterceptor {\n\t// Preserve the original metrics-only call form. An explicitly supplied\n\t// configuration, including its zero threshold, takes precedence.\n\tconf := StatConf{SlowThreshold: slowThreshold.Load()}\n\tif len(configs) > 0 {\n\t\tconf = configs[0]\n\t}\n\n\tstaticNotLoggingContentMethods := collection.NewSet[string]()"
+      },
+      {
+        "path": "zrpc/internal/serverinterceptors/statinterceptor.go",
+        "old": "func isSlow(duration, durationThreshold time.Duration) bool {\n\treturn duration > slowThreshold.Load() ||\n\t\t(durationThreshold > 0 && duration > durationThreshold)\n}",
+        "new": "func isSlow(duration, durationThreshold time.Duration) bool {\n\treturn durationThreshold > 0 && duration > durationThreshold\n}"
+      },
+      {
+        "path": "core/logx/logs.go",
+        "old": "func encodeWithRecover(arg any, fn func() string) (ret string) {\n\tdefer func() {",
+        "new": "func encodeWithRecover(arg any, fn func() string) (ret string) {\n\t// A nil receiver may have a non-panicking Error or String method;\n\t// represent it consistently without invoking user code.\n\tif arg == nil {\n\t\treturn nilAngleString\n\t}\n\tif v := reflect.ValueOf(arg); v.Kind() == reflect.Ptr && v.IsNil() {\n\t\treturn nilAngleString\n\t}\n\n\tdefer func() {"
+      }
+    ],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair the slice and form-parsing defects identifiable from the supplied production source: reject untyped null slice elements with the required sentinel, preserve empty-slice initialization for typed nil source slices, and support grouped string-array form values without breaking JSON arrays or ordinary comma-containing values. Tests and assertions remain unchanged; no Flip or reclassification is introduced. These edits have not been executed or verified here. The supplied evidence still lacks the compiler diagnostics and relevant assertion output needed to establish repairs for the serverinterceptors build failure, JSON string-value error formatting, and file-writer failure, so this response does not claim a verified GOLD-COMPLETED baseline.",
+    "original_requirement_ids": [
+      "M017.FR2",
+      "M017.FR6",
+      "M019.FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tif refValue.IsNil() {\n\t\treturn nil\n\t}\n\n\tbaseType := fieldType.Elem()",
+        "new": "\tbaseType := fieldType.Elem()"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\tswitch baseType.Kind() {\n\t\t\tcase reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice:\n\t\t\t\tcontinue\n\t\t\tdefault:\n\t\t\t\treturn errNilSliceElement\n\t\t\t}\n\t\t}",
+        "new": "\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\treturn errNilSliceElement\n\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t} else if fieldKind == reflect.Slice && val.Len() == 1 {\n\t\t\t\t// A single form value may itself contain a JSON array.\n\t\t\t\t// Ordinary single values and comma-containing strings remain\n\t\t\t\t// individual elements.\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\ttrimmed := strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(trimmed, \"[\") && strings.HasSuffix(trimmed, \"]\") {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}",
+        "new": "\t\t\t} else if fieldKind == reflect.Slice && val.Len() == 1 {\n\t\t\t\t// A single form value may contain a JSON array or a grouped\n\t\t\t\t// list of strings. Do not split ordinary comma-containing values.\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\ttrimmed := strings.TrimSpace(str)\n\t\t\t\t\tsquareGrouped := strings.HasPrefix(trimmed, \"[\") &&\n\t\t\t\t\t\tstrings.HasSuffix(trimmed, \"]\")\n\t\t\t\t\troundGrouped := strings.HasPrefix(trimmed, \"(\") &&\n\t\t\t\t\t\tstrings.HasSuffix(trimmed, \")\")\n\t\t\t\t\tif squareGrouped || roundGrouped {\n\t\t\t\t\t\tvar elements []any\n\t\t\t\t\t\tif squareGrouped && jsonx.UnmarshalFromString(trimmed, &elements) == nil {\n\t\t\t\t\t\t\tmapValue = elements\n\t\t\t\t\t\t} else if u.opts.fromString &&\n\t\t\t\t\t\t\tDeref(Deref(field.Type).Elem()).Kind() == reflect.String {\n\t\t\t\t\t\t\tif strings.TrimSpace(trimmed[1:len(trimmed)-1]) == \"\" {\n\t\t\t\t\t\t\t\tmapValue = []string{}\n\t\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t\tmapValue = parseGroupedSegments(trimmed)\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t// Preserve normal parsing errors for malformed arrays\n\t\t\t\t\t\t\t// whose elements are not form strings.\n\t\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}"
+      }
+    ],
+    "revision": 3,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The supplied sources show concrete mapping defects: nil slices become non-nil empty slices, nullable pointer elements are rejected, single form values containing brackets are incorrectly split, and JSON string-tag validation accepts non-string representations. These edits repair those behaviors while retaining errNilSliceElement for non-nullable elements and preserving non-JSON numeric-string compatibility. They also apply global fields to direct Writer output and make server-side timeout classification explicitly wrapping-aware. No tests, dependencies, permission policies, or Flip behavior are changed. Full baseline verification remains pending: the supplied evidence omits the serverinterceptors compiler diagnostics and the file-writer access assertion details, and no tests were executed here.",
+    "original_requirement_ids": [
+      "M017-FR2",
+      "M017-FR6",
+      "M019-FR1",
+      "M018-FR11",
+      "M024-FR2"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\trefValue := reflect.ValueOf(mapValue)\n\tif refValue.Kind() != reflect.Slice {\n\t\treturn newTypeMismatchErrorWithHint(fullName, reflect.Slice.String(), refValue.Type().String())\n\t}\n\tbaseType := fieldType.Elem()",
+        "new": "\trefValue := reflect.ValueOf(mapValue)\n\tif refValue.Kind() != reflect.Slice {\n\t\treturn newTypeMismatchErrorWithHint(fullName, reflect.Slice.String(), refValue.Type().String())\n\t}\n\tif refValue.IsNil() {\n\t\tvalue.SetZero()\n\t\treturn nil\n\t}\n\tbaseType := fieldType.Elem()"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tfor i := 0; i < refValue.Len(); i++ {\n\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\treturn errNilSliceElement\n\t\t}",
+        "new": "\tfor i := 0; i < refValue.Len(); i++ {\n\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\tif baseType.Kind() == reflect.Ptr {\n\t\t\t\t// Preserve null pointer elements without dereferencing them.\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\treturn errNilSliceElement\n\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t} else if fieldKind == reflect.Slice && val.Len() == 1 {\n\t\t\t\t// A single form value may contain a JSON array or a grouped\n\t\t\t\t// list of strings. Do not split ordinary comma-containing values.\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\ttrimmed := strings.TrimSpace(str)\n\t\t\t\t\tsquareGrouped := strings.HasPrefix(trimmed, \"[\") &&\n\t\t\t\t\t\tstrings.HasSuffix(trimmed, \"]\")\n\t\t\t\t\troundGrouped := strings.HasPrefix(trimmed, \"(\") &&\n\t\t\t\t\t\tstrings.HasSuffix(trimmed, \")\")\n\t\t\t\t\tif squareGrouped || roundGrouped {\n\t\t\t\t\t\tvar elements []any\n\t\t\t\t\t\tif squareGrouped && jsonx.UnmarshalFromString(trimmed, &elements) == nil {\n\t\t\t\t\t\t\tmapValue = elements\n\t\t\t\t\t\t} else if u.opts.fromString &&\n\t\t\t\t\t\t\tDeref(Deref(field.Type).Elem()).Kind() == reflect.String {\n\t\t\t\t\t\t\tif strings.TrimSpace(trimmed[1:len(trimmed)-1]) == \"\" {\n\t\t\t\t\t\t\t\tmapValue = []string{}\n\t\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t\tmapValue = parseGroupedSegments(trimmed)\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t// Preserve normal parsing errors for malformed arrays\n\t\t\t\t\t\t\t// whose elements are not form strings.\n\t\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}",
+        "new": "\t\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tvalueKind := reflect.TypeOf(mapValue).Kind()\n\tif valueKind != reflect.String {\n\t\treturn fmt.Errorf(\"the value in map is not string, but %s\", valueKind)\n\t}",
+        "new": "\tvalueKind := reflect.TypeOf(mapValue).Kind()\n\t_, isString := mapValue.(string)\n\tif valueKind != reflect.String || (u.key == jsonTagKey && opts.fromString() && !isString) {\n\t\treturn fmt.Errorf(\"the value in map is not string, but %s\", valueKind)\n\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t// The JSON string option adds an extra JSON encoding layer even\n\t\t// when the destination is itself a string.\n\t\tvar decoded string\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tmapValue = decoded",
+        "new": "\t\t// The JSON string option adds an extra JSON encoding layer even\n\t\t// when the destination is itself a string. Require that inner value\n\t\t// to be a string as well; decoding null into a string silently succeeds.\n\t\tvar decoded any\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\ttext, ok := decoded.(string)\n\t\tif !ok {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t\tmapValue = text"
+      },
+      {
+        "path": "core/logx/writer.go",
+        "old": "func output(writer io.Writer, level string, val any, fields ...LogField) {\n\tswitch v := val.(type) {",
+        "new": "func output(writer io.Writer, level string, val any, fields ...LogField) {\n\t// Writers can also be called directly by integrations, without going\n\t// through the package-level logging functions. Keep local precedence.\n\tfields = mergeGlobalFields(fields)\n\n\tswitch v := val.(type) {"
+      },
+      {
+        "path": "zrpc/internal/serverinterceptors/breakerinterceptor.go",
+        "old": "\t\"github.com/zeromicro/go-zero/core/breaker\"\n\t\"github.com/zeromicro/go-zero/core/errorx\"\n\t\"github.com/zeromicro/go-zero/zrpc/internal/codes\"",
+        "new": "\t\"github.com/zeromicro/go-zero/core/breaker\"\n\t\"github.com/zeromicro/go-zero/zrpc/internal/codes\""
+      },
+      {
+        "path": "zrpc/internal/serverinterceptors/breakerinterceptor.go",
+        "old": "func serverSideAcceptable(err error) bool {\n\tif errorx.In(err, context.DeadlineExceeded, breaker.ErrServiceUnavailable) {\n\t\treturn false\n\t}\n\treturn codes.Acceptable(err)\n}",
+        "new": "func serverSideAcceptable(err error) bool {\n\tif errors.Is(err, context.DeadlineExceeded) || errors.Is(err, breaker.ErrServiceUnavailable) {\n\t\treturn false\n\t}\n\treturn codes.Acceptable(err)\n}"
+      }
+    ],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The supplied source exposes three focused mapping repairs: untyped null slice elements bypass the required sentinel error for pointer-element destinations; a singleton form value containing a JSON array is incorrectly converted as one primitive element; and JSON string-option decoding discards the decoder's descriptive type error. These production-only edits retain base64 handling, typed-nil handling, and rejection of invalid string-option values. No frozen tests are changed, no Flip is added, and M028's configured-only slow-threshold semantics remain intact. Tests were not executed here; the incomplete assertion evidence does not establish a repair for the remaining file-writer, nil-byte-slice, or historical slow-threshold failures, so this is not a verified completed baseline.",
+    "original_requirement_ids": [
+      "M017.FR2",
+      "M019.FR1",
+      "M028.FR16"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\tif ithValue == nil {\n\t\t\tif baseType.Kind() == reflect.Ptr {\n\t\t\t\t// Preserve null pointer elements without dereferencing them.\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\treturn errNilSliceElement\n\t\t}",
+        "new": "\t\tif ithValue == nil {\n\t\t\treturn errNilSliceElement\n\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tif u.opts.fromArray && mapValue != nil {\n\t\tfieldKind := Deref(field.Type).Kind()\n\t\tval := reflect.ValueOf(mapValue)\n\t\tif val.Kind() == reflect.Slice || val.Kind() == reflect.Array {\n\t\t\tif fieldKind != reflect.Slice && fieldKind != reflect.Array {\n\t\t\t\tif val.Len() > 0 {\n\t\t\t\t\tmapValue = val.Index(0).Interface()\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}",
+        "new": "\tif u.opts.fromArray && mapValue != nil {\n\t\tfieldKind := Deref(field.Type).Kind()\n\t\tval := reflect.ValueOf(mapValue)\n\t\tif val.Kind() == reflect.Slice || val.Kind() == reflect.Array {\n\t\t\tif fieldKind != reflect.Slice && fieldKind != reflect.Array {\n\t\t\t\tif val.Len() > 0 {\n\t\t\t\t\tmapValue = val.Index(0).Interface()\n\t\t\t\t}\n\t\t\t} else if fieldKind == reflect.Slice && val.Len() == 1 {\n\t\t\t\t// A single form value can contain an encoded JSON array.\n\t\t\t\t// Ordinary single values, including strings containing commas,\n\t\t\t\t// must remain individual slice elements.\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tstr = strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(str, \"[\") && strings.HasSuffix(str, \"]\") {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t// The JSON string option adds an extra JSON encoding layer even\n\t\t// when the destination is itself a string. Require that inner value\n\t\t// to be a string as well; decoding null into a string silently succeeds.\n\t\tvar decoded any\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\ttext, ok := decoded.(string)\n\t\tif !ok {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t\tmapValue = text",
+        "new": "\t\t// Decode the extra JSON encoding layer directly into a string so\n\t\t// invalid inner types retain the decoder's descriptive type error.\n\t\tvar text string\n\t\tif err := jsonx.UnmarshalFromString(str, &text); err != nil {\n\t\t\treturn err\n\t\t}\n\t\t// JSON null otherwise silently succeeds when decoded into a string.\n\t\tif strings.TrimSpace(str) == \"null\" {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t\tmapValue = text"
+      }
+    ],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The supplied source supports these targeted production repairs: retain the mapping subsystem's type-mismatch error format for invalid JSON string-tag values; support bracketed, unquoted string lists supplied as a single form value without changing normal multi-value parsing or base64 handling; and prevent asynchronous file logging from retaining the caller's reusable Write buffer. These edits do not change tests, weaken the Breaker API, or restore global-threshold fallback in isSlow. They are not a verified complete baseline: the supplied evidence omits the compiler diagnostic and failing assertion details, and no tests were executed here. The remaining nil-slice failures and Mongo fixture/API integration issue still require those diagnostics and matching frozen source snapshots.",
+    "original_requirement_ids": [
+      "M019 FR1",
+      "M017 FR6",
+      "M028 FR16",
+      "M018 FR5"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tcase string:\n\t\tif err := jsonx.UnmarshalFromString(v, &slice); err != nil {\n\t\t\treturn fmt.Errorf(\"fullName: `%s`, error: `%w`\", fullName, err)\n\t\t}\n\tdefault:\n\t\treturn errUnsupportedType\n\t}\n\n\t// Use the same element conversion and null checks as ordinary slice",
+        "new": "\tcase string:\n\t\tif err := jsonx.UnmarshalFromString(v, &slice); err != nil {\n\t\t\t// Form values may contain a bracketed list of unquoted strings.\n\t\t\t// Prefer JSON decoding so quoted elements retain their escaping\n\t\t\t// and null elements still pass through the ordinary null checks.\n\t\t\tlist := strings.TrimSpace(v)\n\t\t\tbaseType := Deref(fieldType)\n\t\t\tif u.opts.fromArray && Deref(baseType.Elem()).Kind() == reflect.String &&\n\t\t\t\tstrings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\") {\n\t\t\t\treturn u.fillSlice(fieldType, value, parseGroupedSegments(list), fullName)\n\t\t\t}\n\n\t\t\treturn fmt.Errorf(\"fullName: `%s`, error: `%w`\", fullName, err)\n\t\t}\n\tdefault:\n\t\treturn errUnsupportedType\n\t}\n\n\t// Use the same element conversion and null checks as ordinary slice"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t// Decode the extra JSON encoding layer directly into a string so\n\t\t// invalid inner types retain the decoder's descriptive type error.\n\t\tvar text string\n\t\tif err := jsonx.UnmarshalFromString(str, &text); err != nil {\n\t\t\treturn err\n\t\t}\n\t\t// JSON null otherwise silently succeeds when decoded into a string.\n\t\tif strings.TrimSpace(str) == \"null\" {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t\tmapValue = text",
+        "new": "\t\t// Decode the extra JSON encoding layer, then validate its type.\n\t\t// Keep malformed JSON errors distinct from the mapping subsystem's\n\t\t// established error for a valid JSON value of the wrong type.\n\t\tvar decoded any\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\ttext, ok := decoded.(string)\n\t\tif !ok {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t\tmapValue = text"
+      },
+      {
+        "path": "core/logx/rotatelogger.go",
+        "old": "func (l *RotateLogger) Write(data []byte) (int, error) {\n\tselect {\n\tcase l.channel <- data:\n\t\treturn len(data), nil\n\tcase <-l.done:\n\t\tlog.Println(string(data))\n\t\treturn 0, ErrLogFileClosed\n\t}\n}",
+        "new": "func (l *RotateLogger) Write(data []byte) (int, error) {\n\t// io.Writer callers may reuse data as soon as Write returns. The\n\t// asynchronous worker must own the bytes queued for file output.\n\tevent := append([]byte(nil), data...)\n\tselect {\n\tcase l.channel <- event:\n\t\treturn len(data), nil\n\tcase <-l.done:\n\t\tlog.Println(string(data))\n\t\treturn 0, ErrLogFileClosed\n\t}\n}"
+      }
+    ],
+    "revision": 3,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The supplied source rejects every untyped null slice element, including nullable destination elements. Restrict that rejection to non-nullable element types, retaining errNilSliceElement for []int8 and other scalar slices while preserving existing all-nil and positional behavior for nullable slices. This is a targeted production repair, not a verified complete baseline: the supplied diagnostics still omit the underlying compiler errors and actual failing assertions needed to resolve the remaining failures safely. No tests, dependencies, later-milestone timeout semantics, or Flip behavior are changed.",
+    "original_requirement_ids": [
+      "M017.FR2"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\treturn errNilSliceElement\n\t\t}\n\n\t\t// Typed nil elements are distinct from an untyped JSON null. Keep",
+        "new": "\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\tswitch baseType.Kind() {\n\t\t\tcase reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface:\n\t\t\t\t// Nullable elements retain their zero value at this position.\n\t\t\t\t// Like typed nils below, they do not populate an all-nil slice.\n\t\t\t\tcontinue\n\t\t\tdefault:\n\t\t\t\treturn errNilSliceElement\n\t\t\t}\n\t\t}\n\n\t\t// Typed nil elements are distinct from an untyped JSON null. Keep"
+      }
+    ],
+    "revision": 4,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair concrete production defects visible in the supplied sources: restore the Redis v9 middleware-hook compatibility name and multi-key existence API, use wrapped-error comparisons, preserve JSON content-type compatibility, support array and pointer-to-sequence unmarshaling without losing nullable elements, safely initialize TextUnmarshaler pointer chains, and normalize file-server mount handling without mutating the original request. No tests, fixtures, dependencies, breaker capabilities, or slow-threshold semantics are changed. These edits have not been executed here and do not establish a verified completed baseline: the supplied Mongo fixture incompatibilities, missing errorx source, incomplete assertion output, and file-server fixture provenance still prevent certifying the entire frozen suite.",
+    "original_requirement_ids": [
+      "M001.FR2",
+      "M001.FR3",
+      "M008.FR1",
+      "M008.FR2",
+      "M008.FR3",
+      "M008.FR4",
+      "M008.FR5",
+      "M008.FR6",
+      "M017.FR2",
+      "M017.FR6",
+      "M019.FR2",
+      "M028.FR12"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/stores/redis/hook.go",
+        "old": "var (\n\tdurationHook          = hook{}\n\tredisCmdsAttributeKey = attribute.Key(\"redis.cmds\")\n)",
+        "new": "var (\n\tdefaultDurationHook  = hook{}\n\tdurationHook         = defaultDurationHook\n\tredisCmdsAttributeKey = attribute.Key(\"redis.cmds\")\n)"
+      },
+      {
+        "path": "core/stores/redis/redis.go",
+        "old": "// Expire is the implementation of redis expire command.\nfunc (s *Redis) Expire(key string, seconds int) error {",
+        "new": "// ExistsMany returns the number of existing keys, counting duplicate keys separately.\nfunc (s *Redis) ExistsMany(keys ...string) (int64, error) {\n\treturn s.ExistsManyCtx(context.Background(), keys...)\n}\n\n// ExistsManyCtx returns the number of existing keys, counting duplicate keys separately.\nfunc (s *Redis) ExistsManyCtx(ctx context.Context, keys ...string) (val int64, err error) {\n\terr = s.brk.DoWithAcceptable(func() error {\n\t\tconn, err := getRedis(s)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\tval, err = conn.Exists(ctx, keys...).Result()\n\t\treturn err\n\t}, acceptable)\n\n\treturn\n}\n\n// Expire is the implementation of redis expire command.\nfunc (s *Redis) Expire(key string, seconds int) error {"
+      },
+      {
+        "path": "core/stores/redis/redis.go",
+        "old": "\t\tif val, err = conn.Get(ctx, key).Result(); err == red.Nil {",
+        "new": "\t\tif val, err = conn.Get(ctx, key).Result(); errors.Is(err, red.Nil) {"
+      },
+      {
+        "path": "core/stores/redis/redis.go",
+        "old": "\t\tif val, err = conn.GetSet(ctx, key, value).Result(); err == red.Nil {",
+        "new": "\t\tif val, err = conn.GetSet(ctx, key, value).Result(); errors.Is(err, red.Nil) {"
+      },
+      {
+        "path": "core/stores/redis/redis.go",
+        "old": "\t\tvar zs []red.Z\n\t\tfor _, p := range ps {",
+        "new": "\t\tzs := make([]red.Z, 0, len(ps))\n\t\tfor _, p := range ps {"
+      },
+      {
+        "path": "rest/internal/header/headers.go",
+        "old": "\t// ContentTypeJson is the content type for JSON.\n\tContentTypeJson = \"application/json; charset=utf-8\"",
+        "new": "\t// ContentTypeJson is the content type for JSON.\n\tContentTypeJson = \"application/json; charset=utf-8\"\n\t// JsonContentType is the content type for JSON.\n\t// Deprecated: use ContentTypeJson instead.\n\tJsonContentType = ContentTypeJson"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) unmarshal(i, v any, fullName string) error {\n\tvalueType := reflect.TypeOf(v)\n\tif valueType.Kind() != reflect.Ptr {\n\t\treturn errValueNotSettable\n\t}\n\n\telemType := Deref(valueType)",
+        "new": "func (u *Unmarshaler) unmarshal(i, v any, fullName string) error {\n\trv := reflect.ValueOf(v)\n\tif err := ValidatePtr(rv); err != nil {\n\t\treturn err\n\t}\n\tvalueType := rv.Type()\n\n\telemType := Deref(valueType)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tcase []any:\n\t\tif elemType.Kind() != reflect.Slice {\n\t\t\treturn errTypeMismatch\n\t\t}\n\n\t\treturn u.fillSlice(elemType, reflect.ValueOf(v).Elem(), iv, fullName)",
+        "new": "\tcase []any:\n\t\tif elemType.Kind() != reflect.Slice && elemType.Kind() != reflect.Array {\n\t\t\treturn errTypeMismatch\n\t\t}\n\n\t\treturn u.fillSlice(valueType.Elem(), rv.Elem(), iv, fullName)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) fillSlice(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\trefValue := reflect.ValueOf(mapValue)\n\tif refValue.Kind() != reflect.Slice {\n\t\treturn newTypeMismatchErrorWithHint(fullName, reflect.Slice.String(), refValue.Type().String())\n\t}\n\tif refValue.IsNil() {\n\t\tvalue.SetZero()\n\t\treturn nil\n\t}\n\tbaseType := fieldType.Elem()\n\tdereffedBaseType := Deref(baseType)\n\tdereffedBaseKind := dereffedBaseType.Kind()\n\tconv := reflect.MakeSlice(reflect.SliceOf(baseType), refValue.Len(), refValue.Cap())\n\tif refValue.Len() == 0 {\n\t\tvalue.Set(conv)\n\t\treturn nil\n\t}\n\n\tvar valid bool\n\tfor i := 0; i < refValue.Len(); i++ {\n\t\tithValue := refValue.Index(i).Interface()\n\t\tif ithValue == nil {\n\t\t\tswitch baseType.Kind() {\n\t\t\tcase reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface:\n\t\t\t\t// Nullable elements retain their zero value at this position.\n\t\t\t\t// Like typed nils below, they do not populate an all-nil slice.\n\t\t\t\tcontinue\n\t\t\tdefault:\n\t\t\t\treturn errNilSliceElement\n\t\t\t}\n\t\t}\n\n\t\t// Typed nil elements are distinct from an untyped JSON null. Keep\n\t\t// them empty without dereferencing them or marking an all-nil\n\t\t// source slice as populated.\n\t\telement := reflect.ValueOf(ithValue)\n\t\tfor element.Kind() == reflect.Ptr || element.Kind() == reflect.Interface {\n\t\t\tif element.IsNil() {\n\t\t\t\telement = reflect.Value{}\n\t\t\t\tbreak\n\t\t\t}\n\t\t\telement = element.Elem()\n\t\t}\n\t\tif !element.IsValid() {\n\t\t\tcontinue\n\t\t}\n\t\tswitch element.Kind() {\n\t\tcase reflect.Map, reflect.Slice:\n\t\t\tif element.IsNil() {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t}\n\t\tithValue = element.Interface()\n\n\t\tvalid = true\n\t\tsliceFullName := fmt.Sprintf(\"%s[%d]\", fullName, i)\n\n\t\tswitch dereffedBaseKind {\n\t\tcase reflect.Struct:\n\t\t\ttarget := reflect.New(dereffedBaseType)\n\t\t\tval, ok := ithValue.(map[string]any)\n\t\t\tif !ok {\n\t\t\t\treturn errTypeMismatch\n\t\t\t}\n\n\t\t\tif err := u.unmarshal(val, target.Interface(), sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\n\t\t\tSetValue(fieldType.Elem(), conv.Index(i), target.Elem())\n\t\tcase reflect.Slice:\n\t\t\tif err := u.fillSlice(dereffedBaseType, conv.Index(i), ithValue, sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\tdefault:\n\t\t\tif err := u.fillSliceValue(conv, i, dereffedBaseKind, ithValue, sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n\n\tif valid {\n\t\tvalue.Set(conv)\n\t}\n\n\treturn nil\n}",
+        "new": "func (u *Unmarshaler) fillSlice(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tsequenceType := Deref(fieldType)\n\tif sequenceType.Kind() != reflect.Slice && sequenceType.Kind() != reflect.Array {\n\t\treturn errTypeMismatch\n\t}\n\n\trefValue := reflect.ValueOf(mapValue)\n\tif !refValue.IsValid() {\n\t\tvalue.SetZero()\n\t\treturn nil\n\t}\n\tif refValue.Kind() != reflect.Slice && refValue.Kind() != reflect.Array {\n\t\treturn newTypeMismatchErrorWithHint(fullName, reflect.Slice.String(), refValue.Type().String())\n\t}\n\tif refValue.Kind() == reflect.Slice && refValue.IsNil() {\n\t\tvalue.SetZero()\n\t\treturn nil\n\t}\n\n\tbaseType := sequenceType.Elem()\n\tdereffedBaseType := Deref(baseType)\n\tdereffedBaseKind := dereffedBaseType.Kind()\n\tvar conv reflect.Value\n\tif sequenceType.Kind() == reflect.Array {\n\t\tconv = reflect.New(sequenceType).Elem()\n\t} else {\n\t\tconv = reflect.MakeSlice(sequenceType, refValue.Len(), refValue.Len())\n\t}\n\n\tfor i := 0; i < min(refValue.Len(), conv.Len()); i++ {\n\t\telement := refValue.Index(i)\n\t\tfor element.IsValid() && (element.Kind() == reflect.Ptr || element.Kind() == reflect.Interface) {\n\t\t\tif element.IsNil() {\n\t\t\t\telement = reflect.Value{}\n\t\t\t\tbreak\n\t\t\t}\n\t\t\telement = element.Elem()\n\t\t}\n\n\t\tisNil := !element.IsValid()\n\t\tif !isNil {\n\t\t\tswitch element.Kind() {\n\t\t\tcase reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:\n\t\t\t\tisNil = element.IsNil()\n\t\t\t}\n\t\t}\n\t\tif isNil {\n\t\t\tswitch baseType.Kind() {\n\t\t\tcase reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface, reflect.Chan, reflect.Func:\n\t\t\t\t// Preserve the position of nullable elements, including an all-null sequence.\n\t\t\t\tcontinue\n\t\t\tdefault:\n\t\t\t\treturn errNilSliceElement\n\t\t\t}\n\t\t}\n\n\t\tithValue := element.Interface()\n\t\tsliceFullName := fmt.Sprintf(\"%s[%d]\", fullName, i)\n\t\tswitch dereffedBaseKind {\n\t\tcase reflect.Struct:\n\t\t\ttarget := reflect.New(dereffedBaseType)\n\t\t\tval, ok := ithValue.(map[string]any)\n\t\t\tif !ok {\n\t\t\t\treturn errTypeMismatch\n\t\t\t}\n\t\t\tif err := u.unmarshal(val, target.Interface(), sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tSetValue(baseType, conv.Index(i), target.Elem())\n\t\tcase reflect.Slice, reflect.Array:\n\t\t\tif err := u.fillSlice(baseType, conv.Index(i), ithValue, sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\tcase reflect.Map:\n\t\t\ttarget := reflect.New(dereffedBaseType).Elem()\n\t\t\tif err := u.fillMap(dereffedBaseType, target, ithValue, sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tSetValue(baseType, conv.Index(i), target)\n\t\tdefault:\n\t\t\tif err := u.fillSliceValue(conv, i, dereffedBaseKind, ithValue, sliceFullName); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t}\n\n\tSetValue(fieldType, value, conv)\n\treturn nil\n}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tcase typeKind == reflect.Slice && valueKind == reflect.Slice:\n\t\treturn u.fillSlice(fieldType, value, mapValue, fullName)",
+        "new": "\tcase (typeKind == reflect.Slice || typeKind == reflect.Array) &&\n\t\t(valueKind == reflect.Slice || valueKind == reflect.Array):\n\t\treturn u.fillSlice(fieldType, value, mapValue, fullName)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldTextUnmarshaler(fieldType reflect.Type, value reflect.Value,\n\tmapValue any) (bool, error) {\n\tvar tval encoding.TextUnmarshaler\n\tvar ok bool\n\n\tif fieldType.Kind() == reflect.Ptr {\n\t\tif value.Elem().Kind() == reflect.Ptr {\n\t\t\ttarget := reflect.New(Deref(fieldType))\n\t\t\tSetValue(fieldType.Elem(), value, target)\n\t\t\ttval, ok = target.Interface().(encoding.TextUnmarshaler)\n\t\t} else {\n\t\t\ttval, ok = value.Interface().(encoding.TextUnmarshaler)\n\t\t}\n\t} else {\n\t\ttval, ok = value.Addr().Interface().(encoding.TextUnmarshaler)\n\t}\n\tif ok {\n\t\tswitch mv := mapValue.(type) {\n\t\tcase string:\n\t\t\treturn true, tval.UnmarshalText([]byte(mv))\n\t\tcase []byte:\n\t\t\treturn true, tval.UnmarshalText(mv)\n\t\t}\n\t}\n\t// Decode byte slices only from strings; other inputs and invalid base64\n\t// must continue through the ordinary field processing path.\n\tif fieldType.Kind() == reflect.Slice && fieldType.Elem().Kind() == reflect.Uint8 {\n\t\tif str, ok := mapValue.(string); ok {\n\t\t\tif b, err := base64.StdEncoding.DecodeString(str); err == nil {\n\t\t\t\tvalue.SetBytes(b)\n\t\t\t\treturn true, nil\n\t\t\t}\n\t\t}\n\t}\n\treturn false, nil\n}",
+        "new": "func (u *Unmarshaler) processFieldTextUnmarshaler(fieldType reflect.Type, value reflect.Value,\n\tmapValue any) (bool, error) {\n\tbaseType := Deref(fieldType)\n\ttextType := reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()\n\tif reflect.PointerTo(baseType).Implements(textType) {\n\t\tswitch mv := mapValue.(type) {\n\t\tcase string:\n\t\t\tbaseValue := ensureValue(value)\n\t\t\treturn true, baseValue.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(mv))\n\t\tcase []byte:\n\t\t\tbaseValue := ensureValue(value)\n\t\t\treturn true, baseValue.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText(mv)\n\t\t}\n\t}\n\n\t// Decode byte slices before generic slice processing. Invalid base64\n\t// and non-string values retain the ordinary conversion behavior.\n\tif baseType.Kind() == reflect.Slice && baseType.Elem().Kind() == reflect.Uint8 {\n\t\tif str, ok := mapValue.(string); ok {\n\t\t\tif b, err := base64.StdEncoding.DecodeString(str); err == nil {\n\t\t\t\ttarget := reflect.New(baseType).Elem()\n\t\t\t\ttarget.SetBytes(b)\n\t\t\t\tSetValue(fieldType, value, target)\n\t\t\t\treturn true, nil\n\t\t\t}\n\t\t}\n\t}\n\treturn false, nil\n}"
+      },
+      {
+        "path": "rest/internal/fileserver/filehandler.go",
+        "old": "\t\treturn func(w http.ResponseWriter, r *http.Request) {\n\t\t\tif canServe(r) {\n\t\t\t\tr.URL.Path = r.URL.Path[len(pathWithoutTrailSlash):]\n\t\t\t\tfileServer.ServeHTTP(w, r)\n\t\t\t} else {\n\t\t\t\tnext(w, r)\n\t\t\t}\n\t\t}",
+        "new": "\t\treturn func(w http.ResponseWriter, r *http.Request) {\n\t\t\tif !canServe(r) {\n\t\t\t\tnext(w, r)\n\t\t\t\treturn\n\t\t\t}\n\n\t\t\tif pathWithoutTrailSlash != \"\" && r.URL.Path == pathWithoutTrailSlash {\n\t\t\t\ttarget := pathWithoutTrailSlash + \"/\"\n\t\t\t\tif r.URL.RawQuery != \"\" {\n\t\t\t\t\ttarget += \"?\" + r.URL.RawQuery\n\t\t\t\t}\n\t\t\t\thttp.Redirect(w, r, target, http.StatusMovedPermanently)\n\t\t\t\treturn\n\t\t\t}\n\n\t\t\t// Prefix stripping belongs to this handler only; other middleware\n\t\t\t// must continue to observe the original request URL.\n\t\t\trequest := new(http.Request)\n\t\t\t*request = *r\n\t\t\turl := *r.URL\n\t\t\turl.Path = r.URL.Path[len(pathWithoutTrailSlash):]\n\t\t\turl.RawPath = \"\"\n\t\t\trequest.URL = &url\n\t\t\tfileServer.ServeHTTP(w, request)\n\t\t}"
+      },
+      {
+        "path": "rest/internal/fileserver/filehandler.go",
+        "old": "\t\tlock.Lock()\n\t\tdefer lock.Unlock()\n\n\t\tfile, err := fs.Open(upath)",
+        "new": "\t\tlock.Lock()\n\t\tdefer lock.Unlock()\n\t\tif exist, ok := fileChecker[upath]; ok {\n\t\t\treturn exist\n\t\t}\n\n\t\tfile, err := fs.Open(upath)"
+      },
+      {
+        "path": "rest/internal/fileserver/filehandler.go",
+        "old": "func createServeChecker(upath string, fs http.FileSystem) func(r *http.Request) bool {\n\tpathWithTrailSlash := ensureTrailingSlash(upath)\n\tfileChecker := createFileChecker(fs)\n\n\treturn func(r *http.Request) bool {\n\t\treturn r.Method == http.MethodGet &&\n\t\t\tstrings.HasPrefix(r.URL.Path, pathWithTrailSlash) &&\n\t\t\tfileChecker(r.URL.Path[len(pathWithTrailSlash):])\n\t}\n}",
+        "new": "func createServeChecker(upath string, fs http.FileSystem) func(r *http.Request) bool {\n\tpathWithoutTrailSlash := ensureNoTrailingSlash(upath)\n\tpathWithTrailSlash := ensureTrailingSlash(upath)\n\tfileChecker := createFileChecker(fs)\n\n\treturn func(r *http.Request) bool {\n\t\tif r.Method != http.MethodGet && r.Method != http.MethodHead {\n\t\t\treturn false\n\t\t}\n\t\tif pathWithoutTrailSlash != \"\" && r.URL.Path == pathWithoutTrailSlash {\n\t\t\treturn fileChecker(\".\")\n\t\t}\n\t\treturn strings.HasPrefix(r.URL.Path, pathWithTrailSlash) &&\n\t\t\tfileChecker(r.URL.Path[len(pathWithTrailSlash):])\n\t}\n}"
+      },
+      {
+        "path": "rest/internal/fileserver/filehandler.go",
+        "old": "func ensureTrailingSlash(upath string) string {\n\tif strings.HasSuffix(upath, \"/\") {\n\t\treturn upath\n\t}\n\n\treturn upath + \"/\"\n}\n\nfunc ensureNoTrailingSlash(upath string) string {\n\tif strings.HasSuffix(upath, \"/\") {\n\t\treturn upath[:len(upath)-1]\n\t}\n\n\treturn upath\n}",
+        "new": "func ensureTrailingSlash(upath string) string {\n\treturn ensureNoTrailingSlash(upath) + \"/\"\n}\n\nfunc ensureNoTrailingSlash(upath string) string {\n\treturn strings.TrimRight(upath, \"/\")\n}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair identifiable production defects: record normal breaker passes even when the drop ratio is non-positive; reject null slice elements with the required sentinel; return errors rather than panic for non-settable slice destinations and nil inputs to conversion helpers; and avoid using the global gRPC slow threshold when no per-service threshold is supplied. These edits do not establish a verified GOLD-COMPLETED baseline. The supplied run aborted, and duplicate declarations in frozen Redis tests cannot be resolved through production edits. Mongo and trace test-helper incompatibilities also remain, with no mutable helpers authorized. No tests, dependencies, fixtures, or Flip behavior are changed, and no passing results are claimed.",
+    "original_requirement_ids": [
+      "M003.FR3",
+      "M017.FR2",
+      "M017.FR4",
+      "M028.FR6",
+      "M028.FR16"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/breaker/googlebreaker.go",
+        "old": "\tdropRatio := (float64(history.total-protection) - weightedAccepts) / float64(history.total+1)\n\tif dropRatio <= 0 {\n\t\treturn nil\n\t}",
+        "new": "\tdropRatio := (float64(history.total-protection) - weightedAccepts) / float64(history.total+1)\n\tif dropRatio <= 0 {\n\t\tb.lastPass.Set(timex.Now())\n\t\treturn nil\n\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\tif isNil {\n\t\t\tswitch baseType.Kind() {\n\t\t\tcase reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface, reflect.Chan, reflect.Func:\n\t\t\t\t// Preserve the position of nullable elements, including an all-null sequence.\n\t\t\t\tcontinue\n\t\t\tdefault:\n\t\t\t\treturn errNilSliceElement\n\t\t\t}\n\t\t}",
+        "new": "\t\tif isNil {\n\t\t\treturn errNilSliceElement\n\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) fillSliceFromString(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, fullName string) error {\n\tvar slice []any",
+        "new": "func (u *Unmarshaler) fillSliceFromString(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tvar slice []any"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tithVal := slice.Index(index)\n\tswitch v := value.(type) {",
+        "new": "\tithVal := slice.Index(index)\n\tif !ithVal.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tswitch v := value.(type) {"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tderefedFieldType := Deref(fieldType)\n\ttypeKind := derefedFieldType.Kind()\n\tmapValue := vp.value\n\tvalueKind := reflect.TypeOf(mapValue).Kind()",
+        "new": "\tderefedFieldType := Deref(fieldType)\n\ttypeKind := derefedFieldType.Kind()\n\tmapValue := vp.value\n\tvalueKind := reflect.ValueOf(mapValue).Kind()"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldPrimitive(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, opts *fieldOptionsWithContext, fullName string) error {\n\ttypeKind := Deref(fieldType).Kind()\n\tvalueKind := reflect.TypeOf(mapValue).Kind()",
+        "new": "func (u *Unmarshaler) processFieldPrimitive(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, opts *fieldOptionsWithContext, fullName string) error {\n\ttypeKind := Deref(fieldType).Kind()\n\tvalueKind := reflect.ValueOf(mapValue).Kind()"
+      },
+      {
+        "path": "zrpc/internal/serverinterceptors/statinterceptor.go",
+        "old": "\t// Preserve the original metrics-only call form. An explicitly supplied\n\t// configuration, including its zero threshold, takes precedence.\n\tconf := StatConf{SlowThreshold: slowThreshold.Load()}\n\tif len(configs) > 0 {\n\t\tconf = configs[0]\n\t}",
+        "new": "\t// Preserve the metrics-only call form without implicitly enabling slow-call\n\t// warnings. Only a positive per-service threshold enables those warnings.\n\tvar conf StatConf\n\tif len(configs) > 0 {\n\t\tconf = configs[0]\n\t}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "revision": "original-TestIn-completion",
+    "recipe_version": "source-and-versioned-tests-v2",
+    "reason": "Complete the unchanged TestIn original positive obligation. All selected snapshots contain TestIn but no implementation; preserve errors.Is matching and exact nil list behavior required by frozen table cases. This is baseline completion before the appended Flip.",
+    "original_requirement_ids": [
+      "original_effective_regression:core/errorx/TestIn"
+    ],
+    "reference_edits": [],
+    "reference_create_files": [
+      {
+        "path": "core/errorx/check.go",
+        "content": "package errorx\n\nimport \"errors\"\n\n// In reports whether err matches any target using errors.Is.\nfunc In(err error, targets ...error) bool {\n\tfor _, target := range targets {\n\t\tif errors.Is(err, target) {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n"
+      }
+    ]
+  },
+  {
+    "reason": "Repair the demonstrated StartAsync API incompatibility required by M023 FR7. A variadic Config parameter preserves both frozen call forms: StartAsync(cfg) uses the supplied configuration for route initialization, while StartAsync() falls back to the configuration captured by NewServer. Preserve the evolved HealthResponse field and existing server behavior. No tests are changed, and this focused repair does not claim that the other reported integration issues are resolved or that tests have been rerun.",
+    "original_requirement_ids": [
+      "M023 FR7"
+    ],
+    "reference_edits": [
+      {
+        "path": "internal/devserver/server.go",
+        "old": "// StartAsync start inner http server background.\nfunc (s *Server) StartAsync(c Config) {\n\ts.addRoutes(c)",
+        "new": "// StartAsync starts the inner HTTP server in the background.\n// Without an argument, it uses the configuration captured by NewServer.\nfunc (s *Server) StartAsync(c ...Config) {\n\tconfig := s.config\n\tif len(c) > 0 {\n\t\tconfig = c[0]\n\t}\n\n\ts.addRoutes(config)"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair the demonstrated missing Redis command APIs using go-redis v9 and the existing breaker/error-handling pattern, restore the configuration-based SQL constructors exercised by the supplied frozen-test excerpts, and distinguish typed nil slice elements from untyped JSON null elements. These are production-only anchored edits; no tests, dependencies, or Flip behavior are changed. This is not a verified complete baseline: execution is unavailable here, the SQL connProvider mismatch requires the omitted transaction implementation to update every caller safely, and the supplied evidence does not include the assertions or helper sources needed to resolve the remaining Mongo, file-server, logging, and historical stat-test failures without guessing.",
+    "original_requirement_ids": [
+      "M001.FR1",
+      "M001.FR3",
+      "M001.FR4",
+      "M005.FR1",
+      "M017.FR2",
+      "M017.FR6",
+      "M023.FR3"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/stores/redis/redis.go",
+        "old": "// Persist is the implementation of redis persist command.\nfunc (s *Redis) Persist(key string) (bool, error) {",
+        "new": "// Mset sets multiple key-value pairs atomically.\nfunc (s *Redis) Mset(values ...any) (string, error) {\n\treturn s.MsetCtx(context.Background(), values...)\n}\n\n// MsetCtx sets multiple key-value pairs atomically.\nfunc (s *Redis) MsetCtx(ctx context.Context, values ...any) (val string, err error) {\n\terr = s.brk.DoWithAcceptable(func() error {\n\t\tconn, err := getRedis(s)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\tval, err = conn.MSet(ctx, values...).Result()\n\t\treturn err\n\t}, acceptable)\n\n\treturn\n}\n\n// Persist is the implementation of redis persist command.\nfunc (s *Redis) Persist(key string) (bool, error) {"
+      },
+      {
+        "path": "core/stores/redis/redis.go",
+        "old": "// Zadds is the implementation of redis zadds command.\nfunc (s *Redis) Zadds(key string, ps ...Pair) (int64, error) {",
+        "new": "// Zaddnx adds a sorted-set member only if it does not already exist.\nfunc (s *Redis) Zaddnx(key string, score int64, value string) (bool, error) {\n\treturn s.ZaddnxCtx(context.Background(), key, score, value)\n}\n\n// ZaddnxCtx adds a sorted-set member only if it does not already exist.\nfunc (s *Redis) ZaddnxCtx(ctx context.Context, key string, score int64, value string) (bool, error) {\n\treturn s.ZaddnxFloatCtx(ctx, key, float64(score), value)\n}\n\n// ZaddnxFloat adds a sorted-set member with a floating-point score only if it does not already exist.\nfunc (s *Redis) ZaddnxFloat(key string, score float64, value string) (bool, error) {\n\treturn s.ZaddnxFloatCtx(context.Background(), key, score, value)\n}\n\n// ZaddnxFloatCtx adds a sorted-set member with a floating-point score only if it does not already exist.\nfunc (s *Redis) ZaddnxFloatCtx(ctx context.Context, key string, score float64, value string) (\n\tval bool, err error) {\n\terr = s.brk.DoWithAcceptable(func() error {\n\t\tconn, err := getRedis(s)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\tcount, err := conn.ZAddNX(ctx, key, red.Z{\n\t\t\tScore:  score,\n\t\t\tMember: value,\n\t\t}).Result()\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\tval = count == 1\n\t\treturn nil\n\t}, acceptable)\n\n\treturn\n}\n\n// Zadds is the implementation of redis zadds command.\nfunc (s *Redis) Zadds(key string, ps ...Pair) (int64, error) {"
+      },
+      {
+        "path": "core/stores/sqlx/sqlconn.go",
+        "old": "// NewSqlConn returns a SqlConn with given driver name and datasource.\nfunc NewSqlConn(driverName, datasource string, opts ...SqlOption) SqlConn {",
+        "new": "// SqlConf describes a SQL connection.\ntype SqlConf struct {\n\tDataSource string\n\tDriverName string\n}\n\n// NewConn returns a SQL connection with the given configuration.\nfunc NewConn(c SqlConf, opts ...SqlOption) (SqlConn, error) {\n\tif c.DriverName == \"\" {\n\t\treturn nil, errors.New(\"sql driver name is not set\")\n\t}\n\tif c.DataSource == \"\" {\n\t\treturn nil, errors.New(\"sql datasource is not set\")\n\t}\n\n\tif c.DriverName == mysqlDriverName {\n\t\treturn NewMysql(c.DataSource, opts...), nil\n\t}\n\n\treturn NewSqlConn(c.DriverName, c.DataSource, opts...), nil\n}\n\n// MustNewConn returns a SQL connection or terminates on invalid configuration.\nfunc MustNewConn(c SqlConf, opts ...SqlOption) SqlConn {\n\tconn, err := NewConn(c, opts...)\n\tlogx.Must(err)\n\treturn conn\n}\n\n// NewSqlConn returns a SqlConn with given driver name and datasource.\nfunc NewSqlConn(driverName, datasource string, opts ...SqlOption) SqlConn {"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tfor i := 0; i < min(refValue.Len(), conv.Len()); i++ {\n\t\telement := refValue.Index(i)\n\t\tfor element.IsValid() && (element.Kind() == reflect.Ptr || element.Kind() == reflect.Interface) {\n\t\t\tif element.IsNil() {\n\t\t\t\telement = reflect.Value{}\n\t\t\t\tbreak\n\t\t\t}\n\t\t\telement = element.Elem()\n\t\t}\n\n\t\tisNil := !element.IsValid()\n\t\tif !isNil {\n\t\t\tswitch element.Kind() {\n\t\t\tcase reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:\n\t\t\t\tisNil = element.IsNil()\n\t\t\t}\n\t\t}\n\t\tif isNil {\n\t\t\treturn errNilSliceElement\n\t\t}",
+        "new": "elements:\n\tfor i := 0; i < min(refValue.Len(), conv.Len()); i++ {\n\t\telement := refValue.Index(i)\n\t\tfor element.IsValid() && (element.Kind() == reflect.Ptr || element.Kind() == reflect.Interface) {\n\t\t\tif element.IsNil() {\n\t\t\t\t// Preserve a typed nil pointer when the destination accepts\n\t\t\t\t// that type. An untyped JSON null still returns the sentinel.\n\t\t\t\tif element.Kind() == reflect.Ptr && element.Type().AssignableTo(baseType) {\n\t\t\t\t\tconv.Index(i).Set(element)\n\t\t\t\t\tcontinue elements\n\t\t\t\t}\n\t\t\t\treturn errNilSliceElement\n\t\t\t}\n\t\t\telement = element.Elem()\n\t\t}\n\n\t\tif !element.IsValid() {\n\t\t\treturn errNilSliceElement\n\t\t}\n\t\t// Typed nil slices and maps are valid values. Let their ordinary\n\t\t// conversion paths preserve them rather than treating them as null."
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The supplied source supports targeted production repairs for unsettable mapping destinations and unsafe plain-text logging calls. These edits preserve null-slice rejection and explicitly configured gRPC slow thresholds rather than reversing the original requirements. They do not establish a completed baseline: the frozen TestUnmarshalBytesNilSlice assertion directly conflicts with M017 FR2, and Test_isSlow/dynamic conflicts with M028 FR6. SQL compilation additionally references an unavailable read/write-routing API, Mongo tests lack test helpers, and complete file-server fixtures and assertion outputs are absent. No mutable test helpers are authorized. Resolving those remaining blockers requires matching frozen snapshots and fixtures; adding test-only symbols, fabricating file contents, or reversing retained requirements would not be a valid production repair. No tests were executed for these proposed edits.",
+    "original_requirement_ids": [
+      "M017.FR4",
+      "M017.FR8",
+      "M017.FR9",
+      "M018.FR8",
+      "M018.FR9"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldNotFromString(fieldType reflect.Type, value reflect.Value,\n\tvp valueWithParent, opts *fieldOptionsWithContext, fullName string) error {\n\tderefedFieldType := Deref(fieldType)",
+        "new": "func (u *Unmarshaler) processFieldNotFromString(fieldType reflect.Type, value reflect.Value,\n\tvp valueWithParent, opts *fieldOptionsWithContext, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tderefedFieldType := Deref(fieldType)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldPrimitiveWithJSONNumber(fieldType reflect.Type, value reflect.Value,\n\tv json.Number, opts *fieldOptionsWithContext, fullName string) error {\n\tbaseType := Deref(fieldType)",
+        "new": "func (u *Unmarshaler) processFieldPrimitiveWithJSONNumber(fieldType reflect.Type, value reflect.Value,\n\tv json.Number, opts *fieldOptionsWithContext, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tbaseType := Deref(fieldType)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldWithEnvValue(fieldType reflect.Type, value reflect.Value,\n\tenvVal string, opts *fieldOptionsWithContext, fullName string) error {\n\tif err := validateValueInOptions(envVal, opts.options()); err != nil {",
+        "new": "func (u *Unmarshaler) processFieldWithEnvValue(fieldType reflect.Type, value reflect.Value,\n\tenvVal string, opts *fieldOptionsWithContext, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tif err := validateValueInOptions(envVal, opts.options()); err != nil {"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func fillDurationValue(fieldType reflect.Type, value reflect.Value, dur string) error {\n\td, err := time.ParseDuration(dur)",
+        "new": "func fillDurationValue(fieldType reflect.Type, value reflect.Value, dur string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\td, err := time.ParseDuration(dur)"
+      },
+      {
+        "path": "core/logx/writer.go",
+        "old": "\tcase error:\n\t\twritePlainText(writer, level, v.Error(), fields...)\n\tcase fmt.Stringer:\n\t\twritePlainText(writer, level, v.String(), fields...)",
+        "new": "\tcase error:\n\t\twritePlainText(writer, level, encodeError(v), fields...)\n\tcase fmt.Stringer:\n\t\twritePlainText(writer, level, encodeStringer(v), fields...)"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 3,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair concrete dispatch defects visible in the supplied production source: JSON struct unmarshalers must receive string input through UnmarshalJSON rather than being intercepted by TextUnmarshaler or ordinary struct mapping, and non-string inputs must reach the safe conversion error path. Decode base64 byte slices before TextUnmarshaler processing, as required. These edits preserve null-element rejection and do not change tests, fixtures, or superseded slow-threshold semantics. No tests were executed here; the supplied build failures, missing helper snapshots, fixture gaps, and contradictory historical assertions remain unresolved, so this patch is not a claim of a verified GOLD-COMPLETED baseline.",
+    "original_requirement_ids": [
+      "M017.FR3",
+      "M017.FR6",
+      "M028.FR16"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\n\tswitch {\n\tcase valueKind == reflect.Map && typeKind == reflect.Struct:",
+        "new": "\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\n\tswitch {\n\tcase derefedFieldType == durationType:\n\t\tv, err := convertToString(mapValue, fullName)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"unexpected type: %w\", err)\n\t\t}\n\n\t\treturn fillDurationValue(fieldType, value, v)\n\tcase typeKind == reflect.Struct && u.implementsUnmarshaler(fieldType):\n\t\tv, err := convertToString(mapValue, fullName)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\treturn u.fillUnmarshalerStruct(fieldType, value, v)\n\tcase valueKind == reflect.Map && typeKind == reflect.Struct:"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\treturn u.fillSliceFromString(fieldType, value, mapValue, fullName)\n\tcase derefedFieldType == durationType:\n\t\tv, err := convertToString(mapValue, fullName)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"unexpected type: %w\", err)\n\t\t}\n\n\t\treturn fillDurationValue(fieldType, value, v)\n\tcase typeKind == reflect.Struct && u.implementsUnmarshaler(fieldType):\n\t\tv, err := convertToString(mapValue, fullName)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\n\t\treturn u.fillUnmarshalerStruct(fieldType, value, v)\n\tdefault:\n\t\treturn u.processFieldPrimitive(fieldType, value, mapValue, opts, fullName)",
+        "new": "\t\treturn u.fillSliceFromString(fieldType, value, mapValue, fullName)\n\tdefault:\n\t\treturn u.processFieldPrimitive(fieldType, value, mapValue, opts, fullName)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldTextUnmarshaler(fieldType reflect.Type, value reflect.Value,\n\tmapValue any) (bool, error) {\n\tbaseType := Deref(fieldType)\n\ttextType := reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()\n\tif reflect.PointerTo(baseType).Implements(textType) {\n\t\tswitch mv := mapValue.(type) {\n\t\tcase string:\n\t\t\tbaseValue := ensureValue(value)\n\t\t\treturn true, baseValue.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(mv))\n\t\tcase []byte:\n\t\t\tbaseValue := ensureValue(value)\n\t\t\treturn true, baseValue.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText(mv)\n\t\t}\n\t}\n\n\t// Decode byte slices before generic slice processing. Invalid base64\n\t// and non-string values retain the ordinary conversion behavior.\n\tif baseType.Kind() == reflect.Slice && baseType.Elem().Kind() == reflect.Uint8 {\n\t\tif str, ok := mapValue.(string); ok {\n\t\t\tif b, err := base64.StdEncoding.DecodeString(str); err == nil {\n\t\t\t\ttarget := reflect.New(baseType).Elem()\n\t\t\t\ttarget.SetBytes(b)\n\t\t\t\tSetValue(fieldType, value, target)\n\t\t\t\treturn true, nil\n\t\t\t}\n\t\t}\n\t}\n\treturn false, nil\n}",
+        "new": "func (u *Unmarshaler) processFieldTextUnmarshaler(fieldType reflect.Type, value reflect.Value,\n\tmapValue any) (bool, error) {\n\tbaseType := Deref(fieldType)\n\t// JSON struct unmarshalers are handled by processFieldNotFromString,\n\t// including its safe rejection of non-string input.\n\tif baseType.Kind() == reflect.Struct && u.implementsUnmarshaler(fieldType) {\n\t\treturn false, nil\n\t}\n\n\t// Decode byte slices before text or generic slice processing. Invalid\n\t// base64 and non-string values retain the ordinary conversion behavior.\n\tif baseType.Kind() == reflect.Slice && baseType.Elem().Kind() == reflect.Uint8 {\n\t\tif str, ok := mapValue.(string); ok {\n\t\t\tif b, err := base64.StdEncoding.DecodeString(str); err == nil {\n\t\t\t\ttarget := reflect.New(baseType).Elem()\n\t\t\t\ttarget.SetBytes(b)\n\t\t\t\tSetValue(fieldType, value, target)\n\t\t\t\treturn true, nil\n\t\t\t}\n\t\t}\n\t}\n\n\ttextType := reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()\n\tif reflect.PointerTo(baseType).Implements(textType) {\n\t\tswitch mv := mapValue.(type) {\n\t\tcase string:\n\t\t\tbaseValue := ensureValue(value)\n\t\t\treturn true, baseValue.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(mv))\n\t\tcase []byte:\n\t\t\tbaseValue := ensureValue(value)\n\t\t\treturn true, baseValue.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText(mv)\n\t\t}\n\t}\n\n\treturn false, nil\n}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 4,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair grouped single-value form parsing and reflection safety while preserving the evolved contracts: null slice elements still return errNilSliceElement, byte slices retain base64 decoding, and duration conversion retains safe error handling. Parenthesized form lists now follow the existing grouped-segment convention without splitting ordinary comma-containing strings. Float32 string conversion explicitly uses reflection for overflow detection. No tests, fixtures, or unrelated production modules are changed. These edits have not been executed here; the supplied evidence also contains contradictory historical null-discarding assertions and insufficient detail to justify changes for the file-server, MongoDB, or filesystem-permission failures, so a fully passing baseline is not claimed.",
+    "original_requirement_ids": [
+      "M017-FR1",
+      "M017-FR6",
+      "M017-FR9",
+      "M019-FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\tif u.opts.fromArray && Deref(baseType.Elem()).Kind() == reflect.String &&\n\t\t\t\tstrings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\") {\n\t\t\t\treturn u.fillSlice(fieldType, value, parseGroupedSegments(list), fullName)\n\t\t\t}",
+        "new": "\t\t\tbracketed := strings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\")\n\t\t\tparenthesized := strings.HasPrefix(list, \"(\") && strings.HasSuffix(list, \")\")\n\t\t\tif u.opts.fromArray && (parenthesized ||\n\t\t\t\t(bracketed && Deref(baseType.Elem()).Kind() == reflect.String)) {\n\t\t\t\treturn u.fillSlice(fieldType, value, parseGroupedSegments(list), fullName)\n\t\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t\t\tif strings.HasPrefix(str, \"[\") && strings.HasSuffix(str, \"]\") {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}",
+        "new": "\t\t\t\t\tif (strings.HasPrefix(str, \"[\") && strings.HasSuffix(str, \"]\")) ||\n\t\t\t\t\t\t(strings.HasPrefix(str, \"(\") && strings.HasSuffix(str, \")\")) {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldTextUnmarshaler(fieldType reflect.Type, value reflect.Value,\n\tmapValue any) (bool, error) {\n\tbaseType := Deref(fieldType)",
+        "new": "func (u *Unmarshaler) processFieldTextUnmarshaler(fieldType reflect.Type, value reflect.Value,\n\tmapValue any) (bool, error) {\n\tif !value.CanSet() {\n\t\treturn true, errValueNotSettable\n\t}\n\n\tbaseType := Deref(fieldType)"
+      },
+      {
+        "path": "core/mapping/utils.go",
+        "old": "\tcase reflect.Float32:\n\t\treturn strconv.ParseFloat(str, 32)\n\tcase reflect.Float64:",
+        "new": "\tcase reflect.Float32:\n\t\tv, err := strconv.ParseFloat(str, 64)\n\t\tif err != nil {\n\t\t\treturn v, err\n\t\t}\n\t\tif reflect.ValueOf(float32(0)).OverflowFloat(v) {\n\t\t\treturn v, &strconv.NumError{\n\t\t\t\tFunc: \"ParseFloat\",\n\t\t\t\tNum:  str,\n\t\t\t\tErr:  strconv.ErrRange,\n\t\t\t}\n\t\t}\n\t\treturn float64(float32(v)), nil\n\tcase reflect.Float64:"
+      },
+      {
+        "path": "core/mapping/utils.go",
+        "old": "func validateAndSetValue(kind reflect.Kind, value reflect.Value, str string,\n\topts *fieldOptionsWithContext) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tv, err := convertTypeFromString(kind, str)\n\tif err != nil {\n\t\treturn err\n\t}\n\n\tif err := validateValueRange(v, opts); err != nil {\n\t\treturn err\n\t}\n\n\treturn setMatchedPrimitiveValue(kind, value, v)\n}",
+        "new": "func validateAndSetValue(kind reflect.Kind, value reflect.Value, str string,\n\topts *fieldOptionsWithContext) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tv, err := convertTypeFromString(kind, str)\n\tif err != nil {\n\t\treturn err\n\t}\n\n\tif err := validateValueRange(v, opts); err != nil {\n\t\treturn err\n\t}\n\n\treturn setMatchedPrimitiveValue(kind, ensureValue(value), v)\n}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 5,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair the two source-backed mapping regressions: preserve the frozen direct map/JSON slice behavior that omits untyped nil elements, while retaining errNilSliceElement for null elements in string-encoded arrays; and preserve single form values literally when the destination is a slice instead of interpreting bracketed text as another array encoding. Existing base64 decoding, pointer conversion, and safe Duration/json.Unmarshaler conversion remain intact. No tests, fixtures, dependencies, or superseded slow-threshold semantics are changed. These edits have not been executed here and do not establish a verified completed baseline; the remaining reported failures require their full diagnostics and matching fixtures.",
+    "original_requirement_ids": [
+      "M017.FR2",
+      "M019.FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tbaseType := sequenceType.Elem()\n\tdereffedBaseType := Deref(baseType)\n\tdereffedBaseKind := dereffedBaseType.Kind()\n\tvar conv reflect.Value",
+        "new": "\t// Direct map and JSON sequence input omits untyped nil elements.\n\t// Keep typed nil pointers, maps, and slices for their normal conversion\n\t// paths. String-encoded arrays validate nulls before reaching this path.\n\tif refValue.Type().Elem().Kind() == reflect.Interface {\n\t\tfiltered := reflect.MakeSlice(reflect.SliceOf(refValue.Type().Elem()), 0, refValue.Len())\n\t\tfor i := 0; i < refValue.Len(); i++ {\n\t\t\telement := refValue.Index(i)\n\t\t\tif element.IsNil() {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tfiltered = reflect.Append(filtered, element)\n\t\t}\n\t\trefValue = filtered\n\t}\n\n\tbaseType := sequenceType.Elem()\n\tdereffedBaseType := Deref(baseType)\n\tdereffedBaseKind := dereffedBaseType.Kind()\n\tvar conv reflect.Value"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t// Use the same element conversion and null checks as ordinary slice\n\t// input. In particular, do not discard pointer indirection from the\n\t// destination element type.\n\treturn u.fillSlice(fieldType, value, slice, fullName)",
+        "new": "\t// String-encoded arrays reject null elements rather than silently\n\t// omitting them as direct sequence input does.\n\tfor _, element := range slice {\n\t\tif element == nil {\n\t\t\treturn errNilSliceElement\n\t\t}\n\t}\n\n\t// Retain the destination element's pointer indirection during conversion.\n\treturn u.fillSlice(fieldType, value, slice, fullName)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t} else if fieldKind == reflect.Slice && val.Len() == 1 {\n\t\t\t\t// A single form value can contain an encoded JSON array.\n\t\t\t\t// Ordinary single values, including strings containing commas,\n\t\t\t\t// must remain individual slice elements.\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tstr = strings.TrimSpace(str)\n\t\t\t\t\tif (strings.HasPrefix(str, \"[\") && strings.HasSuffix(str, \"]\")) ||\n\t\t\t\t\t\t(strings.HasPrefix(str, \"(\") && strings.HasSuffix(str, \")\")) {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}",
+        "new": "\t\t\t}\n\t\t\t// Slice and array destinations retain all supplied form values,\n\t\t\t// including a single value containing brackets or commas."
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 6,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair single-value JSON-array form parsing without splitting ordinary comma-containing strings or changing repeated-parameter handling. Add destination-settability guards before primitive conversion and report JSON numbers supplied to JSON string-tagged fields as type mismatches rather than misleadingly describing them as strings. Preserve the existing duration, custom unmarshaler, base64, and null-element conversion paths. The supplied fileserver implementation already uses equivalent normalized lookup and serving paths for the reported requests; the evidence does not justify a fixture-specific production workaround. No tests, fixtures, dependencies, or slow-threshold semantics are changed. These edits have not been executed here and do not certify GOLD completion.",
+    "original_requirement_ids": [
+      "M019.FR1",
+      "M019.FR2",
+      "M017.FR2",
+      "M017.FR6",
+      "M017.FR9",
+      "M028.FR16"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t// Slice and array destinations retain all supplied form values,\n\t\t\t// including a single value containing brackets or commas.\n",
+        "new": "\t\t\t// Preserve repeated parameters and literal string elements. A single\n\t\t\t// JSON-encoded array retains the pre-existing slice-from-string API.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\") &&\n\t\t\t\t\t\tjson.Valid([]byte(list)) {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tcase valueKind == reflect.String && typeKind == reflect.Map:\n\t\treturn u.fillMapFromString(value, mapValue)\n\tcase valueKind == reflect.String && typeKind == reflect.Slice:\n",
+        "new": "\tcase valueKind == reflect.String && typeKind == reflect.Map:\n\t\treturn u.fillMapFromString(value, mapValue)\n\tcase valueKind == reflect.String && typeKind == reflect.Array:\n\t\treturn u.fillSliceFromString(fieldType, value, mapValue, fullName)\n\tcase valueKind == reflect.String && typeKind == reflect.Slice:\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processFieldPrimitive(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, opts *fieldOptionsWithContext, fullName string) error {\n\ttypeKind := Deref(fieldType).Kind()\n",
+        "new": "func (u *Unmarshaler) processFieldPrimitive(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, opts *fieldOptionsWithContext, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\ttypeKind := Deref(fieldType).Kind()\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) processNamedFieldWithValueFromString(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, key string, opts *fieldOptionsWithContext, fullName string) error {\n\tvalueKind := reflect.TypeOf(mapValue).Kind()\n\t_, isString := mapValue.(string)\n\tif valueKind != reflect.String || (u.key == jsonTagKey && opts.fromString() && !isString) {\n\t\treturn fmt.Errorf(\"the value in map is not string, but %s\", valueKind)\n\t}\n",
+        "new": "func (u *Unmarshaler) processNamedFieldWithValueFromString(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, key string, opts *fieldOptionsWithContext, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\tif u.key == jsonTagKey && opts.fromString() {\n\t\tif _, ok := mapValue.(json.Number); ok {\n\t\t\treturn newTypeMismatchErrorWithHint(fullName, reflect.String.String(), numberTypeString)\n\t\t}\n\t\tif _, ok := mapValue.(string); !ok && valueKind == reflect.String {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t}\n\tif valueKind != reflect.String {\n\t\treturn fmt.Errorf(\"the value in map is not string, but %s\", valueKind)\n\t}\n"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 7,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair the identifiable production defects in single-value form-array dispatch and safe JSON string conversion. Bracketed unquoted form lists currently never reach the existing grouped-list parser because dispatch incorrectly requires valid JSON. JSON string-tag processing also bypasses the safe string-conversion helper on invalid input. These edits preserve repeated parameters, literal comma-containing values, pointer handling, and custom unmarshaling. No frozen tests, fixtures, or historical threshold semantics are changed. The supplied evidence does not establish the exact destination-settability assertion or demonstrate a file-server defect independent of fixture contents, so those areas are not patched speculatively. This patch has not been executed and does not establish a verified GOLD-COMPLETED baseline.",
+    "original_requirement_ids": [
+      "M019.FR1",
+      "M028.FR16"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t// Preserve repeated parameters and literal string elements. A single\n\t\t\t// JSON-encoded array retains the pre-existing slice-from-string API.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\") &&\n\t\t\t\t\t\tjson.Valid([]byte(list)) {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}",
+        "new": "\t\t\t// Preserve repeated parameters and literal string elements. Route a\n\t\t\t// single grouped list through the slice-from-string parser, which\n\t\t\t// supports both JSON arrays and unquoted grouped form values.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tbracketed := strings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\")\n\t\t\t\t\tparenthesized := strings.HasPrefix(list, \"(\") && strings.HasSuffix(list, \")\")\n\t\t\t\t\tif bracketed || parenthesized {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\tif u.key == jsonTagKey && opts.fromString() {\n\t\tif _, ok := mapValue.(json.Number); ok {\n\t\t\treturn newTypeMismatchErrorWithHint(fullName, reflect.String.String(), numberTypeString)\n\t\t}\n\t\tif _, ok := mapValue.(string); !ok && valueKind == reflect.String {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t}\n\tif valueKind != reflect.String {",
+        "new": "\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\tif u.key == jsonTagKey && opts.fromString() {\n\t\tif _, err := convertToString(mapValue, fullName); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tif valueKind != reflect.String {"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t// Decode the extra JSON encoding layer, then validate its type.\n\t\t// Keep malformed JSON errors distinct from the mapping subsystem's\n\t\t// established error for a valid JSON value of the wrong type.\n\t\tvar decoded any\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\ttext, ok := decoded.(string)\n\t\tif !ok {\n\t\t\treturn newTypeMismatchError(fullName)\n\t\t}\n\t\tmapValue = text",
+        "new": "\t\t// Decode the extra JSON encoding layer, then safely validate its\n\t\t// string type without converting numbers or other JSON values.\n\t\tvar decoded any\n\t\tif err := jsonx.UnmarshalFromString(str, &decoded); err != nil {\n\t\t\treturn err\n\t\t}\n\t\ttext, err := convertToString(decoded, fullName)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tmapValue = text"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 8,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "revision": "preserve-empty-generic-set-query",
+    "recipe_version": "source-and-versioned-tests-v2",
+    "reason": "M020 replaces runtime typing but does not withdraw the prior empty-set Contains fast path. Preserve false without map hashing for empty Set[any] queries, including dynamic noncomparable values, after construction, Remove, or Clear. Nonempty map semantics remain generic Go semantics. This original completion is before any verified Flip baseline is frozen.",
+    "original_requirement_ids": [
+      "M020.FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/collection/set.go",
+        "old": "func (s *Set[T]) Contains(item T) bool {\n\t_, ok := s.data[item]\n\treturn ok\n}",
+        "new": "func (s *Set[T]) Contains(item T) bool {\n\tif len(s.data) == 0 {\n\t\treturn false\n\t}\n\t_, ok := s.data[item]\n\treturn ok\n}"
+      }
+    ]
+  },
+  {
+    "reason": "Repair the defects identifiable from the supplied production sources: implement and integrate the exact doMarshalJson helper required by M019 FR5; return errValueNotSettable for non-pointer unmarshaling destinations; preserve the existing non-string validation error path without weakening Duration or json.Unmarshaler conversion checks; and make invalid clamping bounds honor the lower bound. No tests, fixtures, breaker probabilities, or superseded APIs are changed. These edits have not been executed or verified here. Missing original fixture snapshots, the omitted bloom compiler diagnostic, and the aborted native plans remain verification blockers; this response does not assert a verified GOLD-COMPLETED baseline.",
+    "original_requirement_ids": [
+      "M019 FR5",
+      "M017 FR3",
+      "M028 FR16",
+      "M004 FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "rest/httpx/responses.go",
+        "old": "import (\n\t\"context\"\n\t\"errors\"",
+        "new": "import (\n\t\"bytes\"\n\t\"context\"\n\t\"encoding/json\"\n\t\"errors\""
+      },
+      {
+        "path": "rest/httpx/responses.go",
+        "old": "\t\"github.com/zeromicro/go-zero/core/jsonx\"\n\t\"github.com/zeromicro/go-zero/core/logc\"",
+        "new": "\t\"github.com/zeromicro/go-zero/core/logc\""
+      },
+      {
+        "path": "rest/httpx/responses.go",
+        "old": "func doWriteJson(w http.ResponseWriter, code int, v any) error {\n\tbs, err := jsonx.Marshal(v)",
+        "new": "func doMarshalJson(v any) ([]byte, error) {\n\tvar buf bytes.Buffer\n\tencoder := json.NewEncoder(&buf)\n\tencoder.SetEscapeHTML(false)\n\tif err := encoder.Encode(v); err != nil {\n\t\treturn nil, err\n\t}\n\n\treturn bytes.TrimSuffix(buf.Bytes(), []byte(\"\\n\")), nil\n}\n\nfunc doWriteJson(w http.ResponseWriter, code int, v any) error {\n\tbs, err := doMarshalJson(v)"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) unmarshal(i, v any, fullName string) error {\n\trv := reflect.ValueOf(v)\n\tif err := ValidatePtr(rv); err != nil {",
+        "new": "func (u *Unmarshaler) unmarshal(i, v any, fullName string) error {\n\trv := reflect.ValueOf(v)\n\tif rv.IsValid() && rv.Kind() != reflect.Ptr {\n\t\treturn errValueNotSettable\n\t}\n\tif err := ValidatePtr(rv); err != nil {"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\tif u.key == jsonTagKey && opts.fromString() {\n\t\tif _, err := convertToString(mapValue, fullName); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tif valueKind != reflect.String {\n\t\treturn fmt.Errorf(\"the value in map is not string, but %s\", valueKind)\n\t}",
+        "new": "\tvalueKind := reflect.ValueOf(mapValue).Kind()\n\tif valueKind != reflect.String {\n\t\treturn fmt.Errorf(\"the value in map is not string, but %s\", valueKind)\n\t}"
+      },
+      {
+        "path": "core/mathx/range.go",
+        "old": "// Between returns the value of x clamped to the range [lower, upper].\nfunc Between[T Numerical](x, lower, upper T) T {\n\tif x < lower {\n\t\treturn lower\n\t}\n\tif x > upper {\n\t\treturn upper\n\t}\n\treturn x\n}",
+        "new": "// Between returns the value of x clamped to the range [lower, upper].\n// If lower exceeds upper, lower takes precedence.\nfunc Between[T Numerical](x, lower, upper T) T {\n\treturn AtLeast(AtMost(x, upper), lower)\n}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 9,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Restore the missing REST build/serve helpers using the existing engine and decorated router, preserving file serving, middleware, and timeout behavior. Reject non-map destinations before map-specific reflection so invalid string-encoded slice elements return an error rather than panic. Preserve a single bracketed form value as a literal slice element during multi-value extraction, while retaining parenthesized grouped-form compatibility. No frozen tests are changed. Tests could not be rerun here; the bloom compiler diagnostic is absent, so no speculative bloom change or claim of a verified GOLD-COMPLETED baseline is made. Logging permission failures and superseded slow-threshold test expectations are not worked around in production.",
+    "original_requirement_ids": [
+      "M008.FR1",
+      "M017.FR2",
+      "M019.FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "rest/server.go",
+        "old": "func (s *Server) Use(middleware Middleware) {\n\ts.ngin.use(middleware)\n}\n",
+        "new": "func (s *Server) Use(middleware Middleware) {\n\ts.ngin.use(middleware)\n}\n\n// build binds the configured routes without starting a network listener.\nfunc (s *Server) build() error {\n\treturn s.ngin.bindRoutes(s.router)\n}\n\n// serve dispatches a request through the configured router and its wrappers.\nfunc (s *Server) serve(w http.ResponseWriter, r *http.Request) {\n\ts.router.ServeHTTP(w, r)\n}\n"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "func (u *Unmarshaler) fillMap(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\tfieldKeyType := fieldType.Key()",
+        "new": "func (u *Unmarshaler) fillMap(fieldType reflect.Type, value reflect.Value,\n\tmapValue any, fullName string) error {\n\tif !value.CanSet() {\n\t\treturn errValueNotSettable\n\t}\n\n\t// An object supplied for a primitive slice element is a type mismatch,\n\t// not a map destination on which reflection's Key method is valid.\n\tif fieldType.Kind() != reflect.Map {\n\t\treturn errTypeMismatch\n\t}\n\n\tfieldKeyType := fieldType.Key()"
+      },
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t// Preserve repeated parameters and literal string elements. Route a\n\t\t\t// single grouped list through the slice-from-string parser, which\n\t\t\t// supports both JSON arrays and unquoted grouped form values.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tbracketed := strings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\")\n\t\t\t\t\tparenthesized := strings.HasPrefix(list, \"(\") && strings.HasSuffix(list, \")\")\n\t\t\t\t\tif bracketed || parenthesized {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}",
+        "new": "\t\t\t// Preserve repeated parameters and literal string elements, including\n\t\t\t// square-bracketed form values. Only the legacy parenthesized form\n\t\t\t// notation is expanded as a grouped list here.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(list, \"(\") && strings.HasSuffix(list, \")\") {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The form unmarshaler currently expands singleton parenthesized lists but leaves singleton bracketed arrays as one literal element. Route both supported serialized-array forms through the existing string-array decoder, which already handles JSON quoting, escaping, and bracketed string-list fallback. Repeated parameters, ordinary singleton strings, scalar extraction, and HTTP empty-value filtering remain unchanged. This addresses the diagnosed form-array regression without modifying tests or router behavior. No test execution or full-baseline verification is claimed.",
+    "original_requirement_ids": [
+      "M019.FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/mapping/unmarshaler.go",
+        "old": "\t\t\t// Preserve repeated parameters and literal string elements, including\n\t\t\t// square-bracketed form values. Only the legacy parenthesized form\n\t\t\t// notation is expanded as a grouped list here.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tif strings.HasPrefix(list, \"(\") && strings.HasSuffix(list, \")\") {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}",
+        "new": "\t\t\t// Preserve repeated parameters and ordinary singleton strings.\n\t\t\t// A singleton serialized array uses the existing string-array decoder,\n\t\t\t// supporting both bracketed arrays and legacy parenthesized lists.\n\t\t\tif (fieldKind == reflect.Slice || fieldKind == reflect.Array) && val.Len() == 1 {\n\t\t\t\tif str, ok := val.Index(0).Interface().(string); ok {\n\t\t\t\t\tlist := strings.TrimSpace(str)\n\t\t\t\t\tbracketed := strings.HasPrefix(list, \"[\") && strings.HasSuffix(list, \"]\")\n\t\t\t\t\tparenthesized := strings.HasPrefix(list, \"(\") && strings.HasSuffix(list, \")\")\n\t\t\t\t\tif bracketed || parenthesized {\n\t\t\t\t\t\tmapValue = str\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Normalize trailing [] on form parameter names at the collection boundary so names[]=1&names[]=2&names[]=3 reaches form:\"names\". Merge normalized aliases deterministically, preserving value order within each key, empty-value filtering, and literal comma-containing values. Leave scalar extraction and slice unmarshaling unchanged. No frozen tests or superseded slow-threshold behavior are modified. Tests were not run here; the reported test-selection and filesystem-permission issues remain separate verification concerns.",
+    "original_requirement_ids": [
+      "M019 FR1"
+    ],
+    "reference_edits": [
+      {
+        "path": "rest/httpx/util.go",
+        "old": "import (\n\t\"errors\"\n\t\"net/http\"\n)",
+        "new": "import (\n\t\"errors\"\n\t\"net/http\"\n\t\"slices\"\n\t\"strings\"\n)"
+      },
+      {
+        "path": "rest/httpx/util.go",
+        "old": "\tparams := make(map[string]any, len(r.Form))\n\tfor name, values := range r.Form {\n\t\tfiltered := make([]string, 0, len(values))\n\t\tfor _, v := range values {\n\t\t\tif len(v) > 0 {\n\t\t\t\tfiltered = append(filtered, v)\n\t\t\t}\n\t\t}\n\n\t\tif len(filtered) > 0 {\n\t\t\tparams[name] = filtered\n\t\t}\n\t}",
+        "new": "\tparams := make(map[string]any, len(r.Form))\n\tkeys := make([]string, 0, len(r.Form))\n\tfor name := range r.Form {\n\t\tkeys = append(keys, name)\n\t}\n\t// Merge bare and bracket-suffixed aliases deterministically, with the\n\t// bare key first, while retaining the value order within each key.\n\tslices.Sort(keys)\n\tfor _, name := range keys {\n\t\tvalues := r.Form[name]\n\t\tname = strings.TrimSuffix(name, \"[]\")\n\t\tfiltered := make([]string, 0, len(values))\n\t\tfor _, v := range values {\n\t\t\tif len(v) > 0 {\n\t\t\t\tfiltered = append(filtered, v)\n\t\t\t}\n\t\t}\n\n\t\tif len(filtered) > 0 {\n\t\t\tif existing, ok := params[name].([]string); ok {\n\t\t\t\tfiltered = append(existing, filtered...)\n\t\t\t}\n\t\t\tparams[name] = filtered\n\t\t}\n\t}"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "revision": "original-limiter-subsecond-and-actual-breaker-window-v2",
+    "recipe_version": "source-and-versioned-tests-v2",
+    "reason": "Fix phase-dependent token credit loss by passing fractional Unix seconds to the unchanged Lua arithmetic. Use the actual configured rolling-window bucket count for adaptive K and working-bucket scaling; default 40-bucket production behavior is identical, custom original fixtures use their actual horizons. No random seed, outcomes, tests or timing is manipulated. This does not eliminate the mathematical tail probability of statistical assertions.",
+    "reference_edits": [
+      {
+        "path": "core/limit/tokenlimit.go",
+        "old": "strconv.FormatInt(now.Unix(), 10),",
+        "new": "strconv.FormatFloat(float64(now.Unix())+float64(now.Nanosecond())/float64(time.Second), 'f', 9, 64),"
+      },
+      {
+        "path": "core/collection/rollingwindow.go",
+        "old": "func (rw *RollingWindow[T, B]) span() int {",
+        "new": "// BucketCount returns the configured number of buckets in the rolling window.\n// The count is immutable after construction.\nfunc (rw *RollingWindow[T, B]) BucketCount() int {\n\treturn rw.size\n}\n\nfunc (rw *RollingWindow[T, B]) span() int {"
+      },
+      {
+        "path": "core/breaker/googlebreaker.go",
+        "old": "func (b *googleBreaker) accept() error {\n\tvar w float64",
+        "new": "func (b *googleBreaker) accept() error {\n\tbucketCount := float64(b.stat.BucketCount())\n\tvar w float64"
+      },
+      {
+        "path": "core/breaker/googlebreaker.go",
+        "old": "w = b.k - (b.k-minK)*float64(history.failingBuckets)/buckets",
+        "new": "w = b.k - (b.k-minK)*float64(history.failingBuckets)/bucketCount"
+      },
+      {
+        "path": "core/breaker/googlebreaker.go",
+        "old": "dropRatio *= float64(buckets-history.workingBuckets) / buckets",
+        "new": "dropRatio *= (bucketCount - float64(history.workingBuckets)) / bucketCount"
+      }
+    ]
+  }
+]

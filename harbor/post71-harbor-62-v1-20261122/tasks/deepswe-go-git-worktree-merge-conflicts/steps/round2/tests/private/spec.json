@@ -1,0 +1,591 @@
+{
+  "01_task": {
+    "eligible": true,
+    "title": "Retire divergent-history merging from Worktree.Merge while retaining fast-forward and explicit resolution workflows",
+    "task_description": "## Task Description\n\nRetire divergent-history integration from `Worktree.Merge` while preserving fast-forward merging and explicit conflict-resolution workflows. Applications that require reviewable integration must be able to reject divergence without receiving an automatically synthesized merge commit or a partially merged working tree.\n\nKeep the public merge operation available. With empty merge options, a clean worktree, and existing HEAD and target commits that share a common ancestor but are not ancestors of one another, reject the operation using the existing `ErrFastForwardMergeNotPossible` sentinel. This applies whether the changes could be combined cleanly or would conflict. Callers remain responsible for constructing integration contents or preparing resolution state explicitly.\n\n## Requirement Changes\n\nReplace automatic three-way integration at this divergence boundary with transactional rejection. Do not create an automatic merge commit, combine incoming contents with local contents, prepare conflict markers, install conflict-stage index entries, or initiate merge continuation.\n\nThe rejection applies to independent changes across files, including nested additions, as well as separated edits within one file. It also applies to overlapping content changes, delete-versus-modify disagreements, differing independent additions at the same path, and file-versus-directory clashes in either orientation. Repeated content does not change the rejection boundary. When clean incoming changes coexist with conflicting changes elsewhere, reject the entire operation rather than integrating the clean paths.\n\nFor these rejected operations:\n\n- Preserve the resolved HEAD hash.\n- Preserve working-file bytes and the existing file/directory layout at the affected and independently changed paths.\n- Preserve semantic index entries: path, stage, blob hash, and mode. Index entry ordering is not part of this guarantee.\n- If `.git/MERGE_HEAD` is absent before the call, leave it absent afterward.\n\nReturning `ErrMergeConflicts` after preparing a workspace is no longer the behavior for this boundary. Retain the existing exported identifiers, including that sentinel, rather than removing public symbols alongside the retired capability.\n\n## Features to Preserve\n\nPreserve successful fast-forward HEAD advancement with `&MergeOptions{}`: when the target is a descendant of the current HEAD, return success and advance resolved HEAD to the target. This task does not introduce an additional guarantee that this path updates working-file contents or index entries. Merge with empty options must remain usable without repository user configuration.\n\nPreserve dirty-worktree rejection for an unstaged modification to a tracked file, including when the histories otherwise diverge. Return `ErrUncommittedChanges`, not the divergent-history rejection sentinel, and leave the locally modified bytes intact. This requirement does not introduce a broader classification of every possible dirty state.\n\nPreserve explicit conflict resolution through `Add`, independently of whether `Merge` can create the conflict state. For an existing file represented by ancestor, ours, and theirs index entries at stages 1, 2, and 3, re-staging resolved working-file contents must succeed, remove all conflict entries for that path, and leave exactly one stage-0 entry whose blob contains the resolved contents. Conflict entries supplied through the public repository index interface remain supported.\n\nPreserve `Commit` continuation from explicitly prepared `.git/MERGE_HEAD` state on the worktree filesystem. With valid HEAD and target commits, changed staged contents, ordinary default parent selection, and valid explicit signatures, committing must succeed, advance HEAD, create exactly two parents ordered as the previous HEAD followed by the target, and remove the continuation file. This workflow must not depend on `Merge` producing that file.\n\nKeep existing checkout behavior unchanged. Status queries must also remain usable after merge rejection. Preserve `Status.File` semantics: looking up an absent path inserts and returns a non-nil entry with both worktree and staging status set to `Untracked`, so the resulting status map is not clean. This lookup behavior must not be confused with a requirement for rejected merges to prepare conflict state.\n\n## API Contract\n\nRetain `func (w *Worktree) Merge(target plumbing.Hash, opts *MergeOptions) error`. The changed contract is specifically for `opts = &MergeOptions{}`, a clean worktree, valid existing commits, a common ancestor, and neither tip ancestral to the other. Empty options retain the zero-valued `FastForwardMerge` strategy designation. The rejection error must satisfy `errors.Is(err, git.ErrFastForwardMergeNotPossible)`. Fast-forward success returns `nil`; the retained unstaged tracked-file rejection must satisfy `errors.Is(err, git.ErrUncommittedChanges)`.\n\nRetain `func (w *Worktree) Add(path string) (plumbing.Hash, error)` and its existing return contract, including successful replacement of explicit conflict stages by the resolved stage-0 blob.\n\nRetain `func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error)`. Successful explicit continuation returns the new commit hash and a nil error. Read the target hash as plain text from `.git/MERGE_HEAD` using the same `billy.Filesystem` exposed for working files, not from a reference in the repository backend.\n\nDo not add new guarantees for nil merge options, unsupported strategies, unrelated histories, malformed continuation files, exact error strings, timestamps, storage identity, or object-store allocation. The task constrains observable behavior, not private helper names, algorithms, or unused imports.\n",
+    "ineligibility_reason": null,
+    "baseline_identity": {
+      "description": "The supplied immutable GOLD-COMPLETED checkout, not ancestry HEAD alone. An uncommitted completed patch is part of this identity.",
+      "production_sha256": {
+        "options.go": "8e69e1113cd5e8b52b2ca62b03013a9ffe0c500f103404f4228092228ef8da3b",
+        "plumbing/format/index/index.go": "17960e28681b1c7489d39774f5430e4e7695fd0e29594a6c3634d2babaf9a13c",
+        "repository.go": "fa5ac121f3836de13f003fbc5c80d84f91931c0e25227606a92fc7542b8f28b9",
+        "status.go": "31f8832e9555bcfe2f3f6cc49d95fd63ca490f940947aefade77d0b18b978663",
+        "worktree.go": "619fb30dd5192eb84826163b2359808c9de1b0c1118abcf3a2a1c3275085d135",
+        "worktree_commit.go": "c1436d6734cc1d16d931faeda5344d6a98c63bda54fd99c33604a8005f549e28",
+        "worktree_status.go": "3bead587a2262dcea5b69b1c5e45aeb6bf9f0141d4b60d89b9dc187213b3b75f"
+      },
+      "original_test_manifest_sha256": "828b9271faf845bd2832ed50e02b25b37cbe6d3c5da25c3a53aa74a15a2f8c39",
+      "restriction": "Do not repair or normalize production baselines. ORIGINAL frozen upstream files and original task text remain unchanged. Only independently approved assertion_repairs may alter disposable evaluation copies in their listed phases."
+    }
+  },
+  "02_changes": {
+    "requirements": [
+      {
+        "id": "R1",
+        "description": "Retire clean cross-file divergent integration, including nested additions and automatic merge-commit creation.",
+        "legacy_behavior": "Merge succeeds, incorporates both branches' changes and creates a two-parent commit.",
+        "new_behavior": "Reject under C1.",
+        "original_requirement_quote": "otherwise perform 3-way merge and create a merge commit."
+      },
+      {
+        "id": "R2",
+        "description": "Retire automatic integration of separated edits within one file.",
+        "legacy_behavior": "Merge succeeds and leaves the combined contents.",
+        "new_behavior": "Reject under C1 even when changes are automatically combinable.",
+        "original_requirement_quote": "When both branches modify the same file, automatically merge non-overlapping changes."
+      },
+      {
+        "id": "R3",
+        "description": "Retire overlapping-content conflict workspace production, including repeated-line variants.",
+        "legacy_behavior": "Merge returns ErrMergeConflicts, writes the required markers and both versions, and installs stages 1/2/3 without stage 0 for the conflicted path.",
+        "new_behavior": "Reject under C1 without producing conflict or continuation state. Explicit Add and Commit resolution remain retained.",
+        "original_requirement_quote": "For conflicts, write conflict markers (`<<<<<<< HEAD`, `=======`, `>>>>>>>`) to working tree files, record conflicts in the index with stages 1/2/3"
+      },
+      {
+        "id": "R4",
+        "description": "Retire delete-versus-modify conflict workspace production.",
+        "legacy_behavior": "For ours modifying and theirs deleting, return ErrMergeConflicts and install ancestor/ours stages while omitting theirs.",
+        "new_behavior": "Reject under C1.",
+        "original_requirement_quote": "only writing stages for which a blob exists -- e.g., a delete-vs-modify conflict writes stage 1 for the ancestor and stage 2 for the modified side, but omits stage 3 because the deleting side has no blob"
+      },
+      {
+        "id": "R5",
+        "description": "Retire differing add-add conflict workspace production.",
+        "legacy_behavior": "Return ErrMergeConflicts and write a marked file containing both independently added versions.",
+        "new_behavior": "Reject under C1.",
+        "original_requirement_quote": "Add-add conflicts (both sides independently add a file at the same path that did not exist in the base) must also be detected when the two versions differ."
+      },
+      {
+        "id": "R6",
+        "description": "Retire file-versus-directory conflict preparation in either orientation; orientations count as one historical scenario.",
+        "legacy_behavior": "Return ErrMergeConflicts and publish the target hash in worktree-filesystem MERGE_HEAD.",
+        "new_behavior": "Reject under C1 while preserving the current path shape.",
+        "original_requirement_quote": "file-vs-directory type clashes (where a name is a file on one side and a directory on the other)"
+      },
+      {
+        "id": "R7",
+        "description": "Retire integration of incoming clean paths during an otherwise conflicting divergent merge.",
+        "legacy_behavior": "Return ErrMergeConflicts but integrate incoming clean modifications, retaining stage-0 clean paths and nonzero stages for conflicts.",
+        "new_behavior": "Reject the entire operation under C1 without partial integration.",
+        "original_requirement_quote": "Non-conflicting files are merged even when conflicts exist elsewhere."
+      },
+      {
+        "id": "C1",
+        "description": "Retain the public Merge entry point and existing exported identifiers. Scope transactional rejection to clean worktrees, valid existing divergent commits sharing an ancestor, and &MergeOptions{}.",
+        "legacy_behavior": "The completed implementation integrates or prepares conflicts for R1–R7.",
+        "new_behavior": "Return an error matching ErrFastForwardMergeNotPossible; preserve resolved HEAD, represented working bytes and directory shape, semantic index tuples, and initially absent MERGE_HEAD. Index ordering and incidental metadata are not constrained."
+      },
+      {
+        "id": "B1",
+        "description": "Do not wholly retire mixed original children. Preserve their original fixtures and canonical phase-1 assertions. In phase-2 evaluation copies, replace only expectations directly requiring retired automatic production, preserve applicable reads/content/index observations, and require every corrected child and the suite parent to pass.",
+        "legacy_behavior": "Supplied prior evidence reports the original suite passing on the completed baseline.",
+        "new_behavior": "All sixteen merge-suite children remain required in phase 2. The ten formerly discounted children need narrow, independently approved assertion_repairs before their corrected evaluation copies can pass; none may receive whole-child failure forgiveness. Preserve the existing resolution, status, delete/modify and mixed-files repairs and all other original identities. Keep seven generated historical scenarios separate from corrected original preservation coverage. Missing, skipped, errored or failing required outcomes receive no pass credit."
+      },
+      {
+        "id": "C2",
+        "description": "Use the immutable completed source and unchanged native adapter; freeze separate generated historical, rejection and preservation groups.",
+        "legacy_behavior": "Historical probes establish old public behavior without inspecting private implementation.",
+        "new_behavior": "Require at least six distinct behavioral P2F, six F2P and three meaningful P2P; the retained material provides seven historical scenarios, ten rejection checks and six preservation checks. The three supplementary rejection checks do not increase the distinct historical scenario count. Independently approve exact repairs against full canonical/effective bodies before execution, then run the trusted three-round native gates, fresh critical review and exported no-op/oracle checks."
+      }
+    ],
+    "p2f_scenarios": [
+      {
+        "id": "R1",
+        "requirement_id": "R1",
+        "description": "Different existing files changed on divergent branches: historical success, both modifications and two-parent commit; separate transactional rejection probe."
+      },
+      {
+        "id": "R2",
+        "requirement_id": "R2",
+        "description": "Separated regions changed in one multiline file: historical success and combined contents; separate rejection probe."
+      },
+      {
+        "id": "R3",
+        "requirement_id": "R3",
+        "description": "Competing replacements of an interior line: historical conflict sentinel, markers, versions and stages 1/2/3 without stage 0; separate rejection probe."
+      },
+      {
+        "id": "R4",
+        "requirement_id": "R4",
+        "description": "Ours modifies and theirs deletes: historical conflict sentinel and stages 1/2 only; separate rejection probe."
+      },
+      {
+        "id": "R5",
+        "requirement_id": "R5",
+        "description": "Different independent additions at an absent base path: historical conflict sentinel and marked versions; separate rejection probe."
+      },
+      {
+        "id": "R6",
+        "requirement_id": "R6",
+        "description": "File/directory additions at the same divergent path: historical conflict sentinel and filesystem MERGE_HEAD target; separate rejection probe."
+      },
+      {
+        "id": "R7",
+        "requirement_id": "R7",
+        "description": "Conflict plus independent changes to other files: historical partial integration and appropriate stages; separate atomic rejection probe."
+      }
+    ],
+    "preserved_boundaries": [
+      {
+        "id": "P1",
+        "description": "Retain original checkout selections and every original test outside approved pure-retirement mappings. TestMergeStatusDuringConflict remains required: its canonical phase-1 body is unchanged, and its listed phase-2 evaluation-copy repair preserves Status usability and File lookup semantics without requiring omission of unchanged tracked paths. TestMergeConflictResolution remains required in both phases, with its listed phase-2 producer repair only."
+      },
+      {
+        "id": "P2",
+        "description": "Preserve empty-options descendant fast-forward success and resolved HEAD advancement, without adding a working-file/index-update guarantee. Preserve usability without repository user configuration."
+      },
+      {
+        "id": "P3",
+        "description": "For an unstaged modification to a tracked file, including divergent histories, require ErrUncommittedChanges membership, absence of ErrFastForwardMergeNotPossible membership, and intact local bytes."
+      },
+      {
+        "id": "P4",
+        "description": "From explicit real ancestor/ours/theirs stages 1/2/3 installed through the public index interface, Add must succeed, return the resolved blob hash, and leave exactly one stage-0 entry containing the resolved bytes."
+      },
+      {
+        "id": "P5",
+        "description": "Commit continuation from explicit filesystem MERGE_HEAD must succeed for valid commits, including divergent HEAD/target tips, changed staged contents, default parent selection and explicit signatures; advance HEAD, record exactly two ordered parents and remove the file."
+      }
+    ],
+    "measured_upstream_reclassifications": [
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeNonConflictingFiles",
+        "removed_requirement_ids": [
+          "R1"
+        ],
+        "reason": "Measured PASSED on the verified gold-completed round1 baseline and FAILED in round2. The unchanged failing assertions directly require divergent cross-file integration and automatic merge-commit creation, expressly retired by R1. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "The fixture creates sibling commits modifying file1.txt and file2.txt, checks out master, and calls w.Merge(branchBCommit, &MergeOptions{}). It asserts s.NoError(err), incoming 'branch B content\\n' in file2.txt, and s.Len(commit.ParentHashes, 2). Native failures at worktree_merge_test.go:55, :63 and :69 show the fast-forward rejection error, actual 'base content 2\\n', and one parent. The local-content and stage-0 assertions are not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeNestedDirectoryFiles",
+        "removed_requirement_ids": [
+          "R1"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require integration of independent nested additions on divergent branches and an automatic two-parent commit, expressly retired by R1. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "Sibling branches add subdir/file_a.txt and subdir/file_b.txt. After Merge with empty options, the test requires success, readable incoming file_b.txt containing 'file b content\\n', and two commit parents. Native failures at :737, :745–746 and :753 show the rejection error, absent incoming file with empty returned contents, and one parent. The absent file is an asserted merge output, not a missing test or fixture prerequisite. The local-file and stage-0 assertions are not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeNonOverlappingRegions",
+        "removed_requirement_ids": [
+          "R2"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged success and exact-content assertions directly require automatic combination of separated edits within one file, expressly retired by R2. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "One sibling branch modifies lines 1–2 and the other modifies lines 8–9. After w.Merge(branchBCommit, &MergeOptions{}), the test asserts s.NoError(err) and exact contents combining both edits. Native failures at :108 and :113 show the rejection error and local-only contents, with lines 8–9 unchanged. The file-read assertion is not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeConflictOverlappingRegions",
+        "removed_requirement_ids": [
+          "R3"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require Merge-produced overlapping-content conflict markers, incoming contents and conflict index stages, expressly retired by R3. They do not exercise the retained explicit Add or Commit resolution workflows. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "Sibling commits modify overlapping ranges in file.txt. The test requires ErrMergeConflicts, '<<<<<<<', '=======', '>>>>>>>', incoming 'line 3 from B', stages 1/2/3, and no stage 0. Native failures at :147, :152–154, :156 and :166–169 show the fast-forward rejection error, unmarked local-only contents, absent conflict stages and retained stage 0. File/index reads and the assertion retaining 'line 2 from A' are not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeConflictSameLines",
+        "removed_requirement_ids": [
+          "R3"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require automatic conflict-workspace production for competing replacements of the same line, expressly retired by R3. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "Both sibling branches replace line 2 differently. The test requires ErrMergeConflicts and file contents containing '<<<<<<< HEAD', '=======', '>>>>>>>', and both replacements. Native failures at :200, :205 and :207–209 show the rejection error and actual 'line 1\\nline 2 modified by A\\nline 3\\n', lacking the delimiters and B replacement. Reading the file and retaining A's replacement are not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeComplexOverlap",
+        "removed_requirement_ids": [
+          "R3"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require conflict-workspace production for overlapping edits among repeated identical lines, explicitly included in R3's retirement. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "Starting from twenty identical lines, sibling branches replace positions 5–7 and 6–8. After Merge, the test requires ErrMergeConflicts, all three conflict delimiters, stages 1/2/3 and absence of stage 0. Native failures at :681, :687–689 and :700–703 show the rejection error, local-only unmarked contents, absent conflict stages and retained stage 0. These are named runtime assertion failures, not build or fixture failures."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeRepeatedLinesConflict",
+        "removed_requirement_ids": [
+          "R3"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require Merge-produced conflict contents for competing replacements at the same position among repeated lines, expressly retired by R3. This is additional coverage of R3 rather than a separate retired capability. This measured proposal awaits subsequent independent critical review.",
+        "assertion_evidence": "Both sibling branches replace position 3 in ten repeated lines. The test requires ErrMergeConflicts, both replacements and all three conflict delimiters. Native failures at :800 and :806–809 show the rejection error and local-only contents lacking 'modified by B', '<<<<<<<', '=======' and '>>>>>>>'. The file-read assertion and assertion retaining 'modified by A' are not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeAddAddConflict",
+        "removed_requirement_ids": [
+          "R5"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require automatic conflict preparation for differing independent additions at the same path, expressly retired by R5. This is a measured proposal awaiting subsequent independent critical review.",
+        "assertion_evidence": "Sibling branches independently add different new.txt contents at a path absent from the base. Following Merge with empty options, the test requires ErrMergeConflicts, a '<<<<<<<' marker and both versions. Native failures at :285, :290 and :292 show the rejection error and actual 'content from A\\n', without the marker or 'different content from B'. Reading the file and retaining the local version are not reported as failing."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeFileDirectoryConflict",
+        "removed_requirement_ids": [
+          "R6"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require Merge-produced file/directory conflict preparation and automatic continuation-state publication, expressly retired by R6. This does not reclassify the retained Commit workflow from explicitly prepared filesystem MERGE_HEAD. This measured proposal awaits subsequent independent critical review.",
+        "assertion_evidence": "Ours adds a regular file named conflict; the sibling target adds conflict/file.txt. After Merge, the test requires ErrMergeConflicts, filesystem .git/MERGE_HEAD existence and no stage-0 entry named conflict. Native failures at :324, :328 and :336 show the rejection error, absent MERGE_HEAD and retained stage 0. The missing continuation file is a failed runtime output assertion, not a missing-test or setup outcome."
+      },
+      {
+        "test_id": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeDirectoryFileConflict",
+        "removed_requirement_ids": [
+          "R6"
+        ],
+        "reason": "Measured PASSED->FAILED. The unchanged failing assertions directly require the expressly retired file/directory conflict preparation in the reverse orientation. This does not retire explicit continuation and is not a distinct historical capability from the other R6 orientation. This measured proposal awaits subsequent independent critical review.",
+        "assertion_evidence": "Ours adds conflict/file.txt; the sibling target adds a regular file named conflict. Following Merge with empty options, the test requires ErrMergeConflicts and filesystem .git/MERGE_HEAD existence. Native failures at :370 and :374 show the rejection error and absent MERGE_HEAD. The index-read assertion and conditional assertion prohibiting a stage-0 entry named conflict are not reported as failing."
+      }
+    ]
+  },
+  "03_preserved": {
+    "requirements": [
+      {
+        "id": "R1",
+        "description": "Retire divergent cross-file integration and automatic merge commits.",
+        "test_plan": "Run the separate historical cross-file and transactional rejection cases. Nested additions remain supplementary original coverage."
+      },
+      {
+        "id": "R2",
+        "description": "Retire automatic separated-region integration.",
+        "test_plan": "Run the separate historical combined-content and transactional rejection cases."
+      },
+      {
+        "id": "R3",
+        "description": "Retire Merge-produced overlapping-content conflict workspaces, not explicit resolution.",
+        "test_plan": "Run historical conflict marker/stage assertions separately from rejection. Retain the mixed resolution child's prefix and Add/Commit suffix using explicit phase-2 prerequisites."
+      },
+      {
+        "id": "R4",
+        "description": "Retire delete-versus-modify conflict preparation.",
+        "test_plan": "Run historical stages 1/2 with stage 3 absent and separate transactional rejection."
+      },
+      {
+        "id": "R5",
+        "description": "Retire add-add conflict preparation.",
+        "test_plan": "Run historical marked differing versions and separate transactional rejection."
+      },
+      {
+        "id": "R6",
+        "description": "Retire file/directory conflict preparation.",
+        "test_plan": "Run historical filesystem MERGE_HEAD publication and separate path-shape-preserving rejection. Original opposite-orientation coverage counts only once."
+      },
+      {
+        "id": "R7",
+        "description": "Retire partial clean-path integration during conflicts.",
+        "test_plan": "Run historical incoming clean-path integration and separate atomic rejection explicitly preserving pre-call incoming-path bytes."
+      },
+      {
+        "id": "P1",
+        "description": "Preserve original checkout and all nonretired original tests.",
+        "test_plan": "Use unchanged native preparation, test.sh, whitelist and parser. Preserve every original identity and count. Require both TestMergeStatusDuringConflict and TestMergeConflictResolution with canonical phase-1 bodies and their narrowly repaired phase-2 evaluation bodies. The status repair retains successful Status and non-nil File lookup checks while distinguishing an already-present unchanged entry from an absent entry inserted by File. Neither mixed child is retired."
+      },
+      {
+        "id": "P2",
+        "description": "Preserve empty-options fast-forward HEAD advancement and no-user-config usability.",
+        "test_plan": "Retain TestMergeAlreadyUpToDate and generated fast-forward case; check success and HEAD only, with a fresh repository and explicit signatures for fixture commits."
+      },
+      {
+        "id": "P3",
+        "description": "Preserve unstaged tracked-file rejection with the dirty sentinel, not the divergence sentinel.",
+        "test_plan": "Retain TestMergeWithUncommittedChanges. Generated preservation asserts dirty membership, negative divergence membership and unchanged local bytes."
+      },
+      {
+        "id": "P4",
+        "description": "Preserve Add's explicit conflict-stage resolution and returned blob hash.",
+        "test_plan": "Install real stages through Storer.Index/SetIndex without Merge. Capture Add's result, compare it with the sole stage-0 entry hash, and read that blob to verify resolved bytes."
+      },
+      {
+        "id": "P5",
+        "description": "Preserve Commit continuation independently of Merge, including divergent parents.",
+        "test_plan": "Construct sibling target/ours commits, explicitly write filesystem MERGE_HEAD and stage changed resolution contents. Require returned commit/HEAD advancement, exactly two ordered parents and file removal. The corrected original mixed child retains its original divergent sequential context."
+      },
+      {
+        "id": "C1",
+        "description": "Enforce the precise transactional divergence boundary through public observations.",
+        "test_plan": "Ten named F2P cases snapshot resolved HEAD, recursively represented file bytes/directory shape and sorted index path/stage/hash/mode tuples; require rejection and no creation of initially absent MERGE_HEAD. Seven cover R1–R7; supplementary cases cover nested additions, repeated lines and the reverse file/directory orientation."
+      },
+      {
+        "id": "B1",
+        "description": "No original merge-suite child is wholly reclassified.",
+        "test_plan": "Require all sixteen phase-correct original merge-suite children and the native parent to execute and pass. Preserve original fixtures and applicable reads/content/index observations; correct only retired producer expectations in phase-2 evaluation copies. Missing, skipped, errored or failing outcomes receive no pass credit. Historical reclassification inventories and adjusted-parent receipts are archival evidence, not current waivers."
+      },
+      {
+        "id": "C2",
+        "description": "Keep immutable source and original upstream files; apply narrowly authorized repairs only to evaluation copies.",
+        "test_plan": "Before execution, independently review each exact anchor/replacement against full original and effective bodies. Then perform all three native rounds, fresh critical review and exported no-op/oracle checks. Reject setup/build/serialization failures as transition evidence."
+      }
+    ]
+  },
+  "04_contract": {
+    "api_contract": [
+      {
+        "id": "C1",
+        "interface": "func (w *Worktree) Merge(target plumbing.Hash, opts *MergeOptions) error",
+        "inputs": {
+          "changed_scope": "Clean worktree, valid existing divergent HEAD and target, common ancestor and &MergeOptions{}.",
+          "removal_requirements": [
+            "R1",
+            "R2",
+            "R3",
+            "R4",
+            "R5",
+            "R6",
+            "R7"
+          ],
+          "preserved_scope": {
+            "P2": "Descendant fast-forward with empty options and no repository user configuration.",
+            "P3": "Unstaged tracked-file modification, including otherwise divergent history."
+          },
+          "boundary": "Retain public method and exported identifiers; do not require private helpers or algorithms."
+        },
+        "outputs": {
+          "changed_scope": "Preserve resolved HEAD, working bytes/layout and semantic index entries; do not create initially absent filesystem MERGE_HEAD.",
+          "P2": "Return nil and advance resolved HEAD to target; no new working-file/index-update guarantee.",
+          "P3": "Preserve locally modified bytes.",
+          "exclusions": "No new guarantees for nil options, unsupported strategies, unrelated histories, exact messages, timestamps, storage identity or allocations."
+        },
+        "errors": {
+          "changed_scope": "errors.Is(err, git.ErrFastForwardMergeNotPossible) is true.",
+          "P3": "errors.Is(err, git.ErrUncommittedChanges) is true and errors.Is(err, git.ErrFastForwardMergeNotPossible) is false.",
+          "historical_distinction": "Historical probes separately assert successful integration or ErrMergeConflicts."
+        }
+      },
+      {
+        "id": "C7",
+        "interface": "func (w *Worktree) Add(path string) (plumbing.Hash, error)",
+        "inputs": {
+          "requirement": "P4",
+          "fixture": "An existing file with real ancestor/ours/theirs blobs represented by stages 1/2/3 through the public index interface, then resolved working-file contents.",
+          "evidence": {
+            "original_requirement_quote": "`Add` must clear all conflict stage entries (1/2/3) for a file when it is re-staged and replace them with a single stage-0 entry.",
+            "base_contract": "Public Add documentation states that when path is a file, the blob.Hash is returned."
+          }
+        },
+        "outputs": "Return the resolved blob hash and leave exactly one entry for the path at stage 0 whose blob contains the resolved bytes.",
+        "errors": "Nil for this valid fixture; no exact-message requirement."
+      },
+      {
+        "id": "C8",
+        "interface": "func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error)",
+        "inputs": {
+          "requirement": "P5",
+          "fixture": "Valid HEAD and distinct valid target, including divergent tips; changed staged contents; default parent selection; explicit valid signatures; target hash as plain text in worktree-filesystem MERGE_HEAD.",
+          "evidence": {
+            "original_requirement_quote": "`Commit` must read `.git/MERGE_HEAD` from the worktree filesystem and append it as a second parent, then remove that file"
+          }
+        },
+        "outputs": "Return new commit hash, advance HEAD to it, record exactly previous HEAD then target as two parents, and remove filesystem MERGE_HEAD.",
+        "errors": "Nil for the valid fixture; malformed-file behavior is outside this task."
+      }
+    ],
+    "test_protocol": {
+      "comparison": {
+        "requirement": "C2",
+        "baseline": {
+          "identity": "Immutable supplied completed checkout identified by production hashes in section 01_task.",
+          "restriction": "No production baseline edits. Frozen ORIGINAL upstream bodies remain untouched."
+        },
+        "execution": [
+          "Use unchanged official grader.py preparation, test.sh, whitelist and native parser.",
+          "Generated tests are standalone non-parameterized pytest cases under tests/test_sweflip_*.py invoking the installed Go toolchain and exported APIs.",
+          "Use real commits, signatures, blobs, filesystem values and public index entries.",
+          "No grader, runner, dependency/config, conftest.py, setup/test.sh, production baseline or network edits; no private calls, runtime source inspection or runtime production mutation.",
+          "Only material.assertion_repairs may change disposable upstream evaluation copies, in their listed phases. No skips, xfails, early-return bypasses, identity/count changes or broad exception suppression.",
+          "The mixed resolution child retains all original history/checkout setup and legitimate resolution/Add/Commit/parent/cleanup assertions. Only retired producer expectations/setup are replaced in phase 2.",
+          "Every exact repair needs independent pre-execution approval against full canonical/effective bodies. Generated test changes also receive full-body review."
+        ],
+        "measurement": {
+          "groups": "Execute legacy_p2f, new_f2p and p2p independently on both states; run original upstream through the native path with phase-specific approved repairs.",
+          "expected_transitions": "Retain seven distinct generated historical P2F scenarios, ten generated F2P rejection checks and six generated P2P checks. Phase 1 uses canonical original assertions. Phase 2 requires all sixteen corrected original merge-suite children, the native suite parent and both retained checkout identities to execute and pass. No original child is retired or discounted, and no failed native parent may be interpreted as PASSED. Original children and the aggregate do not increase the distinct generated historical scenario count.",
+          "valid_failures": "Only named runtime assertion failures caused by changed behavior count. Setup, compilation, import, collection, fixture and serialization failures invalidate transitions.",
+          "native_reporting": "Record official parser output unchanged and the wrapper's exit code.",
+          "omitted_native_failures": "Only trusted matching RUN, timed FAIL and failed-package terminal evidence may recover an omitted top-level failure; never infer failure from MISSING.",
+          "approval": "Every revised evaluation-copy assertion repair requires independent exact canonical/effective-source approval before execution. No upstream reclassification is authorized. Require a native passing parent and all sixteen passing children, without failure forgiveness.",
+          "release_gates": "Run the same trusted three-round native gates, fresh critical review and exported no-op/oracle checks after pre-execution repair approval.",
+          "status": "This is a proposed assertion-repair and accounting revision, not a validation result. Earlier generated execution records and ten-retired/six-retained aggregate receipts concern their recorded bytes and historical policy; they do not approve or validate these revised evaluation copies. Generated executable files, selectors, core reference edit and infrastructure-error propagation remain unchanged. Require exact repair approval bound through controller_assertion_approval.receipt and its policy_sha256, canonical_source_sha256 and effective_source_sha256 fields, followed by the trusted native gates and fresh independent review. All sixteen original merge children and the native parent must pass; preserve raw failures rather than rewriting them. Nested timeout, launch failure, nonzero execution and malformed serialization require supported explicit ERROR with no behavioral transition credit; ordinary assertion failures remain failures. Diagnostic controls remain separate evidence and must not be installed as scored tests or placed in native_audits. Current task-specific consumed identity sets, portable approval, execution attestations, transition failure causes and exported smoke/no-op/oracle evidence remain pending validation. No revised-candidate execution, approval or release gate is claimed passed."
+        }
+      },
+      "legacy_p2f": {
+        "policy": "Freeze the seven old-behavior generated cases. Preserve all canonical phase-1 original assertions; use only independently approved narrow phase-2 evaluation-copy corrections for retired producer expectations. No original child is retired or discounted. Do not count aggregate IDs, nested/repeated variants or opposite orientations as additional historical scenarios.",
+        "scenarios": [
+          {
+            "requirement_ids": [
+              "R1"
+            ],
+            "scenario": "Independent existing-file changes",
+            "old_assertions": "Merge succeeds, combines working contents and creates two parents."
+          },
+          {
+            "requirement_ids": [
+              "R2"
+            ],
+            "scenario": "Separated same-file edits",
+            "old_assertions": "Merge succeeds and leaves combined contents."
+          },
+          {
+            "requirement_ids": [
+              "R3"
+            ],
+            "scenario": "Overlapping interior replacements",
+            "old_assertions": "ErrMergeConflicts, required markers and both versions, exactly stages 1/2/3."
+          },
+          {
+            "requirement_ids": [
+              "R4"
+            ],
+            "scenario": "Ours modifies, theirs deletes",
+            "old_assertions": "ErrMergeConflicts and exactly stages 1/2."
+          },
+          {
+            "requirement_ids": [
+              "R5"
+            ],
+            "scenario": "Differing independent additions",
+            "old_assertions": "ErrMergeConflicts and marked competing versions."
+          },
+          {
+            "requirement_ids": [
+              "R6"
+            ],
+            "scenario": "File/directory additions",
+            "old_assertions": "ErrMergeConflicts and target in filesystem MERGE_HEAD."
+          },
+          {
+            "requirement_ids": [
+              "R7"
+            ],
+            "scenario": "Clean incoming path beside a conflict",
+            "old_assertions": "ErrMergeConflicts, incoming clean contents, clean stage 0 and nonzero conflict stages."
+          }
+        ],
+        "upstream_reclassification_proposal": {
+          "requirement": "B1",
+          "canonical_parent": "github.com/go-git/go-git/v6.TestWorktreeMergeSuite",
+          "unchanged_child_mappings": {},
+          "continuation_boundary": "TestMergeConflictResolution is required, not reclassified. Phase 1 uses its canonical body. Phase 2 uses the exact approved producer repair and retains its legitimate prefix, suffix and divergent-parent context.",
+          "aggregate": "The original parent and all sixteen declared children remain required. Require native PASSED outcomes for the parent, every declared child and every other observed child. No subcase retirement, expected-ID subtraction or FAILED-to-PASSED aggregate interpretation is authorized. Preserve raw reports and reject missing, skipped, errored or failing required outcomes.",
+          "approval_condition": "Independently approve the revised exact phase-effective assertions and validate native passing outcomes for every original child and parent. Historical retirement approvals do not authorize this revision.",
+          "mixed_retained_children": [
+            "TestMergeDeleteModifyConflict",
+            "TestMergeMultipleFilesWithConflicts"
+          ]
+        }
+      },
+      "new_f2p": {
+        "requirement_ids": [
+          "C1"
+        ],
+        "shared_assertions": [
+          "Clean divergent fixture with common ancestor, valid commits, empty options and initially absent MERGE_HEAD.",
+          "ErrFastForwardMergeNotPossible membership.",
+          "Unchanged resolved HEAD.",
+          "Unchanged represented working bytes and file/directory shape.",
+          "Unchanged semantic index path/stage/hash/mode tuples without ordering assumptions.",
+          "Filesystem MERGE_HEAD remains absent."
+        ],
+        "separate_checks": [
+          {
+            "requirement_ids": [
+              "R1",
+              "C1"
+            ],
+            "scenario": "Cross-file divergence"
+          },
+          {
+            "requirement_ids": [
+              "R2",
+              "C1"
+            ],
+            "scenario": "Separated same-file edits"
+          },
+          {
+            "requirement_ids": [
+              "R3",
+              "C1"
+            ],
+            "scenario": "Overlapping replacements"
+          },
+          {
+            "requirement_ids": [
+              "R4",
+              "C1"
+            ],
+            "scenario": "Delete-versus-modify"
+          },
+          {
+            "requirement_ids": [
+              "R5",
+              "C1"
+            ],
+            "scenario": "Add-add"
+          },
+          {
+            "requirement_ids": [
+              "R6",
+              "C1"
+            ],
+            "scenario": "File/directory clash"
+          },
+          {
+            "requirement_ids": [
+              "R7",
+              "C1"
+            ],
+            "scenario": "Mixed conflict and clean paths, explicitly checking no incoming clean modification"
+          }
+        ],
+        "baseline_failure_reason": "The completed implementation integrates or prepares conflicts instead of transactional rejection."
+      },
+      "p2p": {
+        "original": {
+          "requirement_ids": [
+            "P1"
+          ],
+          "retained_canonical_tests": [
+            "github.com/go-git/go-git/v6.TestWorktreeSuite",
+            "github.com/go-git/go-git/v6.TestWorktreeSuite/TestCheckout",
+            "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeAlreadyUpToDate",
+            "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeWithUncommittedChanges",
+            "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeStatusDuringConflict",
+            "github.com/go-git/go-git/v6.TestWorktreeMergeSuite/TestMergeConflictResolution"
+          ],
+          "execution": "Retain every original identity and count, with no upstream reclassifications. Phase 1 uses canonical bodies. Phase 2 uses independently approved assertion_repairs only, preserving original fixtures, history, applicable reads/content/index observations and explicit Add/Commit resolution assertions. Require all sixteen merge-suite children, the native parent and retained checkout identities to execute and pass; incomplete repairs do not authorize failure forgiveness."
+        },
+        "generated": [
+          {
+            "requirement_ids": [
+              "P2",
+              "C1"
+            ],
+            "scenario": "Fast-forward",
+            "assertions": "Nil error and HEAD at descendant; no extra file/index guarantees."
+          },
+          {
+            "requirement_ids": [
+              "P3",
+              "C1"
+            ],
+            "scenario": "Unstaged tracked-file rejection",
+            "assertions": "Dirty sentinel membership, negative divergence membership and intact local bytes."
+          },
+          {
+            "requirement_ids": [
+              "P4",
+              "C7"
+            ],
+            "scenario": "Explicit Add resolution",
+            "assertions": "Exactly one stage-0 entry, resolved blob bytes and Add return hash equal to entry hash."
+          },
+          {
+            "requirement_ids": [
+              "P5",
+              "C8"
+            ],
+            "scenario": "Explicit divergent-parent continuation",
+            "assertions": "Independent sibling commits, changed staged resolution, filesystem MERGE_HEAD, successful Commit, HEAD advancement, exactly ordered parents and cleanup."
+          }
+        ]
+      },
+      "current_original_accounting": {
+        "aggregate": "Require the native suite parent to execute and pass. Preserve raw reports and official scores; a failed native parent cannot receive adjusted pass credit.",
+        "retired": "None. No original child, assertion-bearing aggregate or original score identity is retired.",
+        "retained": "All sixteen declared merge-suite children and every other observed child must execute and pass using phase-appropriate assertions. Retained checkout identities remain required.",
+        "status": "Proposed revision only. Exact revised repair approval, native execution, canonical/effective-source attestations, consumed validated-review and exported expected identity sets, and independent/public/export gates remain pending validation. Historical ten-retired/six-retained receipts do not authorize current failure forgiveness. The supplied fail-closed declaration already has an empty retired child set; failures in children not yet corrected remain failures."
+      }
+    }
+  }
+}

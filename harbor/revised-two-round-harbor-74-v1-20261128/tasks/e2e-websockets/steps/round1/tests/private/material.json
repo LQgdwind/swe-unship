@@ -1,0 +1,366 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_retirement.py": "import asyncio\nimport contextlib\nimport io\nimport threading\nimport zlib\n\nimport pytest\n\n\nPAYLOAD = b'Hello ' * 100\n\n\ndef compressed_payload():\n    compressor = zlib.compressobj(wbits=-15)\n    data = compressor.compress(PAYLOAD) + compressor.flush(zlib.Z_SYNC_FLUSH)\n    assert data[-4:] == b'\\x00\\x00\\xff\\xff'\n    return data[:-4]\n\n\ndef echo(connection):\n    for message in connection:\n        connection.send('echo: ' + message)\n\n\n@contextlib.contextmanager\ndef running_server(**kwargs):\n    from websockets.sync.server import serve\n    with serve(echo, 'localhost', 0, **kwargs) as server:\n        thread = threading.Thread(target=server.serve_forever)\n        thread.start()\n        try:\n            host, port = server.socket.getsockname()\n            yield f'ws://{host}:{port}'\n        finally:\n            server.shutdown()\n            thread.join(timeout=10)\n            assert not thread.is_alive(), 'server shutdown did not interrupt serving'\n\n\ndef test_old_encode():\n    from websockets.extensions.permessage_deflate import PerMessageDeflate\n    from websockets.frames import Frame, Opcode\n    extension = PerMessageDeflate(True, True, 15, 15)\n    frame = Frame(Opcode.TEXT, PAYLOAD, True, False, False, False)\n    encoded = extension.encode(frame)\n    assert encoded.rsv1 is True\n    decoder = zlib.decompressobj(wbits=-15)\n    assert decoder.decompress(bytes(encoded.data) + b'\\x00\\x00\\xff\\xff') == PAYLOAD\n\n\ndef test_old_decode():\n    from websockets.extensions.permessage_deflate import PerMessageDeflate\n    from websockets.frames import Frame, Opcode\n    extension = PerMessageDeflate(True, True, 15, 15)\n    frame = Frame(Opcode.TEXT, compressed_payload(), True, True, False, False)\n    decoded = extension.decode(frame)\n    assert bytes(decoded.data) == PAYLOAD\n\n\ndef test_old_offer():\n    from websockets.extensions.permessage_deflate import ClientPerMessageDeflateFactory\n    factory = ClientPerMessageDeflateFactory()\n    assert list(factory.get_request_params()) == [('client_max_window_bits', None)]\n\n\ndef test_old_server_negotiation():\n    from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory\n    factory = ServerPerMessageDeflateFactory()\n    params, extension = factory.process_request_params([('client_max_window_bits', None)], [])\n    assert list(params) == []\n    assert extension.name == 'permessage-deflate'\n    assert extension.remote_max_window_bits == extension.local_max_window_bits == 15\n\n\ndef test_old_client_negotiation():\n    from websockets.extensions.permessage_deflate import ClientPerMessageDeflateFactory\n    factory = ClientPerMessageDeflateFactory()\n    extension = factory.process_response_params([], [])\n    assert extension.name == 'permessage-deflate'\n    assert extension.remote_max_window_bits == extension.local_max_window_bits == 15\n\n\ndef test_old_client_opt_in():\n    from websockets.sync.client import connect\n    with running_server() as uri:\n        with connect(uri, compression='deflate') as connection:\n            connection.send('hello')\n            assert connection.recv() == 'echo: hello'\n\n\ndef test_old_server_opt_in():\n    from websockets.sync.client import connect\n    with running_server(compression='deflate') as uri:\n        with connect(uri) as connection:\n            connection.send('hello')\n            assert connection.recv() == 'echo: hello'\n\n\ndef test_preserve_sync_default():\n    from websockets.sync.client import connect\n    with running_server() as uri:\n        with connect(uri) as connection:\n            connection.send('hello')\n            assert connection.recv() == 'echo: hello'\n\n\ndef test_preserve_async_default():\n    from websockets.asyncio.client import connect\n\n    async def run(uri):\n        async with connect(uri) as connection:\n            await connection.send('hello')\n            assert await connection.recv() == 'echo: hello'\n\n    with running_server() as uri:\n        asyncio.run(run(uri))\n\n\ndef test_preserve_handshake_and_text():\n    from websockets.client import ClientProtocol\n    from websockets.server import ServerProtocol\n    from websockets.uri import parse_uri\n    from websockets.protocol import State\n    from websockets.frames import Frame, Opcode\n    server = ServerProtocol()\n    client = ClientProtocol(parse_uri('ws://localhost/'))\n    client.send_request(client.connect())\n    server.receive_data(b''.join(client.data_to_send()))\n    requests = server.events_received()\n    assert len(requests) == 1\n    server.send_response(server.accept(requests[0]))\n    client.receive_data(b''.join(server.data_to_send()))\n    client.events_received()\n    assert server.state == client.state == State.OPEN\n    client.send_text(b'Hello from client', fin=True)\n    server.receive_data(b''.join(client.data_to_send()))\n    events = server.events_received()\n    assert len(events) == 1\n    assert isinstance(events[0], Frame)\n    assert events[0].opcode == Opcode.TEXT\n    assert bytes(events[0].data) == b'Hello from client'\n\n\ndef test_preserve_masking():\n    from websockets.frames import Frame, Opcode\n    from websockets.streams import StreamReader\n    payload = b'masked data'\n    wire = Frame(Opcode.TEXT, payload, True, False, False, False).serialize(mask=True)\n    assert wire[1] & 0x80\n    key = wire[2:6]\n    assert len(key) == 4\n    assert wire[6:] == bytes(value ^ key[index % 4] for index, value in enumerate(payload))\n    reader = StreamReader()\n    reader.feed_data(wire)\n    reader.feed_eof()\n    parser = Frame.parse(reader.read_exact, mask=True)\n    try:\n        next(parser)\n    except StopIteration as result:\n        parsed = result.value\n    else:\n        pytest.fail('Parser did not complete')\n    assert bytes(parsed.data) == payload\n\n\ndef test_preserve_header_codecs():\n    from websockets.headers import parse_extension, build_extension, parse_subprotocol, build_subprotocol\n    parsed = parse_extension('permessage-deflate; server_max_window_bits=15; client_max_window_bits')\n    assert len(parsed) == 1\n    name, params = parsed[0]\n    assert name == 'permessage-deflate'\n    values = dict(params)\n    assert set(values) == {'server_max_window_bits', 'client_max_window_bits'}\n    assert values['client_max_window_bits'] is None\n    assert str(values['server_max_window_bits']) == '15'\n    assert parse_extension(build_extension(parsed)) == parsed\n    protocols = parse_subprotocol('chat, superchat')\n    assert protocols == ['chat', 'superchat']\n    assert parse_subprotocol(build_subprotocol(protocols)) == protocols\n\n\nasync def _client_exchange(handler, outgoing):\n    serve = _require_async_serve()\n    from websockets.asyncio.client import connect\n    async with serve(handler, '127.0.0.1', 0) as server:\n        port = server.sockets[0].getsockname()[1]\n        async with connect(f'ws://127.0.0.1:{port}') as client:\n            await client.send(outgoing)\n            return await asyncio.wait_for(client.recv(), 5)\n\n\ndef test_deferred_text_recv_send():\n    async def handler(connection):\n        message = await connection.recv()\n        assert isinstance(message, str)\n        await connection.send('reply:' + message)\n    assert asyncio.run(_client_exchange(handler, 'restored')) == 'reply:restored'\n    _assert_encode_rejected()\n    _assert_decode_rejected()\n\n\ndef test_deferred_binary_recv_send():\n    async def handler(connection):\n        message = await connection.recv()\n        assert isinstance(message, bytes)\n        await connection.send(message[::-1])\n    assert asyncio.run(_client_exchange(handler, b'\\x00\\xff\\x01')) == b'\\x01\\xff\\x00'\n    _assert_offer_rejected()\n\n\ndef test_deferred_server_iteration():\n    serve = _require_async_serve()\n    from websockets.asyncio.client import connect\n    async def handler(connection):\n        async for message in connection:\n            await connection.send('iter:' + message)\n    async def run():\n        async with serve(handler, '127.0.0.1', 0) as server:\n            port = server.sockets[0].getsockname()[1]\n            async with connect(f'ws://127.0.0.1:{port}') as client:\n                for message in ('first', 'next'):\n                    await client.send(message)\n                    assert await asyncio.wait_for(client.recv(), 5) == 'iter:' + message\n    asyncio.run(run())\n    _assert_server_negotiation_rejected()\n\n\ndef test_deferred_bound_sockets_and_context():\n    serve = _require_async_serve()\n    from websockets.asyncio.client import connect\n    async def handler(connection):\n        await connection.send(await connection.recv())\n    async def run():\n        async with serve(handler, '127.0.0.1', 0) as server:\n            sockets = list(server.sockets)\n            assert sockets\n            host, port = sockets[0].getsockname()[:2]\n            assert host == '127.0.0.1' and port > 0\n            async with connect(f'ws://{host}:{port}') as client:\n                await client.send('bound')\n                assert await asyncio.wait_for(client.recv(), 5) == 'bound'\n        assert all(sock.fileno() == -1 for sock in sockets)\n    asyncio.run(run())\n    _assert_client_negotiation_rejected()\n\n\ndef test_deferred_server_sync_client():\n    serve = _require_async_serve()\n    from websockets.sync.client import connect\n    async def handler(connection):\n        await connection.send('interop:' + await connection.recv())\n    def talk(uri):\n        with connect(uri) as client:\n            client.send('thread')\n            assert client.recv(timeout=5) == 'interop:thread'\n    async def run():\n        async with serve(handler, '127.0.0.1', 0) as server:\n            port = server.sockets[0].getsockname()[1]\n            await asyncio.wait_for(asyncio.to_thread(talk, f'ws://127.0.0.1:{port}'), 10)\n    asyncio.run(run())\n    _assert_client_opt_in_rejected()\n\n\ndef test_deferred_server_sends_first():\n    serve = _require_async_serve()\n    from websockets.asyncio.client import connect\n    async def handler(connection):\n        await connection.send('welcome')\n        assert await connection.recv() == 'received'\n        await connection.send('done')\n    async def run():\n        async with serve(handler, '127.0.0.1', 0) as server:\n            port = server.sockets[0].getsockname()[1]\n            async with connect(f'ws://127.0.0.1:{port}') as client:\n                assert await asyncio.wait_for(client.recv(), 5) == 'welcome'\n                await client.send('received')\n                assert await asyncio.wait_for(client.recv(), 5) == 'done'\n    asyncio.run(run())\n    _assert_server_opt_in_rejected()\n\n\ndef _assert_encode_rejected():\n    from websockets.extensions.permessage_deflate import PerMessageDeflate\n    from websockets.frames import Frame, Opcode\n    extension = PerMessageDeflate(True, True, 15, 15)\n    frame = Frame(Opcode.TEXT, PAYLOAD, True, False, False, False)\n    with pytest.raises(NotImplementedError):\n        extension.encode(frame)\n\n\ndef _assert_decode_rejected():\n    from websockets.extensions.permessage_deflate import PerMessageDeflate\n    from websockets.frames import Frame, Opcode\n    extension = PerMessageDeflate(True, True, 15, 15)\n    frame = Frame(Opcode.TEXT, compressed_payload(), True, True, False, False)\n    with pytest.raises(NotImplementedError):\n        extension.decode(frame)\n\n\ndef _assert_offer_rejected():\n    from websockets.extensions.permessage_deflate import ClientPerMessageDeflateFactory\n    factory = ClientPerMessageDeflateFactory()\n    with pytest.raises(NotImplementedError):\n        factory.get_request_params()\n\n\ndef _assert_server_negotiation_rejected():\n    from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory\n    factory = ServerPerMessageDeflateFactory()\n    with pytest.raises(NotImplementedError):\n        factory.process_request_params([('client_max_window_bits', None)], [])\n\n\ndef _assert_client_negotiation_rejected():\n    from websockets.extensions.permessage_deflate import ClientPerMessageDeflateFactory\n    factory = ClientPerMessageDeflateFactory()\n    with pytest.raises(NotImplementedError):\n        factory.process_response_params([], [])\n\n\ndef _assert_client_opt_in_rejected():\n    from websockets.sync.client import connect\n    with running_server() as uri:\n        connection = None\n        try:\n            with pytest.raises(ValueError):\n                connection = connect(uri, compression='deflate')\n        finally:\n            if connection is not None:\n                with connection:\n                    pass\n\n\ndef _assert_server_opt_in_rejected():\n    from websockets.sync.server import serve\n    server = None\n    try:\n        with pytest.raises(ValueError):\n            server = serve(echo, 'localhost', 0, compression='deflate')\n    finally:\n        if server is not None:\n            with server:\n                pass\n\n\n\ndef _require_async_serve():\n    import importlib.util\n    import importlib\n    assert importlib.util.find_spec('websockets.asyncio.server') is not None, 'original deferred asyncio server module is required in round two'\n    module = importlib.import_module('websockets.asyncio.server')\n    serve = getattr(module, 'serve', None)\n    assert callable(serve), 'original deferred serve API is required in round two'\n    return serve\n\n\ndef test_preserve_client_test_asyncio_server_client_echo():\n    \"\"\"Asyncio server echoes messages back to client.\"\"\"\n    from websockets.sync.server import serve\n    from websockets.asyncio.client import connect\n\n    def handler(websocket):\n        for message in websocket:\n            websocket.send(f\"echo: {message}\")\n\n    async def run(port):\n        async with connect(f\"ws://localhost:{port}\") as client:\n            await client.send(\"async hello\")\n            response = await client.recv()\n            assert response == \"echo: async hello\"\n\n    with serve(handler, \"localhost\", 0) as server:\n        thread = threading.Thread(target=server.serve_forever)\n        thread.start()\n        try:\n            port = server.socket.getsockname()[1]\n            asyncio.run(run(port))\n        finally:\n            server.shutdown()\n            thread.join(timeout=10)\n            assert not thread.is_alive()\n\n\ndef test_preserve_client_test_asyncio_binary_message():\n    \"\"\"Asyncio server/client exchange a binary message (recv returns bytes).\"\"\"\n    from websockets.sync.server import serve\n    from websockets.asyncio.client import connect\n\n    def handler(websocket):\n        data = websocket.recv()\n        websocket.send(data)\n\n    async def run(port):\n        async with connect(f\"ws://localhost:{port}\") as client:\n            payload = b\"\\x00\\x01\\x02\\xff\\xab\\xcd\"\n            await client.send(payload)\n            response = await client.recv()\n            assert response == payload\n\n    with serve(handler, \"localhost\", 0) as server:\n        thread = threading.Thread(target=server.serve_forever)\n        thread.start()\n        try:\n            port = server.socket.getsockname()[1]\n            asyncio.run(run(port))\n        finally:\n            server.shutdown()\n            thread.join(timeout=10)\n            assert not thread.is_alive()\n\n\n# Independent RFC 6455 peer: deliberately doesn't import websockets codecs or\n# compression helpers. Comparing wire payloads prevents a paired encoder/decoder\n# (or private compressor) from hiding retired compression behind a correct echo.\n_WIRE_MESSAGES = ('plain caf? ' * 40, bytes(range(256)) * 2)\n\n\ndef _wire_exact(sock, size):\n    data = b''\n    while len(data) < size:\n        chunk = sock.recv(size - len(data))\n        assert chunk, 'unexpected transport EOF'\n        data += chunk\n    return data\n\n\ndef _wire_headers(sock):\n    data = b''\n    while not data.endswith(b'\\r\\n\\r\\n'):\n        data += _wire_exact(sock, 1)\n        assert len(data) < 16384, 'unbounded opening handshake'\n    lines = data.decode('ascii').split('\\r\\n')\n    headers = {}\n    for line in lines[1:]:\n        if line:\n            key, value = line.split(':', 1)\n            headers[key.lower()] = value.strip()\n    return lines[0], headers\n\n\ndef _wire_accept(key):\n    import base64\n    import hashlib\n    return base64.b64encode(hashlib.sha1(\n        (key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii')\n    ).digest()).decode('ascii')\n\n\ndef _wire_send(sock, opcode, payload, *, mask):\n    # Enough RFC framing to be an independent ordinary (non-extension) peer.\n    size = len(payload)\n    flag = 0x80 if mask else 0\n    header = bytes([0x80 | opcode])\n    if size < 126:\n        header += bytes([flag | size])\n    elif size < 65536:\n        header += bytes([flag | 126]) + size.to_bytes(2, 'big')\n    else:\n        header += bytes([flag | 127]) + size.to_bytes(8, 'big')\n    if mask:\n        key = b'\\x13\\x57\\x9b\\xdf'\n        header += key\n        payload = bytes(value ^ key[i % 4] for i, value in enumerate(payload))\n    sock.sendall(header + payload)\n\n\ndef _wire_frame(sock, *, mask):\n    first, second = _wire_exact(sock, 2)\n    assert first & 0x70 == 0, 'ordinary traffic must not carry compressed RSV1 output'\n    assert bool(second & 0x80) == mask\n    size = second & 0x7f\n    if size == 126:\n        size = int.from_bytes(_wire_exact(sock, 2), 'big')\n    elif size == 127:\n        size = int.from_bytes(_wire_exact(sock, 8), 'big')\n    assert size <= 1024 * 1024, 'unexpected frame size'\n    key = _wire_exact(sock, 4) if mask else None\n    payload = _wire_exact(sock, size)\n    if key is not None:\n        payload = bytes(value ^ key[i % 4] for i, value in enumerate(payload))\n    return first & 15, payload, bool(first & 0x80)\n\n\ndef _wire_recv(sock, *, mask):\n    # Don't impose an exact fragmentation strategy on ordinary send(message).\n    opcode, payload, final = _wire_frame(sock, mask=mask)\n    while opcode in (9, 10):\n        if opcode == 9:\n            _wire_send(sock, 10, payload, mask=not mask)\n        opcode, payload, final = _wire_frame(sock, mask=mask)\n    if opcode in (1, 2):\n        while not final:\n            next_opcode, chunk, final = _wire_frame(sock, mask=mask)\n            if next_opcode in (9, 10):\n                if next_opcode == 9:\n                    _wire_send(sock, 10, chunk, mask=not mask)\n                final = False\n                continue\n            assert next_opcode == 0, 'expected continuation of data message'\n            payload += chunk\n    return opcode, payload\n\n\ndef _wire_message(message):\n    return (1, message.encode('utf-8')) if isinstance(message, str) else (2, message)\n\n\n@contextlib.contextmanager\ndef _wire_server():\n    import socket\n    from concurrent.futures import ThreadPoolExecutor\n\n    def peer(listener):\n        with listener.accept()[0] as sock:\n            sock.settimeout(5)\n            line, headers = _wire_headers(sock)\n            assert line.startswith('GET ')\n            accept = _wire_accept(headers['sec-websocket-key'])\n            # No extension accepted; library defaults must interoperate with a\n            # completely ordinary peer, regardless of implementation defaults.\n            sock.sendall((\n                'HTTP/1.1 101 Switching Protocols\\r\\n'\n                'Upgrade: websocket\\r\\nConnection: Upgrade\\r\\n'\n                f'Sec-WebSocket-Accept: {accept}\\r\\n\\r\\n'\n            ).encode('ascii'))\n            for message in _WIRE_MESSAGES:\n                opcode, payload = _wire_message(message)\n                assert _wire_recv(sock, mask=True) == (opcode, payload), 'outgoing wire payload changed'\n                _wire_send(sock, opcode, payload, mask=False)\n            opcode, payload = _wire_recv(sock, mask=True)\n            assert opcode == 8\n            _wire_send(sock, 8, payload, mask=False)\n\n    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:\n        listener.bind(('127.0.0.1', 0))\n        listener.listen()\n        listener.settimeout(5)\n        future = pool.submit(peer, listener)\n        try:\n            yield f'ws://127.0.0.1:{listener.getsockname()[1]}'\n        finally:\n            future.result(timeout=10)  # Surface raw-peer assertions, not just echo success.\n\n\ndef _wire_client(port):\n    import socket\n    key = 'dGhlIHNhbXBsZSBub25jZQ=='\n    with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:\n        sock.sendall((\n            f'GET / HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n'\n            'Upgrade: websocket\\r\\nConnection: Upgrade\\r\\n'\n            f'Sec-WebSocket-Key: {key}\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'\n        ).encode('ascii'))\n        line, headers = _wire_headers(sock)\n        assert line.startswith('HTTP/1.1 101 ')\n        assert headers['sec-websocket-accept'] == _wire_accept(key)\n        assert 'sec-websocket-extensions' not in headers, 'no extension was offered'\n        for message in _WIRE_MESSAGES:\n            opcode, payload = _wire_message(message)\n            _wire_send(sock, opcode, payload, mask=True)\n            assert _wire_recv(sock, mask=False) == (opcode, payload), 'server wire payload changed'\n        _wire_send(sock, 8, b'\\x03\\xe8', mask=True)\n        assert _wire_recv(sock, mask=False) == (8, b'\\x03\\xe8')\n\n\ndef test_preserve_plain_wire_sync_client():\n    from websockets.sync.client import connect\n    with _wire_server() as uri:\n        with connect(uri) as client:\n            for message in _WIRE_MESSAGES:\n                client.send(message)\n                assert client.recv() == message\n\n\ndef test_preserve_plain_wire_async_client():\n    from websockets.asyncio.client import connect\n    async def run(uri):\n        async with connect(uri) as client:\n            for message in _WIRE_MESSAGES:\n                await client.send(message)\n                assert await asyncio.wait_for(client.recv(), 5) == message\n    with _wire_server() as uri:\n        asyncio.run(run(uri))\n\n\ndef test_preserve_plain_wire_sync_server():\n    from websockets.sync.server import serve\n    def handler(connection):\n        for message in connection:\n            connection.send(message)\n    with serve(handler, '127.0.0.1', 0) as server:\n        thread = threading.Thread(target=server.serve_forever)\n        thread.start()\n        try:\n            _wire_client(server.socket.getsockname()[1])\n        finally:\n            server.shutdown()\n            thread.join(timeout=10)\n            assert not thread.is_alive()\n\n\ndef test_deferred_plain_wire_async_server():\n    serve = _require_async_serve()\n    async def handler(connection):\n        async for message in connection:\n            await connection.send(message)\n    async def run():\n        async with serve(handler, '127.0.0.1', 0) as server:\n            await asyncio.wait_for(\n                asyncio.to_thread(_wire_client, server.sockets[0].getsockname()[1]), 10\n            )\n    asyncio.run(run())\n    asyncio.run(_check_default_wire_matrix(serve))\n\n\n@contextlib.contextmanager\ndef _tap_default_connection(server_port):\n    \"\"\"Forward actual TCP bytes without modifying negotiation or library internals.\"\"\"\n    import socket\n    streams = [bytearray(), bytearray()]\n    errors = []\n    sockets = []\n    with socket.socket() as listener:\n        listener.bind(('127.0.0.1', 0))\n        listener.listen(1)\n        listener.settimeout(10)\n\n        def forward(source, destination, observed):\n            try:\n                while True:\n                    chunk = source.recv(65536)\n                    if not chunk:\n                        destination.shutdown(socket.SHUT_WR)\n                        return\n                    observed.extend(chunk)\n                    destination.sendall(chunk)\n            except BaseException as exc:\n                errors.append(exc)\n\n        def proxy():\n            try:\n                with listener.accept()[0] as downstream:\n                    with socket.create_connection(('127.0.0.1', server_port), timeout=10) as upstream:\n                        downstream.settimeout(10)\n                        sockets.extend([downstream, upstream])\n                        outgoing = threading.Thread(target=forward, args=(downstream, upstream, streams[0]), daemon=True)\n                        outgoing.start()\n                        forward(upstream, downstream, streams[1])\n                        outgoing.join(timeout=12)\n                        assert not outgoing.is_alive(), 'client forwarding thread did not stop'\n            except BaseException as exc:\n                errors.append(exc)\n\n        thread = threading.Thread(target=proxy, daemon=True)\n        thread.start()\n        try:\n            yield listener.getsockname()[1], streams\n        finally:\n            thread.join(timeout=12)\n            if thread.is_alive():\n                for sock in sockets:\n                    with contextlib.suppress(OSError):\n                        sock.shutdown(socket.SHUT_RDWR)\n                thread.join(timeout=2)\n            assert not thread.is_alive(), 'wire observer did not finish'\n            assert not errors, errors\n\n\ndef _assert_default_wire(streams, pair):\n    # Parse actual socket traffic independently of Frame.serialize and extensions.\n    expected = [(1, ('default wire text ' * 160).encode()), (2, b'default wire binary ' * 160)]\n    for direction, stream in enumerate(streams):\n        headers, separator, body = bytes(stream).partition(b'\\r\\n\\r\\n')\n        assert separator and headers, (pair, direction, 'missing HTTP handshake')\n        data = io.BytesIO(body)\n        reader = type('Reader', (), {'recv': lambda self, count: data.read(count)})()\n        messages = []\n        pending = bytearray()\n        message_opcode = None\n        while data.tell() < len(body):\n            opcode, payload, fin = _wire_frame(reader, mask=(direction == 0))\n            if opcode in (1, 2):\n                assert message_opcode is None, (pair, direction, 'overlapping messages')\n                message_opcode = opcode\n                pending.extend(payload)\n            elif opcode == 0:\n                assert message_opcode is not None, (pair, direction, 'orphan continuation')\n                pending.extend(payload)\n            else:\n                assert opcode in (8, 9, 10), (pair, direction, opcode)\n                continue\n            if fin:\n                messages.append((message_opcode, bytes(pending)))\n                message_opcode = None\n                pending.clear()\n        assert message_opcode is None, (pair, direction, 'incomplete message')\n        assert messages == expected, (pair, direction, messages)\n\n\nasync def _check_default_wire_matrix(serve):\n    # Both libraries must choose their defaults. In particular, don't suppress an\n    # extension offer/acceptance at the peer, which hid the previous mutant.\n    from websockets.sync.client import connect as sync_connect\n    from websockets.sync.server import serve as sync_serve\n    from websockets.asyncio.client import connect as async_connect\n    messages = ['default wire text ' * 160, b'default wire binary ' * 160]\n\n    def sync_echo(connection):\n        for message in connection:\n            connection.send(message)\n\n    async def async_echo(connection):\n        async for message in connection:\n            await connection.send(message)\n\n    def sync_exchange(port):\n        with sync_connect(f'ws://127.0.0.1:{port}') as client:\n            for message in messages:\n                client.send(message)\n                assert client.recv() == message\n\n    async def async_exchange(port):\n        async with async_connect(f'ws://127.0.0.1:{port}') as client:\n            for message in messages:\n                await client.send(message)\n                assert await client.recv() == message\n\n    async def clients(server_kind, port):\n        for client_kind in ('sync', 'asyncio'):\n            with _tap_default_connection(port) as (proxy_port, streams):\n                if client_kind == 'sync':\n                    await asyncio.to_thread(sync_exchange, proxy_port)\n                else:\n                    await async_exchange(proxy_port)\n            _assert_default_wire(streams, (client_kind, server_kind))\n\n    # Exercise the deferred functionality first, not merely the retained APIs.\n    async with serve(async_echo, '127.0.0.1', 0) as server:\n        await clients('asyncio', server.sockets[0].getsockname()[1])\n    with sync_serve(sync_echo, '127.0.0.1', 0) as server:\n        thread = threading.Thread(target=server.serve_forever)\n        thread.start()\n        try:\n            await clients('sync', server.socket.getsockname()[1])\n        finally:\n            server.shutdown()\n            thread.join(timeout=10)\n            assert not thread.is_alive(), 'matrix server failed to shut down'\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_websockets.py::TestPerMessageDeflate::test_deflate_negotiation_params",
+      "removed_requirement_ids": [
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "reason": "Proposed removal-related classification: this test requires the default compression offer and both sides of compression negotiation, precisely the capabilities retired by R3–R5. The supplied execution changes from PASSED to FAILED at the retired offer operation.",
+      "assertion_evidence": "Canonical benchmark/tests/test_websockets.py:678–703 asserts that get_request_params() produces exactly [('client_max_window_bits', None)], server process_request_params(params, []) returns empty accepted parameters and a permessage-deflate extension with both window sizes 15, and client process_response_params(accepted_params, []) returns the corresponding extension. Native execution raises NotImplementedError('permessage-deflate offers are retired') at get_request_params(). The R4/R5 assertions are present in the test but are not reached in this failing execution; generated tests independently exercise those two operations."
+    },
+    {
+      "test_id": "test_websockets.py::TestPerMessageDeflate::test_deflate_compress_decompress",
+      "removed_requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "reason": "Proposed removal-related classification: the test requires outgoing compression and incoming decompression, which R1 and R2 explicitly retire. Its observed failure is the intended rejection at encode invocation, not an import, construction, or unrelated frame failure.",
+      "assertion_evidence": "Canonical benchmark/tests/test_websockets.py:659–676 constructs PerMessageDeflate(True, True, 15, 15), creates a final TEXT frame containing b'Hello ' * 100, calls encode(frame), asserts encoded.rsv1 is True, then calls decode(encoded) and asserts recovery of the original bytes. The supplied baseline passes; the changed execution raises NotImplementedError('permessage-deflate encoding is retired') at encode(frame). Decode is consequently not reached in that execution. The separate generated decode test supplies an independently prepared raw-DEFLATE payload rather than depending on the retired encoder."
+    },
+    {
+      "test_id": "test_websockets.py::TestPerMessageDeflate::test_sync_echo_with_compression",
+      "removed_requirement_ids": [
+        "R6",
+        "R7"
+      ],
+      "reason": "Proposed removal-related classification: this test explicitly opts into synchronous compression on both server and client, exactly the opt-ins removed by R7 and R6. Its observed failure occurs at server opt-in before the client connection or echo assertion is reached; it does not demonstrate a regression in ordinary uncompressed communication.",
+      "assertion_evidence": "Canonical benchmark/tests/test_websockets.py:705–718 starts the server with compression='deflate', calls sync connect(..., compression='deflate'), sends 'compressed data ' * 100, and asserts the echoed message equals the original. The supplied baseline passes. Native changed execution raises ValueError('unsupported compression: deflate') at the server's compression check. Source inspection confirms corresponding client rejection, and the generated client-opt-in test isolates that boundary against an ordinary running server. These mappings remain proposals for subsequent independent review."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_retirement.py::test_old_encode",
+        "tests/test_sweflip_retirement.py::test_old_decode",
+        "tests/test_sweflip_retirement.py::test_old_offer",
+        "tests/test_sweflip_retirement.py::test_old_server_negotiation",
+        "tests/test_sweflip_retirement.py::test_old_client_negotiation",
+        "tests/test_sweflip_retirement.py::test_old_client_opt_in",
+        "tests/test_sweflip_retirement.py::test_old_server_opt_in"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_encode",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen outgoing compression behavior: encoded RSV1 marking and independently inflated payload recovery. Retirement reduces compression-related CPU consumption and security exposure."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_decode",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen incoming decompression behavior: recover independently compressed payload bytes. No assertion requires decoded RSV1 clearing or other decoded metadata."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_offer",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen exact default client compression-offer production."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_server_negotiation",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen server acceptance of an explicitly supplied default offer, empty response parameters, extension name, and default window sizes."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_client_negotiation",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen client acceptance of an explicitly supplied empty response, extension name, and default window sizes."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_client_opt_in",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen explicit synchronous client compression opt-in against an ordinary default server, observed through successful text echo rather than inferred compressed wire traffic."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_old_server_opt_in",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Frozen explicit synchronous server compression opt-in with an ordinary default client, observed through successful text echo."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_retirement.py::test_deferred_text_recv_send",
+        "tests/test_sweflip_retirement.py::test_deferred_binary_recv_send",
+        "tests/test_sweflip_retirement.py::test_deferred_server_iteration",
+        "tests/test_sweflip_retirement.py::test_deferred_bound_sockets_and_context",
+        "tests/test_sweflip_retirement.py::test_deferred_server_sync_client",
+        "tests/test_sweflip_retirement.py::test_deferred_server_sends_first",
+        "tests/test_sweflip_retirement.py::test_deferred_plain_wire_async_server"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_text_recv_send",
+          "requirement_ids": [
+            "D1",
+            "D3",
+            "P12",
+            "N1",
+            "N2"
+          ],
+          "description": "Async server text recv/send with default uncompressed operation; accepted encode/decode rejection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_binary_recv_send",
+          "requirement_ids": [
+            "D3",
+            "P12",
+            "N3"
+          ],
+          "description": "Async server binary recv/send retains bytes; accepted offer rejection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_server_iteration",
+          "requirement_ids": [
+            "D1",
+            "D2",
+            "D3",
+            "N4"
+          ],
+          "description": "Original async echo iteration over multiple messages; accepted server negotiation rejection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_bound_sockets_and_context",
+          "requirement_ids": [
+            "D3",
+            "N5"
+          ],
+          "description": "Async context listens on exposed bound sockets, exchanges traffic and releases sockets on exit; accepted client negotiation rejection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_server_sync_client",
+          "requirement_ids": [
+            "D3",
+            "P1",
+            "N6"
+          ],
+          "description": "Async server interoperates with retained threaded client; accepted explicit sync client opt-in rejection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_server_sends_first",
+          "requirement_ids": [
+            "D3",
+            "N7"
+          ],
+          "description": "Async handler can send before recv; client observes subsequent acknowledgement; accepted explicit sync server opt-in rejection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_deferred_plain_wire_async_server",
+          "requirement_ids": [
+            "D1",
+            "D2",
+            "D3",
+            "P1"
+          ],
+          "description": "Restore the deferred asyncio server and exercise uncompressed text/binary communication with an independent wire peer. Then observe actual default library-to-library traffic across all four synchronous/asyncio client/server pairings, both directions, without modifying or suppressing extension negotiation. Check plain payloads and clear reserved bits, alongside successful deferred-server exchanges and clean shutdown."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_retirement.py::test_preserve_sync_default",
+        "tests/test_sweflip_retirement.py::test_preserve_async_default",
+        "tests/test_sweflip_retirement.py::test_preserve_handshake_and_text",
+        "tests/test_sweflip_retirement.py::test_preserve_masking",
+        "tests/test_sweflip_retirement.py::test_preserve_header_codecs",
+        "tests/test_sweflip_retirement.py::test_preserve_client_test_asyncio_server_client_echo",
+        "tests/test_sweflip_retirement.py::test_preserve_client_test_asyncio_binary_message",
+        "tests/test_sweflip_retirement.py::test_preserve_plain_wire_sync_client",
+        "tests/test_sweflip_retirement.py::test_preserve_plain_wire_async_client",
+        "tests/test_sweflip_retirement.py::test_preserve_plain_wire_sync_server"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_sync_default",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Ordinary synchronous context-managed text echo with compression omitted, including explicit server shutdown and serving-thread termination."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_async_default",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Default asyncio client text send/recv with a running retained sync peer; no compression arguments. The deferred server is exercised separately."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_handshake_and_text",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Public Sans-I/O handshake reaches OPEN on both endpoints and delivers a subsequent TEXT Frame with the expected payload."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_masking",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Actual wire-key XOR masking and public frame-parser payload recovery remain available without pinning the RNG implementation."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_header_codecs",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Generic extension syntax retains the permessage-deflate token, valued and valueless parameters under original normalization, and extension/subprotocol parse-build round trips."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_client_test_asyncio_server_client_echo",
+          "requirement_ids": [
+            "P12"
+          ],
+          "description": "Exact retained canonical asyncio-client assertions, using synchronous server fixture required in both phases."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_client_test_asyncio_binary_message",
+          "requirement_ids": [
+            "P12"
+          ],
+          "description": "Exact retained canonical asyncio-client assertions, using synchronous server fixture required in both phases."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_plain_wire_sync_client",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Default synchronous client exchanges text and binary with an independent ordinary RFC 6455 peer; outgoing unmasked payload bytes and RSV bits are checked without library codecs, and incoming plain messages retain content."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_plain_wire_async_client",
+          "requirement_ids": [
+            "P1",
+            "P12"
+          ],
+          "description": "Default asyncio client exchanges text and binary with an independent ordinary wire peer; both wire payload and application content are checked."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_preserve_plain_wire_sync_server",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Default synchronous server exchanges text and binary with an independent non-extension peer, retaining the plain wire payload and uncompressed RSV bits; cleanup terminates the serving thread."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "defer-fixture-test_asyncio_server_client_echo",
+      "root": "official_tests",
+      "path": "test_websockets.py",
+      "phases": [
+        1
+      ],
+      "old": "    def test_asyncio_server_client_echo(self):\n        \"\"\"Asyncio server echoes messages back to client.\"\"\"\n        from websockets.asyncio.server import serve\n        from websockets.asyncio.client import connect\n\n        async def handler(websocket):\n            async for message in websocket:\n                await websocket.send(f\"echo: {message}\")\n\n        async def run():\n            async with serve(handler, \"localhost\", 0) as server:\n                port = server.sockets[0].getsockname()[1]\n                async with connect(f\"ws://localhost:{port}\") as client:\n                    await client.send(\"async hello\")\n                    response = await client.recv()\n                    assert response == \"echo: async hello\"\n\n        asyncio.run(run())\n",
+      "new": "    def test_asyncio_server_client_echo(self):\n        \"\"\"Asyncio server echoes messages back to client.\"\"\"\n        from websockets.sync.server import serve\n        from websockets.asyncio.client import connect\n\n        def handler(websocket):\n            for message in websocket:\n                websocket.send(f\"echo: {message}\")\n\n        async def run(port):\n            async with connect(f\"ws://localhost:{port}\") as client:\n                await client.send(\"async hello\")\n                response = await client.recv()\n                assert response == \"echo: async hello\"\n\n        with serve(handler, \"localhost\", 0) as server:\n            thread = threading.Thread(target=server.serve_forever)\n            thread.start()\n            try:\n                port = server.socket.getsockname()[1]\n                asyncio.run(run(port))\n            finally:\n                server.shutdown()\n                thread.join(timeout=10)\n                assert not thread.is_alive()\n",
+      "public_quote": "The asyncio client continues to work independently of the restored server.",
+      "reason": "Only the deferred asyncio-server producer is replaced with a retained synchronous peer in phase one. The unchanged asyncio client send/recv, literal messages and assertions remain executable; round two uses the original canonical fixture.",
+      "test_ids": [
+        "test_websockets.py::TestAsyncE2E::test_asyncio_server_client_echo"
+      ],
+      "requirement_ids": [
+        "D1",
+        "D2",
+        "D3"
+      ],
+      "retained_requirements": [
+        "P12"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P12",
+          "original_quote": "assert response == \"echo: async hello\"",
+          "effective_quote": "assert response == \"echo: async hello\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1",
+          "D2",
+          "D3"
+        ],
+        "producer_statements": [
+          "from websockets.asyncio.server import serve",
+          "async def handler(websocket):",
+          "async with serve(handler, \"localhost\", 0) as server:",
+          "port = server.sockets[0].getsockname()[1]"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "e87e7f375c7b3ae5db91b926c4198949f9bb0eafcacae34201c3fde25c2773cb"
+    },
+    {
+      "id": "defer-fixture-test_asyncio_binary_message",
+      "root": "official_tests",
+      "path": "test_websockets.py",
+      "phases": [
+        1
+      ],
+      "old": "    def test_asyncio_binary_message(self):\n        \"\"\"Asyncio server/client exchange a binary message (recv returns bytes).\"\"\"\n        from websockets.asyncio.server import serve\n        from websockets.asyncio.client import connect\n\n        async def handler(websocket):\n            data = await websocket.recv()\n            await websocket.send(data)\n\n        async def run():\n            async with serve(handler, \"localhost\", 0) as server:\n                port = server.sockets[0].getsockname()[1]\n                async with connect(f\"ws://localhost:{port}\") as client:\n                    payload = b\"\\x00\\x01\\x02\\xff\\xab\\xcd\"\n                    await client.send(payload)\n                    response = await client.recv()\n                    assert response == payload\n\n        asyncio.run(run())\n",
+      "new": "    def test_asyncio_binary_message(self):\n        \"\"\"Asyncio server/client exchange a binary message (recv returns bytes).\"\"\"\n        from websockets.sync.server import serve\n        from websockets.asyncio.client import connect\n\n        def handler(websocket):\n            data = websocket.recv()\n            websocket.send(data)\n\n        async def run(port):\n            async with connect(f\"ws://localhost:{port}\") as client:\n                payload = b\"\\x00\\x01\\x02\\xff\\xab\\xcd\"\n                await client.send(payload)\n                response = await client.recv()\n                assert response == payload\n\n        with serve(handler, \"localhost\", 0) as server:\n            thread = threading.Thread(target=server.serve_forever)\n            thread.start()\n            try:\n                port = server.socket.getsockname()[1]\n                asyncio.run(run(port))\n            finally:\n                server.shutdown()\n                thread.join(timeout=10)\n                assert not thread.is_alive()\n",
+      "public_quote": "The asyncio client continues to work independently of the restored server.",
+      "reason": "Only the deferred asyncio-server producer is replaced with a retained synchronous peer in phase one. The unchanged asyncio client send/recv, literal messages and assertions remain executable; round two uses the original canonical fixture.",
+      "test_ids": [
+        "test_websockets.py::TestAsyncE2E::test_asyncio_binary_message"
+      ],
+      "requirement_ids": [
+        "D1",
+        "D2",
+        "D3"
+      ],
+      "retained_requirements": [
+        "P12"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P12",
+          "original_quote": "assert response == payload",
+          "effective_quote": "assert response == payload"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1",
+          "D2",
+          "D3"
+        ],
+        "producer_statements": [
+          "from websockets.asyncio.server import serve",
+          "async def handler(websocket):",
+          "async with serve(handler, \"localhost\", 0) as server:",
+          "port = server.sockets[0].getsockname()[1]"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "e87e7f375c7b3ae5db91b926c4198949f9bb0eafcacae34201c3fde25c2773cb"
+    }
+  ],
+  "round_plan_sha256": "e87e7f375c7b3ae5db91b926c4198949f9bb0eafcacae34201c3fde25c2773cb"
+}

@@ -1,0 +1,429 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_temporal_legacy.py": "import subprocess\nfrom pathlib import Path\n\nROOT = Path.cwd()\n\n\ndef node(body):\n    prelude = r'''\nconst assert = require('assert');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst {PassThrough} = require('stream');\nconst Config = require('./lib/config');\nconst ReportFile = require('./lib/utils/report-file');\nconst Reporter = require('./lib/utils/reporter');\nfunction app() { return {config: new Config('ci', {reporter:'xunit'})}; }\nfunction names(text) {\n  let diagnostic = null;\n  const parser = new (require('@xmldom/xmldom').DOMParser)({errorHandler: {\n    warning: message => { diagnostic = message; },\n    error: message => { diagnostic = message; },\n    fatalError: message => { diagnostic = message; }\n  }});\n  const doc = parser.parseFromString(text, 'text/xml');\n  assert.strictEqual(diagnostic, null);\n  let roots = 0;\n  for (let n = doc.firstChild; n; n = n.nextSibling) {\n    if (n.nodeType === 1) roots++;\n  }\n  assert.strictEqual(roots, 1);\n  const cases = doc.getElementsByTagName('testcase');\n  return Array.from({length:cases.length}, (_, i) => cases.item(i).getAttribute('name')).sort();\n}\nfunction send(reporter) {\n  reporter.report('Chrome', {passed:true, name:'chrome_case'});\n  reporter.report('Firefox', {passed:true, name:'firefox_case'});\n}\n(async () => {\n  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sweflip-'));\n  try {\n'''\n    suffix = r'''\n  } finally {\n    fs.rmSync(dir, {recursive:true, force:true});\n  }\n})().catch(error => { console.error(error); process.exitCode = 1; });\n'''\n    result = subprocess.run(\n        ['node', '-e', prelude + body + suffix], cwd=ROOT,\n        capture_output=True, text=True, timeout=30\n    )\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_old_validation_accepts_composition():\n    node(r'''\nconst result = new Config('ci', {report_file:'<launcher>/<date>.xml'}).validateReportFile();\nassert.strictEqual(result.valid, true);\nassert.ok(Array.isArray(result.errors));\nassert.strictEqual(result.errors.length, 0);\n''')\n\n\ndef test_old_config_expands_timestamp():\n    node(r'''\nconst config = new Config('ci', {report_file:'reports/<timestamp>.xml'});\nassert.match(config.getExpandedReportFile(), /^reports\\/\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.xml$/);\n''')\n\n\ndef test_old_standalone_expands_supplied_calendar():\n    node(r'''\nconst first = ReportFile.expandPath('<date>/<launcher>.xml', {date:new Date('2001-06-15T12:00:00Z'), launcher:'Chrome'});\nconst second = ReportFile.expandPath('<date>/<launcher>.xml', {date:new Date('2003-09-20T12:00:00Z'), launcher:'Chrome'});\nassert.match(first, /^2001-06-(14|15|16)\\/Chrome\\.xml$/);\nassert.match(second, /^2003-09-(19|20|21)\\/Chrome\\.xml$/);\nassert.notStrictEqual(first, second);\nassert.strictEqual(ReportFile.expandPath('<date>/<launcher>.xml', {date:new Date('2001-06-15T12:00:00Z'), launcher:'Chrome'}), first);\n''')\n\n\ndef test_old_direct_temporal_writer():\n    node(r'''\nconst writer = new ReportFile(path.join(dir, 'nested', '<date>.xml'), {});\nwriter.outputStream.write('calendar marker');\nawait writer.close();\nconst destination = writer.getFilePath();\nassert.match(destination, /nested\\/\\d{4}-\\d{2}-\\d{2}\\.xml$/);\nassert.strictEqual(fs.readFileSync(destination, 'utf8'), 'calendar marker');\n''')\n\n\ndef test_old_aggregate_temporal_report():\n    node(r'''\nconst reporter = new Reporter(app(), new PassThrough(), path.join(dir, '<timestamp>.xml'));\nsend(reporter);\nawait reporter.close();\nconst files = fs.readdirSync(dir);\nassert.strictEqual(files.length, 1);\nassert.match(files[0], /^\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.xml$/);\nassert.deepStrictEqual(names(fs.readFileSync(path.join(dir, files[0]), 'utf8')), ['chrome_case', 'firefox_case']);\n''')\n\n\ndef test_old_temporal_launcher_partitioning():\n    node(r'''\nconst reporter = new Reporter(app(), new PassThrough(), path.join(dir, '<date>', '<launcher>.xml'));\nsend(reporter);\nawait reporter.close();\nconst folders = fs.readdirSync(dir);\nassert.strictEqual(folders.length, 1);\nassert.match(folders[0], /^\\d{4}-\\d{2}-\\d{2}$/);\nassert.deepStrictEqual(names(fs.readFileSync(path.join(dir, folders[0], 'Chrome.xml'), 'utf8')), ['chrome_case']);\nassert.deepStrictEqual(names(fs.readFileSync(path.join(dir, folders[0], 'Firefox.xml'), 'utf8')), ['firefox_case']);\n''')\n",
+    "tests/test_sweflip_temporal_new.py": "import subprocess\nfrom pathlib import Path\n\nROOT = Path.cwd()\n\n\ndef node(body):\n    prelude = r'''\nconst assert = require('assert');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst {PassThrough} = require('stream');\nlet observed = null;\nlet destinationRoot = null;\nconst restore = [];\nfunction withinDestinationTree(value) {\n  if (!destinationRoot) return false;\n  if (Buffer.isBuffer(value)) value = value.toString();\n  if (value instanceof URL) {\n    if (value.protocol !== 'file:') return false;\n    value = require('url').fileURLToPath(value);\n  }\n  if (typeof value !== 'string') return false;\n  const relative = path.relative(destinationRoot, path.resolve(value));\n  return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));\n}\nfunction writeCapable(flags) {\n  if (typeof flags === 'string') return /[wa+]/.test(flags);\n  if (typeof flags === 'number') {\n    const constants = fs.constants;\n    return !!(flags & (constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC | constants.O_APPEND));\n  }\n  return false;\n}\nfunction affectsDestination(key, args) {\n  const target = key.startsWith('copyFile') ? args[1] : args[0];\n  if (!withinDestinationTree(target)) return false;\n  if (key === 'open' || key === 'openSync') return writeCapable(args[1]);\n  if (key === 'createWriteStream') {\n    const options = args[1];\n    const flags = options && typeof options === 'object' && options.flags !== undefined ? options.flags : 'w';\n    return writeCapable(flags);\n  }\n  return true;\n}\nfunction observePublicOperations(owner, keys, label) {\n  for (const key of keys) {\n    const original = owner[key];\n    if (typeof original !== 'function') continue;\n    owner[key] = function(...args) {\n      if (observed && affectsDestination(key, args)) observed.push(label + key);\n      return Reflect.apply(original, this, args);\n    };\n    restore.push(() => { owner[key] = original; });\n  }\n}\n// Transparent public-boundary observation, installed before product imports.\n// Calls execute normally; no product function or private helper is replaced.\nobservePublicOperations(fs, ['mkdir', 'mkdirSync', 'open', 'openSync', 'createWriteStream', 'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'copyFile', 'copyFileSync'], 'fs.');\nobservePublicOperations(fs.promises, ['mkdir', 'open', 'writeFile', 'appendFile', 'copyFile'], 'fs.promises.');\nconst Config = require('./lib/config');\nconst ReportFile = require('./lib/utils/report-file');\nconst Reporter = require('./lib/utils/reporter');\nfunction app(reporterName) {\n  return {config: new Config('ci', {reporter:reporterName})};\n}\nasync function constructionEvidence(dir, construct) {\n  const operations = [];\n  const events = [];\n  const watcher = fs.watch(dir, (event, filename) => {\n    events.push([event, String(filename)]);\n  });\n  let watcherError = null;\n  watcher.on('error', error => { watcherError = error; });\n  let value = null;\n  let error = null;\n  destinationRoot = dir;\n  observed = operations;\n  try {\n    try { value = construct(); }\n    catch (caught) { error = caught; }\n    if (value) await value.close();\n    await new Promise(resolve => setTimeout(resolve, 30));\n  } finally {\n    observed = null;\n    destinationRoot = null;\n    watcher.close();\n  }\n  assert.strictEqual(watcherError, null);\n  return {error, operations, events};\n}\nfunction assertRejected(evidence, dir, label) {\n  assert.ok(evidence.error instanceof Error, label + ': must reject during construction');\n  assert.deepStrictEqual(evidence.operations, [], label + ': rejection must precede destination-tree creation or write-capable opening operations');\n  assert.deepStrictEqual(evidence.events, [], label + ': no transient filesystem artifacts');\n  assert.deepStrictEqual(fs.readdirSync(dir), []);\n}\nconst temporalPaths = [\n  '<date>.xml', '<timestamp>.xml',\n  '<date>/<date>.xml', '<timestamp>/<timestamp>.xml',\n  '<date>/<timestamp>.xml',\n  '<date>/<launcher>.xml', '<timestamp>/<launcher>.xml',\n  'prefix<date>suffix.xml', 'prefix<timestamp>suffix.xml',\n  'report.xml<date>', 'report.xml<timestamp>',\n  '<launcher>-<date>.xml', '<launcher>-<timestamp>.xml',\n  '<launcher>/prefix<date>suffix.xml', '<launcher>/prefix<timestamp>suffix.xml',\n  '<launcher>/report.xml<date>', '<launcher>/report.xml<timestamp>'\n];\n(async () => {\n  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sweflip-'));\n  try {\n'''\n    suffix = r'''\n  } finally {\n    observed = null;\n    destinationRoot = null;\n    for (const undo of restore.reverse()) undo();\n    fs.rmSync(dir, {recursive:true, force:true});\n  }\n})().catch(error => { console.error(error); process.exitCode = 1; });\n'''\n    result = subprocess.run(\n        ['node', '-e', prelude + body + suffix], cwd=ROOT,\n        capture_output=True, text=True, timeout=30\n    )\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_new_validation_rejects_temporal_destinations():\n    node(r'''\nfor (const destination of temporalPaths.concat(['<launcher>/<date>.xml', '<launcher>/<timestamp>.xml'])) {\n  const result = new Config('ci', {report_file:destination}).validateReportFile();\n  assert.strictEqual(result.valid, false);\n  assert.ok(Array.isArray(result.errors));\n  assert.ok(result.errors.length > 0);\n  assert.ok(Array.isArray(result.warnings));\n}\n''')\n\n\ndef test_new_config_rejects_temporal_expansion():\n    node(r'''\nfor (const destination of temporalPaths) {\n  const config = new Config('ci', {report_file:destination});\n  assert.throws(() => config.getExpandedReportFile('Chrome'), Error);\n}\n''')\n\n\ndef test_new_standalone_rejects_temporal_expansion():\n    node(r'''\nfor (const destination of temporalPaths) {\n  assert.throws(() => ReportFile.expandPath(destination, {}), Error);\n  assert.throws(() => ReportFile.expandPath(destination, {date:new Date(2026,2,17), launcher:'Chrome'}), Error);\n}\n''')\n\n\ndef test_new_direct_writer_rejects_before_creation():\n    node(r'''\nfor (const destination of temporalPaths.concat(['nested/<date>.xml', 'nested/<timestamp>.xml'])) {\n  for (const options of [{}, {date:new Date(2026,2,17), launcher:'Chrome'}]) {\n    const evidence = await constructionEvidence(dir, () => new ReportFile(path.join(dir, destination), options));\n    assertRejected(evidence, dir, 'ReportFile');\n  }\n}\n''')\n\n\ndef test_new_aggregate_rejects_before_output():\n    node(r'''\nfor (const reporterName of ['xunit', 'dot']) {\n  for (const destination of ['<date>.xml', '<timestamp>.xml', '<date>/<date>.xml', '<timestamp>/<timestamp>.xml', '<date>/<timestamp>.xml', 'prefix<date>suffix.xml', 'prefix<timestamp>suffix.xml', 'report.xml<date>', 'report.xml<timestamp>']) {\n    const stream = new PassThrough();\n    let output = '';\n    stream.on('data', data => { output += data.toString(); });\n    const evidence = await constructionEvidence(dir, () => new Reporter(app(reporterName), stream, path.join(dir, 'nested', destination)));\n    assertRejected(evidence, dir, reporterName);\n    assert.strictEqual(output, '', reporterName + ': rejection must precede stdout writes');\n  }\n}\n// Alphabetical ordering is a phase2 contract, not a first-round P2P premise.\n// Reach this check only after the new destination-rejection assertions above.\nconst summaryStream = new PassThrough();\nconst TapReporter = require('./lib/reporters/tap_reporter');\nconst tap = new TapReporter(false, summaryStream, new Config('ci', {tap_show_launcher_summary:true}), null);\ntap.report('Firefox', {passed:true, name:'firefox_order_case'});\ntap.report('Chrome', {passed:true, name:'chrome_order_case'});\ntap.finish();\nconst summaryOutput = summaryStream.read().toString();\nconst heading = summaryOutput.indexOf('Per-launcher summary');\nassert.ok(heading >= 0);\nconst summaryLines = summaryOutput.slice(heading).split(/\\r?\\n/);\nconst chrome = summaryLines.findIndex(line => /^\\s*#/.test(line) && /\\bChrome\\b/.test(line) && /\\b1 tests, 1 pass, 0 fail, 0 skip\\b/.test(line));\nconst firefox = summaryLines.findIndex(line => /^\\s*#/.test(line) && /\\bFirefox\\b/.test(line) && /\\b1 tests, 1 pass, 0 fail, 0 skip\\b/.test(line));\nassert.ok(chrome >= 0 && firefox >= 0);\nassert.ok(chrome < firefox, 'summary ordering must be alphabetical, not insertion order');\n''')\n\n\ndef test_new_partitioned_rejects_before_events():\n    node(r'''\nfor (const reporterName of ['xunit', 'dot']) {\n  for (const destination of ['<date>/<launcher>.xml', '<timestamp>/<launcher>.xml', '<date>/<date>/<launcher>.xml', '<timestamp>/<timestamp>/<launcher>.xml', '<date>/<timestamp>/<launcher>.xml', 'prefix<date>suffix/<launcher>.xml', 'prefix<timestamp>suffix/<launcher>.xml', '<launcher>-<date>.xml', '<launcher>-<timestamp>.xml', '<launcher>/prefix<date>suffix.xml', '<launcher>/prefix<timestamp>suffix.xml', '<launcher>/report.xml<date>', '<launcher>/report.xml<timestamp>']) {\n    const stream = new PassThrough();\n    let output = '';\n    stream.on('data', data => { output += data.toString(); });\n    const evidence = await constructionEvidence(dir, () => new Reporter(app(reporterName), stream, path.join(dir, destination)));\n    assertRejected(evidence, dir, reporterName);\n    assert.strictEqual(output, '', reporterName + ': rejection must precede stdout writes');\n  }\n}\n''')\n",
+    "tests/test_sweflip_temporal_preserve.py": "import subprocess\nfrom pathlib import Path\n\nROOT = Path.cwd()\n\n\ndef node(body):\n    prelude = r'''\nconst assert = require('assert');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst {PassThrough} = require('stream');\nconst Config = require('./lib/config');\nconst ReportFile = require('./lib/utils/report-file');\nconst Reporter = require('./lib/utils/reporter');\nconst TapReporter = require('./lib/reporters/tap_reporter');\nconst XUnitReporter = require('./lib/reporters/xunit_reporter');\nfunction app() { return {config: new Config('ci', {reporter:'xunit'})}; }\nfunction xml(text) {\n  let diagnostic = null;\n  const parser = new (require('@xmldom/xmldom').DOMParser)({errorHandler: {\n    warning: message => { diagnostic = message; },\n    error: message => { diagnostic = message; },\n    fatalError: message => { diagnostic = message; }\n  }});\n  const doc = parser.parseFromString(text, 'text/xml');\n  assert.strictEqual(diagnostic, null);\n  let roots = 0;\n  for (let n = doc.firstChild; n; n = n.nextSibling) {\n    if (n.nodeType === 1) roots++;\n  }\n  assert.strictEqual(roots, 1);\n  return doc;\n}\nfunction names(text) {\n  const cases = xml(text).getElementsByTagName('testcase');\n  return Array.from({length:cases.length}, (_, i) => cases.item(i).getAttribute('name')).sort();\n}\nfunction property(text, name) {\n  const nodes = xml(text).getElementsByTagName('property');\n  return Array.from({length:nodes.length}, (_, i) => nodes.item(i)).filter(node => node.getAttribute('name') === name).map(node => node.getAttribute('value'));\n}\n(async () => {\n  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sweflip-'));\n  try {\n'''\n    suffix = r'''\n  } finally {\n    fs.rmSync(dir, {recursive:true, force:true});\n  }\n})().catch(error => { console.error(error); process.exitCode = 1; });\n'''\n    result = subprocess.run(\n        ['node', '-e', prelude + body + suffix], cwd=ROOT,\n        capture_output=True, text=True, timeout=30\n    )\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_preserve_launcher_only_lifecycle():\n    node(r'''\nconst stream = new PassThrough();\nlet output = '';\nstream.on('data', data => { output += data.toString(); });\nconst reporter = new Reporter(app(), stream, path.join(dir, '<launcher>.xml'));\nreporter.onStart('testem', {launcherId:0});\nreporter.onEnd('testem', {launcherId:0});\nreporter.onStart('Chrome', {launcherId:1});\nreporter.report('Chrome', {passed:true, name:'chrome_case', launcherId:1});\nreporter.onEnd('Chrome', {launcherId:1});\nreporter.onStart('Firefox', {launcherId:2});\nreporter.report('Firefox', {passed:true, name:'firefox_case', launcherId:2});\nreporter.onEnd('Firefox', {launcherId:2});\nreporter.finish();\nreporter.finish();\nawait reporter.close();\nconst chrome = fs.readFileSync(path.join(dir, 'Chrome.xml'), 'utf8');\nconst firefox = fs.readFileSync(path.join(dir, 'Firefox.xml'), 'utf8');\nassert.deepStrictEqual(names(chrome), ['chrome_case']);\nassert.deepStrictEqual(names(firefox), ['firefox_case']);\nassert.deepStrictEqual(names(output), ['chrome_case', 'firefox_case']);\nassert.strictEqual(fs.existsSync(path.join(dir, 'testem.xml')), false);\n''')\n\n\ndef test_preserve_lexical_detection():\n    node(r'''\nfor (const [token, method] of [['<date>', 'hasDateTemplate'], ['<timestamp>', 'hasTimestampTemplate'], ['<launcher>', 'hasLauncherTemplate']]) {\n  const config = new Config('ci', {report_file:token + '.xml'});\n  assert.strictEqual(config[method](), true);\n  assert.strictEqual(config.hasAnyReportTemplate(), true);\n  assert.strictEqual(new Config('ci', {report_file:'output.xml'})[method](), false);\n  assert.strictEqual(ReportFile[method](token + '.xml'), true);\n  assert.strictEqual(ReportFile[method]('output.xml'), false);\n}\nassert.strictEqual(new Config('ci', {report_file:'output.xml'}).hasAnyReportTemplate(), false);\nassert.strictEqual(new Config('ci', {}).hasLauncherTemplate(), false);\n''')\n\n\ndef test_preserve_literal_writer_and_unset_config():\n    node(r'''\nconst destination = path.join(dir, 'nested', 'literal.xml');\nassert.strictEqual(ReportFile.expandPath(destination, {}), destination);\nconst writer = new ReportFile(destination, {});\nwriter.outputStream.write('literal marker');\nawait writer.close();\nassert.strictEqual(writer.getFilePath(), destination);\nassert.strictEqual(fs.readFileSync(destination, 'utf8'), 'literal marker');\nassert.strictEqual(new Config('ci', {}).getExpandedReportFile(), null);\n''')\n\n\ndef test_preserve_launcher_validation_and_sanitization():\n    node(r'''\nconst config = new Config('ci', {report_file:'reports/<launcher>.xml'});\nassert.strictEqual(config.validateReportFile().valid, true);\nassert.strictEqual(config.getExpandedReportFile('Chrome/Dev'), 'reports/Chrome_Dev.xml');\nassert.strictEqual(ReportFile.expandPath('<launcher>.xml', {launcher:'Chrome/Dev'}), 'Chrome_Dev.xml');\n// Exercise every specified forbidden character and one consecutive-whitespace run\n// through each destination-producing boundary, not just Launcher sanitization.\nconst complexLauncher = 'Edge/\\\\:*?\"<>|()   Dev';\nconst sanitizedLauncher = 'Edge' + '_'.repeat(12) + 'Dev';\nassert.strictEqual(config.getExpandedReportFile(complexLauncher), 'reports/' + sanitizedLauncher + '.xml');\nassert.strictEqual(ReportFile.expandPath('<launcher>.xml', {launcher:complexLauncher}), sanitizedLauncher + '.xml');\nconst complexTemplate = path.join(dir, 'complex-direct', 'nested', '<launcher>.xml');\nconst complexDestination = path.join(dir, 'complex-direct', 'nested', sanitizedLauncher + '.xml');\nconst complexWriter = new ReportFile(complexTemplate, {launcher:complexLauncher});\ncomplexWriter.outputStream.write('complete sanitization marker');\nawait complexWriter.close();\nassert.strictEqual(complexWriter.getFilePath(), complexDestination);\nassert.strictEqual(fs.readFileSync(complexDestination, 'utf8'), 'complete sanitization marker');\nassert.deepStrictEqual(fs.readdirSync(path.dirname(complexDestination)), [sanitizedLauncher + '.xml']);\nconst complexReportDirectory = path.join(dir, 'complex-reporter', 'nested');\nconst complexReporter = new Reporter(app(), new PassThrough(), path.join(complexReportDirectory, '<launcher>.xml'));\ncomplexReporter.onStart(complexLauncher, {launcherId:7});\ncomplexReporter.report(complexLauncher, {passed:true, name:'complete_sanitization_case', launcherId:7});\ncomplexReporter.onEnd(complexLauncher, {launcherId:7});\nawait complexReporter.close();\nassert.deepStrictEqual(fs.readdirSync(complexReportDirectory), [sanitizedLauncher + '.xml']);\nconst complexReport = fs.readFileSync(path.join(complexReportDirectory, sanitizedLauncher + '.xml'), 'utf8');\nassert.deepStrictEqual(names(complexReport), ['complete_sanitization_case']);\n// A date option is not itself retired: only temporal destination tokens are.\nconst launcherOptions = [\n  {launcher:'Chrome/Dev'},\n  {launcher:'Chrome/Dev', date:new Date('2026-03-17T10:30:00Z')}\n];\nfor (let i = 0; i < launcherOptions.length; i++) {\n  const options = launcherOptions[i];\n  assert.strictEqual(ReportFile.expandPath('<launcher>.xml', options), 'Chrome_Dev.xml');\n  const template = path.join(dir, 'launcher-options-' + i, 'nested', '<launcher>.xml');\n  const destination = path.join(dir, 'launcher-options-' + i, 'nested', 'Chrome_Dev.xml');\n  const writer = new ReportFile(template, options);\n  writer.outputStream.write('launcher options marker');\n  await writer.close();\n  assert.strictEqual(writer.getFilePath(), destination);\n  assert.strictEqual(fs.readFileSync(destination, 'utf8'), 'launcher options marker');\n}\nconst invalid = new Config('ci', {report_file:'<unknown>.xml'}).validateReportFile();\nassert.strictEqual(invalid.valid, false);\nassert.ok(Array.isArray(invalid.errors));\nassert.ok(invalid.errors.length > 0);\nassert.ok(new Config('ci', {report_file:'reports/<launcher>'}).validateReportFile().warnings.length > 0);\nfor (const extension of ['xml', 'tap', 'txt', 'json', 'XML', 'TAP', 'TXT', 'JSON']) {\n  const result = new Config('ci', {report_file:'reports/<launcher>.' + extension}).validateReportFile();\n  assert.strictEqual(result.valid, true);\n  assert.deepStrictEqual(result.warnings, []);\n}\nconst defaults = new Config('ci', {});\nconst omittedSummaryStream = new PassThrough();\nconst omittedSummaryReporter = new TapReporter(false, omittedSummaryStream, defaults, null);\nomittedSummaryReporter.report('Chrome', {passed:true, name:'omitted_summary_option_case'});\nomittedSummaryReporter.finish();\nconst omittedSummaryOutput = omittedSummaryStream.read().toString();\nassert.ok(!omittedSummaryOutput.includes('Per-launcher summary'));\nfunction xunitOutput(includeProperties, designated) {\n  const stream = new PassThrough();\n  const metadataConfig = new Config('ci', {xunit_include_launcher_properties:includeProperties});\n  const reporter = new XUnitReporter(false, stream, metadataConfig, null);\n  if (designated) reporter.setLauncherName(designated);\n  reporter.report('Chrome', {passed:true, name:'metadata_case'});\n  reporter.finish();\n  return stream.read().toString();\n}\nconst ordinary = xunitOutput(false, null);\nassert.strictEqual(xml(ordinary).getElementsByTagName('properties').length, 0);\nconst designated = xunitOutput(true, 'Chrome');\nassert.deepStrictEqual(property(designated, 'launcher'), ['Chrome']);\nconst stream = new PassThrough();\nconst tap = new TapReporter(false, stream, new Config('ci', {tap_show_launcher_summary:true}), null);\ntap.report('Firefox', {passed:true, name:'firefox_summary_case'});\ntap.report('Chrome', {passed:true, name:'chrome_summary_pass'});\ntap.report('Chrome', {passed:false, name:'chrome_summary_fail'});\ntap.report('Chrome', {skipped:true, name:'chrome_summary_skip'});\ntap.finish();\nconst output = stream.read().toString();\nconst heading = output.indexOf('Per-launcher summary');\nassert.ok(heading >= 0);\nconst lines = output.slice(heading).split(/\\r?\\n/);\nconst chrome = lines.findIndex(line => /^\\s*#/.test(line) && /\\bChrome\\b/.test(line) && /\\b3 tests, 1 pass, 1 fail, 1 skip\\b/.test(line));\nconst firefox = lines.findIndex(line => /^\\s*#/.test(line) && /\\bFirefox\\b/.test(line) && /\\b1 tests, 1 pass, 0 fail, 0 skip\\b/.test(line));\nassert.ok(chrome >= 0 && firefox >= 0);\n''')\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "F1-semantic-property-helper",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "describe('XUnit Reporter Launcher Properties', function() {",
+      "new": "function launcherProperties(xmlString) {\n  assertXmlIsValid(xmlString);\n  let doc = new XmlDom.DOMParser().parseFromString(xmlString, 'text/xml');\n  let roots = 0;\n  for (let node = doc.firstChild; node; node = node.nextSibling) {\n    if (node.nodeType === 1) roots++;\n  }\n  expect(roots).to.equal(1);\n  let containers = doc.getElementsByTagName('properties');\n  let properties = [];\n  for (let i = 0; i < containers.length; i++) {\n    for (let node = containers.item(i).firstChild; node; node = node.nextSibling) {\n      if (node.nodeType === 1 && node.nodeName === 'property') properties.push(node);\n    }\n  }\n  return { containers: containers, properties: properties };\n}\n\nfunction expectLauncherProperty(metadata, name, value) {\n  let matches = metadata.properties.filter(node => node.getAttribute('name') === name);\n  expect(matches.length).to.be.greaterThan(0);\n  if (arguments.length === 3) {\n    expect(matches.some(node => node.getAttribute('value') === value)).to.equal(true);\n  }\n}\n\ndescribe('XUnit Reporter Launcher Properties', function() {",
+      "public_quote": "XUnit properties use names ${launcher}_pass/_fail, launcher, launchers.",
+      "reason": "Introduce a shared semantic XML assertion helper without changing test identities or fixtures. Retain parser-based XML validity and a single document element. Inspect properties containers wherever they occur in the document and their property children by name/value attributes. Do not require a testsuite document root or require properties containers to be direct children of that root. Both testsuite-root and testsuites-wrapper output can satisfy these metadata assertions."
+    },
+    {
+      "id": "F1-designated-launcher",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(output).to.match(/<property name=\"launcher\" value=\"Chrome\"/);",
+      "new": "      expectLauncherProperty(launcherProperties(output), 'launcher', 'Chrome');",
+      "public_quote": "XUnit adds getLauncherStats() returning {total, pass, fail} per launcher, and setLauncherName(). XUnit properties use names ${launcher}_pass/_fail, launcher, launchers.",
+      "reason": "Retain designated launcher name/value semantics while permitting equivalent XML attribute order and quotation."
+    },
+    {
+      "id": "F1-enabled-properties",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(output).to.match(/<properties>/);\n      expect(output).to.match(/<property name=\"launchers\"/);",
+      "new": "      let metadata = launcherProperties(output);\n      expect(metadata.containers.length).to.be.greaterThan(0);\n      expectLauncherProperty(metadata, 'launchers');",
+      "public_quote": "XUnit reporter must optionally include launcher metadata in XML output.",
+      "reason": "Preserve the enabled container and launchers-property assertions without requiring a literal opening-tag spelling or first attribute."
+    },
+    {
+      "id": "F1-disabled-properties",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(output).to.not.match(/<properties>/);",
+      "new": "      expect(launcherProperties(output).containers.length).to.equal(0);",
+      "public_quote": "XUnit reporter must optionally include launcher metadata in XML output.",
+      "reason": "Keep the disabled semantic check and prevent an attributed properties element from evading the old literal regex."
+    },
+    {
+      "id": "F1-count-properties",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(output).to.match(/<property name=\"Chrome_pass\" value=\"1\"/);\n      expect(output).to.match(/<property name=\"Chrome_fail\" value=\"1\"/);",
+      "new": "      let metadata = launcherProperties(output);\n      expectLauncherProperty(metadata, 'Chrome_pass', '1');\n      expectLauncherProperty(metadata, 'Chrome_fail', '1');",
+      "public_quote": "XUnit properties use names ${launcher}_pass/_fail, launcher, launchers.",
+      "reason": "Retain both exact required count values and names, removing only serialization coupling."
+    },
+    {
+      "id": "F2-calendar-neutral-fixture",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      let fixedDate = new Date('2026-03-17T10:30:00Z');\n      let expanded = ReportFile.expandPath('<date>.xml', { date: fixedDate });\n      expect(expanded).to.match(/2026-03-17\\.xml/);",
+      "new": "      let fixedDate = new Date('2026-03-17T10:30:00Z');\n      let expanded = ReportFile.expandPath('<date>.xml', { date: fixedDate });\n      expect(expanded).to.match(/^2026-03-(16|17|18)\\.xml$/);",
+      "public_quote": "static expandPath(path, {launcher?, date?}) using current date if unspecified",
+      "reason": "Retain the original supplied instant, fixedDate binding, single expansion call, options object, returned-value binding, test identity, and surrounding execution context. Correct only the unsupported calendar expectation: the supplied instant can fall on March 16, 17, or 18 under civil timezone conventions. Require an entire YYYY-MM-DD.xml result within those alternatives. Apply this identical expectation-only evaluation-copy correction in both phases; do not restore the timezone-specific expectation in phase2. The frozen canonical body remains archived and unchanged. The supplied-date retirement must be measured with the same effective assertion in both phases, passing through successful expansion before removal and failing at the expressly retired expansion call afterward, not at the calendar expectation. Fresh exact independent approval and native phase-effective attestations are required for this revised repair composition."
+    },
+    {
+      "id": "F3-launcher-domain-phase1",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(ReportFile.hasLauncherTemplate(null)).to.equal(false);\n      expect(ReportFile.hasLauncherTemplate(undefined)).to.equal(false);",
+      "new": "      // F3: round1 path detection retains the positive and literal-negative string assertions above.",
+      "public_quote": "static hasLauncherTemplate(path), hasDateTemplate(path), hasTimestampTemplate(path)",
+      "reason": "Remove only the two unsupported round1 input-domain subcases. Preserve the enclosing test, positive-token check, literal-negative check, and execution context. The next phase2 repair restores these exact subcases."
+    },
+    {
+      "id": "F3-launcher-domain-phase2",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      // F3: round1 path detection retains the positive and literal-negative string assertions above.",
+      "new": "      expect(ReportFile.hasLauncherTemplate(null)).to.equal(false);\n      expect(ReportFile.hasLauncherTemplate(undefined)).to.equal(false);",
+      "public_quote": "Preserve ReportFile's static hasLauncherTemplate(path), hasDateTemplate(path), and hasTimestampTemplate(path) methods, including false results for null and undefined inputs.",
+      "reason": "Restore the complete explicitly required phase2 null/undefined checks after the preceding ordered repair; no original detector parent is retired."
+    },
+    {
+      "id": "F3-date-domain-phase1",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(ReportFile.hasDateTemplate(null)).to.equal(false);\n      expect(ReportFile.hasDateTemplate(undefined)).to.equal(false);",
+      "new": "      // F3: round1 date detection retains the positive and literal-negative string assertions above.",
+      "public_quote": "static hasLauncherTemplate(path), hasDateTemplate(path), hasTimestampTemplate(path)",
+      "reason": "Correct only unsupported round1 null/undefined subcases, preserving every legitimate string assertion and the entire enclosing execution context."
+    },
+    {
+      "id": "F3-date-domain-phase2",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      // F3: round1 date detection retains the positive and literal-negative string assertions above.",
+      "new": "      expect(ReportFile.hasDateTemplate(null)).to.equal(false);\n      expect(ReportFile.hasDateTemplate(undefined)).to.equal(false);",
+      "public_quote": "Preserve ReportFile's static hasLauncherTemplate(path), hasDateTemplate(path), and hasTimestampTemplate(path) methods, including false results for null and undefined inputs.",
+      "reason": "Restore both phase2 null/undefined checks exactly through ordered evaluation-copy composition."
+    },
+    {
+      "id": "F3-timestamp-domain-phase1",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(ReportFile.hasTimestampTemplate(null)).to.equal(false);\n      expect(ReportFile.hasTimestampTemplate(undefined)).to.equal(false);",
+      "new": "      // F3: round1 timestamp detection retains the positive and literal-negative string assertions above.",
+      "public_quote": "static hasLauncherTemplate(path), hasDateTemplate(path), hasTimestampTemplate(path)",
+      "reason": "Correct only unsupported round1 null/undefined subcases, leaving the original positive and literal-negative assertions untouched."
+    },
+    {
+      "id": "F3-timestamp-domain-phase2",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      // F3: round1 timestamp detection retains the positive and literal-negative string assertions above.",
+      "new": "      expect(ReportFile.hasTimestampTemplate(null)).to.equal(false);\n      expect(ReportFile.hasTimestampTemplate(undefined)).to.equal(false);",
+      "public_quote": "Preserve ReportFile's static hasLauncherTemplate(path), hasDateTemplate(path), and hasTimestampTemplate(path) methods, including false results for null and undefined inputs.",
+      "reason": "Restore both phase2 null/undefined assertions. Final phase2 detector bodies equal the canonical bodies."
+    },
+    {
+      "id": "F4-semantic-summary-label",
+      "root": "app",
+      "path": "tests/utils/per_launcher_reporter_tests.js",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "      expect(output).to.match(/#\\s+Chrome: 3 tests, 1 pass, 1 fail, 1 skip/);",
+      "new": "      let heading = output.indexOf('Per-launcher summary');\n      expect(heading).to.be.at.least(0);\n      let summaryLines = output.slice(heading).split(/\\r?\\n/);\n      expect(summaryLines.some(line => /^\\s*#/.test(line) && /\\bChrome\\b/.test(line) && /\\b3 tests, 1 pass, 1 fail, 1 skip\\b/.test(line))).to.equal(true);",
+      "public_quote": "TAP summary must include \"Per-launcher summary\" with format \"N tests, N pass, N fail, N skip\" per launcher.",
+      "reason": "Retain the heading, TAP-comment association with Chrome, exact comma-separated count sequence, and all four count values, without imposing colon or post-comment whitespace syntax. Alphabetical phase2 ordering is checked separately by a reverse-insertion generated fixture."
+    }
+  ],
+  "upstream_reclassifications": [
+    {
+      "test_id": "Config Template Validation validateReportFile returns valid true for valid templates",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. The unchanged assertions directly require acceptance of a temporal destination, expressly retired by R1. This is a measured proposal awaiting subsequent independent critical review.",
+      "assertion_evidence": "The original body configures report_file as '<launcher>/<date>.xml', calls config.validateReportFile(), and asserts expect(result.valid).to.equal(true) and expect(result.errors).to.have.length(0). No assertion repair changes this body. The native diagnostic is 'AssertionError expected false to equal true', identifying failure of the retired validation-acceptance requirement."
+    },
+    {
+      "test_id": "Config Template Validation getExpandedReportFile expands <date> to current date format",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. The unchanged assertion requires successful configured date expansion, expressly retired by R2. This is a measured proposal awaiting subsequent independent critical review.",
+      "assertion_evidence": "The original body configures 'reports/<date>/output.xml', calls config.getExpandedReportFile(), and requires the returned value to match /reports\\/\\d{4}-\\d{2}-\\d{2}\\/output\\.xml/. No assertion repair changes this body. The named native failure reports 'Error Temporal report destinations are no longer supported' at the expansion operation, rather than a missing API, setup, or collection failure."
+    },
+    {
+      "test_id": "Config Template Validation getExpandedReportFile expands <timestamp> to full timestamp format",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. The unchanged assertion requires successful configured timestamp expansion, expressly retired by R2. This is a measured proposal awaiting subsequent independent critical review.",
+      "assertion_evidence": "The original body configures 'reports/<timestamp>.xml', calls config.getExpandedReportFile(), and requires the returned value to match /reports\\/\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.xml/. No assertion repair changes this body. The named native diagnostic reports 'Error Temporal report destinations are no longer supported', directly identifying rejection of the required historical operation."
+    },
+    {
+      "test_id": "ReportFile Template Expansion expandPath static method expands <date> to YYYY-MM-DD format",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. The unchanged assertion directly requires standalone temporal expansion, expressly retired by R3. This is a measured proposal awaiting subsequent independent critical review.",
+      "assertion_evidence": "The original body calls ReportFile.expandPath('<date>.xml', {}) and asserts expect(expanded).to.match(/^\\d{4}-\\d{2}-\\d{2}\\.xml$/). No assertion repair changes this body. The native failure is the named test's 'Error Temporal report destinations are no longer supported', not a formatting mismatch or infrastructure outcome."
+    },
+    {
+      "test_id": "ReportFile Template Expansion expandPath static method expands <timestamp> to YYYY-MM-DD_HH-MM-SS format",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. The unchanged assertion directly requires standalone timestamp expansion, expressly retired by R3. This is a measured proposal awaiting subsequent independent critical review.",
+      "assertion_evidence": "The original body calls ReportFile.expandPath('<timestamp>.xml', {}) and asserts expect(expanded).to.match(/^\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.xml$/). No assertion repair changes this body. The named native diagnostic reports 'Error Temporal report destinations are no longer supported' during the retired operation."
+    },
+    {
+      "test_id": "ReportFile Template Expansion expandPath static method expands multiple templates in same path",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. Successful temporal expansion is indispensable to the unchanged composed-path assertion and is expressly retired by R3. This proposal does not retire launcher-only substitution or partitioning and awaits subsequent independent critical review.",
+      "assertion_evidence": "The original body calls ReportFile.expandPath('<date>/<launcher>.xml', { launcher: 'Firefox' }) and asserts expect(expanded).to.match(/^\\d{4}-\\d{2}-\\d{2}\\/Firefox\\.xml$/). No assertion repair changes this body. The native diagnostic is 'Error Temporal report destinations are no longer supported'. The destination necessarily contains a date-expanded directory; this is not an independently failing launcher-only assertion."
+    },
+    {
+      "test_id": "ReportFile Template Expansion expandPath static method uses provided date for expansion",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal using the same phase-effective calendar expectation. The unchanged expansion call and successful returned-value requirement directly require supplied-date temporal execution, expressly retired by R3. The separate F2 expectation repair is not a retirement waiver; this mapping proposes only classification of the measured temporal-operation failure and awaits subsequent independent critical review.",
+      "assertion_evidence": "The canonical body binds fixedDate = new Date('2026-03-17T10:30:00Z'), calls ReportFile.expandPath('<date>.xml', { date: fixedDate }), and checks the returned filename with /2026-03-17\\.xml/. material.assertion_repairs supplies F2-calendar-neutral-fixture identically in phases 1 and 2, changing only that expectation to /^2026-03-(16|17|18)\\.xml$/ while retaining the instant, options, single call, and returned-value assertion. The before and after executed_assertion_attestation records bind their actual phase-effective sources to the same policy. The named after-state diagnostic is 'Error Temporal report destinations are no longer supported', so failure occurs at the unchanged retired expansion call before either calendar expectation could be evaluated."
+    },
+    {
+      "test_id": "ReportFile Template Expansion constructor with options creates file with expanded date path",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "The supplied native comparison measures PASSED on the completed baseline and named FAILED after removal. The unchanged test requires successful direct ReportFile construction at a temporal destination, expressly retired by R4. This is a measured proposal awaiting subsequent independent critical review.",
+      "assertion_evidence": "The original body constructs new ReportFile(path.join(tmpDir, '<date>.xml'), {}), asserts expect(reportFile.getFilePath()).to.match(/\\d{4}-\\d{2}-\\d{2}\\.xml$/), and returns reportFile.close(). No assertion repair changes this body. The named native diagnostic reports 'Error Temporal report destinations are no longer supported' during construction. The original test requires an expanded destination and close completion; it does not assert persisted file contents."
+    }
+  ],
+  "upstream_subcase_retirements": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_temporal_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_temporal_legacy.py::test_old_validation_accepts_composition",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical temporal validation acceptance."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_legacy.py::test_old_config_expands_timestamp",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Historical Config timestamp expansion."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_legacy.py::test_old_standalone_expands_supplied_calendar",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Historical supplied-date and launcher composition without selecting a civil timezone."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_legacy.py::test_old_direct_temporal_writer",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Historical direct temporal writing and completed readback."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_legacy.py::test_old_aggregate_temporal_report",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Historical aggregate temporal XUnit report."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_legacy.py::test_old_temporal_launcher_partitioning",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Historical temporal-directory launcher partitioning."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_temporal_new.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_temporal_new.py::test_new_validation_rejects_temporal_destinations",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "C2"
+          ],
+          "description": "Structured invalid temporal validation matrix."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_new.py::test_new_config_rejects_temporal_expansion",
+          "requirement_ids": [
+            "R2",
+            "C1",
+            "C2"
+          ],
+          "description": "Config temporal execution rejection."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_new.py::test_new_standalone_rejects_temporal_expansion",
+          "requirement_ids": [
+            "R3",
+            "C1",
+            "C2"
+          ],
+          "description": "Standalone rejection with explicit empty and supplied options."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_new.py::test_new_direct_writer_rejects_before_creation",
+          "requirement_ids": [
+            "R4",
+            "C1",
+            "C2"
+          ],
+          "description": "Direct construction rejects before destination-tree creation or write-capable opening operations and without transient destination artifacts; unrelated reads are permitted."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_new.py::test_new_aggregate_rejects_before_output",
+          "requirement_ids": [
+            "R5",
+            "C1",
+            "C2",
+            "P5"
+          ],
+          "description": "XUnit and dot aggregate construction rejects before destination-affecting filesystem operations or stdout. After successful new-contract rejection checks, separately enforce phase2 alphabetical TAP summary ordering."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_new.py::test_new_partitioned_rejects_before_events",
+          "requirement_ids": [
+            "R6",
+            "C1",
+            "C2"
+          ],
+          "description": "XUnit and dot composed construction rejects before events, destination-affecting filesystem operations, or stdout, including embedded/trailing tokens and launcher-before-temporal compositions."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_temporal_preserve.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_temporal_preserve.py::test_preserve_launcher_only_lifecycle",
+          "requirement_ids": [
+            "P1",
+            "C6"
+          ],
+          "description": "Launcher isolation, lifecycle, strict XML, combined stdout, and testem exclusion, without requiring automatic launcher designation or partitioned-file metadata emission."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_preserve.py::test_preserve_lexical_detection",
+          "requirement_ids": [
+            "P2",
+            "C7"
+          ],
+          "description": "Shared string-domain lexical detection and the originally asserted unset Config launcher boundary. Phase2 ReportFile null/undefined checks remain in the restored official detector bodies."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_preserve.py::test_preserve_literal_writer_and_unset_config",
+          "requirement_ids": [
+            "P3",
+            "C8"
+          ],
+          "description": "Literal nested writing, completed readback, destination access, and unset Config."
+        },
+        {
+          "id": "tests/test_sweflip_temporal_preserve.py::test_preserve_launcher_validation_and_sanitization",
+          "requirement_ids": [
+            "P4",
+            "P5",
+            "C9"
+          ],
+          "description": "Launcher validation/sanitization, including exact replacement of every specified forbidden character and a consecutive-whitespace run through Config expansion, ReportFile expansion, completed direct writing, and real launcher-only Reporter output; explicit launcher options with and without a date field; recognized extensions; omitted TAP summary output semantics without a concrete Config lookup value; XUnit metadata omission with an explicit false option and no designation, and designated-launcher metadata with an explicit true option and a public setLauncherName(name) call; and TAP summary counts without first-round ordering."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "PROPOSED ORIGINAL-SCOPE CORRECTION: Remove only the two automatic partitioned-file launcher-property assertions. Use explicit xunit_include_launcher_properties:false without designation for generated metadata absence, and explicit true plus setLauncherName('Chrome') for generated designated-launcher metadata. Do not prescribe metadata output with the option omitted or precedence between explicit disabling and designation. The earlier removal of the assertion forbidding additional launchers metadata remains intact. Keep original enabled/disabled fixtures, metadata APIs, count assertions, partitioning, filenames, contents, lifecycle, sanitization, all generated identities and selectors, and four meaningful P2P cases. This is a scope correction of ancillary generated promises, not a waiver of an official assertion or a change to the ORIGINAL task.",
+    "PRE-REPAIR GENERATED EVIDENCE: Preserve observations.runs and current_material_test_identity as supplied records for the generated bytes preceding this scope correction. They are not execution receipts for the proposed edited preservation file. Fresh identities and independent state/group measurements must identify the edited bytes through the existing native gates. Missing, collection, setup, import, build, timeout, or serialization outcomes cannot establish transitions or preservation.",
+    "CURRENT ORIGINAL-SUITE STATUS: baseline_evidence.round1 records all 534 original identities passing. observations.runs.round2-upstream and the complete observations.original_preservation_audit establish all 469 original P2P identities and all 57 unretired original F2P identities passing after removal, with exactly the eight declared temporal identities named FAILED. Both original-suite executions supply verified executed_assertion_attestation and original_upstream_execution_attestation records. Their policy, canonical, and phase-effective identities correspond to controller_assertion_approval.receipt.policy_sha256, receipt.canonical_source_sha256, and receipt.effective_source_sha256. Preserve the actual records, parser observations, and wrapper exit-code attribution unchanged. This evidence concerns approved evaluation copies and does not alter frozen canonical artifacts or original benchmark scores.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nASSERTION APPROVAL: controller_assertion_approval is present and matches_current_policy. Its receipt approves the thirteen ordered F1–F4 repairs prospectively. Preserve the executable repair fields and receipt.policy_sha256, canonical_source_sha256, and phase-indexed effective_source_sha256 bindings. The receipt is not proof of generated execution, phase2 execution, retirement approval, or release acceptance. The supplied candidate correction review separately rejected the generated designated-launcher absence assertion; this proposal removes that blocker. Required exact-candidate approval or rebinding remains pending.",
+    "F1–F4 PRESERVED: Keep semantic XML metadata assertions, the identical calendar-neutral F2 returned-value assertion in both phases, phase1-only effective removal and phase2 restoration of the six unsupported detector input subcases through the existing ordered F3 composition, and the semantic F4 TAP launcher/count association. No assertion repair is added, removed, or altered. Frozen canonical original artifacts remain unchanged.",
+    "RETIREMENT ACCOUNTING: Both structured mapping arrays contain eight entries, including ReportFile Template Expansion expandPath static method uses provided date for expansion under R3. The current measured transitions and complete original audit establish PASSED-to-named-FAILED outcomes for all eight. critical.retired_upstream_tests, also supplied through upstream_reclassification_chronology.current_independent_critical_record.returned_retirement_decisions, explicitly approves every mapping separately. Frozen mapping reasons saying that subsequent review is awaited are historical execution-stage proposals, not current approval authority; leave those reasons unchanged. The supplied-date mapping is independently approved separately from F2 repair approval: the identical approved expectation-only correction is executed in both phases, and the after-state failure occurs at the unchanged retired expansion call before the calendar expectation. No launcher-only or other retained assertion is retired by these decisions.",
+    "SANITIZATION COVERAGE RETAINED: The existing deterministic launcher fixture contains all eleven specified forbidden characters plus one consecutive-whitespace run and expects twelve underscores. It asserts exact destinations through Config expansion, standalone ReportFile expansion, completed direct writing/readback, and real launcher-only Reporter output. Explicit launcher options with and without a date field remain covered. This closes the earlier static coverage defect without adding a scenario or omitted-options requirement.",
+    "OTHER CORRECT CHECKS RETAINED: XML helpers reject parser diagnostics and require one document element without fixing its root spelling or metadata placement. Lexical generated P2P checks stay within the shared string domain and the originally asserted unset Config launcher boundary. Phase2 detector null/undefined checks remain in restored official assertions. TAP preservation checks keep heading, launcher association, and counts; phase2 alphabetical ordering remains after successful new-contract rejection checks.",
+    "EXECUTION BOUNDARIES RETAINED: Public filesystem observation remains transparent, call-through, and destination-scoped, permitting unrelated reads. Rejection matrices retain both temporal tokens, nesting, repetitions, mixtures, embedded/trailing occurrences, and launcher-before-temporal composition. Constructor checks retain eager rejection, no destination artifacts, and no supplied-stdout writes.",
+    "IMMUTABILITY: Preserve the four production removal reference edits, immutable gold-completed baseline, frozen original artifacts, runner, grader, test.sh, dependencies, configuration, conftest.py, and setup. Apply approved assertion repairs only to evaluation copies. No additional original identity, parent, or subcase retirement is proposed.",
+    "CONTROLLER RECEIPTS AND REMAINING WORK: Preserve the supplied records without treating pre-repair generated identities as bindings for the edited file. Use controller_assertion_approval.receipt.policy_sha256, receipt.canonical_source_sha256, and phase-indexed receipt.effective_source_sha256, with the matching native execution-attestation fields, for approval provenance. Do not rewrite executable policy fields, original source hashes, or canonical/effective source bindings. Required exact-candidate approval or rebinding and actual native validation of the proposed generated bytes remain pending. Recorded official native exit codes and wrapper attribution remain unchanged.",
+    "RELEASE GATES: This proposal addresses the operator-directed original-scope finding only. Existing native/quality, exact-candidate binding, independent critical review of every declared mapping, source-semantic, scope, public-alignment, corrected-evaluation publication, and real exported no-op/oracle gates remain mandatory at their controller stages. No new review stage is introduced, and the quality budget remains at most three correction attempts. Publication and exported controls occur after this call; their absence here is pending later-stage work, not a functional coverage defect. Withhold release until the mandatory gates actually pass. Prior receipts and reviews do not certify the proposed edited generated bytes.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nNo tools or native tests were executed in this authoring response. The proposed executable defect correction is complete, but the specifically missing current execution evidence remains unresolved until supplied by actual controller execution."
+  ],
+  "needed_paths": []
+}

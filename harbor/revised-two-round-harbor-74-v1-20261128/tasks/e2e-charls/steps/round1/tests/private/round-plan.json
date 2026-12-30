@@ -1,0 +1,850 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# CharLS - JPEG-LS lossless / near-lossless image codec\n\nYour task is to build a C++17 shared library called **`libcharls`** that implements the JPEG-LS image compression standard (ISO/IEC 14495-1:1999, also published as ITU-T T.87). The library exposes a stable **C ABI** (so it can be called from C, C++, Python, .NET, JavaScript, and other language bindings) plus a header-only **C++ wrapper** that layers a native C++ interface on top of the C entry points.\n\n---\n\n## 1. Background: what JPEG-LS is\n\nJPEG-LS is a low-complexity image compression standard for continuous-tone still images. It compresses a rectangular pixel grid of 8-bit or 16-bit samples (with 2 to 16 useful bits per sample) into a compact byte stream. It supports both **lossless** compression (the decoded pixels are bit-identical to the input) and **near-lossless** compression (each decoded pixel is within a bounded error `NEAR` of the input, chosen by the encoder).\n\nThe core algorithm is HP's **LOCO-I** (LOw COmplexity LOssless Image compression): for each pixel `x`, predict its value from three already-decoded neighbours `a` (west), `b` (north), and `c` (northwest) using an edge-detecting predictor; classify the local gradient context into one of 365 buckets by quantizing the three gradients `(d - b, b - c, c - a)`, where `d` is the north-east neighbour (this matches the `(D1, D2, D3)` triple in section 5); then encode the prediction residual with a Golomb-Rice code whose parameter is adaptively estimated from the running statistics of the current context. A separate \"run mode\" kicks in when a flat region is detected. Read ISO/IEC 14495-1 (freely available from ITU as T.87) for the full algorithm; you are expected to derive the encoder / decoder from the standard.\n\nMulti-component (typically 3-channel RGB) images can be encoded either **planar** (each channel stored independently as its own scan), **line-interleaved** (a full line of each channel encoded in turn), or **sample-interleaved** (RGB triplets encoded together). An optional HP color transformation (HP1, HP2, or HP3) can be applied before encoding a 3-component image to improve compression ratio; these transforms are reversible and lossless.\n\nThe byte-stream format is JPEG-like: a Start-of-Image (SOI) marker `FF D8`, an optional SPIFF (Still Picture Interchange File Format) header segment (APP8, `FF E8`), a JPEG-LS Start-of-Frame (SOF55, `FF F7`) marker segment, one or more Scan-Data (SOS, `FF DA`) segments, and an End-of-Image (EOI) marker `FF D9`.\n\nCharLS explicitly does NOT support: restart markers on encode (decode-only), sub-sampled scans, mapping tables (palette), the DNL height marker, point transform, or JPEG-LS Part 2 extensions.\n\n---\n\n## 2. Build contract\n\nThe build environment provides `g++`, `cmake`, and `make` at standard locations. Your `setup.sh` script (at the repo root) will be run to build and install the library. After `setup.sh` runs successfully, the following must be true:\n\n- The shared library `libcharls.so` is installed at `/usr/local/lib/libcharls.so`.\n- The public headers are installed at `/usr/local/include/charls/`:\n  - `/usr/local/include/charls/charls.h` (umbrella header - includes all others)\n  - `/usr/local/include/charls/charls_jpegls_encoder.h`\n  - `/usr/local/include/charls/charls_jpegls_decoder.h`\n  - `/usr/local/include/charls/public_types.h`\n  - `/usr/local/include/charls/jpegls_error.h`\n  - `/usr/local/include/charls/validate_spiff_header.h`\n  - `/usr/local/include/charls/version.h`\n  - `/usr/local/include/charls/api_abi.h`\n  - `/usr/local/include/charls/annotations.h`\n- `ldconfig` has been run so the dynamic linker resolves `-lcharls`.\n\nDownstream consumers compile against the installed headers and link with `-lcharls` (no `-I` flags, no `-L` flags - only the standard `/usr/local` include and lib paths). The typical command line for a consumer of your library looks like:\n\n```\ng++ -std=c++17 client.cpp -lcharls -o client\n```\n\nConsumers use only the public headers listed above; they do not `#include` internal implementation headers.\n\n---\n\n## 3. Public API surface\n\nEvery function, struct, and enum below must be defined in the public headers and exported by `libcharls.so`. All names must match exactly - the C ABI is the primary contract and cannot be renamed.\n\n### 3.1 Common preprocessor / annotation macros\n\nThe file `annotations.h` defines a small set of empty-or-attribute macros that the other public headers use to mark function parameters and return values. You may implement them as no-ops on non-MSVC compilers. Names used in the API declarations below:\n\n- `CHARLS_API_IMPORT_EXPORT` - visibility / import/export marker for shared library entry points.\n- `CHARLS_API_CALLING_CONVENTION` - calling convention marker (empty on GCC/Linux).\n- `CHARLS_NOEXCEPT` - `noexcept` on C++, empty on C.\n- `CHARLS_CHECK_RETURN` - `[[nodiscard]]` on C++17.\n- `CHARLS_ATTRIBUTE`, `CHARLS_ATTRIBUTE_ACCESS` - GCC attributes; safe to define as empty.\n- `CHARLS_IN`, `CHARLS_IN_OPT`, `CHARLS_IN_Z`, `CHARLS_IN_READS_BYTES(_)`, `CHARLS_OUT`, `CHARLS_OUT_OPT`, `CHARLS_OUT_WRITES_BYTES(_)`, `CHARLS_OUT_WRITES_Z(_)`, `CHARLS_RETURN_TYPE_SUCCESS(_)` - SAL-style parameter annotation macros; safe to define as empty.\n- `CHARLS_FINAL`, `CHARLS_NO_DISCARD`, `CHARLS_C_VOID`, `CHARLS_DEPRECATED`, `CHARLS_CONSTEXPR`, `CHARLS_CONSTEXPR_INLINE`, `CHARLS_RET_MAY_BE_NULL` - other markers; empty is fine.\n\nThe consuming code is standard C++17 and does not rely on any macro's specific expansion.\n\n### 3.2 Version (`version.h`)\n\nThree preprocessor defines expose the compile-time version numbers:\n\n```c\n#define CHARLS_VERSION_MAJOR 2\n#define CHARLS_VERSION_MINOR 4\n#define CHARLS_VERSION_PATCH 4\n```\n\nTwo C entry points expose the runtime version:\n\n```c\nconst char* charls_get_version_string(void);\nvoid charls_get_version_number(int32_t* major, int32_t* minor, int32_t* patch);\n```\n\n- `charls_get_version_string()` returns a pointer to a static null-terminated string in the semver form `\"2.4.4\"` (major.minor.patch). Never returns NULL.\n- `charls_get_version_number(major, minor, patch)` writes the version components through the pointers. Any of the three pointers may be NULL, in which case that component is skipped.\n\nC++ callers also see three `constexpr int32_t` constants in namespace `charls`: `version_major`, `version_minor`, `version_patch`, matching the macro values.\n\n### 3.3 Error codes (`public_types.h` + `jpegls_error.h`)\n\nEvery operation returns a status code. The C-visible enum is `charls_jpegls_errc`; the C++ typed enum in `namespace charls` is `jpegls_errc` with the same integer values.\n\nThe following enumerators MUST exist with the exact integer values shown (consumers rely on these values being stable across releases):\n\n| C constant | C++ enumerator | Value |\n|---|---|---|\n| `CHARLS_JPEGLS_ERRC_SUCCESS` | `jpegls_errc::success` | 0 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT` | `jpegls_errc::invalid_argument` | 1 |\n| `CHARLS_JPEGLS_ERRC_DESTINATION_BUFFER_TOO_SMALL` | `jpegls_errc::destination_buffer_too_small` | 3 |\n| `CHARLS_JPEGLS_ERRC_SOURCE_BUFFER_TOO_SMALL` | `jpegls_errc::source_buffer_too_small` | 4 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ENCODED_DATA` | `jpegls_errc::invalid_encoded_data` | 5 |\n| `CHARLS_JPEGLS_ERRC_INVALID_OPERATION` | `jpegls_errc::invalid_operation` | 7 |\n| `CHARLS_JPEGLS_ERRC_UNKNOWN_JPEG_MARKER_FOUND` | `jpegls_errc::unknown_jpeg_marker_found` | 11 |\n| `CHARLS_JPEGLS_ERRC_JPEG_MARKER_START_BYTE_NOT_FOUND` | `jpegls_errc::jpeg_marker_start_byte_not_found` | 12 |\n| `CHARLS_JPEGLS_ERRC_NOT_ENOUGH_MEMORY` | `jpegls_errc::not_enough_memory` | 13 |\n| `CHARLS_JPEGLS_ERRC_START_OF_IMAGE_MARKER_NOT_FOUND` | `jpegls_errc::start_of_image_marker_not_found` | 15 |\n| `CHARLS_JPEGLS_ERRC_UNEXPECTED_MARKER_FOUND` | `jpegls_errc::unexpected_marker_found` | 16 |\n| `CHARLS_JPEGLS_ERRC_INVALID_MARKER_SEGMENT_SIZE` | `jpegls_errc::invalid_marker_segment_size` | 17 |\n| `CHARLS_JPEGLS_ERRC_INVALID_SPIFF_HEADER` | `jpegls_errc::invalid_spiff_header` | 29 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_WIDTH` | `jpegls_errc::invalid_argument_width` | 100 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_HEIGHT` | `jpegls_errc::invalid_argument_height` | 101 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_COMPONENT_COUNT` | `jpegls_errc::invalid_argument_component_count` | 102 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_BITS_PER_SAMPLE` | `jpegls_errc::invalid_argument_bits_per_sample` | 103 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_INTERLEAVE_MODE` | `jpegls_errc::invalid_argument_interleave_mode` | 104 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_NEAR_LOSSLESS` | `jpegls_errc::invalid_argument_near_lossless` | 105 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_SIZE` | `jpegls_errc::invalid_argument_size` | 110 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_COLOR_TRANSFORMATION` | `jpegls_errc::invalid_argument_color_transformation` | 111 |\n| `CHARLS_JPEGLS_ERRC_INVALID_ARGUMENT_STRIDE` | `jpegls_errc::invalid_argument_stride` | 112 |\n| `CHARLS_JPEGLS_ERRC_INVALID_PARAMETER_WIDTH` | `jpegls_errc::invalid_parameter_width` | 200 |\n| `CHARLS_JPEGLS_ERRC_INVALID_PARAMETER_JPEGLS_PRESET_PARAMETERS` | `jpegls_errc::invalid_parameter_jpegls_preset_parameters` | 206 |\n\nAdditional enumerators may be present in the full ISO C ABI (the numeric ranges `1..29`, `100..113`, `200..206` are reserved for stream errors, argument errors, and stream-parameter errors respectively). An implementation MAY define extra codes within those ranges to name specific internal failure modes; callers treat any non-zero value as failure. The gaps in the value column above (e.g. 2, 6, 8-10, 14, 18-28, 106-109) are those reserved slots.\n\nThe C++ enum in `namespace charls` is declared:\n\n```cpp\nnamespace charls {\nenum class jpegls_errc { /* enumerators as above */ };\n}\n```\n\nThe C header aliases the same identifiers via `enum charls_jpegls_errc { ... }` at file scope, with `typedef` for C compatibility.\n\n**Error semantics groups** (for your reference; the numeric ranges are stable):\n- `0`: success.\n- `1..29`: general operation / stream errors.\n- `100..113`: invalid argument passed to a setter or public entry (the caller made a mistake).\n- `200..206`: the encoded stream itself contains an invalid parameter value (the source data is bad).\n\n`jpegls_error.h` additionally provides:\n\n```c\nconst char* charls_get_error_message(charls_jpegls_errc error_value);\n```\n\nReturns a pointer to a static human-readable ASCII description of the error code. Never returns NULL, even for unknown values (return a sensible default such as `\"\"` or `\"unknown\"` in that case).\n\nFor C++, `jpegls_error.h` also provides:\n- `namespace charls { const std::error_category& jpegls_category() noexcept; }` - returns the singleton error category. The category's `name()` returns a stable non-empty identifier string (any stable identifier such as `\"charls::jpegls\"` is fine).\n- `namespace charls { std::error_code make_error_code(jpegls_errc) noexcept; }` - constructs a `std::error_code` from a `jpegls_errc`.\n- `namespace charls { class jpegls_error final : public std::system_error { ... }; }` - the exception type the C++ wrapper throws on error.\n- `template<> struct std::is_error_code_enum<charls::jpegls_errc> : std::true_type {};` - specialization that lets `jpegls_errc` participate in `std::error_code` construction.\n\nThe C entry point `charls_get_jpegls_category` returns the same category pointer (used internally by the C++ inline wrapper).\n\n### 3.4 Other enums (`public_types.h`)\n\n```c\nenum charls_interleave_mode {\n    CHARLS_INTERLEAVE_MODE_NONE   = 0,   /* planar (RRR...GGG...BBB) */\n    CHARLS_INTERLEAVE_MODE_LINE   = 1,   /* line interleaved */\n    CHARLS_INTERLEAVE_MODE_SAMPLE = 2    /* pixel interleaved (RGBRGB) */\n};\n\nenum charls_encoding_options {\n    CHARLS_ENCODING_OPTIONS_NONE                        = 0,\n    CHARLS_ENCODING_OPTIONS_EVEN_DESTINATION_SIZE       = 1,\n    CHARLS_ENCODING_OPTIONS_INCLUDE_VERSION_NUMBER      = 2,\n    CHARLS_ENCODING_OPTIONS_INCLUDE_PC_PARAMETERS_JAI   = 4\n};\n\nenum charls_color_transformation {\n    CHARLS_COLOR_TRANSFORMATION_NONE = 0,\n    CHARLS_COLOR_TRANSFORMATION_HP1  = 1,\n    CHARLS_COLOR_TRANSFORMATION_HP2  = 2,\n    CHARLS_COLOR_TRANSFORMATION_HP3  = 3\n};\n```\n\nCorresponding C++ scoped enums in `namespace charls`: `interleave_mode`, `encoding_options`, `color_transformation`, with lower-case member names (`none`, `line`, `sample`, `hp1`, `hp2`, `hp3`, etc.). Values match the C constants exactly. `encoding_options` supports bitwise OR / OR-assign so a caller can combine flags.\n\nSPIFF-related enums (also in `public_types.h`). The enum definitions are per ISO/IEC 10918-3 Annex F; the essential values used by `write_standard_spiff_header` and returned via `read_spiff_header` are:\n\n```c\nenum charls_spiff_profile_id {\n    CHARLS_SPIFF_PROFILE_ID_NONE = 0\n    /* Additional profile-id values per ISO/IEC 10918-3 F.2.1 are also permitted. */\n};\n\nenum charls_spiff_color_space {\n    CHARLS_SPIFF_COLOR_SPACE_GRAYSCALE = 8\n    /* Additional color-space values per ISO/IEC 10918-3 F.2.1 (BI_LEVEL_BLACK=0,\n     * YCBCR_*, RGB=10, CMY=11, CMYK=12, YCCK=13, CIE_LAB=14, BI_LEVEL_WHITE=15,\n     * PHOTO_YCC=9, NONE=2) are also permitted. */\n};\n\nenum charls_spiff_compression_type {\n    CHARLS_SPIFF_COMPRESSION_TYPE_JPEG_LS = 6\n    /* Additional compression-type values per ISO/IEC 10918-3 F.2.1 (UNCOMPRESSED=0,\n     * MODIFIED_HUFFMAN=1, MODIFIED_READ=2, MODIFIED_MODIFIED_READ=3, JBIG=4, JPEG=5)\n     * are also permitted. `write_standard_spiff_header` always emits JPEG_LS. */\n};\n\nenum charls_spiff_resolution_units {\n    CHARLS_SPIFF_RESOLUTION_UNITS_ASPECT_RATIO          = 0,\n    CHARLS_SPIFF_RESOLUTION_UNITS_DOTS_PER_INCH         = 1,\n    CHARLS_SPIFF_RESOLUTION_UNITS_DOTS_PER_CENTIMETER   = 2\n};\n```\n\nCorresponding C++ scoped enums `charls::spiff_profile_id`, `charls::spiff_color_space`, `charls::spiff_compression_type`, `charls::spiff_resolution_units` (with lower-case members, e.g. `charls::spiff_color_space::grayscale`). Values match the C constants.\n\n### 3.5 Structs (`public_types.h`)\n\n```c\nstruct charls_frame_info {\n    uint32_t width;             /* [1, 65535] on encode, [1, 100000] loosely allowed */\n    uint32_t height;            /* [1, 65535] on encode */\n    int32_t  bits_per_sample;   /* [2, 16] */\n    int32_t  component_count;   /* [1, 255] */\n};\n\nstruct charls_jpegls_pc_parameters {\n    int32_t maximum_sample_value;   /* upper bound for sample values */\n    int32_t threshold1;             /* T1 quantization threshold */\n    int32_t threshold2;             /* T2 quantization threshold */\n    int32_t threshold3;             /* T3 quantization threshold */\n    int32_t reset_value;            /* counter reset threshold */\n};\n\nstruct charls_spiff_header {\n    charls_spiff_profile_id     profile_id;\n    int32_t                     component_count;\n    uint32_t                    height;\n    uint32_t                    width;\n    charls_spiff_color_space    color_space;\n    int32_t                     bits_per_sample;\n    charls_spiff_compression_type compression_type;\n    charls_spiff_resolution_units resolution_units;\n    uint32_t                    vertical_resolution;\n    uint32_t                    horizontal_resolution;\n};\n```\n\nFor C++, these structs must be aliased inside `namespace charls`:\n\n```cpp\nnamespace charls {\n    using spiff_header        = charls_spiff_header;\n    using frame_info          = charls_frame_info;\n    using jpegls_pc_parameters = charls_jpegls_pc_parameters;\n}\n```\n\nThe struct layouts are required to satisfy:\n- `sizeof(charls::spiff_header) == 40`\n- `sizeof(charls::frame_info) == 16`\n- `sizeof(charls::jpegls_pc_parameters) == 20`\n\n(These are asserted with `static_assert` in the public header.)\n\n### 3.6 Encoder C API (`charls_jpegls_encoder.h`)\n\nAn opaque handle:\n\n```c\ntypedef struct charls_jpegls_encoder charls_jpegls_encoder;\n```\n\nEvery C entry point returns `charls_jpegls_errc` (except the create/destroy pair). The function set:\n\n```c\ncharls_jpegls_encoder* charls_jpegls_encoder_create(void);\nvoid                   charls_jpegls_encoder_destroy(const charls_jpegls_encoder* encoder);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_frame_info(\n    charls_jpegls_encoder* encoder,\n    const charls_frame_info* frame_info);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_near_lossless(\n    charls_jpegls_encoder* encoder,\n    int32_t near_lossless);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_encoding_options(\n    charls_jpegls_encoder* encoder,\n    charls_encoding_options encoding_options);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_interleave_mode(\n    charls_jpegls_encoder* encoder,\n    charls_interleave_mode interleave_mode);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_preset_coding_parameters(\n    charls_jpegls_encoder* encoder,\n    const charls_jpegls_pc_parameters* preset_coding_parameters);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_color_transformation(\n    charls_jpegls_encoder* encoder,\n    charls_color_transformation color_transformation);\n\ncharls_jpegls_errc charls_jpegls_encoder_get_estimated_destination_size(\n    const charls_jpegls_encoder* encoder,\n    size_t* size_in_bytes);\n\ncharls_jpegls_errc charls_jpegls_encoder_set_destination_buffer(\n    charls_jpegls_encoder* encoder,\n    void* destination_buffer,\n    size_t destination_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_encoder_write_standard_spiff_header(\n    charls_jpegls_encoder* encoder,\n    charls_spiff_color_space color_space,\n    charls_spiff_resolution_units resolution_units,\n    uint32_t vertical_resolution,\n    uint32_t horizontal_resolution);\n\ncharls_jpegls_errc charls_jpegls_encoder_write_spiff_header(\n    charls_jpegls_encoder* encoder,\n    const charls_spiff_header* spiff_header);\n\ncharls_jpegls_errc charls_jpegls_encoder_write_spiff_entry(\n    charls_jpegls_encoder* encoder,\n    uint32_t entry_tag,\n    const void* entry_data,\n    size_t entry_data_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_encoder_write_spiff_end_of_directory_entry(\n    charls_jpegls_encoder* encoder);\n\ncharls_jpegls_errc charls_jpegls_encoder_write_comment(\n    charls_jpegls_encoder* encoder,\n    const void* comment,\n    size_t comment_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_encoder_write_application_data(\n    charls_jpegls_encoder* encoder,\n    int32_t application_data_id,\n    const void* application_data,\n    size_t application_data_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_encoder_encode_from_buffer(\n    charls_jpegls_encoder* encoder,\n    const void* source_buffer,\n    size_t source_size_bytes,\n    uint32_t stride);\n\ncharls_jpegls_errc charls_jpegls_encoder_get_bytes_written(\n    const charls_jpegls_encoder* encoder,\n    size_t* bytes_written);\n\n```\n\n**Semantic contracts:**\n\n- `..._create()` returns a heap-allocated opaque encoder, or NULL if allocation fails.\n- `..._destroy(NULL)` is a no-op.\n- `set_frame_info` validates the struct: width and height in `[1, 65535]`, bits_per_sample in `[2, 16]`, component_count in `[1, 255]`. Return `invalid_argument_width` / `invalid_argument_height` / `invalid_argument_bits_per_sample` / `invalid_argument_component_count` respectively for out-of-range values. `success` otherwise.\n- `set_near_lossless` validates `near_lossless` in `[0, 255]`. Return `invalid_argument_near_lossless` otherwise. `success` for 0 (lossless, the default).\n- `set_encoding_options` validates that only known flag bits are set. Return a suitable `invalid_argument` code if any unknown bit is set. Default value is `include_pc_parameters_jai` (i.e. that option is applied when the caller does not explicitly configure encoding options).\n- `set_interleave_mode` validates value in `[0, 2]`. Return `invalid_argument_interleave_mode` otherwise. Additional cross-validation with component_count may be deferred to `encode_from_buffer`.\n- `set_preset_coding_parameters` validates the pc_parameters against the current frame_info's bits_per_sample: `maximum_sample_value` must be in `[1, (2^bits_per_sample) - 1]`, threshold values and reset_value must satisfy the constraints from ISO/IEC 14495-1 C.2.4.1.1 Table C.1. Return a suitable `invalid_argument` code otherwise.\n- `set_color_transformation` validates value in `[0, 3]`. Return `invalid_argument_color_transformation` otherwise. Additional cross-validation (color transforms require component_count == 3) may be deferred to `encode_from_buffer`.\n- `get_estimated_destination_size` returns a size (in bytes) that is guaranteed to fit the eventual encoded output for the currently-configured frame_info, near_lossless, and interleave_mode, before any SPIFF header or extra segments. The returned value is a conservative upper bound, not necessarily the exact encoded size. Callable after `set_frame_info` succeeds; returns `invalid_operation` otherwise.\n- `set_destination_buffer` records the caller-owned output buffer. Callable at any time; the buffer must remain valid until encoding completes.\n- `write_standard_spiff_header` emits SOI + a SPIFF APP8 segment based on the current frame_info plus the given `color_space` / `resolution_units` / `vertical_resolution` / `horizontal_resolution`. The remaining SPIFF fields (profile_id, component_count, height, width, bits_per_sample) are filled from `frame_info_`; `compression_type` is set to `jpeg_ls`. Callable after `set_frame_info` and `set_destination_buffer` succeed. Must be called before `encode_from_buffer`. Returns `invalid_operation` if called out of order.\n- `write_spiff_header` emits SOI + a caller-supplied SPIFF APP8 segment. Similar ordering constraints to `write_standard_spiff_header`.\n- `write_spiff_entry` emits an APP8 directory-entry segment. Callable between `write_spiff_header` (or `write_standard_spiff_header`) and `encode_from_buffer`. `entry_data_size_bytes` must fit in the APP8 segment length; return `invalid_argument_size` if `entry_data_size_bytes` exceeds the segment size limit (65528 bytes).\n- `write_spiff_end_of_directory_entry` emits the SPIFF end-of-directory APP8 marker. The encoder normally emits this automatically before writing the SOF segment, but this entry point is public so a caller can wrap an existing JPEG-LS byte stream.\n- `write_comment` writes an APP-agnostic JPEG comment (COM) segment (`FF FE`). Must be called before `encode_from_buffer`. `comment_size_bytes` must be `<= 65533`.\n- `write_application_data` writes an APPn segment (`FF E0 + id`) where `application_data_id` is in `[0, 15]`. Return `invalid_argument` otherwise. `application_data_size_bytes` must be `<= 65533`.\n- `encode_from_buffer` encodes the pixel data from `source_buffer` into the previously-configured destination buffer. `stride` may be 0, in which case the encoder computes the natural per-line byte count from frame_info (`width * bits_per_sample / 8` for planar / line-interleaved, `width * component_count * bytes_per_sample` for sample-interleaved, adjusted for 16-bit samples). If the destination buffer is too small return `destination_buffer_too_small`. If the source buffer size disagrees with the frame_info return `invalid_argument_size`. `source_size_bytes` is validated: it must be `>= stride * height` (or the equivalent for stride == 0).\n- In the uncompressed pixel buffers — the `source_buffer` read by `encode_from_buffer` and the buffer filled by `decode_to_buffer` — a sample with `bits_per_sample > 8` occupies two bytes in native host (little-endian) order. The big-endian rule of section 4 applies only to JPEG marker-segment fields, never to these buffers.\n- `get_bytes_written` returns the total bytes written to the destination buffer since the encoder was created. Callable at any time.\n\nGetters called with NULL out-pointers return `invalid_argument`.\n\n### 3.7 Decoder C API (`charls_jpegls_decoder.h`)\n\nAn opaque handle:\n\n```c\ntypedef struct charls_jpegls_decoder charls_jpegls_decoder;\n```\n\nFunction set:\n\n```c\ncharls_jpegls_decoder* charls_jpegls_decoder_create(void);\nvoid                   charls_jpegls_decoder_destroy(const charls_jpegls_decoder* decoder);\n\ncharls_jpegls_errc charls_jpegls_decoder_set_source_buffer(\n    charls_jpegls_decoder* decoder,\n    const void* source_buffer,\n    size_t source_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_decoder_read_spiff_header(\n    charls_jpegls_decoder* decoder,\n    charls_spiff_header* spiff_header,\n    int32_t* header_found);\n\ncharls_jpegls_errc charls_jpegls_decoder_read_header(charls_jpegls_decoder* decoder);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_frame_info(\n    const charls_jpegls_decoder* decoder,\n    charls_frame_info* frame_info);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_near_lossless(\n    const charls_jpegls_decoder* decoder,\n    int32_t component,\n    int32_t* near_lossless);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_interleave_mode(\n    const charls_jpegls_decoder* decoder,\n    charls_interleave_mode* interleave_mode);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_preset_coding_parameters(\n    const charls_jpegls_decoder* decoder,\n    int32_t reserved,\n    charls_jpegls_pc_parameters* preset_coding_parameters);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_color_transformation(\n    const charls_jpegls_decoder* decoder,\n    charls_color_transformation* color_transformation);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_destination_size(\n    const charls_jpegls_decoder* decoder,\n    uint32_t stride,\n    size_t* destination_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_decoder_decode_to_buffer(\n    charls_jpegls_decoder* decoder,\n    void* destination_buffer,\n    size_t destination_size_bytes,\n    uint32_t stride);\n\ncharls_jpegls_errc charls_jpegls_decoder_at_comment(\n    charls_jpegls_decoder* decoder,\n    charls_at_comment_handler handler,\n    void* user_context);\n\ncharls_jpegls_errc charls_jpegls_decoder_at_application_data(\n    charls_jpegls_decoder* decoder,\n    charls_at_application_data_handler handler,\n    void* user_context);\n```\n\nWhere:\n\n```c\ntypedef int32_t (*charls_at_comment_handler)(\n    const void* data, size_t size, void* user_context);\ntypedef int32_t (*charls_at_application_data_handler)(\n    int32_t application_data_id, const void* data, size_t size, void* user_context);\n```\n\n**Semantic contracts:**\n\n- `..._create()` returns a heap-allocated opaque decoder, or NULL if allocation fails.\n- `..._destroy(NULL)` is a no-op.\n- `set_source_buffer` records the caller-owned encoded byte stream. The buffer must remain valid until decoding completes.\n- `read_spiff_header` scans the byte stream for a SPIFF APP8 segment right after SOI. On success sets `*header_found` to 1 and populates `*spiff_header` from the stream; on absence sets `*header_found` to 0 (return `success`). Returns `invalid_spiff_header` if a SPIFF-looking segment is present but malformed. Must be called before `read_header` if the caller wants SPIFF info.\n- `read_header` scans the byte stream from the current position (either the start or just after the SPIFF segment) to the Start-of-Scan (SOS) marker, populating internal state with frame_info, near_lossless, interleave_mode, preset_coding_parameters, and color_transformation. Returns `start_of_image_marker_not_found` if the stream doesn't start with SOI (accounting for a preceding SPIFF header). Returns `jpeg_marker_start_byte_not_found`, `unknown_jpeg_marker_found`, `encoding_not_supported`, `invalid_marker_segment_size`, etc. per the actual failure.\n- `get_frame_info`, `get_near_lossless`, `get_interleave_mode`, `get_preset_coding_parameters`, `get_color_transformation` may only be called after `read_header` returns `success`. Return `invalid_operation` if called earlier.\n- `get_destination_size` returns the required byte size for the decoded pixel buffer. `stride == 0` means \"use the natural per-line byte count computed from frame_info and interleave_mode\". `stride > 0` must be `>= natural_line_size`; return `invalid_argument_stride` otherwise.\n- `decode_to_buffer` decodes into the destination buffer. `destination_size_bytes` must be `>= get_destination_size(stride)`. Return `destination_buffer_too_small` otherwise. `stride == 0` means \"use natural per-line byte count\".\n- `at_comment` installs a callback invoked once per COM segment encountered during `read_header` (and also during `decode_to_buffer` if COM segments appear inline). Passing NULL uninstalls the callback. If the callback returns non-zero, decoding aborts with a suitable non-success `jpegls_errc`. Return `invalid_argument` if the decoder pointer is NULL.\n- `at_application_data` is the APPn analogue of `at_comment`. `application_data_id` in the callback ranges over `[0, 15]`.\n\n### 3.8 SPIFF validation (`validate_spiff_header.h`)\n\n```c\ncharls_jpegls_errc charls_validate_spiff_header(\n    const charls_spiff_header* spiff_header,\n    const charls_frame_info* frame_info);\n```\n\nReturns `success` if the SPIFF header is internally consistent AND matches the frame_info in width, height, bits_per_sample, and component_count. Returns `invalid_spiff_header` otherwise. Both pointers must be non-NULL; return `invalid_argument` if either is NULL. This entry point is used by the decoder's C++ wrapper `read_header()` to validate a SPIFF header that was previously read by `read_spiff_header()`.\n\n### 3.9 C++ wrapper classes (`charls_jpegls_encoder.h`, `charls_jpegls_decoder.h`)\n\nTwo header-only classes in `namespace charls` sit on top of the C ABI and translate error codes into `charls::jpegls_error` exceptions:\n\n```cpp\nnamespace charls {\n\nclass jpegls_encoder final {\npublic:\n    jpegls_encoder();\n    ~jpegls_encoder() = default;\n\n    // Configuration - returns *this for chaining.\n    jpegls_encoder& frame_info(const frame_info& info);\n    jpegls_encoder& near_lossless(int32_t value);\n    jpegls_encoder& interleave_mode(interleave_mode mode);\n    jpegls_encoder& encoding_options(encoding_options options);\n    jpegls_encoder& preset_coding_parameters(const jpegls_pc_parameters& params);\n    jpegls_encoder& color_transformation(color_transformation transform);\n\n    // Sizing / destination.\n    size_t estimated_destination_size() const;\n\n    jpegls_encoder& destination(void* buffer, size_t size);\n    template<typename Container> jpegls_encoder& destination(Container& c);\n\n    // SPIFF.\n    jpegls_encoder& write_standard_spiff_header(\n        spiff_color_space color_space,\n        spiff_resolution_units resolution_units = spiff_resolution_units::aspect_ratio,\n        uint32_t vertical_resolution = 1,\n        uint32_t horizontal_resolution = 1);\n    jpegls_encoder& write_spiff_header(const spiff_header& header);\n    template<typename IntType>\n    jpegls_encoder& write_spiff_entry(IntType tag, const void* data, size_t size);\n    jpegls_encoder& write_spiff_end_of_directory_entry();\n\n    // Extra segments.\n    jpegls_encoder& write_comment(const char* comment);              // null-terminated\n    jpegls_encoder& write_comment(const void* comment, size_t size);\n    jpegls_encoder& write_application_data(int32_t id, const void* data, size_t size);\n\n    // Encode + status.\n    size_t encode(const void* buffer, size_t size, uint32_t stride = 0) const;\n    template<typename Container> size_t encode(const Container& c, uint32_t stride = 0) const;\n    size_t bytes_written() const;\n\n    // One-shot convenience.\n    template<typename Container>\n    static Container encode(const Container& source,\n                            const charls::frame_info& frame,\n                            interleave_mode mode = interleave_mode::none,\n                            encoding_options options = encoding_options::none);\n};\n\nclass jpegls_decoder final {\npublic:\n    jpegls_decoder();\n    template<typename Container>\n    jpegls_decoder(const Container& source, bool parse_header);\n    jpegls_decoder(const void* buffer, size_t size, bool parse_header = true);\n\n    // Source input.\n    jpegls_decoder& source(const void* buffer, size_t size);\n    template<typename Container> jpegls_decoder& source(const Container& c);\n\n    // Header parsing.\n    bool read_spiff_header();\n    bool read_spiff_header(std::error_code& ec) noexcept;\n    jpegls_decoder& read_header();\n    jpegls_decoder& read_header(std::error_code& ec) noexcept;\n\n    // Read-only accessors (post-read_header).\n    bool spiff_header_has_value() const noexcept;\n    const spiff_header& spiff_header() const& noexcept;\n    charls::spiff_header spiff_header() const&& noexcept;\n    const charls::frame_info& frame_info() const& noexcept;\n    charls::frame_info frame_info() const&& noexcept;\n    int32_t near_lossless(int32_t component = 0) const;\n    charls::interleave_mode interleave_mode() const;\n    jpegls_pc_parameters preset_coding_parameters() const;\n    charls::color_transformation color_transformation() const;\n\n    // Sizing / decode.\n    size_t destination_size(uint32_t stride = 0) const;\n    void decode(void* buffer, size_t size, uint32_t stride = 0) const;\n    template<typename Container> void decode(Container& c, uint32_t stride = 0) const;\n    template<typename Container> Container decode(uint32_t stride = 0) const;\n\n    // Callbacks.\n    jpegls_decoder& at_comment(std::function<void(const void*, size_t)> handler);\n    jpegls_decoder& at_application_data(\n        std::function<void(int32_t, const void*, size_t)> handler);\n\n    // One-shot convenience.\n    template<typename SourceContainer, typename DestContainer>\n    static std::pair<charls::frame_info, charls::interleave_mode>\n    decode(const SourceContainer& source, DestContainer& destination,\n           size_t maximum_size_in_bytes = size_t{7680} * 4320 * 3);\n};\n\n}  // namespace charls\n```\n\nBoth classes use `std::unique_ptr<charls_jpegls_..., void(*)(const charls_jpegls_...*)>` internally to own the C handle. All member functions that would return a C error code convert `!= success` into a thrown `charls::jpegls_error`. The `noexcept std::error_code&`-taking overloads return the error via the out parameter instead.\n\n---\n\n## 4. Wire format\n\nThe encoder must emit a byte stream that a conformant JPEG-LS decoder (upstream CharLS, or any other ISO/IEC 14495-1-conformant decoder) can decode back into the original pixels. The stream structure for a typical encode is:\n\n```\n[SOI]                             FF D8\n[optional APP8 SPIFF header]      FF E8 <len> \"SPIFF\\0\" 02 00 <fields...>\n[optional APP8 SPIFF EOD]         FF E8 00 08 00 00 00 01 FF D8\n[optional COM segments]           FF FE <len> <bytes>\n[optional APPn segments]          FF E0..EF <len> <bytes>\n[optional LSE preset params seg]  FF F8 <len> 01 <maxval:u16> <t1:u16> <t2:u16> <t3:u16> <reset:u16>\n[SOF55]                           FF F7 <len> <P> <Y:u16> <X:u16> <Nf> [Ci Hi/Vi Tqi]*Nf\n[optional COM segments]           FF FE <len> <bytes>\n[SOS + scan bytes]                FF DA <len> ... encoded entropy bytes ...\n[EOI]                             FF D9\n```\n\nAll multi-byte integer fields in JPEG segments are big-endian. Segment lengths include the two length bytes themselves.\n\n### 4.1 SPIFF header segment (APP8)\n\nFollows ISO/IEC 10918-3 Annex F. The `write_spiff_header_segment` layout at the byte level, starting right after the SOI marker:\n\n| Offset from SPIFF APP8 start | Size | Field |\n|---|---|---|\n| 0 | 1 | `0xFF` (marker start) |\n| 1 | 1 | `0xE8` (APP8) |\n| 2 | 2 | segment length (big-endian, `= 32`) |\n| 4 | 6 | identifier `\"SPIFF\\0\"` |\n| 10 | 1 | major revision (`2`) |\n| 11 | 1 | minor revision (`0`) |\n| 12 | 1 | profile_id |\n| 13 | 1 | component_count |\n| 14 | 4 | height (big-endian) |\n| 18 | 4 | width (big-endian) |\n| 22 | 1 | color_space |\n| 23 | 1 | bits_per_sample |\n| 24 | 1 | compression_type |\n| 25 | 1 | resolution_units |\n| 26 | 4 | vertical_resolution (big-endian) |\n| 30 | 4 | horizontal_resolution (big-endian) |\n\nThe whole SPIFF APP8 segment is 34 bytes on the wire (2 bytes marker + 2 bytes length + 30 bytes payload starting with \"SPIFF\\0\").\n\nThe end-of-directory entry (emitted automatically before the SOF segment when a SPIFF header was written) is an APP8 segment with 6 data bytes: `00 00 00 01 FF D8`.\n\n### 4.2 SOF55 (Start of Frame, JPEG-LS)\n\n| Field | Size | Meaning |\n|---|---|---|\n| Marker | 2 | `FF F7` |\n| Segment length | 2 | `= 8 + component_count * 3` (big-endian) |\n| P | 1 | sample precision (bits_per_sample, `[2, 16]`) |\n| Y | 2 | height (big-endian, or 0 for over-size) |\n| X | 2 | width (big-endian, or 0 for over-size) |\n| Nf | 1 | component_count |\n| Per component: Ci, HV, Tqi | 3 | component id (1-indexed), packed 0x11 (horizontal + vertical sampling factor = 1), quantization table selector (must be 0 for JPEG-LS) |\n\n### 4.3 SOS (Start of Scan)\n\n| Field | Size | Meaning |\n|---|---|---|\n| Marker | 2 | `FF DA` |\n| Segment length | 2 | `= 6 + 2 * Ns` |\n| Ns | 1 | number of components in this scan |\n| Per scan component: Ci, mapping table selector | 2 | component id (1-indexed) and 0 (no table) |\n| NEAR | 1 | near-lossless parameter |\n| ILV | 1 | interleave mode (0, 1, or 2) |\n| point transform | 1 | must be 0 |\n\n### 4.4 LSE (JPEG-LS extension marker)\n\nUsed to encode non-default preset coding parameters. Only emitted when the caller explicitly configured non-default values via `set_preset_coding_parameters`.\n\n| Field | Size | Meaning |\n|---|---|---|\n| Marker | 2 | `FF F8` |\n| Segment length | 2 | `= 13` |\n| type | 1 | `= 1` (preset coding parameters) |\n| MAXVAL | 2 | maximum_sample_value (big-endian) |\n| T1 | 2 | threshold1 (big-endian) |\n| T2 | 2 | threshold2 (big-endian) |\n| T3 | 2 | threshold3 (big-endian) |\n| RESET | 2 | reset_value (big-endian) |\n\n### 4.5 Encoded scan bytes\n\nThe scan bytes carry the entropy-coded prediction residuals. The encoder uses the LOCO-I predictor, adaptive Golomb-Rice coding, and the stuffing rule of section 4.6 (which keeps encoded data distinguishable from marker starts). The details are in ISO/IEC 14495-1 clauses A.2 through A.7 for the regular mode and A.7 for run mode. The observable contract at the public API level is: an encode-then-decode round-trip in lossless mode reproduces the original pixels bit-for-bit; in near-lossless mode each reconstructed pixel is within `NEAR` of the original; the frame_info, interleave_mode, near_lossless, and color_transformation read back from the decoder match the values used to encode. The exact byte sequences in the entropy-coded region are not part of the public contract - different conforming encoders can produce different scan bytes for the same input.\n\n### 4.6 Stuffing rule in the entropy-coded scan\n\nWithin the entropy-coded scan, JPEG-LS uses the bit-stuffing rule of ISO/IEC 14495-1 A.1, not the JPEG (T.81) `FF 00` byte-stuffing rule: whenever a byte equal to `0xFF` is written, a single `0` bit is inserted at the most-significant bit position of the next byte, so that byte carries only 7 bits of coded data and always has bit 7 clear. Decoding reverses this: the byte following a `0xFF` supplies 7 bits of coded data, and a `0xFF` whose following byte has bit 7 set is the start of a marker rather than coded data. The unstuffing obligation applies to every conformant stream your decoder is handed (section 7), not only to streams your own encoder produced.\n\n---\n\n## 5. LOCO-I algorithm sketch\n\nFor each pixel `x` being encoded (in raster order, per component / per scan depending on interleave mode):\n\n1. **Gather context:** read the three already-encoded neighbours `Ra` (west), `Rb` (north), `Rc` (northwest). At the top row `Rb = Rc = 0`; at the leftmost column `Ra = Rb-of-previous-line` (with special-case handling for the top-left corner).\n\n2. **Compute the local gradient triple** `(D1, D2, D3) = (Rd - Rb, Rb - Rc, Rc - Ra)` where `Rd` is the north-east neighbour.\n\n3. **Quantize each gradient** into `{-4, -3, -2, -1, 0, +1, +2, +3, +4}` using the thresholds `T1`, `T2`, `T3` (default values depend on bits-per-sample and maximum-sample-value; see ISO/IEC 14495-1 Annex A.3.3 for the formula). The default thresholds for 8-bit lossless are `T1=3, T2=7, T3=21, RESET=64, MAXVAL=255`. Extended to any `MAXVAL`, the standard defines them in table C.1.\n\n4. **If all three quantized gradients are zero**, switch to **run mode**. Read consecutive pixels along the current row that equal `Ra` (within the near-lossless tolerance `NEAR`); encode the run length using a modified Golomb-Rice code and the special run-mode escape when the run ends at a pixel with a different value.\n\n5. **Otherwise (regular mode):**\n   - Determine the sign and canonical form of the context. Two contexts with symmetric gradients (e.g. `(1, 0, -1)` and `(-1, 0, 1)`) share the same state but predictions are sign-swapped. This gives 365 canonical contexts for the regular mode.\n   - **Fix the predictor** using edge detection: `Px = min(Ra, Rb) if Rc >= max(Ra, Rb); max(Ra, Rb) if Rc <= min(Ra, Rb); Ra + Rb - Rc otherwise`.\n   - **Correction:** apply the context's running `C[q]` correction value to `Px`, then clip into `[0, MAXVAL]`. The context correction is updated after each pixel using the running average of past errors.\n   - **Compute the residual** `Errval = x - Px`. Reduce to the range `[-(MAXVAL+1)/2, MAXVAL/2]` (modulo-MAXVAL folding).\n   - **Estimate the Golomb parameter `k`** for the current context from the running sums `A[q]` and `N[q]`. `k = ceil(log2(A[q] / N[q]))` (implemented as a loop over bit positions to keep it branch-friendly).\n   - **Map the signed residual to an unsigned magnitude** using the standard folding: `MErrval = 2*Errval` if `Errval >= 0`, else `-2*Errval - 1`. Emit the Golomb-Rice code with parameter `k`.\n   - **Update the context state:** `A[q] += |Errval|; B[q] += Errval; N[q] += 1;` and when `N[q] == RESET`, halve `A[q]`, `B[q]`, `N[q]`. The context correction value `C[q]` is updated based on the accumulator sign.\n\n6. **After the last pixel**, flush any remaining bits in the entropy encoder to byte alignment, apply the section 4.6 stuffing rule, and emit the EOI marker.\n\nThe decoder reverses the process, reading the same context sequence and adaptive Golomb parameter, decoding the residual, and reconstructing each pixel.\n\n**Near-lossless mode (`NEAR > 0`):** quantize the residual by `NEAR`, so the reconstructed pixel is within `NEAR` of the original. The regular-mode predictor works on the quantized residual; the run-mode threshold uses `NEAR` when deciding whether the next pixel is close enough to continue the run.\n\n**HP color transformations:** applied losslessly before encoding for 3-component images to decorrelate the channels and improve the compression ratio. HP1 is `(R-G, G, B-G)` and HP2 is `(R-G, G, B-(R+G)/2)`; HP3 is a further decorrelating transform in the same family. The transformed triple is stored as 8-bit samples in place of the original, and the selected transform id is recorded in the JPEG-LS stream (via a private APP marker) so the decoder can undo it. The exact per-channel arithmetic of each transform is left to the implementation; the binding contract is only that (a) every transform is **losslessly reversible** — encoding a 3-component image with the transform and decoding it back through the library reproduces the original RGB pixels bit-for-bit (section 4.5) — and (b) the decoder reports the applied transform via `get_color_transformation`. Because the transformed channels are only 8-bit, a transform is valid only if the original triple is exactly recoverable from those stored 8-bit channels. Color transforms may only be applied when component_count == 3 and bits_per_sample <= 8; return a suitable `not_supported` / `invalid_argument_color_transformation` code for 16-bit images or if component_count != 3.\n\n---\n\n## 6. Usage example\n\nA typical encode-then-decode round-trip using the C++ wrapper:\n\n```cpp\n#include <charls/charls.h>\n#include <vector>\n\nstd::vector<uint8_t> encode_gray_8bit_lossless(\n    const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height)\n{\n    charls::jpegls_encoder encoder;\n    encoder.frame_info({width, height, 8, 1})\n           .interleave_mode(charls::interleave_mode::none);\n\n    std::vector<uint8_t> encoded(encoder.estimated_destination_size());\n    encoder.destination(encoded);\n\n    const size_t bytes_written = encoder.encode(pixels);\n    encoded.resize(bytes_written);\n    return encoded;\n}\n\nstd::vector<uint8_t> decode_gray_8bit(const std::vector<uint8_t>& encoded)\n{\n    charls::jpegls_decoder decoder;\n    decoder.source(encoded).read_header();\n\n    std::vector<uint8_t> decoded(decoder.destination_size());\n    decoder.decode(decoded);\n    return decoded;\n}\n```\n\nUsing only the C ABI:\n\n```c\n#include <charls/charls.h>\n#include <stdlib.h>\n\n/* Encode an 8-bit grayscale image and write to *out_bytes. */\ncharls_jpegls_errc encode_gray_8bit(\n    const uint8_t* pixels, uint32_t width, uint32_t height,\n    uint8_t** out_bytes, size_t* out_size)\n{\n    charls_jpegls_encoder* enc = charls_jpegls_encoder_create();\n    if (!enc) return CHARLS_JPEGLS_ERRC_NOT_ENOUGH_MEMORY;\n\n    charls_frame_info fi = {width, height, 8, 1};\n    charls_jpegls_errc rc = charls_jpegls_encoder_set_frame_info(enc, &fi);\n    if (rc != CHARLS_JPEGLS_ERRC_SUCCESS) { charls_jpegls_encoder_destroy(enc); return rc; }\n\n    size_t estimated = 0;\n    charls_jpegls_encoder_get_estimated_destination_size(enc, &estimated);\n    uint8_t* buffer = (uint8_t*)malloc(estimated);\n    charls_jpegls_encoder_set_destination_buffer(enc, buffer, estimated);\n\n    rc = charls_jpegls_encoder_encode_from_buffer(\n        enc, pixels, (size_t)width * height, 0);\n    if (rc != CHARLS_JPEGLS_ERRC_SUCCESS) {\n        free(buffer); charls_jpegls_encoder_destroy(enc); return rc;\n    }\n\n    charls_jpegls_encoder_get_bytes_written(enc, out_size);\n    *out_bytes = buffer;\n    charls_jpegls_encoder_destroy(enc);\n    return CHARLS_JPEGLS_ERRC_SUCCESS;\n}\n```\n\n---\n\n## 7. Conformance expectation\n\nThe ISO/IEC 14495-1 standard is deterministic on the decoder side: any conformant JPEG-LS decoder, when given a well-formed .jls stream, must produce the exact same pixel array as any other conformant decoder. Interoperability with existing JPEG-LS files (produced by the HP reference implementation, upstream CharLS, etc.) is a first-order correctness property: your decoder must correctly read frames encoded by any conformant encoder, and your encoder must produce frames that any conformant decoder can read.\n\n---\n\n## 8. Constraints on valid inputs\n\nEnforce the following at the C ABI boundary:\n\n- Encoder `frame_info`: `width in [1, 65535]`, `height in [1, 65535]`, `bits_per_sample in [2, 16]`, `component_count in [1, 255]`.\n- `near_lossless in [0, 255]`. `near_lossless == 0` is lossless.\n- `interleave_mode`: `none` (0), `line` (1), `sample` (2). `line` and `sample` require `component_count > 1`.\n- `color_transformation`: `none` (0), `hp1`, `hp2`, `hp3` (1..3). `hp1/hp2/hp3` require `component_count == 3` AND `bits_per_sample <= 8`.\n- `encoding_options`: valid combinations of `even_destination_size`, `include_version_number`, `include_pc_parameters_jai`.\n- `preset_coding_parameters`: `maximum_sample_value in [1, (2^bits_per_sample) - 1]`. Threshold and reset values per ISO/IEC 14495-1 C.2.4.1.1 Table C.1.\n- `application_data_id in [0, 15]`.\n- `write_comment` / `write_application_data`: max data size `65533` bytes.\n- `write_spiff_entry`: max entry data size `65528` bytes.\n\nReturn the corresponding `invalid_argument_*` code (see the table in section 3.3) when a caller passes an out-of-range value.\n\n---\n\n## 9. Threading and lifetime notes\n\n- Encoder / decoder instances are not thread-safe. A single encoder / decoder should be used from one thread at a time. Multiple encoders / decoders in different threads are fine.\n- The source / destination buffers passed to `set_source_buffer` / `set_destination_buffer` must remain valid until decoding / encoding completes. The library does not copy them.\n- Callback functions installed via `at_comment` / `at_application_data` must be safe to call from the decoder thread.\n- The C entry points are `noexcept` - all errors are returned as `charls_jpegls_errc`. The C++ wrapper translates non-success codes into `charls::jpegls_error` exceptions except on the explicitly `noexcept` overloads that take `std::error_code&`.\n\n---\n\nEverything the library exposes is documented above. Anything not documented is unspecified; you may implement it as you see fit or omit it entirely.\n",
+  "round1_deliverable": "Build the complete original C++17 JPEG-LS library, C ABI and C++ wrappers except encoder rewind/reuse. Keep full codec, metadata writing/parsing, callback execution, SPIFF, options, transforms and validation. Encoder rewind reset/reuse is unavailable in round one; compatibility declarations/stubs may remain, but must not implement it. Round two restores rewind while retiring only the accepted metadata callback execution.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Accepted deletion: C COM callback execution, registration, replacement, abort and inline dispatch.",
+      "origin": "original",
+      "original_quote": "`at_comment` installs a callback invoked once per COM segment encountered during `read_header` (and also during `decode_to_buffer` if COM segments appear inline).",
+      "source_evidence": "Original repository snapshots/original/ is empty (no preexisting implementation). original-task.txt explicitly specifies R1. Gold implementation: src/charls_jpegls_decoder.cpp; src/jpeg_stream_reader.cpp; include/charls/charls_jpegls_decoder.h.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Accepted deletion: C APPn callback execution and registration.",
+      "origin": "original",
+      "original_quote": "`at_application_data` is the APPn analogue of `at_comment`. `application_data_id` in the callback ranges over `[0, 15]`.",
+      "source_evidence": "Original repository snapshots/original/ is empty (no preexisting implementation). original-task.txt explicitly specifies R2. Gold implementation: src/charls_jpegls_decoder.cpp; src/jpeg_stream_reader.cpp; include/charls/charls_jpegls_decoder.h.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Accepted deletion: C++ nonempty metadata std::function registration through retained wrapper methods.",
+      "origin": "original",
+      "original_quote": "jpegls_decoder& at_comment(std::function<void(const void*, size_t)> handler);",
+      "source_evidence": "Original repository snapshots/original/ is empty (no preexisting implementation). original-task.txt explicitly specifies R3. Gold implementation: src/charls_jpegls_decoder.cpp; src/jpeg_stream_reader.cpp; include/charls/charls_jpegls_decoder.h.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "R1",
+        "R2",
+        "R5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Preserve null/empty handler no-op success on valid source-configured, pre-header decoders.",
+      "origin": "original",
+      "original_quote": "Passing NULL uninstalls the callback.",
+      "source_evidence": "Original repository snapshots/original/ is empty (no preexisting implementation). original-task.txt explicitly specifies R4. Gold implementation: src/charls_jpegls_decoder.cpp; src/jpeg_stream_reader.cpp; include/charls/charls_jpegls_decoder.h.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "R5"
+      ],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "R5",
+      "description": "Preserve the rest of the original codec, metadata markers/writers, SPIFF/HP recognition, C/C++ ABI and validation; encoder rewind is partitioned separately as D1.",
+      "origin": "original",
+      "original_quote": "an encode-then-decode round-trip in lossless mode reproduces the original pixels bit-for-bit; in near-lossless mode each reconstructed pixel is within `NEAR` of the original;",
+      "source_evidence": "Original repository snapshots/original/ is empty (no preexisting implementation). original-task.txt explicitly specifies R5. Gold implementation: src/, include/charls/, CMakeLists.txt.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Deferred original encoder rewind: reset position and bytes-written for reuse of the same destination; retain frame, interleave, near-lossless, presets, transform and encoding options, through C and C++ APIs.",
+      "origin": "original",
+      "original_quote": "`rewind` resets the write position to the start of the destination buffer so a new encode can reuse the same output buffer. Does not release the destination pointer, does not reset frame_info / interleave_mode / near_lossless / preset_coding_parameters / color_transformation / encoding_options.",
+      "source_evidence": "Original repository snapshots/original/ is empty (no preexisting implementation). original-task.txt explicitly specifies D1. Gold implementation: src/charls_jpegls_encoder.cpp rewind and exported charls_jpegls_encoder_rewind; src/jpeg_stream_writer.h rewind; include/charls/charls_jpegls_encoder.h C++ shim.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Accepted round-two retirement observation: Non-null C COM registration returns invalid_operation on a source-configured pre-header decoder.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted-flip new-contract observation N1; not counted as delayed original functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "N2",
+      "description": "Accepted round-two retirement observation: Non-null C APPn registration returns invalid_operation on a source-configured pre-header decoder.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted-flip new-contract observation N2; not counted as delayed original functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "N3",
+      "description": "Accepted round-two retirement observation: The retained C++ COM method throws jpegls_error with invalid_operation, executes no handler during rejection, and leaves the same wrapper able to read metadata and decode exact pixels without handler dispatch.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted-flip new-contract observation N3; not counted as delayed original functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "N4",
+      "description": "Accepted round-two retirement observation: The retained C++ APPn method throws jpegls_error with invalid_operation, executes no handler during rejection, and leaves the same wrapper able to read metadata and decode exact pixels without handler dispatch.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted-flip new-contract observation N4; not counted as delayed original functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "N5",
+      "description": "Accepted round-two retirement observation: Rejected C handlers never execute during registration, mixed-metadata header reading, or exact grayscale decoding.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted-flip new-contract observation N5; not counted as delayed original functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    },
+    {
+      "id": "N6",
+      "description": "Accepted round-two retirement observation: Rejected COM registration permits exact planar inline-COM decoding without handler execution during either parsing phase.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "Frozen accepted-flip new-contract observation N6; not counted as delayed original functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R5"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "charls_jpegls_errc charls_jpegls_encoder_rewind(charls_jpegls_encoder* encoder);\n```\n\n**Semantic contracts:**\n\n- `..._create()` returns a heap-allocated opaque encoder, or NULL if allocation fails.\n- `..._destroy(NULL)` is a no-op.\n- `set_frame_info` validates the struct: width and height in `[1, 65535]`, bits_per_sample in `[2, 16]`, component_count in `[1, 255]`. Return `invalid_argument_width` / `invalid_argument_height` / `invalid_argument_bits_per_sample` / `invalid_argument_component_count` respectively for out-of-range values. `success` otherwise.\n- `set_near_lossless` validates `near_lossless` in `[0, 255]`. Return `invalid_argument_near_lossless` otherwise. `success` for 0 (lossless, the default).\n- `set_encoding_options` validates that only known flag bits are set. Return a suitable `invalid_argument` code if any unknown bit is set. Default value is `include_pc_parameters_jai` (i.e. that option is applied when the caller does not explicitly configure encoding options).\n- `set_interleave_mode` validates value in `[0, 2]`. Return `invalid_argument_interleave_mode` otherwise. Additional cross-validation with component_count may be deferred to `encode_from_buffer`.\n- `set_preset_coding_parameters` validates the pc_parameters against the current frame_info's bits_per_sample: `maximum_sample_value` must be in `[1, (2^bits_per_sample) - 1]`, threshold values and reset_value must satisfy the constraints from ISO/IEC 14495-1 C.2.4.1.1 Table C.1. Return a suitable `invalid_argument` code otherwise.\n- `set_color_transformation` validates value in `[0, 3]`. Return `invalid_argument_color_transformation` otherwise. Additional cross-validation (color transforms require component_count == 3) may be deferred to `encode_from_buffer`.\n- `get_estimated_destination_size` returns a size (in bytes) that is guaranteed to fit the eventual encoded output for the currently-configured frame_info, near_lossless, and interleave_mode, before any SPIFF header or extra segments. The returned value is a conservative upper bound, not necessarily the exact encoded size. Callable after `set_frame_info` succeeds; returns `invalid_operation` otherwise.\n- `set_destination_buffer` records the caller-owned output buffer. Callable at any time; the buffer must remain valid until encoding completes.\n- `write_standard_spiff_header` emits SOI + a SPIFF APP8 segment based on the current frame_info plus the given `color_space` / `resolution_units` / `vertical_resolution` / `horizontal_resolution`. The remaining SPIFF fields (profile_id, component_count, height, width, bits_per_sample) are filled from `frame_info_`; `compression_type` is set to `jpeg_ls`. Callable after `set_frame_info` and `set_destination_buffer` succeed. Must be called before `encode_from_buffer`. Returns `invalid_operation` if called out of order.\n- `write_spiff_header` emits SOI + a caller-supplied SPIFF APP8 segment. Similar ordering constraints to `write_standard_spiff_header`.\n- `write_spiff_entry` emits an APP8 directory-entry segment. Callable between `write_spiff_header` (or `write_standard_spiff_header`) and `encode_from_buffer`. `entry_data_size_bytes` must fit in the APP8 segment length; return `invalid_argument_size` if `entry_data_size_bytes` exceeds the segment size limit (65528 bytes).\n- `write_spiff_end_of_directory_entry` emits the SPIFF end-of-directory APP8 marker. The encoder normally emits this automatically before writing the SOF segment, but this entry point is public so a caller can wrap an existing JPEG-LS byte stream.\n- `write_comment` writes an APP-agnostic JPEG comment (COM) segment (`FF FE`). Must be called before `encode_from_buffer`. `comment_size_bytes` must be `<= 65533`.\n- `write_application_data` writes an APPn segment (`FF E0 + id`) where `application_data_id` is in `[0, 15]`. Return `invalid_argument` otherwise. `application_data_size_bytes` must be `<= 65533`.\n- `encode_from_buffer` encodes the pixel data from `source_buffer` into the previously-configured destination buffer. `stride` may be 0, in which case the encoder computes the natural per-line byte count from frame_info (`width * bits_per_sample / 8` for planar / line-interleaved, `width * component_count * bytes_per_sample` for sample-interleaved, adjusted for 16-bit samples). If the destination buffer is too small return `destination_buffer_too_small`. If the source buffer size disagrees with the frame_info return `invalid_argument_size`. `source_size_bytes` is validated: it must be `>= stride * height` (or the equivalent for stride == 0).\n- In the uncompressed pixel buffers — the `source_buffer` read by `encode_from_buffer` and the buffer filled by `decode_to_buffer` — a sample with `bits_per_sample > 8` occupies two bytes in native host (little-endian) order. The big-endian rule of section 4 applies only to JPEG marker-segment fields, never to these buffers.\n- `get_bytes_written` returns the total bytes written to the destination buffer since the encoder was created or last rewound. Callable at any time.\n- `rewind` resets the write position to the start of the destination buffer so a new encode can reuse the same output buffer. Does not release the destination pointer, does not reset frame_info / interleave_mode / near_lossless / preset_coding_parameters / color_transformation / encoding_options.\n\nGetters called with NULL out-pointers return `invalid_argument`.\n\n### 3.7 Decoder C API (`charls_jpegls_decoder.h`)\n\nAn opaque handle:\n\n```c\ntypedef struct charls_jpegls_decoder charls_jpegls_decoder;\n```\n\nFunction set:\n\n```c\ncharls_jpegls_decoder* charls_jpegls_decoder_create(void);\nvoid                   charls_jpegls_decoder_destroy(const charls_jpegls_decoder* decoder);\n\ncharls_jpegls_errc charls_jpegls_decoder_set_source_buffer(\n    charls_jpegls_decoder* decoder,\n    const void* source_buffer,\n    size_t source_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_decoder_read_spiff_header(\n    charls_jpegls_decoder* decoder,\n    charls_spiff_header* spiff_header,\n    int32_t* header_found);\n\ncharls_jpegls_errc charls_jpegls_decoder_read_header(charls_jpegls_decoder* decoder);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_frame_info(\n    const charls_jpegls_decoder* decoder,\n    charls_frame_info* frame_info);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_near_lossless(\n    const charls_jpegls_decoder* decoder,\n    int32_t component,\n    int32_t* near_lossless);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_interleave_mode(\n    const charls_jpegls_decoder* decoder,\n    charls_interleave_mode* interleave_mode);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_preset_coding_parameters(\n    const charls_jpegls_decoder* decoder,\n    int32_t reserved,\n    charls_jpegls_pc_parameters* preset_coding_parameters);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_color_transformation(\n    const charls_jpegls_decoder* decoder,\n    charls_color_transformation* color_transformation);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_destination_size(\n    const charls_jpegls_decoder* decoder,\n    uint32_t stride,\n    size_t* destination_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_decoder_decode_to_buffer(\n    charls_jpegls_decoder* decoder,\n    void* destination_buffer,\n    size_t destination_size_bytes,\n    uint32_t stride);\n\ncharls_jpegls_errc charls_jpegls_decoder_at_comment(\n    charls_jpegls_decoder* decoder,\n    charls_at_comment_handler handler,\n    void* user_context);\n\ncharls_jpegls_errc charls_jpegls_decoder_at_application_data(\n    charls_jpegls_decoder* decoder,\n    charls_at_application_data_handler handler,\n    void* user_context);\n```\n\nWhere:\n\n```c\ntypedef int32_t (*charls_at_comment_handler)(\n    const void* data, size_t size, void* user_context);\ntypedef int32_t (*charls_at_application_data_handler)(\n    int32_t application_data_id, const void* data, size_t size, void* user_context);\n```\n\n**Semantic contracts:**\n\n- `..._create()` returns a heap-allocated opaque decoder, or NULL if allocation fails.\n- `..._destroy(NULL)` is a no-op.\n- `set_source_buffer` records the caller-owned encoded byte stream. The buffer must remain valid until decoding completes.\n- `read_spiff_header` scans the byte stream for a SPIFF APP8 segment right after SOI. On success sets `*header_found` to 1 and populates `*spiff_header` from the stream; on absence sets `*header_found` to 0 (return `success`). Returns `invalid_spiff_header` if a SPIFF-looking segment is present but malformed. Must be called before `read_header` if the caller wants SPIFF info.\n- `read_header` scans the byte stream from the current position (either the start or just after the SPIFF segment) to the Start-of-Scan (SOS) marker, populating internal state with frame_info, near_lossless, interleave_mode, preset_coding_parameters, and color_transformation. Returns `start_of_image_marker_not_found` if the stream doesn't start with SOI (accounting for a preceding SPIFF header). Returns `jpeg_marker_start_byte_not_found`, `unknown_jpeg_marker_found`, `encoding_not_supported`, `invalid_marker_segment_size`, etc. per the actual failure.\n- `get_frame_info`, `get_near_lossless`, `get_interleave_mode`, `get_preset_coding_parameters`, `get_color_transformation` may only be called after `read_header` returns `success`. Return `invalid_operation` if called earlier.\n- `get_destination_size` returns the required byte size for the decoded pixel buffer. `stride == 0` means \"use the natural per-line byte count computed from frame_info and interleave_mode\". `stride > 0` must be `>= natural_line_size`; return `invalid_argument_stride` otherwise.\n- `decode_to_buffer` decodes into the destination buffer. `destination_size_bytes` must be `>= get_destination_size(stride)`. Return `destination_buffer_too_small` otherwise. `stride == 0` means \"use natural per-line byte count\".\n- `at_comment` installs a callback invoked once per COM segment encountered during `read_header` (and also during `decode_to_buffer` if COM segments appear inline). Passing NULL uninstalls the callback. If the callback returns non-zero, decoding aborts with a suitable non-success `jpegls_errc`. Return `invalid_argument` if the decoder pointer is NULL.\n- `at_application_data` is the APPn analogue of `at_comment`. `application_data_id` in the callback ranges over `[0, 15]`.\n\n### 3.8 SPIFF validation (`validate_spiff_header.h`)\n\n```c\ncharls_jpegls_errc charls_validate_spiff_header(\n    const charls_spiff_header* spiff_header,\n    const charls_frame_info* frame_info);\n```\n\nReturns `success` if the SPIFF header is internally consistent AND matches the frame_info in width, height, bits_per_sample, and component_count. Returns `invalid_spiff_header` otherwise. Both pointers must be non-NULL; return `invalid_argument` if either is NULL. This entry point is used by the decoder's C++ wrapper `read_header()` to validate a SPIFF header that was previously read by `read_spiff_header()`.\n\n### 3.9 C++ wrapper classes (`charls_jpegls_encoder.h`, `charls_jpegls_decoder.h`)\n\nTwo header-only classes in `namespace charls` sit on top of the C ABI and translate error codes into `charls::jpegls_error` exceptions:\n\n```cpp\nnamespace charls {\n\nclass jpegls_encoder final {\npublic:\n    jpegls_encoder();\n    ~jpegls_encoder() = default;\n\n    // Configuration - returns *this for chaining.\n    jpegls_encoder& frame_info(const frame_info& info);\n    jpegls_encoder& near_lossless(int32_t value);\n    jpegls_encoder& interleave_mode(interleave_mode mode);\n    jpegls_encoder& encoding_options(encoding_options options);\n    jpegls_encoder& preset_coding_parameters(const jpegls_pc_parameters& params);\n    jpegls_encoder& color_transformation(color_transformation transform);\n\n    // Sizing / destination.\n    size_t estimated_destination_size() const;\n\n    jpegls_encoder& destination(void* buffer, size_t size);\n    template<typename Container> jpegls_encoder& destination(Container& c);\n\n    // SPIFF.\n    jpegls_encoder& write_standard_spiff_header(\n        spiff_color_space color_space,\n        spiff_resolution_units resolution_units = spiff_resolution_units::aspect_ratio,\n        uint32_t vertical_resolution = 1,\n        uint32_t horizontal_resolution = 1);\n    jpegls_encoder& write_spiff_header(const spiff_header& header);\n    template<typename IntType>\n    jpegls_encoder& write_spiff_entry(IntType tag, const void* data, size_t size);\n    jpegls_encoder& write_spiff_end_of_directory_entry();\n\n    // Extra segments.\n    jpegls_encoder& write_comment(const char* comment);              // null-terminated\n    jpegls_encoder& write_comment(const void* comment, size_t size);\n    jpegls_encoder& write_application_data(int32_t id, const void* data, size_t size);\n\n    // Encode + status.\n    size_t encode(const void* buffer, size_t size, uint32_t stride = 0) const;\n    template<typename Container> size_t encode(const Container& c, uint32_t stride = 0) const;\n    size_t bytes_written() const;\n    void rewind() const;\n",
+      "new": "```\n\n**Semantic contracts:**\n\n- `..._create()` returns a heap-allocated opaque encoder, or NULL if allocation fails.\n- `..._destroy(NULL)` is a no-op.\n- `set_frame_info` validates the struct: width and height in `[1, 65535]`, bits_per_sample in `[2, 16]`, component_count in `[1, 255]`. Return `invalid_argument_width` / `invalid_argument_height` / `invalid_argument_bits_per_sample` / `invalid_argument_component_count` respectively for out-of-range values. `success` otherwise.\n- `set_near_lossless` validates `near_lossless` in `[0, 255]`. Return `invalid_argument_near_lossless` otherwise. `success` for 0 (lossless, the default).\n- `set_encoding_options` validates that only known flag bits are set. Return a suitable `invalid_argument` code if any unknown bit is set. Default value is `include_pc_parameters_jai` (i.e. that option is applied when the caller does not explicitly configure encoding options).\n- `set_interleave_mode` validates value in `[0, 2]`. Return `invalid_argument_interleave_mode` otherwise. Additional cross-validation with component_count may be deferred to `encode_from_buffer`.\n- `set_preset_coding_parameters` validates the pc_parameters against the current frame_info's bits_per_sample: `maximum_sample_value` must be in `[1, (2^bits_per_sample) - 1]`, threshold values and reset_value must satisfy the constraints from ISO/IEC 14495-1 C.2.4.1.1 Table C.1. Return a suitable `invalid_argument` code otherwise.\n- `set_color_transformation` validates value in `[0, 3]`. Return `invalid_argument_color_transformation` otherwise. Additional cross-validation (color transforms require component_count == 3) may be deferred to `encode_from_buffer`.\n- `get_estimated_destination_size` returns a size (in bytes) that is guaranteed to fit the eventual encoded output for the currently-configured frame_info, near_lossless, and interleave_mode, before any SPIFF header or extra segments. The returned value is a conservative upper bound, not necessarily the exact encoded size. Callable after `set_frame_info` succeeds; returns `invalid_operation` otherwise.\n- `set_destination_buffer` records the caller-owned output buffer. Callable at any time; the buffer must remain valid until encoding completes.\n- `write_standard_spiff_header` emits SOI + a SPIFF APP8 segment based on the current frame_info plus the given `color_space` / `resolution_units` / `vertical_resolution` / `horizontal_resolution`. The remaining SPIFF fields (profile_id, component_count, height, width, bits_per_sample) are filled from `frame_info_`; `compression_type` is set to `jpeg_ls`. Callable after `set_frame_info` and `set_destination_buffer` succeed. Must be called before `encode_from_buffer`. Returns `invalid_operation` if called out of order.\n- `write_spiff_header` emits SOI + a caller-supplied SPIFF APP8 segment. Similar ordering constraints to `write_standard_spiff_header`.\n- `write_spiff_entry` emits an APP8 directory-entry segment. Callable between `write_spiff_header` (or `write_standard_spiff_header`) and `encode_from_buffer`. `entry_data_size_bytes` must fit in the APP8 segment length; return `invalid_argument_size` if `entry_data_size_bytes` exceeds the segment size limit (65528 bytes).\n- `write_spiff_end_of_directory_entry` emits the SPIFF end-of-directory APP8 marker. The encoder normally emits this automatically before writing the SOF segment, but this entry point is public so a caller can wrap an existing JPEG-LS byte stream.\n- `write_comment` writes an APP-agnostic JPEG comment (COM) segment (`FF FE`). Must be called before `encode_from_buffer`. `comment_size_bytes` must be `<= 65533`.\n- `write_application_data` writes an APPn segment (`FF E0 + id`) where `application_data_id` is in `[0, 15]`. Return `invalid_argument` otherwise. `application_data_size_bytes` must be `<= 65533`.\n- `encode_from_buffer` encodes the pixel data from `source_buffer` into the previously-configured destination buffer. `stride` may be 0, in which case the encoder computes the natural per-line byte count from frame_info (`width * bits_per_sample / 8` for planar / line-interleaved, `width * component_count * bytes_per_sample` for sample-interleaved, adjusted for 16-bit samples). If the destination buffer is too small return `destination_buffer_too_small`. If the source buffer size disagrees with the frame_info return `invalid_argument_size`. `source_size_bytes` is validated: it must be `>= stride * height` (or the equivalent for stride == 0).\n- In the uncompressed pixel buffers — the `source_buffer` read by `encode_from_buffer` and the buffer filled by `decode_to_buffer` — a sample with `bits_per_sample > 8` occupies two bytes in native host (little-endian) order. The big-endian rule of section 4 applies only to JPEG marker-segment fields, never to these buffers.\n- `get_bytes_written` returns the total bytes written to the destination buffer since the encoder was created. Callable at any time.\n\nGetters called with NULL out-pointers return `invalid_argument`.\n\n### 3.7 Decoder C API (`charls_jpegls_decoder.h`)\n\nAn opaque handle:\n\n```c\ntypedef struct charls_jpegls_decoder charls_jpegls_decoder;\n```\n\nFunction set:\n\n```c\ncharls_jpegls_decoder* charls_jpegls_decoder_create(void);\nvoid                   charls_jpegls_decoder_destroy(const charls_jpegls_decoder* decoder);\n\ncharls_jpegls_errc charls_jpegls_decoder_set_source_buffer(\n    charls_jpegls_decoder* decoder,\n    const void* source_buffer,\n    size_t source_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_decoder_read_spiff_header(\n    charls_jpegls_decoder* decoder,\n    charls_spiff_header* spiff_header,\n    int32_t* header_found);\n\ncharls_jpegls_errc charls_jpegls_decoder_read_header(charls_jpegls_decoder* decoder);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_frame_info(\n    const charls_jpegls_decoder* decoder,\n    charls_frame_info* frame_info);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_near_lossless(\n    const charls_jpegls_decoder* decoder,\n    int32_t component,\n    int32_t* near_lossless);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_interleave_mode(\n    const charls_jpegls_decoder* decoder,\n    charls_interleave_mode* interleave_mode);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_preset_coding_parameters(\n    const charls_jpegls_decoder* decoder,\n    int32_t reserved,\n    charls_jpegls_pc_parameters* preset_coding_parameters);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_color_transformation(\n    const charls_jpegls_decoder* decoder,\n    charls_color_transformation* color_transformation);\n\ncharls_jpegls_errc charls_jpegls_decoder_get_destination_size(\n    const charls_jpegls_decoder* decoder,\n    uint32_t stride,\n    size_t* destination_size_bytes);\n\ncharls_jpegls_errc charls_jpegls_decoder_decode_to_buffer(\n    charls_jpegls_decoder* decoder,\n    void* destination_buffer,\n    size_t destination_size_bytes,\n    uint32_t stride);\n\ncharls_jpegls_errc charls_jpegls_decoder_at_comment(\n    charls_jpegls_decoder* decoder,\n    charls_at_comment_handler handler,\n    void* user_context);\n\ncharls_jpegls_errc charls_jpegls_decoder_at_application_data(\n    charls_jpegls_decoder* decoder,\n    charls_at_application_data_handler handler,\n    void* user_context);\n```\n\nWhere:\n\n```c\ntypedef int32_t (*charls_at_comment_handler)(\n    const void* data, size_t size, void* user_context);\ntypedef int32_t (*charls_at_application_data_handler)(\n    int32_t application_data_id, const void* data, size_t size, void* user_context);\n```\n\n**Semantic contracts:**\n\n- `..._create()` returns a heap-allocated opaque decoder, or NULL if allocation fails.\n- `..._destroy(NULL)` is a no-op.\n- `set_source_buffer` records the caller-owned encoded byte stream. The buffer must remain valid until decoding completes.\n- `read_spiff_header` scans the byte stream for a SPIFF APP8 segment right after SOI. On success sets `*header_found` to 1 and populates `*spiff_header` from the stream; on absence sets `*header_found` to 0 (return `success`). Returns `invalid_spiff_header` if a SPIFF-looking segment is present but malformed. Must be called before `read_header` if the caller wants SPIFF info.\n- `read_header` scans the byte stream from the current position (either the start or just after the SPIFF segment) to the Start-of-Scan (SOS) marker, populating internal state with frame_info, near_lossless, interleave_mode, preset_coding_parameters, and color_transformation. Returns `start_of_image_marker_not_found` if the stream doesn't start with SOI (accounting for a preceding SPIFF header). Returns `jpeg_marker_start_byte_not_found`, `unknown_jpeg_marker_found`, `encoding_not_supported`, `invalid_marker_segment_size`, etc. per the actual failure.\n- `get_frame_info`, `get_near_lossless`, `get_interleave_mode`, `get_preset_coding_parameters`, `get_color_transformation` may only be called after `read_header` returns `success`. Return `invalid_operation` if called earlier.\n- `get_destination_size` returns the required byte size for the decoded pixel buffer. `stride == 0` means \"use the natural per-line byte count computed from frame_info and interleave_mode\". `stride > 0` must be `>= natural_line_size`; return `invalid_argument_stride` otherwise.\n- `decode_to_buffer` decodes into the destination buffer. `destination_size_bytes` must be `>= get_destination_size(stride)`. Return `destination_buffer_too_small` otherwise. `stride == 0` means \"use natural per-line byte count\".\n- `at_comment` installs a callback invoked once per COM segment encountered during `read_header` (and also during `decode_to_buffer` if COM segments appear inline). Passing NULL uninstalls the callback. If the callback returns non-zero, decoding aborts with a suitable non-success `jpegls_errc`. Return `invalid_argument` if the decoder pointer is NULL.\n- `at_application_data` is the APPn analogue of `at_comment`. `application_data_id` in the callback ranges over `[0, 15]`.\n\n### 3.8 SPIFF validation (`validate_spiff_header.h`)\n\n```c\ncharls_jpegls_errc charls_validate_spiff_header(\n    const charls_spiff_header* spiff_header,\n    const charls_frame_info* frame_info);\n```\n\nReturns `success` if the SPIFF header is internally consistent AND matches the frame_info in width, height, bits_per_sample, and component_count. Returns `invalid_spiff_header` otherwise. Both pointers must be non-NULL; return `invalid_argument` if either is NULL. This entry point is used by the decoder's C++ wrapper `read_header()` to validate a SPIFF header that was previously read by `read_spiff_header()`.\n\n### 3.9 C++ wrapper classes (`charls_jpegls_encoder.h`, `charls_jpegls_decoder.h`)\n\nTwo header-only classes in `namespace charls` sit on top of the C ABI and translate error codes into `charls::jpegls_error` exceptions:\n\n```cpp\nnamespace charls {\n\nclass jpegls_encoder final {\npublic:\n    jpegls_encoder();\n    ~jpegls_encoder() = default;\n\n    // Configuration - returns *this for chaining.\n    jpegls_encoder& frame_info(const frame_info& info);\n    jpegls_encoder& near_lossless(int32_t value);\n    jpegls_encoder& interleave_mode(interleave_mode mode);\n    jpegls_encoder& encoding_options(encoding_options options);\n    jpegls_encoder& preset_coding_parameters(const jpegls_pc_parameters& params);\n    jpegls_encoder& color_transformation(color_transformation transform);\n\n    // Sizing / destination.\n    size_t estimated_destination_size() const;\n\n    jpegls_encoder& destination(void* buffer, size_t size);\n    template<typename Container> jpegls_encoder& destination(Container& c);\n\n    // SPIFF.\n    jpegls_encoder& write_standard_spiff_header(\n        spiff_color_space color_space,\n        spiff_resolution_units resolution_units = spiff_resolution_units::aspect_ratio,\n        uint32_t vertical_resolution = 1,\n        uint32_t horizontal_resolution = 1);\n    jpegls_encoder& write_spiff_header(const spiff_header& header);\n    template<typename IntType>\n    jpegls_encoder& write_spiff_entry(IntType tag, const void* data, size_t size);\n    jpegls_encoder& write_spiff_end_of_directory_entry();\n\n    // Extra segments.\n    jpegls_encoder& write_comment(const char* comment);              // null-terminated\n    jpegls_encoder& write_comment(const void* comment, size_t size);\n    jpegls_encoder& write_application_data(int32_t id, const void* data, size_t size);\n\n    // Encode + status.\n    size_t encode(const void* buffer, size_t size, uint32_t stride = 0) const;\n    template<typename Container> size_t encode(const Container& c, uint32_t stride = 0) const;\n    size_t bytes_written() const;\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1, R2, R3 only: application-provided COM/APPn callbacks and nonempty C++ registration. R4/R5 retained.",
+    "expanded_scope": "Identical accepted deletion; no new removal boundary, lifecycle rejection, error precedence or internal-call prohibition. D1 restores a different original functionality.",
+    "capabilities": [
+      {
+        "id": "accepted-metadata-callback-execution",
+        "description": "Retire only application metadata callback execution/active registration through the retained C and C++ entry points; keep null/empty no-op success and marker parsing.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/charls_jpegls_encoder.cpp",
+        "old": "    void rewind() noexcept\n    {\n        if (state_ == state::initial)\n            return; // Nothing to do, stay in the same state.\n\n        writer_.rewind();\n        state_ = state::destination_set;\n    }\n",
+        "new": ""
+      },
+      {
+        "path": "src/charls_jpegls_encoder.cpp",
+        "old": "    check_pointer(encoder)->rewind();\n    return jpegls_errc::success;",
+        "new": "    check_pointer(encoder);\n    // Encoder rewind is deferred to round two; retain only the ABI shim.\n    return jpegls_errc::invalid_operation;"
+      },
+      {
+        "path": "src/jpeg_stream_writer.h",
+        "old": "    void rewind() noexcept\n    {\n        byte_offset_ = 0;\n        component_id_ = 1;\n    }\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"ByteStuffing.EveryFFInScanIsFollowedByBit7Clear\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ByteStuffing.RoundtripPreservesFFPayload\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"CppWrappers.EncoderChainedBuilderThenEncodeRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"CppWrappers.EncoderThrowsOnInvalidFrameInfo\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"CppWrappers.DecoderTwoArgConstructorReadsHeader\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"CppWrappers.DecoderNoexceptReadHeaderReportsErrorViaEc\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"CppWrappers.OneShotEncodeAndDecodeHelpers\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"DecodeReference.TulipsHeaderReportsCorrectFrameInfo\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"DecodeReference.TulipsHeaderReportsLosslessNoneInterleave\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"DecodeReference.TulipsDecodesToExpectedSize\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"DecodeReference.EncodedStreamDecodeIsDeterministic\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorInterleave.RgbSampleInterleavedRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorInterleave.RgbLineInterleavedRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorInterleave.RgbPlanarNoneRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorInterleave.EncoderReportsSameFrameInfoBackOn3Component\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorTransform.Hp1RgbRoundtripLossless\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorTransform.Hp2RgbRoundtripLossless\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorTransform.Hp3RgbRoundtripLossless\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorTransform.DecoderReadsBackTransform\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ColorTransform.NoneMeansNoTransformOnDecodedStream\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncodeLossless.Gray8x32EncodeThenDecodeIsBitExact\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncodeLossless.Gray12BitRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncodeLossless.Gray16BitRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncodeLossless.StreamEndsWithEoi\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncodeLossless.BytesWrittenLessThanOrEqualEstimated\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncodeNearLossless.NearBoundsErrorAtSeveralValues\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.CreateDestroyAndNullDestroyContract\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.FrameInfoRejectsZeroWidth\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.FrameInfoRejectsBadBitsPerSample\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.NearLosslessRangeCheck\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.InterleaveModeRangeCheck\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.ColorTransformationRangeCheck\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"EncoderSetup.EstimatedDestinationSizeGrowsWithImage\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorCodes.KeyNumericValuesAreStable\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorCodes.GetErrorMessageReturnsNonEmptyForKnownCodes\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorCodes.CppCategoryHasStableName\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorCodes.MakeErrorCodeRoundTrips\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorCodes.JpeglsErrorCarriesTheCode\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorPaths.EncodeIntoTooSmallBufferReturnsDestinationTooSmall\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorPaths.DecodeEmptyStreamReturnsStreamError\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorPaths.DecodeGarbageReturnsSpecificError\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorPaths.DecoderAccessorsBeforeReadHeaderReturnInvalidOperation\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ErrorPaths.EncodeWithoutFrameInfoReturnsInvalidOperation\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ExtraSegments.CustomPresetCodingParametersRoundtrip\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ExtraSegments.WriteCommentThenEncodeDecodesCorrectly\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ExtraSegments.CommentCallbackFiresWithExactBytes\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"ExtraSegments.ApplicationDataIdRangeCheck\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ExtraSegments.RewindAllowsSecondEncode\"]",
+      "requirement_ids": [
+        "R5",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "phase1-defer-encoder-rewind"
+        ]
+      }
+    },
+    {
+      "id": "ctrf::[null,null,\"PresetParamsLSE.EncoderEmitsLSESegmentForCustomThresholds\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"PresetParamsLSE.CustomThresholdsFullRoundtripPixelsMatch\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"Spiff.WriteStandardSpiffHeaderEmitsAPP8SPIFF\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"Spiff.SpiffHeaderFieldsAreBigEndian\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"Spiff.DecoderReadsBackWrittenSpiffHeader\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"Spiff.ValidateSpiffHeaderMatchesFrameInfo\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"Spiff.ValidateSpiffHeaderRejectsMismatchedBitsPerSample\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"Version.ReportsVersionAndAcceptsNullOutPointers\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"WireFormat.SOF55SegmentHasCorrectFieldLayout\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"WireFormat.SOSSegmentHasCorrectFieldLayout\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"WireFormat.SOSNEARByteMatchesSetNearLossless\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"WireFormat.SOSILVByteMatchesSetInterleaveMode\"]",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_metadata_legacy.py::test_old_binary_comment_context",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_legacy.py::test_old_application_identity",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_legacy.py::test_old_per_segment_order",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_legacy.py::test_old_callback_abort",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_legacy.py::test_old_handler_replacement",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_legacy.py::test_old_inline_comment_decode_phase",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_new.py::test_new_reject_c_comment",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1",
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_new.py::test_new_reject_c_application",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2",
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_new.py::test_new_cpp_comment_exception",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N3",
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_new.py::test_new_cpp_application_exception",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N4",
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_new.py::test_new_rejected_handlers_not_dispatched",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N5",
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_new.py::test_new_inline_comment_without_dispatch",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N6",
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_preserved.py::test_preserve_null_registrations",
+      "group": "p2p",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_preserved.py::test_preserve_comment_wire_and_pixels",
+      "group": "p2p",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_metadata_preserved.py::test_preserve_application_wire_and_pixels",
+      "group": "p2p",
+      "requirement_ids": [
+        "R5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "phase1-defer-encoder-rewind",
+      "purpose": "deferred_assertion",
+      "root": "official_tests",
+      "path": "test_extra_segments.cpp",
+      "phases": [
+        1
+      ],
+      "test_ids": [
+        "ctrf::[null,null,\"ExtraSegments.RewindAllowsSecondEncode\"]"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "    // Rewind and encode again -- the second encode must produce the same\n    // byte-count as the first (identical input, identical settings).\n    ASSERT_EQ(charls_jpegls_encoder_rewind(enc), CHARLS_JPEGLS_ERRC_SUCCESS);\n    ASSERT_EQ(charls_jpegls_encoder_encode_from_buffer(enc, src.data(), src.size(), 0),\n              CHARLS_JPEGLS_ERRC_SUCCESS);\n    size_t second_written = 0;\n    charls_jpegls_encoder_get_bytes_written(enc, &second_written);\n    EXPECT_EQ(second_written, first_written);\n\n",
+      "new": "",
+      "public_quote": "`rewind` resets the write position to the start of the destination buffer so a new encode can reuse the same output buffer. Does not release the destination pointer, does not reset frame_info / interleave_mode / near_lossless / preset_coding_parameters / color_transformation / encoding_options.",
+      "reason": "The canonical parent mixes the retained first encode and nonzero byte count with the deferred rewind/second encode. Only its rewind-dependent tail is omitted in phase one. Original archive remains unchanged; phase two uses it verbatim.",
+      "retained_requirements": [
+        "R5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_GT(first_written, 0u);",
+          "effective_quote": "EXPECT_GT(first_written, 0u);"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "notes": "Only the deferred rewind/second encode tail is removed. First encode, nonzero first_written and unconditional encoder destruction remain in the same order. No later use of second_written exists."
+      }
+    }
+  ]
+}

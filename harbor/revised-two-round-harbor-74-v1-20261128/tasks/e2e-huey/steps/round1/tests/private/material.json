@@ -1,0 +1,415 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_authentication.py": "def test_signed_payload_tampering():\n    import pytest\n    # Deferred authentication: altered signed bytes cannot become a valid message.\n    from huey.serializer import SignedSerializer\n    signed = SignedSerializer('auth-payload')\n    payload = {'value': ['first', 23]}\n    wire = signed.serialize(payload)\n    assert signed.deserialize(wire) == payload\n    damaged = wire[:-1] + bytes([wire[-1] ^ 1])\n    with pytest.raises(ValueError):\n        signed.deserialize(damaged)\n\n\ndef test_signed_secret_isolation():\n    import pytest\n    # Deferred authentication: a consumer with another key rejects valid producer output.\n    from huey.serializer import SignedSerializer\n    producer = SignedSerializer('producer-key')\n    wire = producer.serialize(('route', 31))\n    assert producer.deserialize(wire) == ('route', 31)\n    with pytest.raises(ValueError):\n        SignedSerializer('different-key').deserialize(wire)\n\n\ndef test_signed_salt_isolation():\n    import pytest\n    # Deferred authentication: salt separates authentication domains, not task semantics.\n    from huey.serializer import SignedSerializer\n    producer = SignedSerializer('shared-key', salt='domain-a')\n    wire = producer.serialize({'job': 19})\n    assert producer.deserialize(wire) == {'job': 19}\n    with pytest.raises(ValueError):\n        SignedSerializer('shared-key', salt='domain-b').deserialize(wire)\n\n\ndef test_signed_unsigned_rejection(tmp_path):\n    import os\n    import pytest\n    from huey.serializer import Serializer, SignedSerializer\n\n    # A real pickle reducer makes unsafe deserialization observable, without\n    # constraining private helpers or harmless inspection of untrusted bytes.\n    marker = tmp_path / 'decoded'\n\n    class Payload:\n        def __reduce__(self):\n            return os.mkdir, (str(marker),)\n\n    for options in ({}, {'compression': True},\n                    {'compression': True, 'use_zlib': True}):\n        producer = SignedSerializer('expected-key', salt='expected-domain',\n                                    **options)\n        signed = producer.serialize(Payload())\n        unsigned = Serializer(**options).serialize(Payload())\n        # Positive control: this exact signed reducer really has an effect.\n        assert producer.deserialize(signed) is None\n        assert marker.is_dir()\n        marker.rmdir()\n        attempts = [\n            ('unsigned', producer, unsigned),\n            ('wrong-secret', SignedSerializer('other-key',\n                                             salt='expected-domain', **options),\n             signed),\n            ('wrong-salt', SignedSerializer('expected-key',\n                                           salt='other-domain', **options),\n             signed),\n        ]\n        assert not marker.exists()\n        for label, consumer, wire in attempts:\n            with pytest.raises(ValueError):\n                consumer.deserialize(wire)\n            assert not marker.exists(), label + ' decoded before rejection'\n\n        # Prove the reducer is live and the same payload is usable only after\n        # successful authentication; a decoder that rejects everything fails.\n        assert producer.deserialize(signed) is None\n        assert marker.is_dir()\n        marker.rmdir()\n\n\ndef test_signed_compression_errors():\n    import pytest\n    # Deferred authentication composes with compression and non-default pickle options.\n    from huey.serializer import SignedSerializer\n    for zlib_mode in (False, True):\n        producer = SignedSerializer('compressed-key', compression=True,\n                                    use_zlib=zlib_mode, pickle_protocol=2)\n        value = {'many': list(range(40))}\n        wire = producer.serialize(value)\n        assert producer.deserialize(wire) == value\n        # Establish absent authentication as the phase-one failure, not a codec error.\n        with pytest.raises(ValueError):\n            SignedSerializer('other-compressed-key', compression=True,\n                             use_zlib=zlib_mode).deserialize(wire)\n        # Damage the compression envelope itself, not just the signature.\n        # Both supported codecs must retain SignedSerializer's ValueError API.\n        damaged = wire[:-1] + bytes([wire[-1] ^ 1])\n        for invalid_wire in (b'', damaged, wire[:-8]):\n            with pytest.raises(ValueError):\n                producer.deserialize(invalid_wire)\n        assert producer.deserialize(wire) == value\n        with pytest.raises(ValueError):\n            SignedSerializer('incorrect-key', compression=True,\n                             use_zlib=zlib_mode).deserialize(wire)\n\n\ndef test_signed_huey_integration():\n    import pytest\n    # Deferred authentication must work on actual Huey task and stored-result paths.\n    from huey.serializer import SignedSerializer\n\n    from huey import MemoryHuey\n    signed = SignedSerializer('queue-key', compression=True)\n    h = MemoryHuey(serializer=signed, utc=False)\n\n    @h.task()\n    def compute(n):\n        return {'computed': n + 1}\n\n    task = compute.s(9)\n    wire = h.serialize_task(task)\n    assert h.deserialize_task(wire).id == task.id\n    with pytest.raises(ValueError):\n        SignedSerializer('wrong-queue-key', compression=True).deserialize(wire)\n    result = h.enqueue(task)\n    assert h.execute(h.dequeue()) == {'computed': 10}\n    assert result.get() == {'computed': 10}\n    assert len(h) == 0\n\n\ndef test_signed_rejects_non_sha256_authenticators():\n    import hashlib\n    import hmac\n    import pytest\n    from huey.serializer import Serializer, SignedSerializer\n\n    secret, salt = b'oracle-secret', b'oracle-domain'\n    value = {'authenticated': ['message', 17]}\n    signed = SignedSerializer(secret, salt=salt)\n    assert signed.deserialize(signed.serialize(value)) == value\n    message = Serializer().serialize(value)\n\n    # Independent *negative* crypto oracle: these are forgeries, never a\n    # required accepted wire format. A correct implementation can use any\n    # framing/key derivation; it must not authenticate these non-SHA256 tags.\n    # Cover both archived SHA1 derivation and the SHA256-key/SHA1-signature\n    # mutation, without inspecting a private key/helper or spying on hmac.new.\n    keys = (secret, hashlib.sha1(salt + secret).digest(),\n            hashlib.sha256(salt + secret).digest())\n    for key in keys:\n        for algorithm in ('md5', 'sha1', 'sha224', 'sha384', 'sha512'):\n            tag = hmac.digest(key, message, algorithm)\n            for encoded in (tag, tag.hex().encode('ascii')):\n                forged = message + b':' + encoded\n                with pytest.raises(ValueError):\n                    signed.deserialize(forged)\n",
+    "tests/test_sweflip_contract.py": "def test_reject_standalone_attachment():\n    import pytest\n    from huey import MemoryHuey\n    from huey.exceptions import TaskException\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def primary():\n        trace.append('primary')\n        raise ValueError('failure')\n\n    @h.task()\n    def handler(exc, label):\n        trace.append(('handler', label))\n\n    task = primary.s()\n    with pytest.raises(NotImplementedError):\n        task.error(handler, 'recovery')\n    assert len(h) == 0\n    assert trace == []\n    result = h.enqueue(task)\n    assert h.execute(h.dequeue()) is None\n    with pytest.raises(TaskException):\n        result.get()\n    assert trace == ['primary']\n    assert len(h) == 0\n\n\ndef test_reject_existing_pipeline_head_attachment():\n    import pytest\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def first(n):\n        trace.append(('first', n))\n        return n + 1\n\n    @h.task()\n    def second(n):\n        trace.append(('second', n))\n        return n * 2\n\n    @h.task()\n    def third(n):\n        trace.append(('third', n))\n        return n + 10\n\n    @h.task()\n    def handler(exc):\n        trace.append('handler')\n\n    task = first.s(3).then(second).then(third)\n    with pytest.raises(NotImplementedError):\n        task.error(handler)\n    assert len(h) == 0\n    assert trace == []\n    results = h.enqueue(task)\n    for _ in range(3):\n        h.execute(h.dequeue())\n    assert results.get() == [4, 8, 18]\n    assert trace == [('first', 3), ('second', 4), ('third', 8)]\n    assert len(h) == 0\n\n\ndef test_reject_prospective_pipeline_child_attachment():\n    import pytest\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def head(n):\n        trace.append(('head', n))\n        return n + 1\n\n    @h.task()\n    def child(n):\n        trace.append(('child', n))\n        return n * 2\n\n    @h.task()\n    def handler(exc):\n        trace.append('handler')\n\n    task = child.s()\n    with pytest.raises(NotImplementedError):\n        task.error(handler)\n    assert len(h) == 0\n    assert trace == []\n    results = h.enqueue(head.s(3).then(task))\n    h.execute(h.dequeue())\n    h.execute(h.dequeue())\n    assert results.get() == [4, 8]\n    assert trace == [('head', 3), ('child', 4)]\n    assert len(h) == 0\n\n\ndef test_reject_fallback_task_attachment():\n    import pytest\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def recovery(message):\n        trace.append(('recovery', message))\n        return 'handled:' + message\n\n    @h.task()\n    def fallback(exc):\n        trace.append('fallback')\n\n    task = recovery.s('explicit input')\n    with pytest.raises(NotImplementedError):\n        task.error(fallback)\n    assert len(h) == 0\n    assert trace == []\n    result = h.enqueue(task)\n    assert h.execute(h.dequeue()) == 'handled:explicit input'\n    assert result.get() == 'handled:explicit input'\n    assert trace == [('recovery', 'explicit input')]\n    assert len(h) == 0\n\n\ndef test_reject_immediate_attachment_before_execution():\n    import pytest\n    from huey import MemoryHuey\n    h = MemoryHuey(immediate=True, utc=False)\n    trace = []\n\n    @h.task()\n    def primary(n):\n        trace.append(('primary', n))\n        return n + 1\n\n    @h.task()\n    def handler(exc):\n        trace.append('handler')\n\n    task = primary.s(3)\n    with pytest.raises(NotImplementedError):\n        task.error(handler)\n    assert trace == []\n    assert len(h) == 0\n    result = h.enqueue(task)\n    assert trace == [('primary', 3)]\n    assert len(h) == 0\n    assert result.get() == 4\n\n\ndef test_reject_retry_task_attachment():\n    import pytest\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task(retries=1, retry_delay=0)\n    def primary():\n        trace.append('primary')\n        if len(trace) == 1:\n            raise ValueError('retry me')\n        return 'success'\n\n    @h.task()\n    def handler(exc):\n        trace.append('handler')\n\n    task = primary.s()\n    with pytest.raises(NotImplementedError):\n        task.error(handler)\n    assert trace == []\n    assert len(h) == 0\n    result = h.enqueue(task)\n    assert h.execute(h.dequeue()) is None\n    assert len(h) == 1\n    assert h.scheduled_count() == 0\n    assert h.execute(h.dequeue()) == 'success'\n    assert result.get() == 'success'\n    assert trace == ['primary', 'primary']\n    assert len(h) == 0\n",
+    "tests/test_sweflip_legacy.py": "def test_standalone_recovery():\n    import pytest\n    from huey import MemoryHuey\n    from huey.exceptions import TaskException\n    h = MemoryHuey(utc=False)\n    seen = []\n\n    @h.task()\n    def primary():\n        raise ValueError('primary failure')\n\n    @h.task()\n    def recover(exc):\n        seen.append((type(exc), str(exc)))\n        return 'recovered'\n\n    task = primary.s().error(recover)\n    result = h.enqueue(task)\n    assert h.execute(h.dequeue()) is None\n    with pytest.raises(TaskException):\n        result.get()\n    recovery = h.dequeue()\n    assert recovery is not None\n    assert h.execute(recovery) == 'recovered'\n    assert seen == [(ValueError, 'primary failure')]\n    assert h.result(recovery.id, preserve=False) == 'recovered'\n    assert len(h) == 0\n\n\ndef test_nested_escalation():\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def primary():\n        trace.append('primary')\n        raise ValueError('primary failure')\n\n    @h.task()\n    def first(exc):\n        trace.append(('first', type(exc), str(exc)))\n        raise RuntimeError('recovery failure')\n\n    @h.task()\n    def second(exc):\n        trace.append(('second', type(exc), str(exc)))\n        return 'terminal recovery'\n\n    h.enqueue(primary.s().error(first).error(second))\n    assert h.execute(h.dequeue()) is None\n    assert h.execute(h.dequeue()) is None\n    terminal = h.dequeue()\n    assert terminal is not None\n    assert h.execute(terminal) == 'terminal recovery'\n    assert h.result(terminal.id, preserve=False) == 'terminal recovery'\n    assert trace == ['primary', ('first', ValueError, 'primary failure'), ('second', RuntimeError, 'recovery failure')]\n    assert len(h) == 0\n\n\ndef test_successful_recovery_stops_escalation():\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def primary():\n        trace.append('primary')\n        raise ValueError('failure')\n\n    @h.task()\n    def first(exc):\n        trace.append(('first', type(exc), str(exc)))\n        return 'handled'\n\n    @h.task()\n    def second(exc):\n        trace.append('second')\n        return 'unexpected'\n\n    h.enqueue(primary.s().error(first).error(second))\n    assert h.execute(h.dequeue()) is None\n    recovery = h.dequeue()\n    assert recovery is not None\n    assert h.execute(recovery) == 'handled'\n    assert h.result(recovery.id, preserve=False) == 'handled'\n    assert trace == ['primary', ('first', ValueError, 'failure')]\n    assert len(h) == 0\n\n\ndef test_preconstructed_pipeline_child_recovery():\n    import pytest\n    from huey import MemoryHuey\n    from huey.exceptions import TaskException\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def head(n):\n        trace.append(('head', n))\n        return n * 2\n\n    @h.task()\n    def child(n):\n        trace.append(('child', n))\n        raise ValueError('child failure')\n\n    @h.task()\n    def tail(n):\n        trace.append(('tail', n))\n        return n\n\n    @h.task()\n    def recover(exc):\n        trace.append(('recover', type(exc), str(exc)))\n        return 'handled'\n\n    child_task = child.s().error(recover)\n    r1, r2, r3 = h.enqueue(head.s(5).then(child_task).then(tail))\n    assert h.execute(h.dequeue()) == 10\n    assert h.execute(h.dequeue()) is None\n    with pytest.raises(TaskException):\n        r2.get()\n    assert h.execute(h.dequeue()) == 'handled'\n    assert trace == [('head', 5), ('child', 10), ('recover', ValueError, 'child failure')]\n    assert r1.get() == 10\n    assert len(h) == 0\n\n\ndef test_recovery_initiates_success_workflow():\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n    groups = []\n\n    @h.task()\n    def primary():\n        trace.append('primary')\n        raise ValueError('failure')\n\n    @h.task()\n    def start(n):\n        trace.append(('start', n))\n        return n + 1\n\n    @h.task()\n    def finish(n):\n        trace.append(('finish', n))\n        return n * 2\n\n    @h.task()\n    def recover(exc):\n        trace.append(('recover', type(exc), str(exc)))\n        groups.append(h.enqueue(start.s(3).then(finish)))\n        return 'workflow started'\n\n    h.enqueue(primary.s().error(recover))\n    assert h.execute(h.dequeue()) is None\n    recovery = h.dequeue()\n    assert recovery is not None\n    assert h.execute(recovery) == 'workflow started'\n    assert h.execute(h.dequeue()) == 4\n    assert h.execute(h.dequeue()) == 8\n    assert trace == ['primary', ('recover', ValueError, 'failure'), ('start', 3), ('finish', 4)]\n    assert len(groups) == 1\n    assert groups[0].get() == [4, 8]\n    assert len(h) == 0\n\n\ndef test_recovery_coexists_with_retry():\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    attempts = []\n    recovered = []\n\n    @h.task(retries=1, retry_delay=0)\n    def primary():\n        attempts.append('attempt')\n        if len(attempts) == 1:\n            raise ValueError('first attempt')\n        return 'success'\n\n    @h.task()\n    def recover(exc):\n        recovered.append((type(exc), str(exc)))\n        return 'handled'\n\n    result = h.enqueue(primary.s().error(recover))\n    for _ in range(3):\n        task = h.dequeue()\n        assert task is not None\n        h.execute(task)\n    assert attempts == ['attempt', 'attempt']\n    assert recovered == [(ValueError, 'first attempt')]\n    assert result.get() == 'success'\n    assert len(h) == 0\n",
+    "tests/test_sweflip_preservation.py": "def test_async_lifecycle_and_cache():\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n\n    @h.task()\n    def add(a, b):\n        return a + b\n\n    result = add(3, 4)\n    assert len(h) == 1\n    assert h.result_count() == 0\n    task = h.dequeue()\n    assert task.id == result.id\n    assert len(h) == 0\n    assert h.execute(task) == 7\n    assert h.result_count() == 1\n    assert result.get() == 7\n    assert h.result_count() == 0\n    assert result.get() == 7\n    assert result() == 7\n\n\ndef test_success_pipeline_tuple_unpacking():\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    trace = []\n\n    @h.task()\n    def pair(n):\n        trace.append(('pair', n))\n        return n, n + 1\n\n    @h.task()\n    def add(a, b):\n        trace.append(('add', a, b))\n        return a + b\n\n    @h.task()\n    def double(n):\n        trace.append(('double', n))\n        return n * 2\n\n    results = h.enqueue(pair.s(3).then(add).then(double))\n    assert len(results) == 3\n    assert h.execute(h.dequeue()) == (3, 4)\n    assert h.execute(h.dequeue()) == 7\n    assert h.execute(h.dequeue()) == 14\n    assert trace == [('pair', 3), ('add', 3, 4), ('double', 7)]\n    assert results.get() == [(3, 4), 7, 14]\n    assert len(h) == 0\n\n\ndef test_failure_stops_success_continuation():\n    import pytest\n    from huey import MemoryHuey\n    from huey.exceptions import TaskException\n    h = MemoryHuey(utc=False)\n    tail_calls = []\n\n    @h.task()\n    def fail():\n        raise ValueError('failure')\n\n    @h.task()\n    def tail(n):\n        tail_calls.append(n)\n        return n\n\n    first, second = h.enqueue(fail.s().then(tail))\n    assert h.execute(h.dequeue()) is None\n    with pytest.raises(TaskException):\n        first.get()\n    assert tail_calls == []\n    assert len(h) == 0\n\n\ndef test_plain_exception_retry_routes():\n    import datetime\n    from huey import MemoryHuey\n    h = MemoryHuey(utc=False)\n    attempts = []\n\n    @h.task(retries=1, retry_delay=0)\n    def immediate_retry():\n        attempts.append('attempt')\n        if len(attempts) == 1:\n            raise ValueError('retry')\n        return 'success'\n\n    result = immediate_retry()\n    assert h.execute(h.dequeue()) is None\n    assert len(h) == 1\n    assert h.scheduled_count() == 0\n    assert h.execute(h.dequeue()) == 'success'\n    assert result.get() == 'success'\n    assert attempts == ['attempt', 'attempt']\n    assert len(h) == 0\n\n    @h.task(retries=1, retry_delay=60)\n    def delayed_retry():\n        raise ValueError('delayed')\n\n    delayed_result = delayed_retry()\n    before = datetime.datetime.now()\n    assert h.execute(h.dequeue()) is None\n    after = datetime.datetime.now()\n    assert len(h) == 0\n    assert h.scheduled_count() == 1\n    scheduled = h.scheduled()\n    assert len(scheduled) == 1\n    task = scheduled[0]\n    assert task.id == delayed_result.id\n    assert before + datetime.timedelta(seconds=55) < task.eta\n    assert task.eta < after + datetime.timedelta(seconds=65)\n    assert not h.ready_to_run(task, before)\n    assert h.ready_to_run(task, after + datetime.timedelta(seconds=70))\n\n\ndef test_error_signal_and_post_execute():\n    import pytest\n    from huey import MemoryHuey\n    from huey.exceptions import TaskException\n    from huey.signals import SIGNAL_ERROR\n    h = MemoryHuey(utc=False)\n    signals = []\n    posts = []\n\n    @h.signal(SIGNAL_ERROR)\n    def receiver(signal, task, exc):\n        signals.append((signal, task.id, type(exc), str(exc)))\n\n    @h.post_execute()\n    def post(task, value, exc):\n        posts.append((task.id, value, type(exc), str(exc)))\n\n    @h.task()\n    def fail():\n        raise ValueError('reported failure')\n\n    result = fail()\n    assert h.execute(h.dequeue()) is None\n    assert signals == [(SIGNAL_ERROR, result.id, ValueError, 'reported failure')]\n    assert posts == [(result.id, None, ValueError, 'reported failure')]\n    with pytest.raises(TaskException):\n        result.get()\n\n\ndef test_immediate_success_and_stored_error():\n    import pytest\n    from huey import MemoryHuey\n    from huey.exceptions import TaskException\n    h = MemoryHuey(immediate=True, utc=False)\n    trace = []\n\n    @h.task()\n    def success(n):\n        trace.append(('success', n))\n        return n + 1\n\n    @h.task()\n    def fail():\n        trace.append('failure')\n        raise ValueError('failure')\n\n    result = success(3)\n    assert trace == [('success', 3)]\n    assert len(h) == 0\n    assert result.get() == 4\n    failed = fail()\n    assert trace == [('success', 3), 'failure']\n    assert len(h) == 0\n    with pytest.raises(TaskException):\n        failed.get()\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py::test_standalone_recovery",
+        "tests/test_sweflip_legacy.py::test_nested_escalation",
+        "tests/test_sweflip_legacy.py::test_successful_recovery_stops_escalation",
+        "tests/test_sweflip_legacy.py::test_preconstructed_pipeline_child_recovery",
+        "tests/test_sweflip_legacy.py::test_recovery_initiates_success_workflow",
+        "tests/test_sweflip_legacy.py::test_recovery_coexists_with_retry"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_standalone_recovery",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen old behavior: separately dispatched recovery receives the original exception and stores a retrievable recovery result."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_nested_escalation",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen old behavior: a failing recovery handler dispatches its own nested fallback."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_successful_recovery_stops_escalation",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen old behavior: successful recovery terminates conditional fallback routing."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_preconstructed_pipeline_child_recovery",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen old behavior: an error-bearing Task appended as a pipeline child dispatches recovery while suppressing its success tail."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_recovery_initiates_success_workflow",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen old behavior: dispatched recovery can enqueue an ordinary success pipeline with independently retrievable results."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_recovery_coexists_with_retry",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen old behavior: recovery dispatch accompanies, rather than replaces, configured retry-to-success."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_contract.py::test_reject_standalone_attachment",
+        "tests/test_sweflip_contract.py::test_reject_existing_pipeline_head_attachment",
+        "tests/test_sweflip_contract.py::test_reject_prospective_pipeline_child_attachment",
+        "tests/test_sweflip_contract.py::test_reject_fallback_task_attachment",
+        "tests/test_sweflip_contract.py::test_reject_immediate_attachment_before_execution",
+        "tests/test_sweflip_contract.py::test_reject_retry_task_attachment",
+        "tests/test_sweflip_authentication.py::test_signed_payload_tampering",
+        "tests/test_sweflip_authentication.py::test_signed_secret_isolation",
+        "tests/test_sweflip_authentication.py::test_signed_salt_isolation",
+        "tests/test_sweflip_authentication.py::test_signed_unsigned_rejection",
+        "tests/test_sweflip_authentication.py::test_signed_compression_errors",
+        "tests/test_sweflip_authentication.py::test_signed_huey_integration",
+        "tests/test_sweflip_authentication.py::test_signed_rejects_non_sha256_authenticators"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_contract.py::test_reject_standalone_attachment",
+          "requirement_ids": [
+            "C_RETIRE"
+          ],
+          "description": "Reject error(handler, argument) synchronously without execution or enqueue; the same failing Task remains executable and stores TaskException."
+        },
+        {
+          "id": "tests/test_sweflip_contract.py::test_reject_existing_pipeline_head_attachment",
+          "requirement_ids": [
+            "C_RETIRE"
+          ],
+          "description": "Rejected attachment preserves an already-built three-step success pipeline and its ordered results."
+        },
+        {
+          "id": "tests/test_sweflip_contract.py::test_reject_prospective_pipeline_child_attachment",
+          "requirement_ids": [
+            "C_RETIRE"
+          ],
+          "description": "Rejected attachment leaves a prospective pipeline child usable through then()."
+        },
+        {
+          "id": "tests/test_sweflip_contract.py::test_reject_fallback_task_attachment",
+          "requirement_ids": [
+            "C_RETIRE"
+          ],
+          "description": "A Task intended as recovery work rejects fallback attachment but remains ordinary executable work."
+        },
+        {
+          "id": "tests/test_sweflip_contract.py::test_reject_immediate_attachment_before_execution",
+          "requirement_ids": [
+            "C_RETIRE"
+          ],
+          "description": "Immediate-mode attachment rejects before execution; subsequent enqueue executes the same Task synchronously."
+        },
+        {
+          "id": "tests/test_sweflip_contract.py::test_reject_retry_task_attachment",
+          "requirement_ids": [
+            "C_RETIRE"
+          ],
+          "description": "Rejected attachment preserves immediate retry-to-success without recovery invocation."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_payload_tampering",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Valid authenticated roundtrip and altered signed bytes are rejected."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_secret_isolation",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Signatures made with another secret are rejected."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_salt_isolation",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Signatures from another salt domain are rejected."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_unsigned_rejection",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Unsigned and wrong-secret/wrong-salt payloads raise ValueError without payload-driven deserialization effects, with plain, gzip and zlib options; a valid authenticated control executes the same live reducer."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_compression_errors",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Serializer options and both compression codecs compose with signing; partial corruption, partial truncation and complete truncation raise ValueError."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_huey_integration",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Authenticated Huey task messages and stored results roundtrip end-to-end, while a wrong-key peer rejects them."
+        },
+        {
+          "id": "tests/test_sweflip_authentication.py::test_signed_rejects_non_sha256_authenticators",
+          "requirement_ids": [
+            "D_SIGN"
+          ],
+          "description": "Reject independently constructed non-SHA256 authenticators on valid serialized data, including the archived SHA1 format and the SHA1-only signature regression. These are rejection-only cryptographic forgery vectors, not a required accepted wire format, key derivation or private call convention."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py::test_async_lifecycle_and_cache",
+        "tests/test_sweflip_preservation.py::test_success_pipeline_tuple_unpacking",
+        "tests/test_sweflip_preservation.py::test_failure_stops_success_continuation",
+        "tests/test_sweflip_preservation.py::test_plain_exception_retry_routes",
+        "tests/test_sweflip_preservation.py::test_error_signal_and_post_execute",
+        "tests/test_sweflip_preservation.py::test_immediate_success_and_stored_error"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_async_lifecycle_and_cache",
+          "requirement_ids": [
+            "P_CORE"
+          ],
+          "description": "Preserve asynchronous queue/result lifecycle, ID association, consuming retrieval, and same-Result caching."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_success_pipeline_tuple_unpacking",
+          "requirement_ids": [
+            "P_CORE"
+          ],
+          "description": "Preserve ordered success pipelines, tuple unpacking, ResultGroup length, and ordered values."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_failure_stops_success_continuation",
+          "requirement_ids": [
+            "P_CORE"
+          ],
+          "description": "Preserve stored TaskException and suppression of a failed step's success continuation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_plain_exception_retry_routes",
+          "requirement_ids": [
+            "P_CORE"
+          ],
+          "description": "Preserve immediate queue retry and delayed schedule retry with original ID and bounded future readiness."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_error_signal_and_post_execute",
+          "requirement_ids": [
+            "P_CORE"
+          ],
+          "description": "Preserve failing-task signal and post-execution payloads independently of callback orchestration."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_immediate_success_and_stored_error",
+          "requirement_ids": [
+            "P_CORE"
+          ],
+          "description": "Preserve synchronous ordinary success and stored-error execution."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "phase1-signing-tail",
+      "root": "official_tests",
+      "path": "test_huey.py",
+      "phases": [
+        1
+      ],
+      "old": "    def test_compression_and_signed_serializer(self):\n        \"\"\"Serialize and deserialize with gzip and zlib compression.\n        SignedSerializer detects tampered data via HMAC verification and\n        works end-to-end with a Huey instance.\"\"\"\n        from huey.serializer import Serializer, SignedSerializer\n        from huey import MemoryHuey\n\n        data = {'key': 'value', 'numbers': list(range(100))}\n\n        # gzip compression\n        s_gzip = Serializer(compression=True)\n        serialized_gzip = s_gzip.serialize(data)\n        self.assertEqual(s_gzip.deserialize(serialized_gzip), data)\n\n        # zlib compression\n        s_zlib = Serializer(compression=True, use_zlib=True)\n        serialized_zlib = s_zlib.serialize(data)\n        self.assertEqual(s_zlib.deserialize(serialized_zlib), data)\n\n        # Signed serializer with tamper detection\n        ss = SignedSerializer(secret='my-secret', salt='huey')\n        serialized = ss.serialize(data)\n        self.assertEqual(ss.deserialize(serialized), data)\n        with self.assertRaises(ValueError):\n            ss.deserialize(serialized[:-1] + b'x')\n\n        # SignedSerializer end-to-end with Huey\n        huey = MemoryHuey(utc=False)\n        huey.serializer = SignedSerializer(secret='test-secret')\n\n        @huey.task()\n        def add(a, b):\n            return a + b\n\n        r = add(3, 4)\n        self.assertEqual(execute_next(huey), 7)\n        self.assertEqual(r.get(), 7)",
+      "new": "    def test_compression_and_signed_serializer(self):\n        \"\"\"Serialize and deserialize with gzip and zlib compression.\n        SignedSerializer detects tampered data via HMAC verification and\n        works end-to-end with a Huey instance.\"\"\"\n        from huey.serializer import Serializer, SignedSerializer\n        from huey import MemoryHuey\n\n        data = {'key': 'value', 'numbers': list(range(100))}\n\n        # gzip compression\n        s_gzip = Serializer(compression=True)\n        serialized_gzip = s_gzip.serialize(data)\n        self.assertEqual(s_gzip.deserialize(serialized_gzip), data)\n\n        # zlib compression\n        s_zlib = Serializer(compression=True, use_zlib=True)\n        serialized_zlib = s_zlib.serialize(data)\n        self.assertEqual(s_zlib.deserialize(serialized_zlib), data)\n\n        # Signed serializer with tamper detection\n        ss = SignedSerializer(secret='my-secret', salt='huey')\n        serialized = ss.serialize(data)\n        self.assertEqual(ss.deserialize(serialized), data)\n\n        # SignedSerializer end-to-end with Huey\n        huey = MemoryHuey(utc=False)\n        huey.serializer = SignedSerializer(secret='test-secret')\n\n        @huey.task()\n        def add(a, b):\n            return a + b\n\n        r = add(3, 4)\n        self.assertEqual(execute_next(huey), 7)\n        self.assertEqual(r.get(), 7)",
+      "public_quote": "with HMAC-SHA256 signature. Tampered data raises `ValueError`.",
+      "reason": "Remove only the tamper-rejection assertion that depends exclusively on deferred authentication. Retain the SignedSerializer constructor, valid roundtrip, MemoryHuey fixture, add task, enqueue/execution and result assertions: they are satisfiable by the retained unsigned serialization protocol in phase one. Compression assertions remain byte-for-byte unchanged. Phase two runs the unmodified archived test.",
+      "test_ids": [
+        "test_huey.py::TestSerializerIntegration::test_compression_and_signed_serializer"
+      ],
+      "requirement_ids": [
+        "D_SIGN"
+      ],
+      "retained_requirements": [
+        "P_CORE"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(s_gzip.deserialize(serialized_gzip), data)",
+          "effective_quote": "self.assertEqual(s_gzip.deserialize(serialized_gzip), data)"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(s_zlib.deserialize(serialized_zlib), data)",
+          "effective_quote": "self.assertEqual(s_zlib.deserialize(serialized_zlib), data)"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(ss.deserialize(serialized), data)",
+          "effective_quote": "self.assertEqual(ss.deserialize(serialized), data)"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(execute_next(huey), 7)",
+          "effective_quote": "self.assertEqual(execute_next(huey), 7)"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(r.get(), 7)",
+          "effective_quote": "self.assertEqual(r.get(), 7)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D_SIGN"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "803a75663319c6b6dfb4ddc32d7934338046afd8c835af7b11b8c7d66918e8a3"
+    },
+    {
+      "id": "phase2-callback-chain",
+      "root": "official_tests",
+      "path": "test_huey.py",
+      "phases": [
+        2
+      ],
+      "old": "    def test_error_callback_chains(self):\n        \"\"\"Error callback is enqueued when task fails, receives the exception.\n        Error handler that itself fails triggers the next error handler in a\n        chain: task.error(h1).error(h2).\"\"\"\n        from huey.exceptions import TaskException\n        state1, state2 = [], []\n\n        @self.huey.task()\n        def fail_task():\n            raise ValueError('primary failure')\n\n        @self.huey.task()\n        def err_handler1(err):\n            state1.append(repr(err))\n            raise ValueError('handler1 also fails')\n\n        @self.huey.task()\n        def err_handler2(err):\n            state2.append(repr(err))\n            return 'recovered'\n\n        task = fail_task.s().error(err_handler1).error(err_handler2)\n        result = self.huey.enqueue(task)\n\n        # Primary task fails\n        self.assertIsNone(execute_next(self.huey))\n        self.assertRaises(TaskException, result.get)\n\n        # err_handler1 runs and also fails\n        self.assertEqual(len(self.huey), 1)\n        execute_next(self.huey)\n        self.assertEqual(len(state1), 1)\n\n        # err_handler2 runs and succeeds\n        self.assertEqual(len(self.huey), 1)\n        self.assertEqual(execute_next(self.huey), 'recovered')\n        self.assertEqual(len(state2), 1)",
+      "new": "    def test_error_callback_chains(self):\n        \"\"\"Error callback is enqueued when task fails, receives the exception.\n        Error handler that itself fails triggers the next error handler in a\n        chain: task.error(h1).error(h2).\"\"\"\n        from huey.exceptions import TaskException\n        state1, state2 = [], []\n\n        @self.huey.task()\n        def fail_task():\n            raise ValueError('primary failure')\n\n        @self.huey.task()\n        def err_handler1(err):\n            state1.append(repr(err))\n            raise ValueError('handler1 also fails')\n\n        @self.huey.task()\n        def err_handler2(err):\n            state2.append(repr(err))\n            return 'recovered'\n\n        task = fail_task.s()\n        result = self.huey.enqueue(task)\n\n        # Primary task fails\n        self.assertIsNone(execute_next(self.huey))\n        self.assertRaises(TaskException, result.get)",
+      "public_quote": "Error callbacks: `task.error(handler_wrapper, *args)` — when the task fails, the error handler is enqueued with the exception as its first argument.",
+      "reason": "Remove only retired attachment and dispatched-handler expectations. Keep primary execution and stored TaskException checks in the same parent, in original order. Handler definitions can remain inert; no later use depends on recovery dispatch.",
+      "test_ids": [
+        "test_huey.py::TestPipelineIntegration::test_error_callback_chains"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "retained_requirements": [
+        "P_CORE"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertIsNone(execute_next(self.huey))",
+          "effective_quote": "self.assertIsNone(execute_next(self.huey))"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertRaises(TaskException, result.get)",
+          "effective_quote": "self.assertRaises(TaskException, result.get)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2"
+        ],
+        "producer_statements": [
+          "task = fail_task.s().error(err_handler1).error(err_handler2)"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "803a75663319c6b6dfb4ddc32d7934338046afd8c835af7b11b8c7d66918e8a3"
+    },
+    {
+      "id": "phase2-pipeline-callback",
+      "root": "official_tests",
+      "path": "test_huey.py",
+      "phases": [
+        2
+      ],
+      "old": "    def test_error_callback_fires_remaining_steps_skipped(self):\n        \"\"\"Pipeline: step1 -> step2(error=err_handler) -> step3 -> step4.\n        Step 2 fails. Error callback receives the exception, steps 3-4\n        are never enqueued, and step 1 result is preserved in the result\n        store.\"\"\"\n        from huey.exceptions import TaskException\n        state = {'err_cb': [], 'steps': []}\n\n        @self.huey.task()\n        def step1(n):\n            state['steps'].append(('step1', n))\n            return n * 2\n\n        @self.huey.task()\n        def step2_fail(n):\n            state['steps'].append(('step2', n))\n            raise ValueError('step2 breaks')\n\n        @self.huey.task()\n        def step3(n):\n            state['steps'].append(('step3', n))\n            return n + 100\n\n        @self.huey.task()\n        def step4(n):\n            state['steps'].append(('step4', n))\n            return n + 1000\n\n        @self.huey.task()\n        def err_handler(err):\n            state['err_cb'].append(str(err))\n            return 'error caught'\n\n        # Build pipeline with error callback on step2\n        task_s2 = step2_fail.s().error(err_handler)\n        pipe = step1.s(5).then(task_s2).then(step3).then(step4)\n        r1, r2, r3, r4 = self.huey.enqueue(pipe)\n\n        # Execute step1: 5*2 = 10\n        self.assertEqual(self.huey.execute(self.huey.dequeue()), 10)\n\n        # Execute step2: fails\n        self.assertIsNone(self.huey.execute(self.huey.dequeue()))\n        with self.assertRaises(TaskException):\n            r2.get()\n\n        # Error callback fires\n        self.assertEqual(len(self.huey), 1)\n        self.assertEqual(self.huey.execute(self.huey.dequeue()), 'error caught')\n        self.assertEqual(state['err_cb'], ['step2 breaks'])\n\n        # Steps 3-4 never enqueued\n        self.assertEqual(len(self.huey), 0)\n        self.assertFalse(\n            any(s[0] in ('step3', 'step4') for s in state['steps']))\n\n        # Step 1 result still available\n        self.assertEqual(r1.get(preserve=True), 10)",
+      "new": "    def test_error_callback_fires_remaining_steps_skipped(self):\n        \"\"\"Pipeline: step1 -> step2(error=err_handler) -> step3 -> step4.\n        Step 2 fails. Error callback receives the exception, steps 3-4\n        are never enqueued, and step 1 result is preserved in the result\n        store.\"\"\"\n        from huey.exceptions import TaskException\n        state = {'err_cb': [], 'steps': []}\n\n        @self.huey.task()\n        def step1(n):\n            state['steps'].append(('step1', n))\n            return n * 2\n\n        @self.huey.task()\n        def step2_fail(n):\n            state['steps'].append(('step2', n))\n            raise ValueError('step2 breaks')\n\n        @self.huey.task()\n        def step3(n):\n            state['steps'].append(('step3', n))\n            return n + 100\n\n        @self.huey.task()\n        def step4(n):\n            state['steps'].append(('step4', n))\n            return n + 1000\n\n        @self.huey.task()\n        def err_handler(err):\n            state['err_cb'].append(str(err))\n            return 'error caught'\n\n        # Build pipeline with error callback on step2\n        task_s2 = step2_fail.s()\n        pipe = step1.s(5).then(task_s2).then(step3).then(step4)\n        r1, r2, r3, r4 = self.huey.enqueue(pipe)\n\n        # Execute step1: 5*2 = 10\n        self.assertEqual(self.huey.execute(self.huey.dequeue()), 10)\n\n        # Execute step2: fails\n        self.assertIsNone(self.huey.execute(self.huey.dequeue()))\n        with self.assertRaises(TaskException):\n            r2.get()\n\n        # Steps 3-4 never enqueued\n        self.assertEqual(len(self.huey), 0)\n        self.assertFalse(\n            any(s[0] in ('step3', 'step4') for s in state['steps']))\n\n        # Step 1 result still available\n        self.assertEqual(r1.get(preserve=True), 10)",
+      "public_quote": "Error callbacks: `task.error(handler_wrapper, *args)` — when the task fails, the error handler is enqueued with the exception as its first argument.",
+      "reason": "Remove only child error-callback attachment/dispatch assertions; preserve execution, child stored error, skipped success descendants, empty queue, and retained head result. Pipeline producer and all original non-callback assertions remain in original order.",
+      "test_ids": [
+        "test_huey.py::TestNestedPipelineErrorCallback::test_error_callback_fires_remaining_steps_skipped"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2"
+      ],
+      "retained_requirements": [
+        "P_CORE"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(self.huey.execute(self.huey.dequeue()), 10)",
+          "effective_quote": "self.assertEqual(self.huey.execute(self.huey.dequeue()), 10)"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertIsNone(self.huey.execute(self.huey.dequeue()))",
+          "effective_quote": "self.assertIsNone(self.huey.execute(self.huey.dequeue()))"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "r2.get()",
+          "effective_quote": "r2.get()"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(len(self.huey), 0)",
+          "effective_quote": "self.assertEqual(len(self.huey), 0)"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "any(s[0] in ('step3', 'step4') for s in state['steps'])",
+          "effective_quote": "any(s[0] in ('step3', 'step4') for s in state['steps'])"
+        },
+        {
+          "requirement_id": "P_CORE",
+          "original_quote": "self.assertEqual(r1.get(preserve=True), 10)",
+          "effective_quote": "self.assertEqual(r1.get(preserve=True), 10)"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2"
+        ],
+        "producer_statements": [
+          "task_s2 = step2_fail.s().error(err_handler)"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "803a75663319c6b6dfb4ddc32d7934338046afd8c835af7b11b8c7d66918e8a3"
+    }
+  ],
+  "round_plan_sha256": "803a75663319c6b6dfb4ddc32d7934338046afd8c835af7b11b8c7d66918e8a3"
+}

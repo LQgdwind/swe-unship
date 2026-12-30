@@ -1,0 +1,793 @@
+{
+  "format": "sweflip.two_round.v2",
+  "source_instance_id": "kombu-single-active-consumer-priority",
+  "sections": {
+    "01_task": {
+      "eligible": true,
+      "title": "Retire virtual-transport consumer lifecycle history while preserving consumer scheduling",
+      "task_description": "## Task Description\n\nRetire the virtual transport's built-in consumer lifecycle history while preserving consumer management. Keep Channel.consumer_events(queue=None, event_type=None) as a compatibility method returning an empty Python list, and keep Channel.clear_consumer_events() callable without restoring history. This is not a rollback of single-active-consumer support, priority selection, shared registration, cancellation notifications, or current-state inspection.\n\nThe relevant production implementation is in kombu/transport/virtual/base.py, with transport integration in kombu/transport/memory.py, kombu/transport/filesystem.py, and kombu/transport/pyro.py. Preserve Queue and Consumer integration in kombu/entity.py and kombu/messaging.py. No private history helper, attribute, import alias, or backing container is required to remain.\n\n## Requirement Changes\n\nRemove observable lifecycle-history recording and accumulation. Registration, explicit cancellation, initial SAC election, priority-driven preemption, and standby promotion must not expose lifecycle records. This also applies across multiple queues and cooperating channels, including cancellation and promotion caused by channel closure.\n\nAll supported history-query forms return []: unfiltered, queue-filtered, event-type-filtered, and combined queue/type queries. Keep the existing queue and event_type arguments and supported lifecycle names registered, activated, demoted, cancelled, and promoted. Do not add filter-validation rules or exact error-message requirements.\n\nclear_consumer_events() completes normally before or after lifecycle operations. Later operations must not repopulate observable history. Its return value is unspecified. Clearing must not remove registrations, change active or standby consumers, trigger cancellation notifications, or disable delivery.\n\nDo not obtain empty history by suppressing registration, dispatch, cancellation, callbacks, election, promotion, or current-state updates. Unrelated publication, acknowledgement, cleanup, transport limitations, and API boundaries remain unchanged.\n\n## Features to Preserve\n\nOrdinary consumers use x-priority, defaulting to 0. Registration is ordered by descending priority, preserving registration order for equal priorities. Delivery selects the highest-priority consumer whose channel can consume; when its prefetch window is full, delivery can fall through to a lower-priority consumer on another channel. Cancelling a preferred consumer leaves remaining consumers usable.\n\nSAC is enabled by x-single-active-consumer. Only the active consumer receives messages. The first registration initially becomes active. A higher-priority newcomer preempts and notifies the former active consumer; an equal-priority newcomer does not preempt. Cancelling the active consumer or closing its channel promotes the highest-priority standby, including a standby on another channel of the same connection. Redeclaration without the SAC argument does not remove SAC status. Ordinary and SAC queues remain independent.\n\nPreserve shared consumer state in BrokerState and delivery-time dispatch to the selected consumer rather than simply retaining the last registered callback. Preserve cancellation notifications for explicit cancellation, channel closure, and every consumer during queue deletion before removing the queue. Missing callbacks remain supported. Outside queue deletion, callback exceptions do not propagate. Queue-deletion callback-error propagation is unspecified, but every required notification and cleanup must still occur. Queue-deletion notification order is not prescribed.\n\nPreserve current-state inspection, channel ownership boundaries, high-level Queue and Consumer integration, and prevention of stale consumer registrations in newly created memory, filesystem, and pyro transports with class-level global state.\n\n## API Contract\n\nChannel.consumer_events(queue=None, event_type=None) remains callable with both filters defaulting to None and returns [] initially and after lifecycle operations. Channel.clear_consumer_events() accepts no additional arguments and completes normally without re-enabling history.\n\nRetain basic_consume(queue, no_ack, callback, consumer_tag, **kwargs), basic_cancel(consumer_tag), basic_qos(prefetch_size=0, prefetch_count=0, apply_global=False), close(), and queue_delete with their scheduling, notification, acknowledgement, and cleanup semantics. No new return-value guarantees are added.\n\nPreserve consumer_info(queue=None), returning records with queue, consumer_tag, priority, and is_active, ordered by priority within each queue. Preserve get_consumer_count(queue=None), get_active_consumer(queue), get_sac_status(queue), get_standby_consumers(queue), get_consumer_priority(consumer_tag), is_single_active_consumer(queue), list_consumers(), consumer_tags, consumer_priority_map(queue), and consumer_registry_snapshot(), including their original fields, documented ownership boundaries, defaults, and absence behavior. Priority lookup reports an owned tag's priority and returns None for an unknown tag; no result is prescribed for a registered foreign-channel tag. list_consumers and consumer_tags retain their channel-owned scope. consumer_tags remains sorted. For ordinary queues get_active_consumer identifies the highest-priority consumer. get_sac_status returns None for non-SAC queues, and get_standby_consumers returns an empty list for them.\n\npromote_consumer(queue, consumer_tag) continues to switch a SAC queue to the specified registered consumer and direct delivery to the selected consumer. It returns True when promotion occurs and False for an already-active tag or non-SAC queue. Notification during manual promotion is unspecified in both rounds; this does not weaken the required notifications for priority preemption, explicit cancellation, closure, or queue deletion.\n\nPreserve Consumer on_cancel=None registration, initially empty and independently maintained cancel_notify_callbacks, on_cancel_notify(callback) appending and returning self, consuming_from_sac(queue), is_active_on(queue), and active_consumer_tags. Preserve the original activity-inspection interfaces and their current-state semantics. Explicit Consumer cancellation leaves its active_consumer_tags empty and is_active_on false.\n\nPreserve Queue.is_single_active_consumer, Queue.consumer_priority with default 0, and with_consumer_priority, with_single_active_consumer, and with_priority_and_sac with their original priority and durability defaults and supported argument forwarding. Do not infer extra positional-layout requirements from the completed implementation.",
+      "ineligibility_reason": null
+    },
+    "02_changes": {
+      "requirements": [
+        {
+          "id": "R1",
+          "description": "Retire registration-history exposure, not registration or priority.",
+          "legacy_behavior": "Registration exposes a registered record identifying the consumer and its priority.",
+          "new_behavior": "Registration succeeds and registration-history queries return []."
+        },
+        {
+          "id": "R2",
+          "description": "Retire cancellation history while preserving cancellation and notifications.",
+          "legacy_behavior": "Explicit cancellation exposes a matching cancelled record.",
+          "new_behavior": "Cancellation succeeds without exposing cancellation records, including cancellation during closure."
+        },
+        {
+          "id": "R3",
+          "description": "Retire initial SAC activation history while preserving election.",
+          "legacy_behavior": "The first SAC consumer produces an activated record.",
+          "new_behavior": "Initial election remains functional without exposed activation history."
+        },
+        {
+          "id": "R4",
+          "description": "Retire SAC priority-preemption history, not preemption or notification.",
+          "legacy_behavior": "Higher-priority registration exposes demoted and activated records.",
+          "new_behavior": "Preemption and its notification remain functional; both history queries return []."
+        },
+        {
+          "id": "R5",
+          "description": "Retire SAC failover history, not highest-priority standby promotion.",
+          "legacy_behavior": "Active cancellation exposes a promoted record.",
+          "new_behavior": "Cancellation and closure promote usable standbys without exposed promotion history."
+        },
+        {
+          "id": "R6",
+          "description": "Retire accumulated filterable history and clear-and-repopulate behavior.",
+          "legacy_behavior": "Mixed-queue operations accumulate filterable records; clearing empties history and later registration repopulates it.",
+          "new_behavior": "All supported query forms remain [] across operations, clearing, cooperating channels, and closure."
+        },
+        {
+          "id": "C1",
+          "description": "Retain the supported consumer_events signature and filter forms.",
+          "legacy_behavior": "Queries expose matching lifecycle records.",
+          "new_behavior": "Supported calls complete normally and return an empty Python list without new validation rules."
+        },
+        {
+          "id": "C2",
+          "description": "Retain normally completing clear_consumer_events without damaging live consumers.",
+          "legacy_behavior": "Clearing removes history while preserving consumer management.",
+          "new_behavior": "Clearing remains callable before or after operations, preserves live state and delivery, and cannot restore history."
+        }
+      ],
+      "p2f_scenarios": [
+        {
+          "id": "R1",
+          "requirement_id": "R1",
+          "description": "Register an ordinary consumer and positively require its recorded registration, queue, tag, and priority."
+        },
+        {
+          "id": "R2",
+          "requirement_id": "R2",
+          "description": "Register and explicitly cancel an ordinary consumer; positively require its filtered cancellation record."
+        },
+        {
+          "id": "R3",
+          "requirement_id": "R3",
+          "description": "Declare SAC and register its first consumer; positively require activation history."
+        },
+        {
+          "id": "R4",
+          "requirement_id": "R4",
+          "description": "Register low then high SAC priority; positively require demotion and replacement activation history."
+        },
+        {
+          "id": "R5",
+          "requirement_id": "R5",
+          "description": "Cancel an active SAC consumer with a standby; positively require standby-promotion history."
+        },
+        {
+          "id": "R6",
+          "requirement_id": "R6",
+          "description": "Positively check mixed-queue accumulation and filtering, clearing, and subsequent repopulation."
+        }
+      ],
+      "preserved_boundaries": [
+        {
+          "id": "P1",
+          "description": "Real ordinary priority dispatch."
+        },
+        {
+          "id": "P2",
+          "description": "SAC priority preemption, notification, active state, and delivery."
+        },
+        {
+          "id": "P3",
+          "description": "Explicit cancellation notification and usable SAC failover."
+        },
+        {
+          "id": "P4",
+          "description": "Cross-channel close notification, promotion, and delivery."
+        },
+        {
+          "id": "P5",
+          "description": "Complete current-state inspection before and after cancellation."
+        },
+        {
+          "id": "P6",
+          "description": "QoS-aware ordinary priority fallback."
+        },
+        {
+          "id": "P7",
+          "description": "Cancellation of the actual active consumer selects the highest-priority of differently prioritized standbys."
+        },
+        {
+          "id": "P8",
+          "description": "Closure of the actual active channel selects the highest-priority surviving standby."
+        },
+        {
+          "id": "P9",
+          "description": "Generated P9 checks manual promotion, active-state switching, delivery, and Boolean results on both Flip code states. Its existing selector identity and callback setup remain unchanged, but notification during manual promotion is not asserted. The notification-oriented selector name is historical, retained solely to preserve native test identity; it is not a description of a required notification assertion. The F1 evaluation-copy repair consistently checks promotion, its specified True result, and the active switch in both phases without the unsupported notification assertion. The frozen original remains unchanged, and corrected evaluation results must be distinguished from frozen-original scores."
+        },
+        {
+          "id": "B1",
+          "description": "Immutable completed production source and frozen original upstream artifacts; production-only reference edits."
+        },
+        {
+          "id": "B2",
+          "description": "Only seven wholly history-positive original methods are proposed for whole-ID retirement, subject to measurement and independent critical approval."
+        },
+        {
+          "id": "B3",
+          "description": "Retain the supplied 1,421-test P2P manifest and all other selected original identities outside B2. Keep the mixed clear identity mandatory with its exact phase-2 prerequisite repair. Keep the manual-promotion identity mandatory in both phases with the same F1 semantic correction: promotion, its specified True result, and the active switch remain executable in the original callback/setup context; the unsupported manual-notification assertion is not required in either effective phase. Frozen originals remain unchanged."
+        },
+        {
+          "id": "C3",
+          "description": "Six historical, eight new-contract, and eighteen preservation cases have matching exact executable selectors."
+        },
+        {
+          "id": "C4",
+          "description": "Independent full-body assertion-repair approval before execution; the trusted three-round native gates, fresh critical review, individual mapping approval, and exported no-op/oracle checks remain required."
+        },
+        {
+          "id": "C5",
+          "description": "Retain scheduling, notifications, cleanup, and existing virtual limitations. Deletion notifications precede removal, but their relative order is unspecified."
+        },
+        {
+          "id": "C6",
+          "description": "Retain current-state fields, priority ordering, channel-owned list/tag inspection, owned-tag priority lookup, and unknown-tag absence behavior. Do not prescribe priority lookup results for registered foreign-channel tags."
+        },
+        {
+          "id": "C7",
+          "description": "Retain Queue helper defaults and forwarding, Consumer callback isolation and actual activity semantics, and global-state transport registration isolation."
+        }
+      ],
+      "measured_upstream_reclassifications": [
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_register_event_logged",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "The unchanged assertion directly requires observable registration history, expressly retired by R1. The completed-baseline native execution reports all 1,506 selected identities passing with zero nonpassing outcomes; the retirement execution names this identity as FAILED. This is a measured reclassification proposal awaiting subsequent independent critical review, not a waiver of registration or scheduling behavior.",
+          "assertion_evidence": "After basic_consume('q', True, lambda m: None, 'tag1'), the test obtains events = ch.consumer_events(queue='q') and asserts any(e['type'] == 'registered' and e['consumer_tag'] == 'tag1' for e in events). The canonical original and supplied phase-effective body retain this assertion unchanged. Native failure evidence at t/unit/transport/virtual/test_sac_priority.py:1063 shows assert False at that positive-history assertion, after registration and the query complete."
+        },
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_cancel_event_logged",
+          "removed_requirement_ids": [
+            "R2"
+          ],
+          "reason": "Both unchanged assertions require an exposed cancellation-history record, expressly retired by R2. The completed-baseline native execution reports all selected identities passing, followed by a named FAILED outcome for this identity after retirement. This measured proposal awaits subsequent independent critical review; cancellation, registration removal, and cancellation notifications remain mandatory.",
+          "assertion_evidence": "The test registers tag1, calls ch.basic_cancel('tag1'), then obtains events = ch.consumer_events(queue='q', event_type='cancelled'). Its unchanged assertions are len(events) == 1 and events[0]['consumer_tag'] == 'tag1'. Native failure evidence at t/unit/transport/virtual/test_sac_priority.py:1075 shows the cardinality assertion failing with 0 == 1 and len([]). The failure concerns absent history, not a cancellation or query exception."
+        },
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_sac_activated_event_logged",
+          "removed_requirement_ids": [
+            "R3"
+          ],
+          "reason": "The unchanged assertions directly require initial SAC activation history, expressly retired by R3. They do not assert current election state or delivery. The supplied completed-baseline execution establishes a pass, and the retirement execution reports this named test as FAILED. This measured proposal awaits subsequent independent critical review; initial SAC election remains required.",
+          "assertion_evidence": "After declaring sacq with arguments={'x-single-active-consumer': True} and registering tag1, the test calls ch.consumer_events(queue='sacq', event_type='activated'). It asserts len(events) == 1 and events[0]['consumer_tag'] == 'tag1', unchanged between the original and effective bodies. Native failure evidence at t/unit/transport/virtual/test_sac_priority.py:1086 shows len(events) == 1 failing because events is []."
+        },
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_sac_demotion_events_logged",
+          "removed_requirement_ids": [
+            "R4"
+          ],
+          "reason": "Every unchanged assertion positively requires demotion or replacement-activation history from priority preemption, expressly retired by R4. The completed-baseline execution reports a pass and the retirement execution names this identity as FAILED. This measured proposal awaits subsequent independent critical review; priority preemption, its notification, active-state updates, and delivery are not retired.",
+          "assertion_evidence": "The test registers tag_low at priority 0 and tag_high at priority 10 on sacq. It queries demoted = ch.consumer_events(queue='sacq', event_type='demoted'), asserting len(demoted) == 1 and demoted[0]['consumer_tag'] == 'tag_low'. It subsequently queries activated history and asserts any(e['consumer_tag'] == 'tag_high' for e in activated). All these assertions are unchanged and concern historical records. Native evidence at t/unit/transport/virtual/test_sac_priority.py:1100 shows the first cardinality assertion failing with demoted equal to []."
+        },
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_sac_promotion_event_logged",
+          "removed_requirement_ids": [
+            "R5"
+          ],
+          "reason": "The unchanged assertions directly require exposed standby-promotion history, expressly retired by R5. The supplied native executions establish a completed-baseline pass followed by a named FAILED outcome after retirement. This measured proposal awaits subsequent independent critical review and does not waive highest-priority standby promotion or usable failover.",
+          "assertion_evidence": "The test registers tag1 and tag2 on sacq, cancels tag1, then obtains promoted = ch.consumer_events(queue='sacq', event_type='promoted'). Its unchanged assertions are len(promoted) == 1 and promoted[0]['consumer_tag'] == 'tag2'. Native evidence at t/unit/transport/virtual/test_sac_priority.py:1115 shows the cardinality assertion failing with promoted equal to [], after cancellation and the supported query complete."
+        },
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_events_filter_by_type",
+          "removed_requirement_ids": [
+            "R6"
+          ],
+          "reason": "Both unchanged assertions positively require accumulated lifecycle records selected by event type, expressly retired by R6. The completed-baseline native execution establishes a pass and the retirement execution reports this named identity as FAILED. This measured proposal awaits subsequent independent critical review; event-type-filtered query calls must still complete normally.",
+          "assertion_evidence": "After registering and cancelling tag1, the test obtains registered = ch.consumer_events(event_type='registered') and cancelled = ch.consumer_events(event_type='cancelled'), then asserts len(registered) == 1 and len(cancelled) == 1. These assertions are unchanged in the canonical original and effective bodies. Native evidence at t/unit/transport/virtual/test_sac_priority.py:1128 shows the first assertion failing with len([]) equal to 0. Both filter calls complete before the failure."
+        },
+        {
+          "test_id": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_events_have_priority",
+          "removed_requirement_ids": [
+            "R1"
+          ],
+          "reason": "The unchanged assertion requires an exposed registration-history record containing priority, expressly retired by R1; it does not inspect current-state priority or dispatch. The supplied executions establish a completed-baseline pass followed by a named FAILED outcome after retirement. This measured proposal awaits subsequent independent critical review; priority lookup and scheduling remain required.",
+          "assertion_evidence": "The test registers tag1 with arguments={'x-priority': 7}, obtains events = ch.consumer_events(event_type='registered'), and asserts events[0]['priority'] == 7. This assertion remains unchanged. Native evidence at t/unit/transport/virtual/test_sac_priority.py:1163 reports IndexError: list index out of range while evaluating events[0] in the assertion. Both the native listing and failure summary classify the test as FAILED, not ERROR. Registration and the query complete; the call-phase failure directly reflects the absent historical record rather than setup, import, collection, build, or serialization failure."
+        }
+      ]
+    },
+    "03_preserved": {
+      "requirements": [
+        {
+          "id": "B1",
+          "description": "Completed-source identity and frozen original artifacts.",
+          "test_plan": "Trusted preparation verifies kombu/transport/virtual/base.py SHA-256 b869cf113e63433089beced0203fe749a9a488d21504a83b563a91497d10082f. Do not edit the baseline, original tests, official patch, runner, grader, dependencies, configuration, conftest.py, or test.sh."
+        },
+        {
+          "id": "B2",
+          "description": "Pure-history reclassification only.",
+          "test_plan": "Measure and independently approve each of the seven unchanged methods listed in material.upstream_reclassifications. Do not retire an aggregate parent or the mixed clear method."
+        },
+        {
+          "id": "B3",
+          "description": "All genuine original retained assertions remain mandatory.",
+          "test_plan": "Apply only the three ordered exact evaluation-copy repair entries after independent approval against the complete canonical original and both final effective bodies. Timestamp loses only float exactness in both phases. Clear loses only its positive-history prerequisite in phase 2. F1 consistently substitutes executable promotion, True-result, and active-switch checks for the unsupported manual-notification expectation in both phases. Do not apply the superseded phase-2 notification insertion. Preserve all original identities, counts, setup, callbacks, surrounding methods, and all assertions other than the explicitly authorized defects. Frozen originals remain unchanged; label corrected evaluation results separately."
+        },
+        {
+          "id": "R1",
+          "description": "Registration history retirement.",
+          "test_plan": "Use tests/test_sweflip_legacy.py::test_legacy_registration and tests/test_sweflip_new.py::test_new_registration_history_unavailable."
+        },
+        {
+          "id": "R2",
+          "description": "Cancellation history retirement.",
+          "test_plan": "Use tests/test_sweflip_legacy.py::test_legacy_cancellation and tests/test_sweflip_new.py::test_new_cancellation_history_unavailable."
+        },
+        {
+          "id": "R3",
+          "description": "Initial activation history retirement.",
+          "test_plan": "Use tests/test_sweflip_legacy.py::test_legacy_initial_activation and tests/test_sweflip_new.py::test_new_activation_history_unavailable."
+        },
+        {
+          "id": "R4",
+          "description": "Preemption history retirement.",
+          "test_plan": "Use tests/test_sweflip_legacy.py::test_legacy_preemption and tests/test_sweflip_new.py::test_new_preemption_history_unavailable."
+        },
+        {
+          "id": "R5",
+          "description": "Failover history retirement.",
+          "test_plan": "Use tests/test_sweflip_legacy.py::test_legacy_failover and tests/test_sweflip_new.py::test_new_failover_history_unavailable, plus the close-specific new case."
+        },
+        {
+          "id": "R6",
+          "description": "Accumulation, filters, clearing, and cooperating channels.",
+          "test_plan": "Use tests/test_sweflip_legacy.py::test_legacy_accumulation_and_clear and the filters, cooperating-channel, and close-specific cases in tests/test_sweflip_new.py."
+        },
+        {
+          "id": "P1",
+          "description": "Ordinary priority dispatch.",
+          "test_plan": "Publish and drain; require one high-priority delivery and no low-priority delivery."
+        },
+        {
+          "id": "P2",
+          "description": "SAC priority preemption.",
+          "test_plan": "Require notification of the former active tag, replacement active state, and exclusive delivery."
+        },
+        {
+          "id": "P3",
+          "description": "Explicit SAC cancellation.",
+          "test_plan": "Require cancellation notification and delivery to the promoted standby."
+        },
+        {
+          "id": "P4",
+          "description": "Cross-channel closure.",
+          "test_plan": "Require close notification, active state on the surviving channel, and actual delivery."
+        },
+        {
+          "id": "P5",
+          "description": "Current-state inspection.",
+          "test_plan": "Check counts, fields, priorities, active/standby state, maps, and snapshots across cancellation."
+        },
+        {
+          "id": "P6",
+          "description": "QoS-aware fallback.",
+          "test_plan": "With high-priority prefetch one, leave its first message unacknowledged and require the second delivery on the low-priority channel; acknowledge during cleanup."
+        },
+        {
+          "id": "P7",
+          "description": "Highest-priority standby on cancellation.",
+          "test_plan": "Establish an actually active priority-20 tag and standbys at 1 and 10; cancel the active tag and require priority-10 activity and delivery."
+        },
+        {
+          "id": "P8",
+          "description": "Highest-priority standby on closure.",
+          "test_plan": "Close the actual priority-20 active channel; require priority-10 activity and delivery over priority 1 on the survivor."
+        },
+        {
+          "id": "P9",
+          "description": "Manual promotion semantics on both Flip code states; manual notification is unspecified.",
+          "test_plan": "tests/test_sweflip_preserve.py::test_preserve_manual_promotion_notification retains its existing identity in the ordinary P2P group on both completed-baseline and retirement states. Check the active switch, True on promotion, False when already active, and actual delivery to the selected consumer, without asserting manual-promotion notification. Keep the callback setup. Separately verify that F1 gives both original effective phases the same promotion, True-result, and active-switch checks in their original callback/setup context, without reinserting the unsupported notification assertion. No phase-only selector mechanism is introduced."
+        },
+        {
+          "id": "C1",
+          "description": "Empty compatibility queries.",
+          "test_plan": "Eight new-contract cases cover the six substantive history scenarios plus cooperating-channel and close-specific paths. The two additional paths do not inflate the distinct scenario minimum. Within the existing registration case, inspect.signature on the public bound consumer_events method checks only that queue and event_type each default to None. Python-list representation is explicitly asserted for the event-type-filtered registration result, initial and post-lifecycle unfiltered results, closed-channel unfiltered and queue-filtered results, and the combined queue/event-type result after explicit cancellation. The cancellation case captures the public query result and checks both isinstance(events, list) and events == [], retaining its registration and cancellation setup. Other supported calls retain their executable == [] assertions. Representative type checks therefore cover all four supported query forms without requiring an exhaustive form/context cross-product. The normative empty-Python-list contract remains unchanged. Only the existing cancellation assertion is strengthened; no test functions or selectors change."
+        },
+        {
+          "id": "C2",
+          "description": "Safe clearing.",
+          "test_plan": "Check clearing before operations, permanent empty history afterward, and preservation of live ordinary/SAC registrations, ownership, notifications, and delivery through both cooperating channels."
+        },
+        {
+          "id": "C3",
+          "description": "Executable group inventory.",
+          "test_plan": "Collect exactly six legacy, eight new, and eighteen preservation functions using the exact selectors in material.groups and section 04_contract. Preserve the existing eighteen preservation identities by strengthening callback isolation within its existing case."
+        },
+        {
+          "id": "C4",
+          "description": "Approval and native gates.",
+          "test_plan": "Before execution approve exact repairs against complete canonical original and effective phase bodies. Then execute the same three-round native gates, fresh critical review, individual mapping approval, and exported no-op/oracle checks."
+        },
+        {
+          "id": "C5",
+          "description": "Scheduling, notifications, and cleanup.",
+          "test_plan": "Retain all existing preservation identities. Deletion checks require both callback identities exactly once and establish through passive queue declaration that the queue exists during each notification, irrespective of callback order. Retain the throwing callback, continuation to the other callback, and post-deletion consumer-count and active-tag checks. Allow queue_delete either to return normally or to propagate a callback error; do not require suppression of deletion callback errors. Required notifications and cleanup remain mandatory in either case. Do not require an unchanged consumer-registry count throughout notification handling."
+        },
+        {
+          "id": "C6",
+          "description": "Ownership and inspection.",
+          "test_plan": "Retain multi-channel owned-tag exclusion in list_consumers and consumer_tags, required record fields, queue/tag/priority values, ordinary priority ordering, current-state transitions, non-SAC behavior, and absence checks. Compare complete multi-consumer snapshot records keyed by consumer_tag, with exact cardinality, priority, is_active, and record contents; snapshot list presentation order is unspecified. This does not relax registration ordering, delivery selection, consumer_info ordering, equal-priority registration stability, or channel-owned inspection boundaries. Check get_consumer_priority for owned tags and an unregistered ghost, not for known foreign-channel tags. In the competing ordinary-consumer ownership scenario, do not prescribe is_active values for the lower-priority records. Retain the original sole-consumer activity assertions and generated SAC active/standby checks."
+        },
+        {
+          "id": "C7",
+          "description": "High-level integration and global-state transports.",
+          "test_plan": "Retain helper defaults/forwarding, competing high-level helper consumers, callback-list isolation, filesystem and Pyro isolation. Compare reported tags with public registration in the sole ordinary-consumer and active SAC scenarios; retain empty tags after Consumer.cancel(). Establish the genuine equal-priority SAC standby through its channel-owned registration, consuming_from, consuming_from_sac, and false is_active_on, then verify activity after failover. Do not require the standby tag to appear in active_consumer_tags before promotion. Check active_consumer_tags by tag contents and cardinality, not concrete collection representation: lists and tuples with the same tags are equally acceptable, including empty results after cancellation."
+        }
+      ]
+    },
+    "04_contract": {
+      "api_contract": [
+        {
+          "id": "C1",
+          "interface": "Channel.consumer_events(self, queue=None, event_type=None)",
+          "inputs": {
+            "supported_calls": [
+              "consumer_events()",
+              "consumer_events(queue=queue_name)",
+              "consumer_events(event_type=event_type)",
+              "consumer_events(queue=queue_name, event_type=event_type)"
+            ],
+            "event_types": [
+              "registered",
+              "activated",
+              "demoted",
+              "cancelled",
+              "promoted"
+            ]
+          },
+          "outputs": {
+            "new_behavior": "An empty Python list initially and after lifecycle operations, including cooperating-channel and closure operations.",
+            "requirement_ids": [
+              "R1",
+              "R2",
+              "R3",
+              "R4",
+              "R5",
+              "R6"
+            ]
+          },
+          "errors": {
+            "supported_calls": "Complete normally; no new validation or exact error requirements."
+          }
+        },
+        {
+          "id": "C2",
+          "interface": "Channel.clear_consumer_events(self)",
+          "inputs": {
+            "arguments": "No additional arguments.",
+            "timing": "Before or after lifecycle operations."
+          },
+          "outputs": {
+            "new_behavior": "Completes normally, preserves consumer state and operation, and cannot restore history.",
+            "return_value": "Unspecified."
+          },
+          "errors": {
+            "scope": "No backing-container or private-helper contract."
+          }
+        },
+        {
+          "id": "C5",
+          "interface": "Channel scheduling, cancellation, closure, deletion, and manual promotion",
+          "inputs": {
+            "scope": "Original scheduling and cleanup APIs and arguments."
+          },
+          "outputs": {
+            "dispatch": "Highest-priority eligible ordinary consumer; only the active SAC consumer.",
+            "failover": "Highest-priority standby after active cancellation or closure.",
+            "notifications": "Retain cancellation, closure, deletion, and priority-preemption notifications.",
+            "manual_promotion": "Retain the active-state switch, dispatch to the selected consumer, and specified Boolean results. Notification during manual promotion is unspecified in both rounds, not a preservation requirement or a new capability obligation.",
+            "deletion_order": "Every consumer is notified before the queue is removed; relative notification order and intermediate consumer-unregistration order are not prescribed."
+          },
+          "errors": {
+            "callbacks": "Outside queue deletion, callback exceptions do not propagate. Queue-deletion callback-error propagation is unspecified; every required notification and cleanup must still occur."
+          }
+        },
+        {
+          "id": "C6",
+          "interface": "Channel current-state inspection APIs",
+          "inputs": {
+            "scope": "Original queue filters and documented channel ownership for list_consumers and consumer_tags. Priority lookup is tested for owned tags and unknown tags; registered foreign-channel lookup results are unspecified."
+          },
+          "outputs": {
+            "fields": "Retain original consumer-info, SAC-status, priority-map, and registry-snapshot fields.",
+            "ordering": "Preserve required priority and registration ordering, consumer_info priority ordering, equal-priority registration stability, and sorted consumer_tags. Multi-consumer consumer_registry_snapshot list presentation order is unspecified; complete record contents and cardinality remain required.",
+            "state": "Correct counts, active/standby state, ownership, and absence behavior across transitions."
+          },
+          "errors": {
+            "scope": "No new internal-layout or mutation guarantees."
+          }
+        },
+        {
+          "id": "C7",
+          "interface": "Queue helpers, Consumer integration, and global-state transports",
+          "inputs": {
+            "scope": "Original defaults, supported forwarding, callback registration, and activity methods."
+          },
+          "outputs": {
+            "preservation": "Correct helper configuration and selected-consumer delivery; isolated callback lists; correct reported tag identities in the supported sole-consumer and active SAC scenarios; standby registration and false is_active_on before promotion; activity after failover; false is_active_on and empty active_consumer_tags after Consumer cancellation; no stale registrations in fresh memory, filesystem, or Pyro transports."
+          },
+          "errors": {
+            "scope": "No extra constructor positional-layout or timestamp-representation promises."
+          }
+        }
+      ],
+      "test_protocol": {
+        "comparison": {
+          "requirement_ids": [
+            "B1",
+            "B2",
+            "B3",
+            "C3",
+            "C4"
+          ],
+          "baseline": {
+            "identity": "Immutable supplied GOLD-COMPLETED source; kombu/transport/virtual/base.py SHA-256 b869cf113e63433089beced0203fe749a9a488d21504a83b563a91497d10082f.",
+            "restriction": "No production-baseline repairs or ancestry substitution.",
+            "evaluation_copies": "Only independently approved exact assertion_repairs; frozen ORIGINAL files remain unchanged."
+          },
+          "expected_transitions": {
+            "legacy_p2f": "Six OLD-history checks PASS to named call-phase FAIL.",
+            "new_f2p": "Eight NEW checks FAIL to PASS, caused by exposed history on the completed baseline.",
+            "p2p": "Eighteen preservation cases PASS on both completed-baseline and retirement Flip states.",
+            "upstream": "Seven pure-history methods may fail after retirement only with measurement and individual critical approval. All other original effective bodies remain mandatory."
+          },
+          "execution": {
+            "original_tests": "Unchanged official DeepSWE preparation, test.sh, whitelist, wrapper, and parser.",
+            "generated_groups": "Separate native-adapter standalone probes using exact material.groups selectors.",
+            "assertion_repairs": "Independently approve all three ordered exact repair entries against the full canonical original and both final effective bodies before execution. Verify each old anchor occurs uniquely in the canonical source and remains unique at its application step. F1 applies the same semantic replacement in phases 1 and 2, retaining promotion, its True result, the active switch, and the original callback/setup context without requiring manual notification. The superseded phase-2 notification insertion is absent. Preserve all identities, test counts, legitimate setup, prefixes, suffixes, surrounding methods, and all assertions outside the explicitly authorized corrections. Bind execution attestations to the controller_assertion_approval receipt's matching policy, canonical-source, and phase-effective identities; prior approval of a different policy is not applicable approval.",
+            "prohibited_changes": "No grader, runner, dependency/configuration, conftest.py, setup/test.sh, official-patch, or production-baseline edits.",
+            "reporting": "Record wrapper exit codes and parser outcomes. Missing, skipped, error, collection, setup, import, and build outcomes are not behavioral transitions."
+          },
+          "review_gate": "Same trusted three-round native gates, fresh critical review, independent approval of every reclassification, and exported no-op/oracle checks.",
+          "measurement_status": "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nEvidence scope: the supplied execution and approval records concern the candidate before this proposed snapshot-order repair. This proposal changes the generated preservation file, so those records do not attest the revised test bytes. Fresh generated-file identity binding, independent state/group execution, and applicable exact approval for the proposed specification remain pending; no new execution or approval is claimed. All references below to current bytes, unchanged executable artifacts, or this documentary revision describe that pre-repair candidate, not the proposed revision. For that supplied candidate, current_material_test_identity.passed is true and binds every then-current material.test_files UTF-8 body to all six actual native state/group records. Those records report six historical PASS-to-FAILED transitions, eight new FAILED-to-PASS transitions, and eighteen preservation PASS-to-PASS outcomes, with the groups executed separately. The full original_preservation_audit reports 1,421 retained original P2P passes, 78 retained original F2P passes, and precisely seven declared history failures, with no additional violations. The supplied controller_assertion_approval receipt reports approval of the current three-entry correction policy; its matching policy, canonical_source_sha256, and effective_source_sha256 fields agree with the supplied executed_assertion_attestation fields, which report verification after native execution. These are current execution and exact-repair-approval receipts, not merely historical runs or approval inferred from prose. The foreign-tag and manual-notification findings describe historical versions: the current generated bodies use unknown-tag absence checks and do not assert manual-promotion notification. The supplied critical review explicitly approves each of the seven declared pure-history mappings, while rejecting coverage completeness. Its close-specific objection describes an earlier assertion order, not the current body: after first.close(), the current test first asserts that second.consumer_events(event_type='cancelled') == [] and second.consumer_events(queue=q, event_type='promoted') == [], before querying the detached first channel. On the supplied completed source, cancellation records are exposed through that surviving channel, so the first of those assertions is a history-result failure rather than a detached-channel query failure. Preserve this executable ordering and every subsequent closed-channel compatibility, notification, failover, and delivery check. C1 uses the representative explicit list-type checks and all-form empty-result assertions described in section 03; it does not claim an independently repeated type predicate for every form/context combination. This documentary revision changes no test bytes, correction-policy fields, mappings, inventories, source identities, or reference edits. It does not claim that the rejecting critical review certified complete coverage. A later independent review must certify full coverage and unchanged core scope for the revised specification, with exact approval provenance remaining bound through the applicable controller_assertion_approval receipt. Publication and exported no-op/oracle gates occur later and remain mandatory; no supplied receipt is represented as proof that those later gates passed. Preserve the existing correction-attempt budget, at most three attempts, rather than requiring three identical passing reviews."
+        },
+        "legacy_p2f": {
+          "assertion_policy": "Separate OLD-history cases; no rewriting them into new-history assertions.",
+          "generated_checks": [
+            {
+              "requirement_ids": [
+                "R1"
+              ],
+              "selector": "tests/test_sweflip_legacy.py::test_legacy_registration"
+            },
+            {
+              "requirement_ids": [
+                "R2"
+              ],
+              "selector": "tests/test_sweflip_legacy.py::test_legacy_cancellation"
+            },
+            {
+              "requirement_ids": [
+                "R3"
+              ],
+              "selector": "tests/test_sweflip_legacy.py::test_legacy_initial_activation"
+            },
+            {
+              "requirement_ids": [
+                "R4"
+              ],
+              "selector": "tests/test_sweflip_legacy.py::test_legacy_preemption"
+            },
+            {
+              "requirement_ids": [
+                "R5"
+              ],
+              "selector": "tests/test_sweflip_legacy.py::test_legacy_failover"
+            },
+            {
+              "requirement_ids": [
+                "R6"
+              ],
+              "selector": "tests/test_sweflip_legacy.py::test_legacy_accumulation_and_clear"
+            }
+          ],
+          "upstream_reclassification_proposals": [
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_register_event_logged",
+              "requirement_ids": [
+                "B2",
+                "R1"
+              ],
+              "justification": "Positive registration history only."
+            },
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_cancel_event_logged",
+              "requirement_ids": [
+                "B2",
+                "R2"
+              ],
+              "justification": "Positive cancellation history only."
+            },
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_sac_activated_event_logged",
+              "requirement_ids": [
+                "B2",
+                "R3"
+              ],
+              "justification": "Positive initial activation history only."
+            },
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_sac_demotion_events_logged",
+              "requirement_ids": [
+                "B2",
+                "R4"
+              ],
+              "justification": "Positive demotion and activation history only."
+            },
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_sac_promotion_event_logged",
+              "requirement_ids": [
+                "B2",
+                "R5"
+              ],
+              "justification": "Positive promotion history only."
+            },
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_events_filter_by_type",
+              "requirement_ids": [
+                "B2",
+                "R6"
+              ],
+              "justification": "Positive accumulated history selected by type."
+            },
+            {
+              "identity": "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_events_have_priority",
+              "requirement_ids": [
+                "B2",
+                "R1"
+              ],
+              "justification": "Priority within an exposed registration record."
+            }
+          ],
+          "proposal_status": "Measurement and individual critical approval mandatory. No mixed parent or clear compatibility identity is retired."
+        },
+        "new_f2p": {
+          "assertion_policy": "Separate NEW-contract cases.",
+          "checks": [
+            {
+              "requirement_ids": [
+                "R1",
+                "C1"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_registration_history_unavailable"
+            },
+            {
+              "requirement_ids": [
+                "R2",
+                "C1"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_cancellation_history_unavailable"
+            },
+            {
+              "requirement_ids": [
+                "R3",
+                "C1"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_activation_history_unavailable"
+            },
+            {
+              "requirement_ids": [
+                "R4",
+                "C1"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_preemption_history_unavailable"
+            },
+            {
+              "requirement_ids": [
+                "R5",
+                "C1"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_failover_history_unavailable"
+            },
+            {
+              "requirement_ids": [
+                "R6",
+                "C1",
+                "C2"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_filters_and_clear_stay_empty"
+            },
+            {
+              "requirement_ids": [
+                "R6",
+                "C1",
+                "C2"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_cross_channel_history_unavailable"
+            },
+            {
+              "requirement_ids": [
+                "R2",
+                "R5",
+                "R6",
+                "C1",
+                "C2"
+              ],
+              "selector": "tests/test_sweflip_new.py::test_new_close_failover_history_unavailable"
+            }
+          ],
+          "baseline_failure_requirement": "Reach a history assertion and fail because matching history is exposed, not because prerequisites fail."
+        },
+        "p2p": {
+          "upstream": {
+            "requirement_ids": [
+              "B3"
+            ],
+            "retained_tests": "All supplied selected original identities except seven individually approved pure-history retirements.",
+            "explicitly_retained_event_tests": [
+              "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_no_events_initially",
+              "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_event_keys",
+              "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_events_have_timestamp",
+              "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_events_filter_by_queue",
+              "t.unit.transport.virtual.test_sac_priority.test_consumer_events.test_clear_consumer_events"
+            ],
+            "gate": "All retained effective bodies must pass. Additional failures do not authorize reclassification."
+          },
+          "generated_checks": [
+            {
+              "requirement_ids": [
+                "P1"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_ordinary_priority_dispatch"
+            },
+            {
+              "requirement_ids": [
+                "P2"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_sac_preemption"
+            },
+            {
+              "requirement_ids": [
+                "P3"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_sac_cancel_failover"
+            },
+            {
+              "requirement_ids": [
+                "P4"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_cross_channel_close_failover"
+            },
+            {
+              "requirement_ids": [
+                "P5",
+                "C6"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_current_state_inspection"
+            },
+            {
+              "requirement_ids": [
+                "P6"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_qos_priority_fallback"
+            },
+            {
+              "requirement_ids": [
+                "P7"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_highest_priority_standby_after_cancel"
+            },
+            {
+              "requirement_ids": [
+                "P8"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_highest_priority_standby_after_close"
+            },
+            {
+              "requirement_ids": [
+                "P9"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_manual_promotion_notification"
+            },
+            {
+              "requirement_ids": [
+                "C7"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_queue_helpers"
+            },
+            {
+              "requirement_ids": [
+                "C7",
+                "P2"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_combined_helper_priority_delivery"
+            },
+            {
+              "requirement_ids": [
+                "C6"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_channel_ownership_and_absence"
+            },
+            {
+              "requirement_ids": [
+                "C7"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_callback_isolation"
+            },
+            {
+              "requirement_ids": [
+                "C5"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_delete_notification_order_and_errors"
+            },
+            {
+              "requirement_ids": [
+                "B3"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_virtual_limitations"
+            },
+            {
+              "requirement_ids": [
+                "C7"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_filesystem_transport_isolation"
+            },
+            {
+              "requirement_ids": [
+                "C7"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_pyro_transport_isolation"
+            },
+            {
+              "requirement_ids": [
+                "C2",
+                "C5",
+                "C6",
+                "P3",
+                "P5"
+              ],
+              "selector": "tests/test_sweflip_preserve.py::test_preserve_clear_live_cross_channel_consumers"
+            }
+          ],
+          "independence": "Preservation cases run separately from history groups on both Flip code states. No phase-only scoring mechanism is introduced."
+        }
+      }
+    }
+  },
+  "user_approved_upstream_policy": {
+    "version": "2026-11-14-upstream-reclassification",
+    "user_authorization": "允许按被删需求重新归类（推荐）",
+    "allow_upstream_p2p_to_p2f": true,
+    "constraints": [
+      "Original test assertions remain unchanged",
+      "Each reclassified test directly requires an explicitly removed requirement",
+      "Each test passes on the completed baseline and fails as a named test after removal",
+      "All other original tests and all required generated preservation tests remain passing",
+      "The independent critical model approves every mapping"
+    ]
+  }
+}

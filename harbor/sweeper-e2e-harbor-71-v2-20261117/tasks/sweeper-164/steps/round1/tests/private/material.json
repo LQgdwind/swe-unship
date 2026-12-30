@@ -1,0 +1,163 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_support.py": "import re\nimport time\nimport uuid\nfrom collections import Counter\nfrom urllib.parse import quote, unquote, urlsplit\nfrom playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\n\nNAME = '#sb-current-page input.sb-input'\nEDITOR = '.cm-content[role=textbox]'\n\n\ndef url(name):\n    return BASE_URL.rstrip('/') + '/' + quote(name, safe='/')\n\n\ndef open_page(page, name):\n    page.goto(url(name), wait_until='domcontentloaded')\n    for attempt in range(3):\n        try:\n            expect(page.locator(NAME)).to_have_value(name, timeout=15000)\n            expect(page.locator(EDITOR)).to_be_visible(timeout=15000)\n            return\n        except AssertionError as exc:\n            if attempt == 2:\n                raise RuntimeError('Infrastructure: editor failed to load ' + name) from exc\n            page.reload(wait_until='domcontentloaded')\n\n\ndef saved_body(page, marker):\n    try:\n        expect(page.locator(EDITOR)).to_contain_text(marker, timeout=15000)\n    except AssertionError as exc:\n        raise RuntimeError('Fixture/load failure: saved body missing ' + marker) from exc\n\n\ndef create(page, name, text, marker):\n    open_page(page, name)\n    page.locator(EDITOR).fill(text)\n    page.locator(EDITOR).press('Control+End')\n    page.wait_for_timeout(2500)\n    open_page(page, name)\n    saved_body(page, marker)\n\n\ndef lines(text):\n    return [line for line in text.splitlines() if line.strip()]\n\n\ndef authored_lines(page, expected, setup=False):\n    # Compare one complete selected-editor rendering, never assembled fragments.\n    ed = page.locator(EDITOR)\n    actual = []\n    for attempt in range(5):\n        ed.click()\n        ed.press('Control+Home')\n        ed.press('Control+Shift+End')\n        page.wait_for_timeout(200)\n        actual = lines(ed.inner_text())\n        if actual == expected and Counter(actual) == Counter(expected):\n            return\n        page.wait_for_timeout(200)\n    message = 'Complete reopened authored lines differ: expected ' + repr(expected) + ', observed ' + repr(actual)\n    if setup:\n        raise RuntimeError('Fixture source not established: ' + message)\n    assert actual == expected, message\n    assert Counter(actual) == Counter(expected), message\n\n\ndef incoming_positions(page, holder):\n    # Count distinct visible public holder destinations, not duplicated anchors,\n    # global mention counts, or fixed source offsets.\n    positions = set()\n    anchors = page.locator('a')\n    for i in range(anchors.count()):\n        anchor = anchors.nth(i)\n        href = anchor.get_attribute('href')\n        if not href or not anchor.is_visible():\n            continue\n        path = unquote(urlsplit(href).path).lstrip('/')\n        base_path = unquote(urlsplit(BASE_URL).path).strip('/')\n        if base_path and path.startswith(base_path + '/'):\n            path = path[len(base_path) + 1:]\n        match = re.fullmatch(re.escape(holder) + r'@(\\d+)', path)\n        if match:\n            positions.add(int(match.group(1)))\n    return positions\n\n\ndef discover(page, target, holder, marker, reference_count=1):\n    open_page(page, target)\n    saved_body(page, marker)\n    # Use the original public reindex operation as a fixture barrier. Its\n    # completion notification follows queue drainage; no backlink DOM is needed.\n    page.keyboard.press('Control+/')\n    command=page.get_by_placeholder('Command',exact=True)\n    expect(command).to_be_visible()\n    command.fill('Space: Reindex')\n    choice=page.get_by_text('Space: Reindex',exact=True)\n    expect(choice).to_be_visible()\n    choice.click()\n    expect(page.get_by_text('Done with page index!',exact=True)).to_be_visible(timeout=60000)\n    expect(page.locator(NAME)).to_have_value(target)\n    saved_body(page,marker)\n\n\ndef rename(page, old, new, marker):\n    expect(page.locator(NAME)).to_be_visible()\n    expect(page.locator(NAME)).to_have_value(old)\n    saved_body(page, marker)\n    page.locator(NAME).click()\n    page.locator(NAME).fill(new)\n    page.locator(NAME).press('Enter')\n    try:\n        # Rename waits for the public index queue before navigating. A bounded\n        # longer wait permits that work; no failed rename is retried or accepted.\n        expect(page).to_have_url(url(new), timeout=60000)\n        expect(page.locator(NAME)).to_have_value(new, timeout=15000)\n        expect(page.locator(EDITOR)).to_contain_text(marker, timeout=15000)\n    except AssertionError as exc:\n        raise RuntimeError('Rename prerequisite failed; not a destination-retirement result. URL=' + page.url + '; visible UI=' + page.locator('body').inner_text()) from exc\n\n\ndef ordinary_case(kind, historical):\n    with browser_page() as page:\n        token = 'Flip' + uuid.uuid4().hex[:12]\n        old = token + (' Old Page' if kind == 'spaces' else 'Old')\n        new = token + (' Replacement Page' if kind == 'spaces' else 'MuchLongerReplacement')\n        holder = token + ('Folder/Holder' if kind == 'relative' else 'Holder')\n        marker = token + 'BODY'\n        create(page, old, '# Section\\n\\n' + marker + '\\n\\nSufficient text for the numeric position.\\n', marker)\n        other = token + 'Other'\n        if kind == 'multiple':\n            create(page, other, token + 'OTHERBODY\\n', token + 'OTHERBODY')\n        def references(target):\n            if kind == 'relative':\n                return ['[Relative label](../' + target + ')']\n            if kind == 'absolute':\n                return ['[Absolute label](/' + target + ')']\n            if kind == 'spaces':\n                return ['[Space label](<' + target + '>)']\n            if kind == 'header':\n                return ['[Header label](' + target + '#Section)']\n            if kind == 'position':\n                return ['[Position label](' + target + '@12)']\n            return ['BEFORE [First](' + target + ') BETWEEN [Second](' + target + ') AFTER', 'UNRELATED [[' + other + ']] END']\n        original = references(old)\n        markers = {'relative': 'Relative label', 'absolute': 'Absolute label', 'spaces': 'Space label', 'header': 'Header label', 'position': 'Position label', 'multiple': 'BEFORE'}\n        create(page, holder, '\\n\\n'.join(original) + '\\n', markers[kind])\n        authored_lines(page, original, setup=True)\n        discover(page, old, holder, marker, reference_count=2 if kind == 'multiple' else 1)\n        rename(page, old, new, marker)\n        open_page(page, holder)\n        authored_lines(page, references(new) if historical else original)\n\n\ndef embed_case(check_ordinary):\n    with browser_page() as page:\n        token = 'Embed' + uuid.uuid4().hex[:12]\n        old, new, holder = token + 'Old', token + 'New', token + 'Holder'\n        marker = token + 'BODY'\n        create(page, old, marker + '\\n', marker)\n        ordinary = '[Ordinary label](' + old + ')'\n        embed = '![Embed label](' + old + ')'\n        create(page, holder, ordinary + '\\n\\n' + embed + '\\n\\nTAIL\\n', 'Ordinary label')\n        authored_lines(page, [ordinary, embed, 'TAIL'], setup=True)\n        page.locator(EDITOR).press('Control+End')\n        page.locator(NAME).click()\n        saved_body(page, marker)\n        discover(page, old, holder, marker, reference_count=2)\n        rename(page, old, new, marker)\n        open_page(page, holder)\n        if check_ordinary:\n            authored_lines(page, [ordinary, '![Embed label](' + new + ')', 'TAIL'])\n        else:\n            ed = page.locator(EDITOR)\n            ed.click()\n            ed.press('Control+Home')\n            ed.press('Control+Shift+End')\n            page.wait_for_timeout(300)\n            actual = lines(ed.inner_text())\n            allowed = [[ordinary, '![Embed label](' + new + ')', 'TAIL'], ['[Ordinary label](' + new + ')', '![Embed label](' + new + ')', 'TAIL']]\n            assert actual in allowed, 'Embed destination/label or fixture integrity changed: ' + repr(actual)\n        page.locator(EDITOR).press('Control+End')\n        page.locator(NAME).click()\n        expect(page.locator(EDITOR)).to_contain_text(marker, timeout=15000)\n",
+    "tests/test_sweflip_legacy.py": "from test_sweflip_support import ordinary_case\n\n\ndef test_historical_relative():\n    ordinary_case('relative', True)\n\n\ndef test_historical_absolute():\n    ordinary_case('absolute', True)\n\n\ndef test_historical_spaces():\n    ordinary_case('spaces', True)\n\n\ndef test_historical_header():\n    ordinary_case('header', True)\n\n\ndef test_historical_position():\n    ordinary_case('position', True)\n\n\ndef test_historical_multiple():\n    ordinary_case('multiple', True)\n",
+    "tests/test_sweflip_new.py": "from test_sweflip_support import ordinary_case, embed_case\n\n\ndef test_retained_relative():\n    ordinary_case('relative', False)\n\n\ndef test_retained_absolute():\n    ordinary_case('absolute', False)\n\n\ndef test_retained_spaces():\n    ordinary_case('spaces', False)\n\n\ndef test_retained_header():\n    ordinary_case('header', False)\n\n\ndef test_retained_position():\n    ordinary_case('position', False)\n\n\ndef test_retained_multiple():\n    ordinary_case('multiple', False)\n\n\ndef test_retained_mixed_embed_boundary():\n    embed_case(True)\n",
+    "tests/test_sweflip_preserve.py": "import uuid\nfrom urllib.parse import urljoin, urlsplit, unquote\nfrom playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\nfrom test_sweflip_support import NAME, EDITOR, url, open_page, create, authored_lines, discover, rename, embed_case\n\n\ndef test_preserve_markdown_embed():\n    embed_case(False)\n\n\ndef test_preserve_rename_body():\n    with browser_page() as page:\n        token = 'Body' + uuid.uuid4().hex[:12]\n        old, new = token + 'Old', token + 'New'\n        marker = token + 'UNCHANGED_BODY'\n        create(page, old, marker + '\\n', marker)\n        rename(page, old, new, marker)\n        open_page(page, new)\n        expect(page.locator(NAME)).to_have_value(new)\n        expect(page).to_have_url(url(new))\n        expect(page.locator(EDITOR)).to_contain_text(marker)\n\n\ndef test_preserve_unrelated_wiki_navigation():\n    with browser_page() as page:\n        token = 'Nav' + uuid.uuid4().hex[:12]\n        old, new, other, holder = token + 'Old', token + 'New', token + 'Other', token + 'Holder'\n        marker, othermarker = token + 'BODY', token + 'OTHERBODY'\n        create(page, old, marker + '\\n', marker)\n        create(page, other, othermarker + '\\n', othermarker)\n        original = ['[Managed separately](' + old + ')', '[[' + other + ']]', 'TAIL']\n        create(page, holder, '\\n\\n'.join(original) + '\\n', 'Managed separately')\n        authored_lines(page, original, setup=True)\n        discover(page, old, holder, marker)\n        rename(page, old, new, marker)\n        open_page(page, holder)\n        page.locator(EDITOR).click()\n        page.locator(EDITOR).press('Control+End')\n        page.locator(NAME).click()\n        link = page.get_by_role('link', name=other, exact=True)\n        expect(link).to_be_visible(timeout=15000)\n        link.click()\n        expect(page).to_have_url(url(other), timeout=15000)\n        expect(page.locator(EDITOR)).to_contain_text(othermarker, timeout=15000)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py::test_historical_relative",
+        "tests/test_sweflip_legacy.py::test_historical_absolute",
+        "tests/test_sweflip_legacy.py::test_historical_spaces",
+        "tests/test_sweflip_legacy.py::test_historical_header",
+        "tests/test_sweflip_legacy.py::test_historical_position",
+        "tests/test_sweflip_legacy.py::test_historical_multiple"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_historical_relative",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen old relative-path rewriting from a child-folder holder after incoming discovery and successful rename."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_historical_absolute",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen old root-absolute destination rewriting, preserving slash and label."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_historical_spaces",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen old rewriting of a space-containing angle-wrapped destination, preserving wrapping and label."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_historical_header",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen old page-component rewriting with the existing heading suffix preserved."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_historical_position",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen old page-component rewriting with an in-range numeric position suffix preserved."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_historical_multiple",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen old length-changing multiple-reference rewrite with complete surrounding text and unrelated-reference integrity; both incoming references must be visibly discovered."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_new.py::test_retained_relative",
+        "tests/test_sweflip_new.py::test_retained_absolute",
+        "tests/test_sweflip_new.py::test_retained_spaces",
+        "tests/test_sweflip_new.py::test_retained_header",
+        "tests/test_sweflip_new.py::test_retained_position",
+        "tests/test_sweflip_new.py::test_retained_multiple",
+        "tests/test_sweflip_new.py::test_retained_mixed_embed_boundary"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_relative",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Independent fixture retains the complete authored relative-link line after successful rename and reopening."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_absolute",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Retains the complete authored root-absolute link and label."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_spaces",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Retains literal spaces, angle brackets, destination, label, and non-embedded syntax."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_header",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Retains the original page component and header suffix after successful rename."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_position",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Retains the original page component and numeric position suffix."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_multiple",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "After both incoming references are visibly discovered and rename succeeds, retains every matching ordinary destination and complete fixture integrity."
+        },
+        {
+          "id": "tests/test_sweflip_new.py::test_retained_mixed_embed_boundary",
+          "requirement_ids": [
+            "C1-ordinary-markdown-destination-retirement",
+            "C4-markdown-embed-maintenance"
+          ],
+          "description": "Complete mixed-content snapshot retains the ordinary link but updates the embed, whose body still renders."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preserve.py::test_preserve_markdown_embed",
+        "tests/test_sweflip_preserve.py::test_preserve_rename_body",
+        "tests/test_sweflip_preserve.py::test_preserve_unrelated_wiki_navigation"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preserve.py::test_preserve_markdown_embed",
+          "requirement_ids": [
+            "C4-markdown-embed-maintenance"
+          ],
+          "description": "Preserves the Markdown embed's updated destination, label, and rendered body while permitting either ordinary-link contract."
+        },
+        {
+          "id": "tests/test_sweflip_preserve.py::test_preserve_rename_body",
+          "requirement_ids": [
+            "C5-rename-body-persistence"
+          ],
+          "description": "Preserves successful top-bar rename, new URL/name, and saved body after reopening."
+        },
+        {
+          "id": "tests/test_sweflip_preserve.py::test_preserve_unrelated_wiki_navigation",
+          "requirement_ids": [
+            "C6-unrelated-wiki-navigation"
+          ],
+          "description": "Preserves unrelated wiki-link destination and navigation to its body. Both supplied original workflows remain unchanged and independently retained; no reclassification is proposed."
+        }
+      ]
+    }
+  }
+}

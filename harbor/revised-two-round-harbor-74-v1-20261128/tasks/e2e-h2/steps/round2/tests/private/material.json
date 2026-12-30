@@ -1,0 +1,273 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_push_contract.py": "def _headers(path='/'):\n    return [(':method', 'GET'), (':path', path), (':scheme', 'https'), (':authority', 'example.com')]\n\n\ndef _pair(encoding=None):\n    from h2.config import H2Configuration\n    from h2.connection import H2Connection\n    client = H2Connection(config=H2Configuration(client_side=True, header_encoding=encoding))\n    server = H2Connection(config=H2Configuration(client_side=False, header_encoding=None))\n    client.initiate_connection()\n    server.initiate_connection()\n    server.receive_data(client.data_to_send())\n    client.receive_data(server.data_to_send())\n    server.receive_data(client.data_to_send())\n    client.clear_outbound_data_buffer()\n    server.clear_outbound_data_buffer()\n    return client, server\n\n\ndef _requests(client, server, ids):\n    for sid in ids:\n        client.send_headers(sid, _headers(), end_stream=True)\n    server.receive_data(client.data_to_send())\n    server.clear_outbound_data_buffer()\n\n\ndef test_first_rejection():\n    import pytest\n    from h2.exceptions import ProtocolError\n    client, server = _pair()\n    _requests(client, server, [1])\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n\n\ndef test_repeated_rejection():\n    import pytest\n    from h2.exceptions import ProtocolError\n    client, server = _pair()\n    _requests(client, server, [1])\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/app.js'))\n\n\ndef test_cross_parent_rejection():\n    import pytest\n    from h2.exceptions import ProtocolError\n    client, server = _pair()\n    _requests(client, server, [1, 3])\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n    with pytest.raises(ProtocolError):\n        server.push_stream(3, server.get_next_available_stream_id(), _headers('/app.js'))\n\n\ndef test_no_queued_bytes():\n    from h2.exceptions import ProtocolError\n    client, server = _pair()\n    _requests(client, server, [1])\n    assert server.data_to_send() == b''\n    try:\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n    except ProtocolError:\n        pass\n    assert server.data_to_send() == b''\n\n\ndef test_no_id_consumption():\n    from h2.exceptions import ProtocolError\n    client, server = _pair()\n    _requests(client, server, [1])\n    sid = server.get_next_available_stream_id()\n    try:\n        server.push_stream(1, sid, _headers('/style.css'))\n    except ProtocolError:\n        pass\n    assert server.get_next_available_stream_id() == sid\n\n\ndef test_utf8_parent_delivery_after_rejection():\n    import pytest\n    from h2.exceptions import ProtocolError\n    from h2.events import ResponseReceived, DataReceived, StreamEnded, PushedStreamReceived\n    client, server = _pair('utf-8')\n    _requests(client, server, [1])\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n    server.send_headers(1, [(':status', '200'), ('content-type', 'text/plain')], end_stream=False)\n    server.send_data(1, b'ordinary response', end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, dict(e.headers)) for e in events if isinstance(e, ResponseReceived)] == [(1, {':status': '200', 'content-type': 'text/plain'})]\n    assert [(e.stream_id, e.data) for e in events if isinstance(e, DataReceived)] == [(1, b'ordinary response')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [1]\n    assert not any(isinstance(e, PushedStreamReceived) for e in events)\n\n\ndef test_open_upload_rejection_and_completion():\n    import pytest\n    from h2.exceptions import ProtocolError\n    from h2.events import RequestReceived, ResponseReceived, DataReceived, StreamEnded, PushedStreamReceived\n    client, server = _pair()\n    client.send_headers(1, [(':method', 'POST'), (':path', '/upload'), (':scheme', 'https'), (':authority', 'example.com')], end_stream=False)\n    events = server.receive_data(client.data_to_send())\n    assert [e.stream_id for e in events if isinstance(e, RequestReceived)] == [1]\n    assert not any(isinstance(e, StreamEnded) for e in events)\n    server.clear_outbound_data_buffer()\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n    client.send_data(1, b'upload completed', end_stream=True)\n    events = server.receive_data(client.data_to_send())\n    assert [(e.stream_id, e.data) for e in events if isinstance(e, DataReceived)] == [(1, b'upload completed')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [1]\n    server.send_headers(1, [(':status', '200')], end_stream=False)\n    server.send_data(1, b'accepted', end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, dict(e.headers)[b':status']) for e in events if isinstance(e, ResponseReceived)] == [(1, b'200')]\n    assert [(e.stream_id, e.data) for e in events if isinstance(e, DataReceived)] == [(1, b'accepted')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [1]\n    assert not any(isinstance(e, PushedStreamReceived) for e in events)\n\n\ndef test_no_promised_stream_creation():\n    import pytest\n    from h2.exceptions import ProtocolError, NoSuchStreamError\n    client, server = _pair()\n    _requests(client, server, [1])\n    sid = server.get_next_available_stream_id()\n    try:\n        server.push_stream(1, sid, _headers('/style.css'))\n    except ProtocolError:\n        pass\n    with pytest.raises(NoSuchStreamError):\n        server.local_flow_control_window(sid)\n",
+    "tests/test_sweflip_push_history.py": "def _headers(path='/'):\n    return [(':method', 'GET'), (':path', path), (':scheme', 'https'), (':authority', 'example.com')]\n\n\ndef _pair(encoding=None):\n    from h2.config import H2Configuration\n    from h2.connection import H2Connection\n    client = H2Connection(config=H2Configuration(client_side=True, header_encoding=encoding))\n    server = H2Connection(config=H2Configuration(client_side=False, header_encoding=None))\n    client.initiate_connection()\n    server.initiate_connection()\n    server.receive_data(client.data_to_send())\n    client.receive_data(server.data_to_send())\n    server.receive_data(client.data_to_send())\n    client.clear_outbound_data_buffer()\n    server.clear_outbound_data_buffer()\n    return client, server\n\n\ndef _requests(client, server, ids):\n    for sid in ids:\n        client.send_headers(sid, _headers(), end_stream=True)\n    server.receive_data(client.data_to_send())\n    server.clear_outbound_data_buffer()\n\n\ndef test_promise_metadata():\n    from h2.events import PushedStreamReceived\n    client, server = _pair()\n    _requests(client, server, [1])\n    sid = server.get_next_available_stream_id()\n    server.push_stream(1, sid, _headers('/style.css'))\n    promises = [e for e in client.receive_data(server.data_to_send()) if isinstance(e, PushedStreamReceived)]\n    assert len(promises) == 1\n    assert (promises[0].parent_stream_id, promises[0].pushed_stream_id) == (1, sid)\n    assert dict(promises[0].headers) == {b':method': b'GET', b':path': b'/style.css', b':scheme': b'https', b':authority': b'example.com'}\n\n\ndef test_allocator_advancement():\n    client, server = _pair()\n    _requests(client, server, [1])\n    sid = server.get_next_available_stream_id()\n    assert sid % 2 == 0\n    server.push_stream(1, sid, _headers('/style.css'))\n    assert server.get_next_available_stream_id() == sid + 2\n\n\ndef test_multiple_promises_one_parent():\n    from h2.events import PushedStreamReceived\n    client, server = _pair()\n    _requests(client, server, [1])\n    first = server.get_next_available_stream_id()\n    server.push_stream(1, first, _headers('/style.css'))\n    second = server.get_next_available_stream_id()\n    server.push_stream(1, second, _headers('/app.js'))\n    promises = [e for e in client.receive_data(server.data_to_send()) if isinstance(e, PushedStreamReceived)]\n    assert first != second\n    assert len(promises) == 2\n    assert {e.pushed_stream_id for e in promises} == {first, second}\n    assert all(e.parent_stream_id == 1 for e in promises)\n\n\ndef test_promised_resource_delivery():\n    from h2.events import ResponseReceived, DataReceived, StreamEnded\n    client, server = _pair()\n    _requests(client, server, [1])\n    sid = server.get_next_available_stream_id()\n    server.push_stream(1, sid, _headers('/style.css'))\n    server.send_headers(1, [(':status', '200')], end_stream=False)\n    server.send_data(1, b'page', end_stream=True)\n    server.send_headers(sid, [(':status', '200')], end_stream=False)\n    server.send_data(sid, b'css', end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    assert {e.stream_id: dict(e.headers)[b':status'] for e in events if isinstance(e, ResponseReceived)} == {1: b'200', sid: b'200'}\n    assert {e.stream_id: e.data for e in events if isinstance(e, DataReceived)} == {1: b'page', sid: b'css'}\n    assert {e.stream_id for e in events if isinstance(e, StreamEnded)} == {1, sid}\n\n\ndef test_multiplexed_parent_association():\n    from h2.events import PushedStreamReceived\n    client, server = _pair()\n    _requests(client, server, [1, 3])\n    first = server.get_next_available_stream_id()\n    server.push_stream(1, first, _headers('/style.css'))\n    second = server.get_next_available_stream_id()\n    server.push_stream(3, second, _headers('/app.js'))\n    promises = [e for e in client.receive_data(server.data_to_send()) if isinstance(e, PushedStreamReceived)]\n    assert len(promises) == 2\n    assert {(e.parent_stream_id, e.pushed_stream_id) for e in promises} == {(1, first), (3, second)}\n\n\ndef test_utf8_promised_headers():\n    from h2.events import PushedStreamReceived\n    client, server = _pair('utf-8')\n    _requests(client, server, [1])\n    server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n    promises = [e for e in client.receive_data(server.data_to_send()) if isinstance(e, PushedStreamReceived)]\n    assert len(promises) == 1\n    assert all(isinstance(k, str) and isinstance(v, str) for k, v in promises[0].headers)\n    assert dict(promises[0].headers) == dict(_headers('/style.css'))\n",
+    "tests/test_sweflip_push_preservation.py": "def _headers(path='/'):\n    return [(':method', 'GET'), (':path', path), (':scheme', 'https'), (':authority', 'example.com')]\n\n\ndef _pair(encoding=None):\n    from h2.config import H2Configuration\n    from h2.connection import H2Connection\n    client = H2Connection(config=H2Configuration(client_side=True, header_encoding=encoding))\n    server = H2Connection(config=H2Configuration(client_side=False, header_encoding=None))\n    client.initiate_connection()\n    server.initiate_connection()\n    server.receive_data(client.data_to_send())\n    client.receive_data(server.data_to_send())\n    server.receive_data(client.data_to_send())\n    client.clear_outbound_data_buffer()\n    server.clear_outbound_data_buffer()\n    return client, server\n\n\ndef _requests(client, server, ids):\n    for sid in ids:\n        client.send_headers(sid, _headers(), end_stream=True)\n    server.receive_data(client.data_to_send())\n    server.clear_outbound_data_buffer()\n\n\ndef test_reverse_order_ordinary_responses():\n    from h2.events import ResponseReceived, DataReceived, StreamEnded\n    client, server = _pair()\n    _requests(client, server, [1, 3])\n    # Allocation parity is original behavior, independent of push production.\n    push_stream_id = server.get_next_available_stream_id()\n    assert push_stream_id % 2 == 0\n    server.send_headers(3, [(':status', '201')], end_stream=False)\n    server.send_data(3, b'second', end_stream=True)\n    server.send_headers(1, [(':status', '200')], end_stream=False)\n    server.send_data(1, b'first', end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, dict(e.headers)[b':status']) for e in events if isinstance(e, ResponseReceived)] == [(3, b'201'), (1, b'200')]\n    assert {e.stream_id: e.data for e in events if isinstance(e, DataReceived)} == {1: b'first', 3: b'second'}\n    assert {e.stream_id for e in events if isinstance(e, StreamEnded)} == {1, 3}\n\n\ndef test_explicit_peer_disabled_rejection():\n    import pytest\n    from h2.exceptions import ProtocolError\n    from h2.settings import SettingCodes\n    client, server = _pair()\n    client.update_settings({SettingCodes.ENABLE_PUSH: 0})\n    server.receive_data(client.data_to_send())\n    client.receive_data(server.data_to_send())\n    client.clear_outbound_data_buffer()\n    server.clear_outbound_data_buffer()\n    _requests(client, server, [1])\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, server.get_next_available_stream_id(), _headers('/style.css'))\n\n\ndef _remote_push_bytes():\n    from hpack import Encoder\n    from hyperframe.frame import PushPromiseFrame, HeadersFrame, DataFrame\n    encoder = Encoder()\n    promise = PushPromiseFrame(1)\n    promise.promised_stream_id = 2\n    promise.data = encoder.encode(_headers('/style.css'))\n    promise.flags.add('END_HEADERS')\n    response = HeadersFrame(2)\n    response.data = encoder.encode([(':status', '200'), ('content-type', 'text/css')])\n    response.flags.add('END_HEADERS')\n    body = DataFrame(2)\n    body.data = b'body{color:red}'\n    body.flags.add('END_STREAM')\n    return promise.serialize() + response.serialize() + body.serialize()\n\n\ndef test_bytes_inbound_push():\n    from h2.events import PushedStreamReceived, ResponseReceived, DataReceived, StreamEnded\n    client, server = _pair(None)\n    _requests(client, server, [1])\n    events = client.receive_data(_remote_push_bytes())\n    promises = [e for e in events if isinstance(e, PushedStreamReceived)]\n    assert len(promises) == 1\n    assert (promises[0].parent_stream_id, promises[0].pushed_stream_id) == (1, 2)\n    assert dict(promises[0].headers) == {b':method': b'GET', b':path': b'/style.css', b':scheme': b'https', b':authority': b'example.com'}\n    assert [(e.stream_id, dict(e.headers)) for e in events if isinstance(e, ResponseReceived)] == [(2, {b':status': b'200', b'content-type': b'text/css'})]\n    assert [(e.stream_id, e.data) for e in events if isinstance(e, DataReceived)] == [(2, b'body{color:red}')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [2]\n\n\ndef test_utf8_inbound_push():\n    from h2.events import PushedStreamReceived, ResponseReceived, DataReceived, StreamEnded\n    client, server = _pair('utf-8')\n    _requests(client, server, [1])\n    events = client.receive_data(_remote_push_bytes())\n    promises = [e for e in events if isinstance(e, PushedStreamReceived)]\n    assert len(promises) == 1\n    assert (promises[0].parent_stream_id, promises[0].pushed_stream_id) == (1, 2)\n    assert all(isinstance(k, str) and isinstance(v, str) for k, v in promises[0].headers)\n    assert dict(promises[0].headers) == dict(_headers('/style.css'))\n    assert [(e.stream_id, dict(e.headers)) for e in events if isinstance(e, ResponseReceived)] == [(2, {':status': '200', 'content-type': 'text/css'})]\n    assert [(e.stream_id, e.data) for e in events if isinstance(e, DataReceived)] == [(2, b'body{color:red}')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [2]\n",
+    "tests/test_sweflip_upgrade.py": "﻿\"\"\"Functional coverage of the original, deferred HTTP/1.1 upgrade feature.\"\"\"\nimport base64\n\nimport pytest\n\nfrom hyperframe.frame import SettingsFrame\n\nfrom h2.config import H2Configuration\nfrom h2.connection import H2Connection\nfrom h2.events import (\n    DataReceived, RemoteSettingsChanged, RequestReceived,\n    PushedStreamReceived, ResponseReceived, StreamEnded, TrailersReceived,\n)\nfrom h2.exceptions import NoSuchStreamError, ProtocolError\nfrom h2.settings import SettingCodes\n\n\ndef _connection(client_side):\n    return H2Connection(config=H2Configuration(client_side=client_side, header_encoding=None))\n\n\ndef _upgraded_pair():\n    client, server = _connection(True), _connection(False)\n    header = client.initiate_upgrade_connection()\n    server.initiate_upgrade_connection(settings_header=header)\n    server.receive_data(client.data_to_send())\n    client.receive_data(server.data_to_send())\n    server.receive_data(client.data_to_send())\n    client.clear_outbound_data_buffer()\n    server.clear_outbound_data_buffer()\n    return client, server\n\n\ndef test_client_settings_header():\n    client = _connection(True)\n    header = client.initiate_upgrade_connection()\n    assert isinstance(header, bytes)\n    frame = SettingsFrame(0)\n    frame.parse_body(memoryview(base64.urlsafe_b64decode(header)))\n    assert frame.settings[SettingCodes.INITIAL_WINDOW_SIZE] == 65535\n    assert frame.settings[SettingCodes.HEADER_TABLE_SIZE] == 4096\n\n\ndef test_client_upgrade_preface():\n    client = _connection(True)\n    client.initiate_upgrade_connection()\n    wire = client.data_to_send()\n    assert wire.startswith(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')\n    server = _connection(False)\n    server.initiate_connection()\n    events = server.receive_data(wire)\n    assert any(isinstance(event, RemoteSettingsChanged) for event in events)\n\n\ndef test_server_settings_header():\n    frame = SettingsFrame(0)\n    frame.settings = {\n        SettingCodes.INITIAL_WINDOW_SIZE: 1024,\n        SettingCodes.HEADER_TABLE_SIZE: 512,\n        SettingCodes.MAX_CONCURRENT_STREAMS: 7,\n    }\n    server = _connection(False)\n    server.initiate_upgrade_connection(settings_header=base64.urlsafe_b64encode(frame.serialize_body()))\n    assert server.remote_settings.header_table_size == 512\n    assert server.remote_settings.max_concurrent_streams == 7\n    assert server.local_flow_control_window(1) == 1024\n    assert server.data_to_send()\n\n\ndef test_upgraded_stream_response():\n    client, server = _upgraded_pair()\n    server.send_headers(1, [(':status', '200')], end_stream=False)\n    server.send_data(1, b'upgraded resource', end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, dict(e.headers)[b':status']) for e in events if isinstance(e, ResponseReceived)] == [(1, b'200')]\n    assert [(e.stream_id, e.data) for e in events if isinstance(e, DataReceived)] == [(1, b'upgraded resource')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [1]\n\n\ndef test_request_after_upgrade():\n    client, server = _upgraded_pair()\n    stream_id = client.get_next_available_stream_id()\n    assert stream_id == 3\n    client.send_headers(stream_id, [(':method', 'GET'), (':scheme', 'http'), (':authority', 'example.com'), (':path', '/next')], end_stream=True)\n    events = server.receive_data(client.data_to_send())\n    assert [e.stream_id for e in events if isinstance(e, RequestReceived)] == [stream_id]\n    server.send_headers(stream_id, [(':status', '204')], end_stream=True)\n    server.send_headers(1, [(':status', '204')], end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, dict(e.headers)[b':status']) for e in events if isinstance(e, ResponseReceived)] == [(stream_id, b'204'), (1, b'204')]\n    assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == [stream_id, 1]\n\n\ndef test_upgraded_response_trailers():\n    client, server = _upgraded_pair()\n    server.send_headers(1, [(':status', '200')], end_stream=False)\n    client.receive_data(server.data_to_send())\n    server.send_data(1, b'first', end_stream=False)\n    first = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, e.data) for e in first if isinstance(e, DataReceived)] == [(1, b'first')]\n    assert not any(isinstance(e, StreamEnded) for e in first)\n    server.send_data(1, b'second', end_stream=False)\n    server.send_headers(1, [('x-complete', 'yes')], end_stream=True)\n    last = client.receive_data(server.data_to_send())\n    assert [(e.stream_id, e.data) for e in last if isinstance(e, DataReceived)] == [(1, b'second')]\n    assert [(e.stream_id, dict(e.headers)) for e in last if isinstance(e, TrailersReceived)] == [(1, {b'x-complete': b'yes'})]\n    assert [e.stream_id for e in last if isinstance(e, StreamEnded)] == [1]\n\n\ndef test_upgraded_parent_rejects_push_and_delivers_response():\n    client, server = _upgraded_pair()\n    proposed_id = server.get_next_available_stream_id()\n    assert proposed_id % 2 == 0\n    with pytest.raises(ProtocolError):\n        server.push_stream(1, proposed_id, [\n            (':method', 'GET'), (':scheme', 'https'),\n            (':authority', 'example.test'), (':path', '/upgrade-resource'),\n        ])\n    assert server.get_next_available_stream_id() == proposed_id\n    with pytest.raises(NoSuchStreamError):\n        server.local_flow_control_window(proposed_id)\n    assert server.data_to_send() == b''\n\n    server.send_headers(1, [(':status', '200')], end_stream=False)\n    server.send_data(1, b'upgraded response after rejection', end_stream=True)\n    events = client.receive_data(server.data_to_send())\n    responses = [event for event in events if isinstance(event, ResponseReceived)]\n    assert len(responses) == 1\n    assert responses[0].stream_id == 1\n    assert (b':status', b'200') in responses[0].headers\n    assert [(event.stream_id, event.data) for event in events\n            if isinstance(event, DataReceived)] == [(1, b'upgraded response after rejection')]\n    assert [event.stream_id for event in events if isinstance(event, StreamEnded)] == [1]\n    assert not any(isinstance(event, PushedStreamReceived) for event in events)\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_push_history.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_push_history.py::test_promise_metadata",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen successful push exposes parent, promised ID, and bytes-valued promised request headers."
+        },
+        {
+          "id": "tests/test_sweflip_push_history.py::test_allocator_advancement",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Successful reservation advances the public server allocator by two."
+        },
+        {
+          "id": "tests/test_sweflip_push_history.py::test_multiple_promises_one_parent",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Two successful pushes yield distinct promises associated with one parent."
+        },
+        {
+          "id": "tests/test_sweflip_push_history.py::test_promised_resource_delivery",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Parent and promised resource each deliver response status, routed body, and stream ending."
+        },
+        {
+          "id": "tests/test_sweflip_push_history.py::test_multiplexed_parent_association",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Concurrent parents retain distinct parent/promised associations."
+        },
+        {
+          "id": "tests/test_sweflip_push_history.py::test_utf8_promised_headers",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Configured UTF-8 decoding applies to promised request headers."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_push_contract.py",
+        "tests/test_sweflip_upgrade.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_first_rejection",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "First formerly valid push raises the existing ProtocolError."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_repeated_rejection",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Each successive attempt on the same parent is rejected."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_cross_parent_rejection",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Attempts on two concurrent parents are rejected."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_no_queued_bytes",
+          "requirement_ids": [
+            "N3"
+          ],
+          "description": "Unconditional buffer assertion detects promise emission even if the call succeeds."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_no_id_consumption",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Unconditional allocator assertion detects consumed promised IDs."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_utf8_parent_delivery_after_rejection",
+          "requirement_ids": [
+            "N1",
+            "N3",
+            "P1"
+          ],
+          "description": "Rejection preserves decoded ordinary parent response, body, and ending without a promise."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_open_upload_rejection_and_completion",
+          "requirement_ids": [
+            "N1",
+            "N3",
+            "P1"
+          ],
+          "description": "Push is rejected during an open upload; ordinary upload and response still complete."
+        },
+        {
+          "id": "tests/test_sweflip_push_contract.py::test_no_promised_stream_creation",
+          "requirement_ids": [
+            "N3"
+          ],
+          "description": "Public flow-control lookup must report that the proposed stream does not exist."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_client_settings_header",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "client settings header: original deferred functionality."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_client_upgrade_preface",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "client upgrade preface: original deferred functionality."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_server_settings_header",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "server settings header: original deferred functionality."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_upgraded_stream_response",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "upgraded stream response: original deferred functionality."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_request_after_upgrade",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "request after upgrade: original deferred functionality."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_upgraded_response_trailers",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "upgraded response trailers: original deferred functionality."
+        },
+        {
+          "id": "tests/test_sweflip_upgrade.py::test_upgraded_parent_rejects_push_and_delivers_response",
+          "requirement_ids": [
+            "D1",
+            "N1",
+            "N2",
+            "N3"
+          ],
+          "description": "An implicitly upgraded parent rejects outbound push without consuming its proposed ID, creating a promised stream or emitting bytes, and still delivers its ordinary response and ending."
+        }
+      ],
+      "description": "Accepted outbound retirement contract plus seven functional tests for the delayed original upgrade feature, including its interaction with outbound-push rejection."
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_push_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_push_preservation.py::test_reverse_order_ordinary_responses",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Ordinary reverse-order multiplexed responses preserve status, body association, and endings; the preserved public server allocator still returns even IDs without relying on outbound push."
+        },
+        {
+          "id": "tests/test_sweflip_push_preservation.py::test_explicit_peer_disabled_rejection",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Explicit ENABLE_PUSH=0 still causes ProtocolError without requiring optional initial advertisements."
+        },
+        {
+          "id": "tests/test_sweflip_push_preservation.py::test_bytes_inbound_push",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Independent dependency-serialized peer frames preserve inbound promise metadata and resource delivery in bytes mode."
+        },
+        {
+          "id": "tests/test_sweflip_push_preservation.py::test_utf8_inbound_push",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Independent peer frames preserve UTF-8 promised and response headers, body, and ending."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "retain-canonical-parent-response",
+      "root": "official_tests",
+      "path": "test_h2.py",
+      "phases": [
+        2
+      ],
+      "old": "        push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0\n        server.push_stream(1, push_stream_id, [\n            (\":method\", \"GET\"), (\":path\", \"/style.css\"),\n            (\":scheme\", \"https\"), (\":authority\", \"example.com\"),\n        ])\n\n        # Second push on the same parent: opening the first pushed stream advanced the\n        # server-side allocator by 2.\n        second_push_id = server.get_next_available_stream_id()\n        assert second_push_id == push_stream_id + 2\n        server.push_stream(1, second_push_id, [\n            (\":method\", \"GET\"), (\":path\", \"/app.js\"),\n            (\":scheme\", \"https\"), (\":authority\", \"example.com\"),\n        ])\n\n        server.send_headers(1, [(\":status\", \"200\")])\n        server.send_data(1, b\"<html>page</html>\", end_stream=True)\n        server.send_headers(push_stream_id, [(\":status\", \"200\")])\n        server.send_data(push_stream_id, b\"body{color:red}\", end_stream=True)\n        server.send_headers(second_push_id, [(\":status\", \"200\")])\n        server.send_data(second_push_id, b\"console.log(1)\", end_stream=True)\n\n        client_events = client.receive_data(server.data_to_send())\n        pushed = [e for e in client_events if isinstance(e, h2.events.PushedStreamReceived)]\n        assert len(pushed) == 2\n        assert {e.pushed_stream_id for e in pushed} == {push_stream_id, second_push_id}\n        assert all(e.parent_stream_id == 1 for e in pushed)\n\n        # The promised request headers passed to push_stream are surfaced verbatim on\n        # PushedStreamReceived.headers (bytes, since header_encoding is unset).\n        promised = {e.pushed_stream_id: dict(e.headers) for e in pushed}\n        assert promised[push_stream_id][b\":method\"] == b\"GET\"\n        assert promised[push_stream_id][b\":path\"] == b\"/style.css\"\n        assert promised[second_push_id][b\":path\"] == b\"/app.js\"\n\n        responses = [e for e in client_events if isinstance(e, h2.events.ResponseReceived)]\n        assert len(responses) == 3\n\n        data_by_stream = {e.stream_id: e.data for e in client_events if isinstance(e, h2.events.DataReceived)}\n        assert data_by_stream[1] == b\"<html>page</html>\"\n        assert data_by_stream[push_stream_id] == b\"body{color:red}\"\n        assert data_by_stream[second_push_id] == b\"console.log(1)\"",
+      "new": "        push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0\n\n        server.send_headers(1, [(\":status\", \"200\")])\n        server.send_data(1, b\"<html>page</html>\", end_stream=True)\n\n        client_events = client.receive_data(server.data_to_send())\n        responses = [e for e in client_events if isinstance(e, h2.events.ResponseReceived)]\n        assert len(responses) == 1\n\n        data_by_stream = {e.stream_id: e.data for e in client_events if isinstance(e, h2.events.DataReceived)}\n        assert data_by_stream[1] == b\"<html>page</html>\"",
+      "public_quote": "This is removal of the outbound producer",
+      "reason": "Retain the independent server allocator call and even-parity assertion, and the ordinary parent response producers, count, and original body assertion. Remove only retired outbound-push calls and their dependent promised-stream observations. No original allocator-parity obligation is retired.",
+      "test_ids": [
+        "test_h2.py::TestServerPush::test_server_push_and_deliver"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ],
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert data_by_stream[1] == b\"<html>page</html>\"",
+          "effective_quote": "assert data_by_stream[1] == b\"<html>page</html>\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0",
+          "effective_quote": "push_stream_id = server.get_next_available_stream_id()\n        assert push_stream_id % 2 == 0"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R2",
+          "R3"
+        ],
+        "producer_statements": [
+          "second_push_id = server.get_next_available_stream_id()"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "455f0fce3314da691061ec20c5627d13c62113e73bcc39e845cb13a4c805c834"
+    }
+  ],
+  "round_plan_sha256": "455f0fce3314da691061ec20c5627d13c62113e73bcc39e845cb13a4c805c834"
+}

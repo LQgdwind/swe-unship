@@ -1,0 +1,349 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_jsonseq_legacy.py": "def memory(h, body):\n    return h.Response(200, headers={'Content-Type': 'application/json-seq'}, content=body, request=h.Request('GET', 'https://example.org/'))\n\n\ndef streaming(h, chunks):\n    class Stream(h.SyncByteStream):\n        def __iter__(self):\n            yield from chunks\n    return h.Response(200, headers={'Content-Type': 'application/json-seq'}, stream=Stream(), request=h.Request('GET', 'https://example.org/'))\n\n\ndef test_legacy_records():\n    import httpx\n    response = memory(httpx, b'\\x1e{}\\n\\x1e[]\\n\\x1e{\"a\":1}\\n')\n    assert list(response.iter_json()) == [{}, [], {'a': 1}]\n\n\ndef test_legacy_interior_empty_records():\n    import httpx\n    response = memory(httpx, b'\\n\\n\\x1e\\n\\x1e \\n\\x1e{}\\n\\x1e[]\\n')\n    assert list(response.iter_json()) == [{}, []]\n\n\ndef test_legacy_whitespace_exhaustion():\n    import httpx\n    assert list(memory(httpx, b'\\n \\t\\r\\n').iter_json()) == []\n\n\ndef test_legacy_encoding_detection():\n    import httpx\n    body = '\\x1e{}\\n\\x1e[]\\n'.encode('utf-16-le')\n    response = streaming(httpx, [body[:2], body[2:7], body[7:]])\n    try:\n        assert list(response.iter_json()) == [{}, []]\n    finally:\n        response.close()\n\n\ndef test_legacy_async_framing():\n    import asyncio\n    import httpx\n\n    class Stream(httpx.AsyncByteStream):\n        async def __aiter__(self):\n            for chunk in [b'\\n', b'\\x1e', b'{}', b'\\n\\x1e', b'[]', b'\\n']:\n                yield chunk\n\n    async def check():\n        response = httpx.Response(200, headers={'Content-Type': 'application/json-seq'}, stream=Stream(), request=httpx.Request('GET', 'https://example.org/'))\n        try:\n            assert [item async for item in response.aiter_json()] == [{}, []]\n            assert response.is_closed\n        finally:\n            await response.aclose()\n\n    asyncio.run(check())\n\n\ndef test_legacy_cached_replay():\n    import httpx\n    response = memory(httpx, b'\\x1e{}\\n\\x1e[]\\n')\n    assert list(response.iter_json()) == [{}, []]\n    assert list(response.iter_json()) == [{}, []]\n\n\ndef test_legacy_stream_lifecycle():\n    import httpx\n    import pytest\n    body = b'\\x1e{}\\n\\x1e[]\\n'\n    response = streaming(httpx, [body[:2], body[2:5], body[5:]])\n    try:\n        list(response.iter_json())\n        assert response.is_closed\n        with pytest.raises(httpx.StreamConsumed):\n            list(response.iter_json())\n        with pytest.raises(httpx.StreamConsumed):\n            response.read()\n    finally:\n        response.close()\n",
+    "tests/test_sweflip_jsonseq_new.py": "def memory(h, body, content_type='application/json-seq'):\n    return h.Response(200, headers={'Content-Type': content_type}, content=body, request=h.Request('GET', 'https://example.org/'))\n\n\ndef streaming(h, chunks):\n    class Stream(h.SyncByteStream):\n        def __init__(self):\n            self.entries = 0\n            self.closes = 0\n\n        def __iter__(self):\n            self.entries += 1\n            yield from chunks\n\n        def close(self):\n            self.closes += 1\n\n    stream = Stream()\n    response = h.Response(200, headers={'Content-Type': 'application/json-seq'}, stream=stream, request=h.Request('GET', 'https://example.org/'))\n    return response, stream\n\n\ndef test_new_reject_records():\n    import httpx\n    import pytest\n    response = memory(httpx, b'\\x1e{}\\n\\x1e[]\\n\\x1e{\"a\":1}\\n')\n    iterator = response.iter_json()\n    with pytest.raises(httpx.DecodingError):\n        next(iterator)\n\n\ndef test_new_reject_interior_empty_records():\n    import httpx\n    import pytest\n    response = memory(httpx, b'\\n\\n\\x1e\\n\\x1e \\n\\x1e{}\\n\\x1e[]\\n', 'APPLICATION/JSON-SEQ; profile=x')\n    iterator = response.iter_json()\n    with pytest.raises(httpx.DecodingError):\n        next(iterator)\n\n\ndef test_new_reject_empty_sequences():\n    import httpx\n    import pytest\n    whitespace = memory(httpx, b'\\n \\t\\r\\n').iter_json()\n    empty = memory(httpx, b'').iter_json()\n    with pytest.raises(httpx.DecodingError):\n        next(whitespace)\n    with pytest.raises(httpx.DecodingError):\n        next(empty)\n\n\ndef test_new_reject_before_encoding_reads():\n    import httpx\n    import pytest\n    body = '\\x1e{}\\n\\x1e[]\\n'.encode('utf-16-le')\n    response, stream = streaming(httpx, [body[:2], body[2:7], body[7:]])\n    try:\n        iterator = response.iter_json()\n        with pytest.raises(httpx.DecodingError):\n            next(iterator)\n        assert stream.entries == 0\n        assert stream.closes == 0\n    finally:\n        response.close()\n\n\ndef test_new_reject_async_before_reads():\n    import asyncio\n    import httpx\n    import pytest\n\n    class Stream(httpx.AsyncByteStream):\n        def __init__(self):\n            self.entries = 0\n            self.closes = 0\n\n        async def __aiter__(self):\n            self.entries += 1\n            for chunk in [b'\\n', b'\\x1e', b'{}', b'\\n\\x1e', b'[]', b'\\n']:\n                yield chunk\n\n        async def aclose(self):\n            self.closes += 1\n\n    async def reject(content_type):\n        stream = Stream()\n        response = httpx.Response(200, headers={'Content-Type': content_type}, stream=stream, request=httpx.Request('GET', 'https://example.org/'))\n        try:\n            iterator = response.aiter_json()\n            with pytest.raises(httpx.DecodingError):\n                await iterator.__anext__()\n            assert stream.entries == 0\n            assert stream.closes == 0\n        finally:\n            await response.aclose()\n\n    async def check():\n        await reject('application/json-seq')\n        await reject('APPLICATION/JSON-SEQ; charset=utf-8')\n\n    asyncio.run(check())\n\n\ndef test_new_reject_cached_replay():\n    import httpx\n    import pytest\n    response = memory(httpx, b'\\x1e{}\\n\\x1e[]\\n')\n    first = response.iter_json()\n    second = response.iter_json()\n    with pytest.raises(httpx.DecodingError):\n        next(first)\n    with pytest.raises(httpx.DecodingError):\n        next(second)\n\n\ndef test_new_rejection_preserves_raw_stream():\n    import httpx\n    import pytest\n    body = b'\\x1e{}\\n\\x1e[]\\n'\n    response, stream = streaming(httpx, [body[:2], body[2:5], body[5:]])\n    try:\n        iterator = response.iter_json()\n        with pytest.raises(httpx.DecodingError):\n            next(iterator)\n        assert stream.entries == 0\n        assert stream.closes == 0\n        assert not response.is_closed\n        assert not response.is_stream_consumed\n        assert b''.join(response.iter_raw()) == body\n        assert response.is_closed\n    finally:\n        response.close()\n\n\ndef test_new_reject_async_empty_cached_content():\n    import asyncio\n    import httpx\n    import pytest\n\n    async def check():\n        response = memory(httpx, b'')\n        iterator = response.aiter_json()\n        with pytest.raises(httpx.DecodingError):\n            await iterator.__anext__()\n\n    asyncio.run(check())\n\n\ndef test_new_reject_async_whitespace_cached_content():\n    import asyncio\n    import httpx\n    import pytest\n\n    async def check():\n        response = memory(httpx, b'\\n \\t\\r\\n')\n        iterator = response.aiter_json()\n        with pytest.raises(httpx.DecodingError):\n            await iterator.__anext__()\n\n    asyncio.run(check())\n\n\ndef test_new_reject_async_cached_replay():\n    import asyncio\n    import httpx\n    import pytest\n\n    async def check():\n        response = memory(httpx, b'\\x1e{}\\n\\x1e[]\\n')\n        first = response.aiter_json()\n        second = response.aiter_json()\n        with pytest.raises(httpx.DecodingError):\n            await first.__anext__()\n        with pytest.raises(httpx.DecodingError):\n            await second.__anext__()\n\n    asyncio.run(check())\n",
+    "tests/test_sweflip_jsonseq_preserve.py": "def memory(h, body, content_type='application/json'):\n    headers = {} if content_type is None else {'Content-Type': content_type}\n    return h.Response(200, headers=headers, content=body, request=h.Request('GET', 'https://example.org/'))\n\n\ndef sync_response(h, chunks):\n    class Stream(h.SyncByteStream):\n        def __iter__(self):\n            yield from chunks\n    return h.Response(200, headers={'Content-Type': 'application/json'}, stream=Stream(), request=h.Request('GET', 'https://example.org/'))\n\n\ndef async_response(h, chunks, content_type):\n    class Stream(h.AsyncByteStream):\n        async def __aiter__(self):\n            for chunk in chunks:\n                yield chunk\n    return h.Response(200, headers={'Content-Type': content_type}, stream=Stream(), request=h.Request('GET', 'https://example.org/'))\n\n\ndef test_preserve_document_values():\n    import httpx\n    problem = memory(httpx, b'{\"a\":1}', 'application/problem+json')\n    array = memory(httpx, b'[{}, [2], null]')\n    scalar = memory(httpx, b'true')\n    assert list(problem.iter_json()) == [{'a': 1}]\n    assert list(array.iter_json()) == [{}, [2], None]\n    assert list(scalar.iter_json()) == [True]\n\n\ndef test_preserve_ndjson_lines():\n    import httpx\n    response = memory(httpx, b'\\n \\r\\n{\"a\":1}\\r\\t\\n{\"b\":2}\\r\\n', 'application/x-ndjson')\n    assert list(response.iter_json()) == [{'a': 1}, {'b': 2}]\n\n\ndef test_preserve_async_ndjson():\n    import asyncio\n    import httpx\n\n    async def check():\n        response = async_response(httpx, [b'{\"a\":', b'1}\\n', b'\\n', b'{\"b\":2}', b'\\n'], 'application/ndjson')\n        try:\n            assert [item async for item in response.aiter_json()] == [{'a': 1}, {'b': 2}]\n            assert response.is_closed\n        finally:\n            await response.aclose()\n\n    asyncio.run(check())\n\n\ndef test_preserve_document_encoding():\n    import httpx\n    import pytest\n    body = '{\"a\":1}'.encode('utf-16-le')\n    response = sync_response(httpx, [body[:1], body[1:3], body[3:]])\n    try:\n        assert list(response.iter_json()) == [{'a': 1}]\n    finally:\n        response.close()\n    explicit = memory(httpx, body, 'application/json; charset=utf-16-le')\n    assert list(explicit.iter_json()) == [{'a': 1}]\n    invalid = memory(httpx, b'{\"a\":1}', 'application/json; charset=invalid-codec-name')\n    with pytest.raises(httpx.DecodingError):\n        list(invalid.iter_json())\n\n\ndef test_preserve_missing_media_type_rejection():\n    import httpx\n    import pytest\n    response = memory(httpx, b'{\"a\":1}', None)\n    with pytest.raises(httpx.DecodingError):\n        list(response.iter_json())\n\n\ndef test_preserve_other_tree_rejection():\n    import httpx\n    import pytest\n    response = memory(httpx, b'{\"a\":1}', 'image/svg+json')\n    with pytest.raises(httpx.DecodingError):\n        list(response.iter_json())\n\n\ndef test_preserve_sync_document_lifecycle():\n    import httpx\n    import pytest\n    response = sync_response(httpx, [b'[{\"a\":1},', b'2]'])\n    try:\n        assert list(response.iter_json()) == [{'a': 1}, 2]\n        assert response.is_closed\n        with pytest.raises(httpx.StreamConsumed):\n            list(response.iter_json())\n    finally:\n        response.close()\n\n\ndef test_preserve_async_document_lifecycle():\n    import asyncio\n    import httpx\n    import pytest\n\n    async def check():\n        response = async_response(httpx, [b'[{\"a\":1},', b'2]'], 'application/json')\n        try:\n            assert [item async for item in response.aiter_json()] == [{'a': 1}, 2]\n            assert response.is_closed\n            with pytest.raises(httpx.StreamConsumed):\n                [item async for item in response.aiter_json()]\n        finally:\n            await response.aclose()\n\n    asyncio.run(check())\n\n\ndef test_preserve_cached_document_replay():\n    import httpx\n    response = memory(httpx, b'[1,2,3]')\n    assert list(response.iter_json()) == [1, 2, 3]\n    assert list(response.iter_json()) == [1, 2, 3]\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_accepts_json_seq_media_types[application/json-seq]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion directly requires retired RS-framed record decoding, including an array record yielded intact. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:216 asserts list(response.iter_json()) == [{}, [], {\"a\": 1}] for application/json-seq body b'\\x1e{}\\n\\x1e[]\\n\\x1e{\"a\":1}\\n'. The native traceback shows httpx.DecodingError at httpx/_json_stream.py:430 in the mode-is-None media-type admission branch while evaluating that assertion."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_accepts_json_seq_media_types[APPLICATION/JSON-SEQ; profile=x]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion requires successful decoding of the retired JSON-sequence protocol with uppercase spelling and a parameter. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:216 asserts list(response.iter_json()) == [{}, [], {\"a\": 1}] for Content-Type APPLICATION/JSON-SEQ; profile=x and body b'\\x1e{}\\n\\x1e[]\\n\\x1e{\"a\":1}\\n'. Native execution reaches this assertion and raises httpx.DecodingError at httpx/_json_stream.py:430 because media-type admission returns no mode."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_accepts_json_seq_media_types[application/json-seq; charset=utf-8]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion directly requires retired JSON-sequence record decoding; its valid charset parameter does not restore support. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:216 asserts list(response.iter_json()) == [{}, [], {\"a\": 1}] for application/json-seq; charset=utf-8 and body b'\\x1e{}\\n\\x1e[]\\n\\x1e{\"a\":1}\\n'. The native failure is httpx.DecodingError at httpx/_json_stream.py:430 during that assertion, from media-type rejection rather than charset validation."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_ignores_empty_records",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged expected result directly requires ignoring empty interior RS records, expressly retired by R2. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:227 asserts list(response.iter_json()) == [{}, []] for application/json-seq body b'\\n\\n\\x1e\\n\\x1e \\n\\x1e{}\\n\\x1e[]\\n', which contains empty and whitespace-only records between RS markers. Native evaluation raises httpx.DecodingError from media-type admission at httpx/_json_stream.py:430."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_empty_payload_yields_nothing[\\n \\t\\r\\n]",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion requires successful whitespace-only JSON-sequence exhaustion instead of rejection, expressly retired by R3. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:267 asserts list(response.iter_json()) == [] for an application/json-seq response containing b'\\n \\t\\r\\n'. The native traceback reaches this assertion and raises httpx.DecodingError at the unsupported-media-type branch in httpx/_json_stream.py:430 instead of exhausting."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_empty_payload_yields_nothing[]",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion requires successful empty-body JSON-sequence iteration, expressly retired by R3. This parameter covers the same behavior as whitespace-only exhaustion, not an additional distinct scenario. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:267 asserts list(response.iter_json()) == [] for application/json-seq with payload b''. Native execution instead raises httpx.DecodingError from media-type admission at httpx/_json_stream.py:430 while evaluating that assertion."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_non_utf8_encodings[utf-16-be]",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion directly requires encoding detection for retired JSON-sequence records, not the specifically retained document-encoding behavior. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:487 asserts list(response.iter_json()) == [{}, []] for '\\x1e{}\\n\\x1e[]\\n'.encode('utf-16-be'), streamed as [body[:2], body[2:7], body[7:]] under application/json-seq without charset. Native execution fails during this assertion with httpx.DecodingError at httpx/_json_stream.py:430 because the media type is unsupported."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_non_utf8_encodings[utf-16-le]",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion requires the expressly retired JSON-sequence encoding-detection capability. Encoding detection for retained JSON documents and NDJSON remains outside this proposal. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:487 asserts list(response.iter_json()) == [{}, []] for '\\x1e{}\\n\\x1e[]\\n'.encode('utf-16-le'), streamed as [body[:2], body[2:7], body[7:]] with application/json-seq and no charset. The native traceback shows httpx.DecodingError from media-type admission at httpx/_json_stream.py:430 during this assertion."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_non_utf8_encodings[utf-32-be]",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion requires successful encoding detection and decoding of retired JSON-sequence records. This encoding parameter covers R4 without expanding removal scope. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:487 asserts list(response.iter_json()) == [{}, []] for '\\x1e{}\\n\\x1e[]\\n'.encode('utf-32-be'), provided through chunks [body[:2], body[2:7], body[7:]] with application/json-seq and no charset. Native evaluation raises httpx.DecodingError at the mode-is-None branch in httpx/_json_stream.py:430."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_json_seq_non_utf8_encodings[utf-32-le]",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged assertion directly requires detection and decoding of UTF-32-LE JSON-sequence records, expressly retired by R4. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "tests/test_json_stream.py:487 asserts list(response.iter_json()) == [{}, []] for '\\x1e{}\\n\\x1e[]\\n'.encode('utf-32-le'), streamed as [body[:2], body[2:7], body[7:]] under application/json-seq without charset. Native execution reaches this assertion and raises httpx.DecodingError from media-type rejection at httpx/_json_stream.py:430, not from fixture setup or codec failure."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_aiter_json_json_seq_streaming[asyncio]",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged test requires successful asynchronous reconstruction of RS-framed records across chunks and completion closure, expressly retired for JSON sequences by R5. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "The original test streams application/json-seq chunks [b'\\n', b'\\x1e', b'{}', b'\\n\\x1e', b'[]', b'\\n'], collects response.aiter_json(), then asserts values == [{}, []] and response.is_closed. Native asyncio execution fails during that collection at tests/test_json_stream.py:527 with httpx.DecodingError from media-type admission at httpx/_json_stream.py:467; the result and closure assertions are consequently not reached."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_aiter_json_json_seq_streaming[trio]",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. The unchanged test requires expressly retired asynchronous JSON-sequence framing and completion under the trio backend. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "The original test collects application/json-seq chunks [b'\\n', b'\\x1e', b'{}', b'\\n\\x1e', b'[]', b'\\n'] through response.aiter_json() and asserts values == [{}, []] and response.is_closed. Native trio execution reaches production code and fails during collection at tests/test_json_stream.py:527 with httpx.DecodingError at httpx/_json_stream.py:467 because media-type admission returns no mode, not because of backend setup."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_repeatable_for_in_memory_json_seq",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. Both unchanged assertions require successful replay of cached JSON-sequence content, expressly retired by R6. This does not waive repeatability for retained JSON or NDJSON content. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "The test constructs one in-memory application/json-seq response containing b'\\x1e{}\\n\\x1e[]\\n' and twice asserts list(response.iter_json()) == [{}, []]. Native execution fails at the first assertion, tests/test_json_stream.py:572, with httpx.DecodingError from media-type admission at httpx/_json_stream.py:430. The second assertion is not reached."
+    },
+    {
+      "test_id": "tests.test_json_stream.test_iter_json_streaming_sets_stream_closed_on_completion[\\x1e{}\\n\\x1e[]\\n]",
+      "removed_requirement_ids": [
+        "R7"
+      ],
+      "reason": "Measured PASSED on the GOLD-COMPLETED round1 baseline and FAILED after removal. This specific parameter requires successful synchronous JSON-sequence completion and its resulting closed/consumed lifecycle, expressly retired by R7. The NDJSON parameter and retained document lifecycle are not reclassified. This is a measured proposal awaiting independent critical review.",
+      "assertion_evidence": "For body b'\\x1e{}\\n\\x1e[]\\n', the unchanged test selects application/json-seq, streams [body[:2], body[2:5], body[5:]], requires list(response.iter_json()) to complete, asserts response.is_closed, and expects StreamConsumed on subsequent JSON iteration and response.read(). Native execution fails at the initial iteration, tests/test_json_stream.py:628, with httpx.DecodingError from media-type admission at httpx/_json_stream.py:430, before the lifecycle assertions."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_jsonseq_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_records",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Freeze RS-record interpretation with an array record yielded intact."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_interior_empty_records",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Freeze omission of interior empty RS records."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_whitespace_exhaustion",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Freeze successful whitespace-only exhaustion."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_encoding_detection",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Freeze UTF-16-LE sequence detection across transport chunks."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_async_framing",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Freeze asynchronous split framing and completion closure."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_cached_replay",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Freeze two successful iterations of cached sequence content."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_legacy.py::test_legacy_stream_lifecycle",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Freeze synchronous completion, closure, and subsequent StreamConsumed errors."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_jsonseq_new.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_records",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "B1"
+          ],
+          "description": "Reject formerly valid records on first advancement, not iterator creation."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_interior_empty_records",
+          "requirement_ids": [
+            "R2",
+            "C1"
+          ],
+          "description": "Reject interior-empty-record input with uppercase media type and a profile parameter."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_empty_sequences",
+          "requirement_ids": [
+            "R3",
+            "C1"
+          ],
+          "description": "Reject both empty and whitespace-only synchronous cached input instead of exhausting."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_before_encoding_reads",
+          "requirement_ids": [
+            "R4",
+            "C1",
+            "C2",
+            "B2"
+          ],
+          "description": "Reject encoded sequence input before entering or closing its stream."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_async_before_reads",
+          "requirement_ids": [
+            "R5",
+            "C1",
+            "C2",
+            "B2"
+          ],
+          "description": "Create async iterators outside exception contexts; require first-advance rejection and zero reads/closes, including uppercase spelling with valid charset."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_cached_replay",
+          "requirement_ids": [
+            "R6",
+            "C1"
+          ],
+          "description": "Reject two independently created synchronous cached-content iterators."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_rejection_preserves_raw_stream",
+          "requirement_ids": [
+            "R7",
+            "C1",
+            "C2",
+            "C3",
+            "B2"
+          ],
+          "description": "Preserve open, unconsumed streaming state and permit complete raw-body processing after rejection."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_async_empty_cached_content",
+          "requirement_ids": [
+            "R3",
+            "C1"
+          ],
+          "description": "Require asynchronous rejection of empty in-memory content on advancement; eager method-call errors do not satisfy the check."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_async_whitespace_cached_content",
+          "requirement_ids": [
+            "R3",
+            "C1"
+          ],
+          "description": "Require asynchronous rejection rather than exhaustion of whitespace-only in-memory content."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_new.py::test_new_reject_async_cached_replay",
+          "requirement_ids": [
+            "R6",
+            "C1"
+          ],
+          "description": "Create two async iterators over one cached response outside exception contexts and require rejection on each first advancement."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_jsonseq_preserve.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_document_values",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Preserve application/*+json objects, scalar values, and top-level array expansion."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_ndjson_lines",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Preserve mixed NDJSON line endings and ignored whitespace-only lines."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_async_ndjson",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Preserve async NDJSON reconstruction and completion closure."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_document_encoding",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Preserve detected and explicit UTF-16-LE document decoding and invalid-codec rejection."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_missing_media_type_rejection",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Preserve the existing missing Content-Type rejection boundary."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_other_tree_rejection",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Preserve the existing limitation rejecting image/svg+json."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_sync_document_lifecycle",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve synchronous document closure and subsequent consumed-stream rejection."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_async_document_lifecycle",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve asynchronous document closure and subsequent consumed-stream rejection."
+        },
+        {
+          "id": "tests/test_sweflip_jsonseq_preserve.py::test_preserve_cached_document_replay",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Preserve repeatable cached document iteration. The unchanged original whitelist remains a separate official preservation gate."
+        }
+      ]
+    }
+  }
+}

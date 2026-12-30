@@ -1,0 +1,311 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_legacy.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\ndef rect(x0, y0, x1, y1):\n    return [[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]]\n\n\ndef hole(x0, y0, x1, y1):\n    return [[x0,y0],[x0,y1],[x1,y1],[x1,y0],[x0,y0]]\n\n\nGEOMETRY_ASSERTIONS = r'''\nconst COORD_TOL = 1.5e-8;\nfunction round(n) { return Number(n.toFixed(8)) + 0; }\nfunction canonRing(ring) {\n  let r = ring.map(pt => [round(pt[0]), round(pt[1])]);\n  if (r.length > 1 && r[0][0] === r[r.length-1][0] && r[0][1] === r[r.length-1][1]) r = r.slice(0,-1);\n  const dedup = [];\n  for (const pt of r) {\n    const last = dedup[dedup.length-1];\n    if (!last || last[0] !== pt[0] || last[1] !== pt[1]) dedup.push(pt);\n  }\n  while (dedup.length > 1 && dedup[0][0] === dedup[dedup.length-1][0] && dedup[0][1] === dedup[dedup.length-1][1]) dedup.pop();\n  r = dedup;\n  if (r.length === 0) return {key:'[]', pts:[]};\n  const perpBelowGrid = (a,b,c) => {\n    const dx=c[0]-a[0], dy=c[1]-a[1], len=Math.hypot(dx,dy);\n    const dist=len===0 ? Math.hypot(b[0]-a[0],b[1]-a[1]) : Math.abs(dx*(b[1]-a[1])-dy*(b[0]-a[0]))/len;\n    return dist < 1e-8;\n  };\n  let removed=true;\n  while (removed && r.length > 3) {\n    removed=false;\n    for (let i=0; i<r.length && r.length>3; i++) {\n      const a=r[(i-1+r.length)%r.length], c=r[(i+1)%r.length];\n      if (perpBelowGrid(a,r[i],c)) {r.splice(i,1); removed=true; i--;}\n    }\n  }\n  let best=0;\n  for (let i=1;i<r.length;i++) if (r[i][0]<r[best][0] || (r[i][0]===r[best][0] && r[i][1]<r[best][1])) best=i;\n  const rotated=r.slice(best).concat(r.slice(0,best));\n  return {key:JSON.stringify(rotated),pts:rotated};\n}\nfunction canonPoly(poly) {\n  const exterior=canonRing(poly[0]), holes=poly.slice(1).map(canonRing);\n  holes.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);\n  return {key:JSON.stringify([exterior.key,holes.map(h=>h.key)]),exterior,holes};\n}\nfunction canonMultiPolygon(mp) {\n  if (!Array.isArray(mp)) return {key:JSON.stringify(mp),polys:null};\n  const polys=mp.map(canonPoly);\n  polys.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);\n  return {key:JSON.stringify(polys.map(p=>p.key)),polys};\n}\nfunction ringsEqual(a,b) {\n  if (a.pts.length!==b.pts.length) return false;\n  for(let i=0;i<a.pts.length;i++) {\n    if(Math.abs(a.pts[i][0]-b.pts[i][0])>COORD_TOL) return false;\n    if(Math.abs(a.pts[i][1]-b.pts[i][1])>COORD_TOL) return false;\n  }\n  return true;\n}\nfunction polysEqual(a,b) {\n  if(a.holes.length!==b.holes.length || !ringsEqual(a.exterior,b.exterior)) return false;\n  for(let i=0;i<a.holes.length;i++) if(!ringsEqual(a.holes[i],b.holes[i])) return false;\n  return true;\n}\nfunction multiPolygonsEqual(received,expected) {\n  const r=canonMultiPolygon(received), e=canonMultiPolygon(expected);\n  if(r.polys===null || e.polys===null) return r.key===e.key;\n  if(r.polys.length!==e.polys.length) return false;\n  for(let i=0;i<r.polys.length;i++) if(!polysEqual(r.polys[i],e.polys[i])) return false;\n  return true;\n}\nconst F64=new DataView(new ArrayBuffer(8));\nfunction dyadic(x) {\n  F64.setFloat64(0,x);\n  const hi=F64.getUint32(0), lo=F64.getUint32(4);\n  let exp=(hi>>>20)&0x7ff;\n  let m=(BigInt(hi&0xfffff)<<32n)|BigInt(lo);\n  if(exp===0) exp=1; else m|=1n<<52n;\n  return {m:hi>>>31?-m:m,e:exp-1075};\n}\nfunction exactlyCollinear(a,b,c) {\n  const vals=[a[0],a[1],b[0],b[1],c[0],c[1]];\n  if(!vals.every(Number.isFinite)) return false;\n  const parts=vals.map(dyadic), e0=Math.min(...parts.map(p=>p.e));\n  const [ax,ay,bx,by,cx,cy]=parts.map(p=>p.m<<BigInt(p.e-e0));\n  return (ax-cx)*(by-cy)-(ay-cy)*(bx-cx)===0n;\n}\nfunction findContractViolation(mp) {\n  if(!Array.isArray(mp)) return null;\n  for(const poly of mp) {\n    if(!Array.isArray(poly)) return null;\n    for(const ring of poly) {\n      if(!Array.isArray(ring)) return null;\n      if(!ring.every(pt=>Array.isArray(pt)&&pt.length>=2&&typeof pt[0]==='number'&&typeof pt[1]==='number')) return null;\n      const r=ring.slice();\n      while(r.length>1&&r[0][0]===r[r.length-1][0]&&r[0][1]===r[r.length-1][1]) r.pop();\n      for(let i=0;i+1<r.length;i++) if(r[i][0]===r[i+1][0]&&r[i][1]===r[i+1][1]) return 'repeated position';\n      if(r.length<4) continue;\n      for(let i=0;i<r.length;i++) {\n        const p=r[(i-1+r.length)%r.length],v=r[i],q=r[(i+1)%r.length];\n        const naiveCross=(p[0]-q[0])*(v[1]-q[1])-(p[1]-q[1])*(v[0]-q[0]);\n        if(naiveCross===0&&exactlyCollinear(p,v,q)) return 'superfluous point';\n      }\n    }\n  }\n  return null;\n}\nfunction assertGeometry(actual,expected) {\n  expect(findContractViolation(actual)).toBe(null);\n  expect(multiPolygonsEqual(actual,expected)).toBe(true);\n}\n'''\n\n\ndef exercise(tmp_path, args, expected):\n    # Probes live outside the product tree; native pytest runs from the product root.\n    root = Path.cwd()\n    harness = Path(os.environ.get('HARNESS_DIR', '/opt/harness'))\n    libs = os.environ.get('LIBS_DIR', '/opt/libs/node_modules')\n    script = 'import api from \"planar-boolean\";\\n' + GEOMETRY_ASSERTIONS\n    script += '\\ntest(\"historical public XOR geometry\",()=>{const args=' + json.dumps(args) + '; assertGeometry(api.xor(...args),' + json.dumps(expected) + ');});\\n'\n    (tmp_path / 'probe.test.js').write_text(script)\n    config = {\n        'rootDir': str(tmp_path), 'testMatch': ['**/probe.test.js'],\n        'moduleNameMapper': {'^planar-boolean$': str(root / 'build/index.js')},\n        'modulePaths': [libs], 'moduleDirectories': ['node_modules', libs],\n        'transform': {'^.+\\\\.[cm]?js$': [str(harness / 'node_modules/babel-jest'), {'configFile': str(harness / 'babel.config.js')}]},\n        'transformIgnorePatterns': ['/node_modules/(?!(robust-predicates)/)'],\n        'testEnvironment': 'node', 'testTimeout': 20000\n    }\n    cfg = tmp_path / 'jest.config.json'\n    cfg.write_text(json.dumps(config))\n    result = subprocess.run([str(harness / 'node_modules/.bin/jest'), '--config', str(cfg), '--runInBand', '--no-cache', '--ci'], cwd=root, text=True, capture_output=True, timeout=90)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_legacy_disjoint(tmp_path):\n    args = [[rect(0,0,1,1)], [rect(2,0,3,1)]]\n    expected = [[rect(0,0,1,1)], [rect(2,0,3,1)]]\n    exercise(tmp_path, args, expected)\n\n\ndef test_legacy_overlap(tmp_path):\n    args = [[rect(0,0,1,1)], [rect(.25,.25,2.75,2.75)]]\n    expected = [[[[0,0],[1,0],[1,.25],[.25,.25],[.25,1],[0,1],[0,0]]], [[[.25,1],[1,1],[1,.25],[2.75,.25],[2.75,2.75],[.25,2.75],[.25,1]]]]\n    exercise(tmp_path, args, expected)\n\n\ndef test_legacy_multiplicity(tmp_path):\n    args = [[rect(0,0,1,1)], [rect(0,1,1,2)], [rect(0,1,1,2)]]\n    exercise(tmp_path, args, [[rect(0,0,1,1)]])\n\n\ndef test_legacy_four_way(tmp_path):\n    args = [[rect(-1,-1,6,1)], [rect(-1,-1,1,6)], [rect(-6,-1,1,1)], [rect(-1,-6,1,1)]]\n    expected = [[rect(-6,-1,-1,1)], [rect(-1,-6,1,-1)], [rect(-1,1,1,6)], [rect(1,-1,6,1)]]\n    exercise(tmp_path, args, expected)\n\n\ndef test_legacy_shells(tmp_path):\n    args = [[rect(-r,-r,r,r), hole(-(r-1),-(r-1),r-1,r-1)] for r in (2,4,6,8)]\n    expected = [[rect(-r,-r,r,r), hole(-(r-1),-(r-1),r-1,r-1)] for r in (8,6,4,2)]\n    exercise(tmp_path, args, expected)\n\n\ndef test_legacy_hole_overlap(tmp_path):\n    args = [[rect(0,0,1,1), hole(.2,.2,.4,.4)], [rect(.25,.25,2.75,2.75)]]\n    expected = [[[[0,0],[1,0],[1,.25],[.4,.25],[.4,.2],[.2,.2],[.2,.4],[.25,.4],[.25,1],[0,1],[0,0]]], [rect(.25,.25,.4,.4)], [[[.25,1],[1,1],[1,.25],[2.75,.25],[2.75,2.75],[.25,2.75],[.25,1]]]]\n    exercise(tmp_path, args, expected)\n",
+    "tests/test_sweflip_preservation.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\n\ndef rect(x0,y0,x1,y1):\n    return [[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]]\n\n\ndef hole(x0,y0,x1,y1):\n    return [[x0,y0],[x0,y1],[x1,y1],[x1,y0],[x0,y0]]\n\n\nGEOMETRY_ASSERTIONS = r'''\nconst COORD_TOL = 1.5e-8;\nfunction round(n) { return Number(n.toFixed(8)) + 0; }\nfunction canonRing(ring) {\n  let r = ring.map(pt => [round(pt[0]), round(pt[1])]);\n  if (r.length > 1 && r[0][0] === r[r.length-1][0] && r[0][1] === r[r.length-1][1]) r = r.slice(0,-1);\n  const dedup = [];\n  for (const pt of r) {\n    const last = dedup[dedup.length-1];\n    if (!last || last[0] !== pt[0] || last[1] !== pt[1]) dedup.push(pt);\n  }\n  while (dedup.length > 1 && dedup[0][0] === dedup[dedup.length-1][0] && dedup[0][1] === dedup[dedup.length-1][1]) dedup.pop();\n  r = dedup;\n  if (r.length === 0) return {key:'[]', pts:[]};\n  const perpBelowGrid = (a,b,c) => {\n    const dx=c[0]-a[0], dy=c[1]-a[1], len=Math.hypot(dx,dy);\n    const dist=len===0 ? Math.hypot(b[0]-a[0],b[1]-a[1]) : Math.abs(dx*(b[1]-a[1])-dy*(b[0]-a[0]))/len;\n    return dist < 1e-8;\n  };\n  let removed=true;\n  while (removed && r.length > 3) {\n    removed=false;\n    for (let i=0; i<r.length && r.length>3; i++) {\n      const a=r[(i-1+r.length)%r.length], c=r[(i+1)%r.length];\n      if (perpBelowGrid(a,r[i],c)) {r.splice(i,1); removed=true; i--;}\n    }\n  }\n  let best=0;\n  for (let i=1;i<r.length;i++) if (r[i][0]<r[best][0] || (r[i][0]===r[best][0] && r[i][1]<r[best][1])) best=i;\n  const rotated=r.slice(best).concat(r.slice(0,best));\n  return {key:JSON.stringify(rotated),pts:rotated};\n}\nfunction canonPoly(poly) {\n  const exterior=canonRing(poly[0]), holes=poly.slice(1).map(canonRing);\n  holes.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);\n  return {key:JSON.stringify([exterior.key,holes.map(h=>h.key)]),exterior,holes};\n}\nfunction canonMultiPolygon(mp) {\n  if (!Array.isArray(mp)) return {key:JSON.stringify(mp),polys:null};\n  const polys=mp.map(canonPoly);\n  polys.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);\n  return {key:JSON.stringify(polys.map(p=>p.key)),polys};\n}\nfunction ringsEqual(a,b) {\n  if (a.pts.length!==b.pts.length) return false;\n  for(let i=0;i<a.pts.length;i++) {\n    if(Math.abs(a.pts[i][0]-b.pts[i][0])>COORD_TOL) return false;\n    if(Math.abs(a.pts[i][1]-b.pts[i][1])>COORD_TOL) return false;\n  }\n  return true;\n}\nfunction polysEqual(a,b) {\n  if(a.holes.length!==b.holes.length || !ringsEqual(a.exterior,b.exterior)) return false;\n  for(let i=0;i<a.holes.length;i++) if(!ringsEqual(a.holes[i],b.holes[i])) return false;\n  return true;\n}\nfunction multiPolygonsEqual(received,expected) {\n  const r=canonMultiPolygon(received), e=canonMultiPolygon(expected);\n  if(r.polys===null || e.polys===null) return r.key===e.key;\n  if(r.polys.length!==e.polys.length) return false;\n  for(let i=0;i<r.polys.length;i++) if(!polysEqual(r.polys[i],e.polys[i])) return false;\n  return true;\n}\nconst F64=new DataView(new ArrayBuffer(8));\nfunction dyadic(x) {\n  F64.setFloat64(0,x);\n  const hi=F64.getUint32(0), lo=F64.getUint32(4);\n  let exp=(hi>>>20)&0x7ff;\n  let m=(BigInt(hi&0xfffff)<<32n)|BigInt(lo);\n  if(exp===0) exp=1; else m|=1n<<52n;\n  return {m:hi>>>31?-m:m,e:exp-1075};\n}\nfunction exactlyCollinear(a,b,c) {\n  const vals=[a[0],a[1],b[0],b[1],c[0],c[1]];\n  if(!vals.every(Number.isFinite)) return false;\n  const parts=vals.map(dyadic), e0=Math.min(...parts.map(p=>p.e));\n  const [ax,ay,bx,by,cx,cy]=parts.map(p=>p.m<<BigInt(p.e-e0));\n  return (ax-cx)*(by-cy)-(ay-cy)*(bx-cx)===0n;\n}\nfunction findContractViolation(mp) {\n  if(!Array.isArray(mp)) return null;\n  for(const poly of mp) {\n    if(!Array.isArray(poly)) return null;\n    for(const ring of poly) {\n      if(!Array.isArray(ring)) return null;\n      if(!ring.every(pt=>Array.isArray(pt)&&pt.length>=2&&typeof pt[0]==='number'&&typeof pt[1]==='number')) return null;\n      const r=ring.slice();\n      while(r.length>1&&r[0][0]===r[r.length-1][0]&&r[0][1]===r[r.length-1][1]) r.pop();\n      for(let i=0;i+1<r.length;i++) if(r[i][0]===r[i+1][0]&&r[i][1]===r[i+1][1]) return 'repeated position';\n      if(r.length<4) continue;\n      for(let i=0;i<r.length;i++) {\n        const p=r[(i-1+r.length)%r.length],v=r[i],q=r[(i+1)%r.length];\n        const naiveCross=(p[0]-q[0])*(v[1]-q[1])-(p[1]-q[1])*(v[0]-q[0]);\n        if(naiveCross===0&&exactlyCollinear(p,v,q)) return 'superfluous point';\n      }\n    }\n  }\n  return null;\n}\nfunction assertGeometry(actual,expected) {\n  expect(findContractViolation(actual)).toBe(null);\n  expect(multiPolygonsEqual(actual,expected)).toBe(true);\n}\nfunction assertClosureAndWinding(mp) {\n  expect(mp.length).toBe(1);\n  expect(mp[0].length).toBe(2);\n  mp[0].forEach((ring,index)=>{\n    expect(ring[0]).toEqual(ring[ring.length-1]);\n    let twiceArea=0;\n    for(let i=0;i+1<ring.length;i++) twiceArea+=ring[i][0]*ring[i+1][1]-ring[i+1][0]*ring[i][1];\n    if(index===0) expect(twiceArea).toBeGreaterThan(0);\n    else expect(twiceArea).toBeLessThan(0);\n  });\n}\n'''\n\n\ndef exercise(tmp_path, operation, args, expected, open_rings=False):\n    # Probes live outside the product tree; native pytest runs from the product root.\n    root = Path.cwd()\n    harness = Path(os.environ.get('HARNESS_DIR', '/opt/harness'))\n    libs = os.environ.get('LIBS_DIR', '/opt/libs/node_modules')\n    script = 'import api from \"planar-boolean\";\\n' + GEOMETRY_ASSERTIONS\n    script += '\\ntest(\"retained public geometry\",()=>{const args=' + json.dumps(args) + ';const actual=api[' + json.dumps(operation) + '](...args);assertGeometry(actual,' + json.dumps(expected) + ');'\n    if open_rings:\n        script += 'assertClosureAndWinding(actual);'\n    script += '});\\n'\n    (tmp_path / 'probe.test.js').write_text(script)\n    config = {\n        'rootDir': str(tmp_path), 'testMatch': ['**/probe.test.js'],\n        'moduleNameMapper': {'^planar-boolean$': str(root / 'build/index.js')},\n        'modulePaths': [libs], 'moduleDirectories': ['node_modules', libs],\n        'transform': {'^.+\\\\.[cm]?js$': [str(harness / 'node_modules/babel-jest'), {'configFile': str(harness / 'babel.config.js')}]},\n        'transformIgnorePatterns': ['/node_modules/(?!(robust-predicates)/)'],\n        'testEnvironment': 'node', 'testTimeout': 20000\n    }\n    cfg = tmp_path / 'jest.config.json'\n    cfg.write_text(json.dumps(config))\n    result = subprocess.run([str(harness / 'node_modules/.bin/jest'), '--config', str(cfg), '--runInBand', '--no-cache', '--ci'], cwd=root, text=True, capture_output=True, timeout=90)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_preserve_open_rings(tmp_path):\n    poly = [[[0,0],[4,0],[4,4],[0,4]], [[1,1],[2,1],[2,2],[1,2]]]\n    exercise(tmp_path, 'union', [poly], [[rect(0,0,4,4),hole(1,1,2,2)]], open_rings=True)\n\n\ndef test_preserve_intersection(tmp_path):\n    mp = [[rect(0,0,1,1)], [rect(2,2,3,3)]]\n    exercise(tmp_path, 'intersection', [mp,[rect(.25,.25,2.75,2.75)]], [[rect(.25,.25,1,1)],[rect(2,2,2.75,2.75)]])\n\n\ndef test_preserve_difference(tmp_path):\n    args = [[rect(0,0,10,10)],[rect(2,2,5,4)],[rect(5,2,8,4)],[rect(2,6,6,8)],[rect(4,6,8,8)]]\n    exercise(tmp_path, 'difference', args, [[rect(0,0,10,10),hole(2,2,8,4),hole(2,6,8,8)]])\n\n\ndef test_preserve_nonzero(tmp_path):\n    poly = [[[0,0],[4,0],[4,3],[1,3],[1,-1],[2,-1],[2,2],[3,2],[3,1],[0,1],[0,0]]]\n    expected = [[[[0,0],[1,0],[1,-1],[2,-1],[2,0],[4,0],[4,3],[1,3],[1,1],[0,1],[0,0]],hole(2,1,3,2)]]\n    exercise(tmp_path, 'union', [poly], expected)\n\n\ndef test_preserve_empty(tmp_path):\n    exercise(tmp_path, 'intersection', [[]], [])\n",
+    "tests/test_sweflip_rejection.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\n\nfrom test_sweflip_preservation import GEOMETRY_ASSERTIONS\n\n\ndef rect(x0,y0,x1,y1):\n    return [[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]]\n\n\ndef hole(x0,y0,x1,y1):\n    return [[x0,y0],[x0,y1],[x1,y1],[x1,y0],[x0,y0]]\n\n\ndef reject(tmp_path, args, difference_cases):\n    # Probes live outside the product tree; native pytest runs from the product root.\n    root = Path.cwd()\n    harness = Path(os.environ.get('HARNESS_DIR', '/opt/harness'))\n    libs = os.environ.get('LIBS_DIR', '/opt/libs/node_modules')\n    script = 'import api from \"planar-boolean\";\\n' + GEOMETRY_ASSERTIONS\n    # Independent Jest cases: a delayed-operation failure must not hide XOR.\n    for index, (operands, expected) in enumerate(difference_cases):\n        script += 'test(\"deferred difference case ' + str(index + 1) + '\",()=>{\\n'\n        script += 'assertGeometry(api.difference(...' + json.dumps(operands) + '),' + json.dumps(expected) + ');\\n});\\n'\n    script += 'test(\"accepted XOR migration\",()=>{\\nconst args=' + json.dumps(args) + r''';\nexpect(typeof api.xor).toBe('function');\nlet caught;\nlet returned=false;\ntry { api.xor(...args); returned=true; } catch(e) { caught=e; }\nexpect(returned).toBe(false);\nexpect(caught).toBeInstanceOf(Error);\nexpect(caught.message).toBe('XOR operation is no longer supported');\n});\n'''\n    (tmp_path / 'probe.test.js').write_text(script)\n    config = {\n        'rootDir': str(tmp_path), 'testMatch': ['**/probe.test.js'],\n        'moduleNameMapper': {'^planar-boolean$': str(root / 'build/index.js')},\n        'modulePaths': [libs], 'moduleDirectories': ['node_modules', libs],\n        'transform': {'^.+\\\\.[cm]?js$': [str(harness / 'node_modules/babel-jest'), {'configFile': str(harness / 'babel.config.js')}]},\n        'transformIgnorePatterns': ['/node_modules/(?!(robust-predicates)/)'],\n        'testEnvironment': 'node', 'testTimeout': 20000\n    }\n    cfg = tmp_path / 'jest.config.json'\n    cfg.write_text(json.dumps(config))\n    result = subprocess.run([str(harness / 'node_modules/.bin/jest'), '--config', str(cfg), '--runInBand', '--no-cache', '--ci'], cwd=root, text=True, capture_output=True, timeout=90)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_reject_disjoint(tmp_path):\n    subject = [rect(0, 0, 2, 2)]\n    clip = [rect(5, 0, 6, 1)]\n    reject(tmp_path, [[rect(0,0,1,1)], [rect(2,0,3,1)]],\n           [([subject, clip], [subject])])\n\n\ndef test_reject_overlap(tmp_path):\n    subject = [rect(0, 0, 4, 4)]\n    clip = [rect(2, -1, 5, 5)]\n    reject(tmp_path, [[rect(0,0,1,1)], [rect(.25,.25,2.75,2.75)]],\n           [([subject, clip], [[rect(0, 0, 2, 4)]]),\n            ([clip, subject], [[[[2,-1],[5,-1],[5,5],[2,5],[2,4],[4,4],[4,0],[2,0],[2,-1]]]])])\n\n\ndef test_reject_multiplicity(tmp_path):\n    subject = [rect(0, 0, 4, 4)]\n    clip = [rect(1, 1, 3, 3)]\n    reject(tmp_path, [[rect(0,0,1,1)], [rect(0,1,1,2)], [rect(0,1,1,2)]],\n           [([subject, clip, clip], [[rect(0, 0, 4, 4), hole(1, 1, 3, 3)]])])\n\n\ndef test_reject_four_way(tmp_path):\n    subject = [rect(0, 0, 10, 10)]\n    clips = [[rect(2,-1,3,11)], [rect(6,-1,8,11)], [rect(20,20,21,21)]]\n    expected = [[rect(0,0,2,10)], [rect(3,0,6,10)], [rect(8,0,10,10)]]\n    reject(tmp_path, [[rect(-1,-1,6,1)], [rect(-1,-1,1,6)], [rect(-6,-1,1,1)], [rect(-1,-6,1,1)]],\n           [([subject, *clips], expected)])\n\n\ndef test_reject_shells(tmp_path):\n    subject = [rect(0,0,10,10), hole(2,2,4,4)]\n    clip = [rect(6,6,8,8)]\n    reject(tmp_path, [[rect(-r,-r,r,r), hole(-(r-1),-(r-1),r-1,r-1)] for r in (2,4,6,8)],\n           [([subject, clip], [[rect(0,0,10,10), hole(2,2,4,4), hole(6,6,8,8)]])])\n\n\ndef test_reject_hole_overlap(tmp_path):\n    subject = [rect(0,0,6,6), hole(2,2,4,4)]\n    clip = [rect(3,-1,7,7)]\n    expected = [[[[0,0],[3,0],[3,2],[2,2],[2,4],[3,4],[3,6],[0,6],[0,0]]]]\n    reject(tmp_path, [[rect(0,0,1,1), hole(.2,.2,.4,.4)], [rect(.25,.25,2.75,2.75)]],\n           [([subject, clip], expected)])\n\n\ndef test_reject_single_polygon(tmp_path):\n    # Single-argument difference normalizes open rings and repeated positions.\n    subject = [[[0,0],[2,0],[2,0],[2,2],[0,2]]]\n    reject(tmp_path, [[rect(0,0,1,1)]],\n           [([subject], [[rect(0,0,2,2)]])])\n\n\ndef test_reject_empty(tmp_path):\n    subject = [rect(0,0,2,2)]\n    # Empty rings are discarded in both Polygon and MultiPolygon operands.\n    # Cover exterior, interior and clipping roles, not just empty MultiPolygons.\n    reject(tmp_path, [[]],\n           [([[], subject], []), ([subject, []], [subject]),\n            ([[[]]], []),\n            ([subject + [[]]], [subject]),\n            ([subject, [[]]], [subject]),\n            ([[[], rect(.5,.5,1,1)]], []),\n            ([[[[]], subject]], [subject]),\n            ([subject, [[[]], [rect(3,3,4,4)]]], [subject])])\n\n\ndef test_reject_nonempty_multipolygon(tmp_path):\n    # Both components must be clipped by the same strip.\n    mp = [[rect(0,0,1,1)], [rect(2,2,3,3)]]\n    mixed = [[rect(0,0,1,1)], [rect(2,0,3,1)]]\n    clip = [rect(-1,.25,4,.75)]\n    expected = [[rect(0,0,1,.25)], [rect(0,.75,1,1)],\n                [rect(2,0,3,.25)], [rect(2,.75,3,1)]]\n    reject(tmp_path, [mp, [rect(.25,.25,2.75,2.75)]],\n           [([mixed, clip], expected)])\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures no-bbox-overlap :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged assertion requires the public xor method to return geometric output, which R1 expressly retires. The supplied statuses measure PASSED before and FAILED after; the failure is the retirement exception, not a failure of a preserved operation.",
+      "assertion_evidence": "benchmark/tests/fixtures.test.js:97 asserts expect(polygonClipping[op](...args)).toEqualMultiPolygon(expected). This case sets op to xor, supplies three Polygon arguments from no-bbox-overlap/args.geojson, and loads a three-polygon result from xor.geojson. Native evidence shows 'XOR operation is no longer supported' at build/index.js:10, called from fixtures.test.js:97:33."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures multipoly-with-hole-and-square :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "This assertion directly requires the retired public XOR geometric result. Its hole and MultiPolygon inputs do not make it an independent preservation assertion: the tested operation is xor. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "The fixture test calls polygonClipping.xor with a two-component MultiPolygon and a Polygon, then compares the return value to the four-polygon oracle in multipoly-with-hole-and-square/xor.geojson using toEqualMultiPolygon. Native failure evidence identifies the retirement exception at build/index.js:10 and the call at fixtures.test.js:97:33."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures no-self-intersecting-rings-output :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The test requires a geometric result from public xor, expressly removed by R1. Although the oracle also constrains output topology, this assertion cannot pass without the retired operation. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "fixtures.test.js loads three Polygon operands from no-self-intersecting-rings-output/args.geojson and asserts polygonClipping.xor(...args) against the two-polygon xor.geojson oracle at line 97. The native log reports 'XOR operation is no longer supported' from build/index.js:10 at that assertion."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures coincident-with-invalid-segments :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion depends directly on public XOR computation rather than independently testing retained input handling. R1 retires that computation. Supplied statuses measure PASSED to FAILED, with an intentional XOR rejection as the recorded cause.",
+      "assertion_evidence": "The canonical case supplies a four-ring Polygon and a two-component MultiPolygon, calls polygonClipping.xor, and compares against the two-polygon coincident-with-invalid-segments/xor.geojson oracle through fixtures.test.js:97. Native evidence records the retirement exception at build/index.js:10, reached from fixtures.test.js:97:33."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures two-disjoint-polygons :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Even though disjoint XOR has the same region as union, this unchanged assertion specifically calls the retired xor API. R1 removes its ability to return geometry. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "fixtures.test.js:97 invokes polygonClipping.xor with the two Polygon operands in two-disjoint-polygons/args.geojson and expects the two-polygon xor.geojson result. Native evidence shows the call throws 'XOR operation is no longer supported' at build/index.js:10 before geometric comparison."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures multipoly-and-square :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "This unchanged test directly requires the public XOR geometric capability retired by R1. It is not an assertion about retained union, intersection, or difference behavior. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "The canonical fixture supplies a two-component MultiPolygon and a Polygon and expects polygonClipping.xor(...args) to equal the three-polygon multipoly-and-square/xor.geojson oracle. Native failure evidence points to the retirement throw at build/index.js:10 and fixtures.test.js:97:33."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures saw-and-cheese :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion requires variadic public XOR computation, within R1's expressly retired capability. Supplied statuses measure PASSED to FAILED; the native failure is the specified rejection rather than a geometry mismatch in a preserved operation.",
+      "assertion_evidence": "fixtures.test.js loads four Polygon arguments from saw-and-cheese/args.geojson and compares polygonClipping.xor(...args) with the four-polygon xor.geojson oracle using toEqualMultiPolygon at line 97. Native evidence records 'XOR operation is no longer supported' at build/index.js:10."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures poly-and-square :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "This assertion directly depends on xor returning the retired odd-coverage geometry. R1 expressly replaces that public computation with rejection. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "The canonical assertion calls polygonClipping.xor with two Polygon operands and compares its return value to the two-polygon poly-and-square/xor.geojson oracle at fixtures.test.js:97. The native log shows the retirement exception from build/index.js:10 at that call."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures windmill-4-blades :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The test directly requires the public XOR geometric result retired by R1, including its four-argument application. Supplied statuses measure PASSED to FAILED, and native evidence attributes the failure to the XOR retirement boundary.",
+      "assertion_evidence": "fixtures.test.js:97 calls polygonClipping.xor with four Polygon operands from windmill-4-blades/args.geojson and expects the four-polygon xor.geojson oracle. Native evidence reports 'XOR operation is no longer supported' at build/index.js:10, reached from fixtures.test.js:97:33."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures island-in-hole-4x :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Although this fixture exercises nested geometry, its unchanged assertion specifically requires the retired public XOR computation. It does not independently assert preservation through a supported operation. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "The fixture supplies four two-ring Polygon operands and compares polygonClipping.xor(...args) against the four-polygon island-in-hole-4x/xor.geojson oracle through fixtures.test.js:97. Native evidence shows the retirement throw at build/index.js:10 rather than an output-topology comparison failure."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures triple-coincident-segments :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The assertion requires the public XOR result for three operands, directly within R1's retired odd-parity capability. Supplied statuses measure PASSED to FAILED, with the retirement exception as the recorded failure.",
+      "assertion_evidence": "fixtures.test.js:97 invokes polygonClipping.xor with three Polygon arguments from triple-coincident-segments/args.geojson and compares to the one-polygon xor.geojson oracle. Native failure evidence identifies 'XOR operation is no longer supported' at build/index.js:10 and the fixture assertion call site."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures poly-with-hole-and-square :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "The unchanged assertion directly requires the retired public XOR geometric result. Its hole-handling requirements are exercised here through xor, not through an independently retained operation. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "The canonical fixture passes a two-ring Polygon and a single-ring Polygon to polygonClipping.xor and expects the three-polygon poly-with-hole-and-square/xor.geojson result using toEqualMultiPolygon at fixtures.test.js:97. Native evidence records the retirement exception at build/index.js:10."
+    },
+    {
+      "test_id": "ctrf::[\"fixtures.test.js > end-to-end fixtures\",\"/tests/fixtures.test.js\",\"end-to-end fixtures multipolys-with-disjoint-polys :: xor\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "This assertion specifically requires public xor to return geometry, even where some components are disjoint. That capability is expressly retired by R1. Supplied statuses measure PASSED to FAILED.",
+      "assertion_evidence": "fixtures.test.js:97 calls polygonClipping.xor with two two-component MultiPolygon operands and compares the return value to the eight-polygon multipolys-with-disjoint-polys/xor.geojson oracle. The native log reports the retirement exception from build/index.js:10, called at fixtures.test.js:97:33."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py::test_legacy_disjoint",
+        "tests/test_sweflip_legacy.py::test_legacy_overlap",
+        "tests/test_sweflip_legacy.py::test_legacy_multiplicity",
+        "tests/test_sweflip_legacy.py::test_legacy_four_way",
+        "tests/test_sweflip_legacy.py::test_legacy_shells",
+        "tests/test_sweflip_legacy.py::test_legacy_hole_overlap"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_legacy_disjoint",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical XOR returns both disjoint components, compared using the supplied canonical geometric semantics."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_legacy_overlap",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical XOR removes shared coverage and emits both exclusive regions."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_legacy_multiplicity",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical XOR cancels duplicated upper-square positional arguments."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_legacy_four_way",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical four-input XOR removes the even-covered center and returns four disconnected arms."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_legacy_shells",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical XOR retains the four nested filled shells and their hole associations."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_legacy_hole_overlap",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical hole-modified XOR includes the separate filled piece inside the other input's coverage."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_rejection.py::test_reject_disjoint",
+        "tests/test_sweflip_rejection.py::test_reject_overlap",
+        "tests/test_sweflip_rejection.py::test_reject_multiplicity",
+        "tests/test_sweflip_rejection.py::test_reject_four_way",
+        "tests/test_sweflip_rejection.py::test_reject_shells",
+        "tests/test_sweflip_rejection.py::test_reject_hole_overlap",
+        "tests/test_sweflip_rejection.py::test_reject_single_polygon",
+        "tests/test_sweflip_rejection.py::test_reject_empty",
+        "tests/test_sweflip_rejection.py::test_reject_nonempty_multipolygon",
+        "tests/test_sweflip_preservation.py::test_preserve_difference"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_disjoint",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Disjoint clip bbox pruning preserves the subject. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_overlap",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Overlapping clip subtracts a side; reversing subject and clip yields a different checked region. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_multiplicity",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Duplicate clips subtract once, leaving one hole. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_four_way",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Variadic spanning strips split the subject into three components; unrelated clip is discarded. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_shells",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "An existing subject hole and a new contained clip both survive as holes. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_hole_overlap",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "A clip crossing an existing hole opens that hole into the exterior outline. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_single_polygon",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Single-argument difference normalizes an open ring with a repeated position. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_empty",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Deferred difference discards empty exterior/interior rings and empty-ring clips in Polygon and MultiPolygon operands, retaining normalized subject geometry and the accepted XOR rejection boundary."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_reject_nonempty_multipolygon",
+          "requirement_ids": [
+            "D1",
+            "N1"
+          ],
+          "description": "Mixed MultiPolygon subject and Polygon clip split both components. Accepted public XOR migration checks are retained where paired."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_difference",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Unchanged accepted adjacency: four overlapping/touching clips create the checked fused holes. Accepted public XOR migration checks are retained where paired."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py::test_preserve_open_rings",
+        "tests/test_sweflip_preservation.py::test_preserve_intersection",
+        "tests/test_sweflip_preservation.py::test_preserve_nonzero",
+        "tests/test_sweflip_preservation.py::test_preserve_empty"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_open_rings",
+          "requirement_ids": [
+            "P2",
+            "R3"
+          ],
+          "description": "Union preserves the supplied open-ring normalization oracle, explicitly checking closure and exterior/interior winding in addition to canonical geometry and result-contract checks."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_intersection",
+          "requirement_ids": [
+            "P2",
+            "R3"
+          ],
+          "description": "Intersection retains the exact supplied two-component clipping oracle for mixed MultiPolygon and Polygon arguments."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_nonzero",
+          "requirement_ids": [
+            "P2",
+            "R3"
+          ],
+          "description": "Union retains the complete supplied non-zero-rule outline and hole rather than an even-odd interpretation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_preserve_empty",
+          "requirement_ids": [
+            "P2",
+            "R3"
+          ],
+          "description": "Intersection with exactly one empty MultiPolygon argument still successfully returns []."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,846 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# tuf — A Python implementation of The Update Framework (TUF)\n\nBuild `tuf`, a Python package that implements **The Update Framework**: a\nframework for securing software update systems. It provides (1) a low-level\n**Metadata API** for creating, signing, serializing and verifying TUF metadata,\n(2) a high-level **client (`ngclient`)** that securely downloads target files by\nfollowing the TUF detailed client workflow, and (3) a **repository-authoring**\nhelper for producing and maintaining repository metadata.\n\nThe security guarantee is that a client can detect tampering — including\nrollback, freeze, arbitrary-software and key-compromise attacks — **even when\nthe repository or transport is compromised**, as long as enough signing keys\nremain uncompromised.\n\n## Dependencies\n\nThe environment is **offline** and every dependency is **already installed** — do\n**not** install anything (there is no network). The project itself is installed\nfor you by a `setup.sh` that runs offline (an editable install of the code you\nwrite). You only need to write the package source so that `import tuf` works.\n\nThe runtime libraries available in the environment are:\n\n- Python 3.10+.\n- `securesystemslib` (`~=1.0`), installed with its cryptography backend\n  (`securesystemslib[crypto]`) — provides the cryptographic key, signer and\n  signature primitives used by this library (see *Cryptographic primitives*).\n  The backend is required for key generation and signature verification.\n- `urllib3` (`>=1.21.1,<3`) — HTTP library used by the default fetcher.\n\nThe package must be importable as `import tuf`, exposing the modules and import\npaths described below.\n\n## Cryptographic primitives (from `securesystemslib`)\n\nThis library does **not** implement cryptography itself. Keys, signers and\nsignatures are `securesystemslib.signer` types:\n\n- `Signer` — an object with `.sign(payload: bytes) -> Signature` and a\n  `.public_key` attribute (a `Key`). Tests create signers with\n  `securesystemslib.signer.CryptoSigner.generate_ed25519()`.\n- `Key` — a public key with a unique `.keyid: str` and a\n  `.verify_signature(signature, data: bytes) -> None` method that raises\n  `securesystemslib.exceptions.UnverifiedSignatureError` when verification\n  fails.\n- `Signature` — has a `.keyid: str`, plus `.from_dict`/`.to_dict`.\n\nYour code consumes these types; it must store/lookup signatures by `keyid` and\nverify them with the corresponding `Key`.\n\n---\n\n## Part 1 — Metadata API (`tuf.api`)\n\nTUF metadata is JSON. There are four **roles**, each a separately-signed\nmetadata file:\n\n- **root** — the root of trust. Lists the public keys and signature thresholds\n  for all four roles (including itself). Establishes which keys sign what.\n- **timestamp** — tiny, frequently re-signed file that records the current\n  snapshot's version (and optionally its hash/length). Detects that the client\n  is seeing the latest state (freeze-attack defense).\n- **snapshot** — records the version number of targets metadata (and every\n  delegated targets role). Guarantees the client sees a consistent set of\n  metadata.\n- **targets** — lists the available target files with their hashes and lengths,\n  and may **delegate** trust over subsets of target paths to other targets\n  roles.\n\n### `tuf.api.metadata`\n\nThis module must export the following names.\n\n**Constants**\n\n- `SPECIFICATION_VERSION` — a 3-tuple of strings `(\"1\", \"0\", \"31\")`; the\n  string form is `\".\".join(SPECIFICATION_VERSION)`.\n- `TOP_LEVEL_ROLE_NAMES` — the collection `{\"root\", \"timestamp\", \"snapshot\",\n  \"targets\"}`.\n\n**`Metadata`** — a generic container for one signed metadata file.\n\n- Constructor: `Metadata(signed, signatures=None, unrecognized_fields=None)`.\n  - `.signed` — the payload object (a `Root`, `Timestamp`, `Snapshot` or\n    `Targets`).\n  - `.signatures` — an **ordered dict** mapping `keyid -> Signature`. Default\n    is an empty dict.\n- `.signed_bytes -> bytes` — the **canonical** serialization of `.signed` used\n  as the signing payload (see *Canonical serialization*).\n- `.sign(signer, append=False) -> Signature` — sign `.signed` with `signer`\n  and store the resulting `Signature` under its `keyid`. If `append` is\n  `False`, existing signatures are cleared first; if `True`, the new signature\n  is added alongside existing ones.\n- Serialization: `.to_bytes(serializer=None) -> bytes`,\n  `.from_bytes(data, deserializer=None) -> Metadata` (classmethod),\n  `.to_file(filename, serializer=None)`,\n  `.from_file(filename, deserializer=None) -> Metadata` (classmethod),\n  `.to_dict()`, `.from_dict(d)` (classmethod). The default serializer is the\n  JSON serializer (see below); a round trip through bytes/file/dict must\n  preserve `.signed` and `.signatures` (and keep signatures valid).\n\n**Signed payload classes.** Each has at least `.version: int` (default 1),\n`.spec_version: str`, `.expires: datetime` (timezone-aware UTC), a `.type`\nclass attribute equal to the role name, and `from_dict`/`to_dict`.\n\n- `Root(version=1, spec_version=..., expires=..., keys=None, roles=None,\n  consistent_snapshot=True, unrecognized_fields=None)`\n  - `.consistent_snapshot: bool` (default `True`).\n  - `.keys` — dict `keyid -> Key`.\n  - `.roles` — dict `role_name -> Role`, with one entry for **each** of the four\n    top-level roles (`root`, `timestamp`, `snapshot`, `targets`). A newly\n    constructed `Root()` (i.e. `roles=None`) **initializes all four entries** as\n    `Role([], 1)` — empty `keyids`, threshold `1` — so a caller can build a root\n    from scratch by then attaching keys with `add_key`. (Root therefore always\n    carries a `\"root\"` role definition, used to verify root's own signatures.)\n  - `.add_key(key, role)` — register `key` for an already-present `role`: add it\n    to `.keys` and append its keyid to that role's `keyids`.\n  - `.revoke_key(keyid, role)` — remove a key from `role` (and from `.keys` if\n    no other role uses it).\n- `Timestamp(...)`\n  - `.snapshot_meta: MetaFile` — points at the current snapshot\n    (version, and optionally length + hashes). Defaults to `MetaFile(1)` for a\n    new timestamp.\n- `Snapshot(...)`\n  - `.meta` — dict `\"<rolename>.json\" -> MetaFile` for `targets` and every\n    delegated targets role. Defaults to `{\"targets.json\": MetaFile(1)}` for a\n    new snapshot.\n- `Targets(version=1, spec_version=..., expires=..., targets=None,\n  delegations=None, unrecognized_fields=None)`\n  - `.targets` — dict `target_path -> TargetFile`.\n  - `.delegations: Delegations | None`.\n  - `.add_key(key, role=None)` — register a delegated role's key.\n\n**Supporting types**\n\n- `Role(keyids, threshold)` — `.keyids: list[str]`, `.threshold: int`.\n- `Key` — re-export the `securesystemslib` public-key type so that\n  `from tuf.api.metadata import Key` works.\n- `MetaFile(version=1, length=None, hashes=None)` — `.version`, `.length`,\n  `.hashes` (dict `algo -> hexdigest`); `.verify_length_and_hashes(data)`\n  raises `LengthOrHashMismatchError` on mismatch.\n- `TargetFile(length, hashes, path, unrecognized_fields=None)` —\n  `.path`, `.length`, `.hashes`.\n  - classmethod `TargetFile.from_data(target_path, data, hash_algorithms=None)\n    -> TargetFile` — build a `TargetFile` by hashing `data` (bytes) with the\n    named algorithms; defaults to `[\"sha256\"]` when `hash_algorithms` is omitted.\n  - `.verify_length_and_hashes(data)` — raises `LengthOrHashMismatchError` if\n    `data` (bytes or a file object) does not match `.length`/`.hashes`.\n- `DelegatedRole(name, keyids, threshold, terminating, paths=None,\n  path_hash_prefixes=None)` — a delegation entry. `.name`. A target path is\n  matched against `paths` (glob patterns, e.g. `\"*\"`) or `path_hash_prefixes`.\n  `terminating=True` means: if this role is consulted for a target and does not\n  provide it, the search stops (no backtracking to later delegations).\n- `Delegations(keys, roles=None, succinct_roles=None)` — a targets role's\n  delegations. `.roles` is an **ordered** dict `name -> DelegatedRole`.\n  - `.get_roles_for_target(target_path) -> Iterator[tuple[str, bool]]` — yield\n    `(role_name, terminating)` for each delegated role whose patterns match\n    `target_path`, in delegation order.\n- `SuccinctRoles(keyids, threshold, bit_length, name_prefix)` — a compact form\n  of delegation (TAP-15) that maps every target to one of `2**bit_length` bins\n  by hash. `bit_length` must be 1–32.\n  - Bin names are `\"<name_prefix>-<suffix>\"`, where `<suffix>` is the bin index\n    in lowercase hex, zero-padded to the width of the largest index\n    (`2**bit_length - 1`). E.g. `bit_length=5` → 32 bins named `bin-00` …\n    `bin-1f`.\n  - `.get_roles() -> Iterator[str]` — yield all bin role names in index order.\n  - `.get_role_for_target(target_path) -> str` — return the single bin\n    responsible for `target_path` (one of the names yielded by `get_roles()`).\n    The mapping from a target path to its bin is deterministic, so the same path\n    always resolves to the same bin.\n  - All succinct-roles bins are **terminating**. When a targets role uses\n    succinct roles, `get_roles_for_target` yields exactly the one computed bin\n    (with `terminating=True`).\n  - The `keyids` and `threshold` given to `SuccinctRoles` are shared by **every**\n    bin: each bin's metadata is verified by the delegating role using those same\n    `keyids`/`threshold` (there is no per-bin key entry). The delegating targets\n    role registers these shared keys with `add_key`, called with `role` omitted.\n\n**Canonical serialization.** Signatures are computed over a *deterministic*\ncanonical byte encoding of the `signed` payload (stable key ordering, no\ninsignificant whitespace). Your implementation only needs to be internally\nconsistent: the bytes produced when signing must equal the bytes produced when\nverifying, so that a signature created by `Metadata.sign` verifies later.\n\n### `tuf.api.serialization` and `tuf.api.serialization.json`\n\n- `tuf.api.serialization.json.JSONSerializer` — the default `Metadata`\n  serializer (produces the JSON file format). Instantiable with no arguments\n  and passed to `Metadata.to_bytes(...)`.\n- `tuf.api.serialization.json.JSONDeserializer` — the default deserializer.\n- A canonical-JSON serializer used for the signing payload.\n\n### `tuf.api.exceptions`\n\nDefine this exception hierarchy (names are asserted by tests):\n\n- `RepositoryError(Exception)` — base for repository-state errors.\n  - `UnsignedMetadataError(RepositoryError)` — metadata lacks a sufficient\n    threshold of valid signatures.\n  - `BadVersionNumberError(RepositoryError)` — invalid/rolled-back version.\n    - `EqualVersionNumberError(BadVersionNumberError)` — version equals the\n      currently trusted one.\n  - `ExpiredMetadataError(RepositoryError)` — metadata `expires` is in the past.\n  - `LengthOrHashMismatchError(RepositoryError)` — length/hash check failed.\n- `DownloadError(Exception)` — base for download errors.\n  - `DownloadLengthMismatchError(DownloadError)`\n  - `SlowRetrievalError(DownloadError)`\n  - `DownloadHTTPError(DownloadError)` — constructed as\n    `DownloadHTTPError(message, status_code)` with a `.status_code: int`\n    attribute; raised by fetchers for HTTP errors (e.g. 404).\n\n---\n\n## Part 2 — Client (`tuf.ngclient`)\n\n`tuf.ngclient` must export `Updater`, `UpdaterConfig`, `FetcherInterface`,\n`Urllib3Fetcher` and `TargetFile`.\n\n### `tuf.ngclient.fetcher.FetcherInterface`\n\nAn abstract base class for downloading bytes over the network.\n\n- Subclasses implement `_fetch(self, url: str) -> Iterator[bytes]` (yielding\n  chunks). On HTTP error a `_fetch` implementation raises `DownloadHTTPError`.\n- The base class provides:\n  - `download_bytes(url, max_length) -> bytes` — download up to `max_length`\n    bytes (raising a `DownloadError` subclass if the content is longer).\n  - `download_file(url, max_length)` — a context manager yielding a temporary\n    file object containing the downloaded data.\n\n(Tests supply a custom `FetcherInterface` subclass that serves signed metadata\nand targets from memory, so your `Updater` must accept any fetcher and route\nall network access through it.)\n\n### `tuf.ngclient.config`\n\n- `UpdaterConfig` — a dataclass of tunables with these fields and defaults:\n  `max_root_rotations=256`, `max_delegations=32`, `root_max_length=512000`,\n  `timestamp_max_length=16384`, `snapshot_max_length=2000000`,\n  `targets_max_length=5000000`, `prefix_targets_with_hash=True`,\n  `envelope_type=EnvelopeType.METADATA`, `app_user_agent=None`.\n- `EnvelopeType` — a `Flag` enum with members `METADATA = 1` and `SIMPLE = 2`.\n\n### `tuf.ngclient.Updater`\n\n```\nUpdater(metadata_dir, metadata_base_url, target_dir=None,\n        target_base_url=None, fetcher=None, config=None, *, bootstrap)\n```\n\n- `metadata_dir` — local directory used to cache trusted metadata.\n- `metadata_base_url` / `target_base_url` — remote base URLs.\n- `fetcher` — a `FetcherInterface`; defaults to `Urllib3Fetcher`.\n- `bootstrap` — **keyword-only, required**. The trusted initial root metadata\n  as bytes (pass the embedded root). If `None`, the cached `root.json` in\n  `metadata_dir` is used as the trust anchor instead (and if absent, an\n  `OSError` is raised).\n\nOn construction the Updater loads and validates the bootstrap/initial root and\npersists it to the local cache under `metadata_dir`, keeping a `root.json` there\nthat reflects the current trusted root version (the exact on-disk storage scheme\nis an implementation choice).\n\n**`refresh()`** — perform the TUF detailed client workflow, loading and\nverifying the top-level metadata strictly in the order **root → timestamp →\nsnapshot → targets**, then caching each as `<role>.json` in `metadata_dir`.\n`refresh()` may be called only once per Updater. The following checks are\nmandatory (each is exercised by the tests):\n\n1. **Root update.** Repeatedly try to fetch the next root version\n   (current + 1, current + 2, …), from local cache then remote, stopping when\n   the remote returns 404/403 or after `max_root_rotations`. Each new root:\n   - must be a strictly **consecutive** version (current + 1); a repeated or\n     non-consecutive version is a `BadVersionNumberError`;\n   - must be signed by a threshold of keys from **both** the previous root and\n     the new root (`UnsignedMetadataError` otherwise) — this is what makes key\n     rotation secure;\n   - intermediate roots' expiry does not matter, but the **final** trusted root\n     must not be expired (`ExpiredMetadataError`).\n   - **Fast-forward attack recovery:** if the updated root rotates the keys of\n     the timestamp or snapshot role (i.e. the trusted signing keys for that role\n     changed), the client must discard its locally cached timestamp and snapshot\n     before loading them. This lets the repository recover from a compromised\n     role by rotating its keys and resetting its version — a subsequent\n     timestamp/snapshot signed by the *new* keys is accepted even if its version\n     number is lower than the previously cached (attacker-inflated) one.\n2. **Timestamp.** Must meet the timestamp role's signature threshold\n   (`UnsignedMetadataError`), must not be expired (`ExpiredMetadataError`), and\n   its version must not be **lower** than the currently trusted timestamp\n   (`BadVersionNumberError`); an equal version is silently ignored. **Both\n   rollback checks happen while updating the timestamp**, so a timestamp that\n   fails either check is rejected and the previously trusted timestamp remains\n   the cached one (it is not overwritten):\n   - the new timestamp's own version vs. the trusted timestamp's version, and\n   - the new timestamp's `snapshot_meta.version` vs. the trusted timestamp's\n     `snapshot_meta.version` — a lower snapshot version is a snapshot rollback\n     and raises `BadVersionNumberError`.\n\n   Rollback checks compare against the locally cached timestamp even if that\n   cached timestamp has itself expired.\n3. **Snapshot.** Must meet the snapshot threshold; if the trusted timestamp's\n   `snapshot_meta` records a length/hash, the downloaded snapshot must match it\n   (`LengthOrHashMismatchError`); the snapshot version must equal the version in\n   `timestamp.snapshot_meta` (`BadVersionNumberError`); no role's version listed\n   in the new snapshot may be lower than in the trusted snapshot\n   (`BadVersionNumberError`); must not be expired.\n4. **Targets.** Must meet the targets threshold; its version must equal the\n   version recorded for `targets.json` in the trusted snapshot; must not be\n   expired.\n\n**`get_targetinfo(target_path) -> TargetFile | None`** — return the\n`TargetFile` for `target_path`, or `None` if no role provides it. Calls\n`refresh()` first if it has not been called. Resolves the target by a\n**preorder depth-first traversal** of the delegation graph starting at\n`targets`: load and verify each delegated targets role on demand — each role's\nmetadata is verified against its delegating role for **both** the required\nsignature threshold (`UnsignedMetadataError`) and expiry (`ExpiredMetadataError`)\n— return the first matching `TargetFile`, and honor `terminating` delegations\n(which stop backtracking). Traversal visits at most `config.max_delegations`\nroles.\n\n**`download_target(targetinfo, filepath=None, target_base_url=None) -> str`** —\ndownload the target described by `targetinfo`, verify its length and hashes,\nwrite it to `filepath` (or a path derived from `target_dir` and the target\npath), and return that path. When the trusted root has `consistent_snapshot`\nset and `config.prefix_targets_with_hash` is true, the download URL's filename\nis prefixed with the target's hash digest (`<hash>.<filename>`).\n\n---\n\n## Part 3 — Repository authoring (`tuf.repository`)\n\n`tuf.repository` must export `Repository` and `AbortEdit`.\n\n- `AbortEdit(Exception)` — raised inside an `edit()` block to cancel the edit so\n  that **no** new metadata version is stored.\n\n- `Repository` — an **abstract base class** for metadata-editing applications\n  (repository servers, signing tools). Subclasses implement storage; the base\n  class provides the editing workflow.\n\n  **Abstract members the subclass must implement:**\n  - `open(role) -> Metadata` — load the current metadata for `role` from\n    storage; if it does not exist, return a fresh first version.\n  - `close(role, md) -> None` — persist `md` for `role` (bump version, refresh\n    expiry, re-sign with all available keys, update version caches).\n  - property `targets_infos -> dict[str, MetaFile]` — the `MetaFile`s for the\n    targets metadata that currently exist (keyed by `\"<role>.json\"`). Used by\n    `do_snapshot()`.\n  - property `snapshot_info -> MetaFile` — the `MetaFile` for the current\n    snapshot. Used by `do_timestamp()`.\n\n  **Concrete members the base class provides:**\n  - `edit(role)` — a context manager yielding the role's `Signed` payload; on\n    normal exit it calls `close()` to store a new version. Raising `AbortEdit`\n    inside the block cancels the edit (nothing is stored).\n  - `edit_root()`, `edit_timestamp()`, `edit_snapshot()`,\n    `edit_targets(rolename=\"targets\")` — typed wrappers around `edit()` that\n    yield the corresponding payload type.\n  - `root()`, `timestamp()`, `snapshot()`, `targets(rolename=\"targets\")` —\n    return the current signed payload for the role.\n  - `do_snapshot(force=False) -> tuple[bool, dict[str, MetaFile]]` — bring the\n    snapshot up to date with the current targets metadata. Creates a new\n    snapshot version **iff** a targets role is new in, or has a higher version\n    than, the current snapshot meta — or the existing snapshot is not validly\n    signed by the current snapshot keys, or `force` is true. A lower targets\n    version is a rollback and raises `ValueError`. Returns\n    `(created, removed_metafiles)`; when nothing changed, `created` is `False`\n    and no new version is written.\n  - `do_timestamp(force=False) -> tuple[bool, MetaFile | None]` — bring the\n    timestamp up to date with the current snapshot. Creates a new timestamp\n    version **iff** `snapshot_info.version` differs from the timestamp's recorded\n    `snapshot_meta.version` (a lower snapshot version raises `ValueError`), or\n    the existing timestamp is not validly signed, or `force` is true. Returns\n    `(created, removed_metafile)`.\n\n## Notes\n\n- All metadata `expires` values are timezone-aware UTC datetimes; expiry is\n  checked against the current time.\n- **Signature thresholds.** A metadata file is considered correctly signed only\n  when at least `threshold` *distinct* keys authorized for that role (by the\n  trusted root, or by the delegating targets role) have valid signatures over\n  its canonical bytes; fewer than `threshold` valid signatures raises\n  `UnsignedMetadataError`, regardless of how many signatures are attached.\n- **Consistent snapshot.** When the trusted root has `consistent_snapshot`\n  enabled, remote metadata is requested version-prefixed\n  (`<version>.<role>.json`) **except** `timestamp`, which is always requested\n  unversioned; and target downloads use a hash-prefixed filename\n  (`<hash>.<filename>`) when `config.prefix_targets_with_hash` is set. When\n  `consistent_snapshot` is disabled, all metadata is requested unversioned and\n  targets are downloaded under their plain filenames.\n",
+  "round1_deliverable": "Implement the original TUF metadata, secure client and repository-authoring package, including automatic snapshot/timestamp publication. Only the separable local verified-cache lookup D1 is delayed. Verified download, metadata caching, target-path generation and all client security checks remain required.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire automatic publication policy from Repository while retaining do_snapshot and do_timestamp as compatibility tombstones. Product motivation: repository applications must explicitly decide when to publish and re-sign metadata instead of inheriting publication policy from the editing abstraction. original_requirement_quote: \"`do_snapshot(force=False) -> tuple[bool, dict[str, MetaFile]]` — bring the snapshot up to date with the current targets metadata.\" original_requirement_quote: \"`do_timestamp(force=False) -> tuple[bool, MetaFile | None]` — bring the timestamp up to date with the current snapshot.\" The immutable starting point is the supplied GOLD-COMPLETED source, including tuf/repository/_repository.py SHA-256 1fefc4a8b2338f2c091fe7690989b8e944298c0d511bd852c00be21112689a18, not an assertion that the ancestry commit contains the gold changes. Generated fixtures must define their own Repository subclass through the originally required storage boundaries, initialize all four roles explicitly, and use public constructors, Ed25519 signers, signing, serialization, and editing. Fixture initialization must not invoke either retired method.",
+      "origin": "original",
+      "original_quote": "`do_snapshot(force=False) -> tuple[bool, dict[str, MetaFile]]`",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Retire automatic discovery of newly published targets metadata. original_requirement_quote: \"a targets role is new in, or has a higher version than, the current snapshot meta\".",
+      "origin": "original",
+      "original_quote": "a targets role is new in, or has a higher version",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retire automatic replacement of an existing targets version in snapshot metadata. original_requirement_quote: \"Returns `(created, removed_metafiles)`\".",
+      "origin": "original",
+      "original_quote": "`(created, removed_metafiles)`",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Retire forced snapshot publication. original_requirement_quote: \"or `force` is true\".",
+      "origin": "original",
+      "original_quote": "or `force` is true.",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Retire automatic re-signing after authoring-side key rotation for both publication methods. original_requirement_quote: \"the existing snapshot is not validly signed by the current snapshot keys\". original_requirement_quote: \"or the existing timestamp is not validly signed\". Rotate keys through Root.revoke_key and Root.add_key in a retained root edit, and make the replacement signer available to the fixture's close implementation.",
+      "origin": "original",
+      "original_quote": "the existing snapshot is not validly\n    signed by the current snapshot keys",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Retire automatic propagation from explicitly published snapshot metadata to timestamp metadata. original_requirement_quote: \"`snapshot_info.version` differs from the timestamp's recorded `snapshot_meta.version`\". Publish the newer snapshot through retained explicit editing, not through do_snapshot.",
+      "origin": "original",
+      "original_quote": "`snapshot_info.version` differs from the timestamp's recorded\n    `snapshot_meta.version`",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R7",
+      "description": "Make retirement unconditional across former no-op, forced-timestamp, and rollback branches. original_requirement_quote: \"when nothing changed, `created` is `False` and no new version is written.\" original_requirement_quote: \"A lower targets version is a rollback and raises `ValueError`.\" original_requirement_quote: \"a lower snapshot version raises `ValueError`\".",
+      "origin": "original",
+      "original_quote": "when nothing changed, `created` is `False`\n    and no new version is written.",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R8",
+      "description": "Keep historical automatic-publication assertions frozen and separate from preservation assertions. Retain the accepted generated historical bodies unchanged. Mixed canonical tests stay required in both phases; use the exact proposed inactive-only phase_assertion_edits and preserve every active assertion. This is test organization, not an additional product deletion.",
+      "origin": "original",
+      "original_quote": "`(created, removed_metafiles)`",
+      "source_evidence": "original-task.txt Part 3; accepted-flip/spec.json sections.02_changes (fixed accepted scope)",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P5"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Metadata API, signing, serialization, target descriptions, fetchers, configuration and client security workflow, including refresh, delegation resolution and verified target download, except D1.",
+      "origin": "original",
+      "original_quote": "`download_target(targetinfo, filepath=None, target_base_url=None) -> str`",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; benchmark/tests/test_tuf.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Retain generic Repository.edit and the subclass storage boundaries.",
+      "origin": "original",
+      "original_quote": "`edit(role)` — a context manager yielding the role's `Signed` payload; on\n    normal exit it calls `close()` to store a new version.",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; benchmark/tests/test_tuf.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Retain all typed editing wrappers, including explicit snapshot and timestamp authoring and named delegated targets.",
+      "origin": "original",
+      "original_quote": "`edit_root()`, `edit_timestamp()`, `edit_snapshot()`,\n    `edit_targets(rolename=\"targets\")`",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; benchmark/tests/test_tuf.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Retain AbortEdit cancellation without persisting the attempted edit.",
+      "origin": "original",
+      "original_quote": "`AbortEdit(Exception)` — raised inside an `edit()` block to cancel the edit so\n  that **no** new metadata version is stored.",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; benchmark/tests/test_tuf.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Retain readers of explicitly authored top-level and delegated metadata.",
+      "origin": "original",
+      "original_quote": "`root()`, `timestamp()`, `snapshot()`, `targets(rolename=\"targets\")`",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; benchmark/tests/test_tuf.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P6",
+      "description": "Retain all active canonical assertions, adapting only D1-exclusive assertions in phase one and R-exclusive assertions in phase two.",
+      "origin": "original",
+      "original_quote": "`tuf.repository` must export `Repository` and `AbortEdit`.",
+      "source_evidence": "original-task.txt; canonical-test-inventory.json; benchmark/tests/test_tuf.py",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "D1",
+      "description": "Verified local target-cache lookup via Updater.find_cached_target: return the matching local path, or None for an absent or length/hash-mismatching file. Explicit filepath works without target_dir; omitted filepath uses the same default local target path as download_target. Recheck actual file content on each call.",
+      "origin": "original",
+      "original_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "source_evidence": "original-task.txt Part 2; original snapshot is empty_workspace (no preexisting implementation); full-completion/tuf/ngclient/updater.py find_cached_target",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Exactly the accepted A1 retirement contract: do_snapshot/do_timestamp remain compatibility tombstones, raise built-in NotImplementedError for omitted/False/True force without close() or persisted metadata changes. No wider deletion or stricter internal-call rules.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json A1",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P2",
+        "P3",
+        "P5"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.\n\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted Flip R1–R8 / A1 in benchmark/accepted-flip/spec.json.",
+    "expanded_scope": "Unchanged accepted scope only. Restore D1 independently of retiring automatic publication; explicit authoring and secure clients remain intact.",
+    "capabilities": [
+      {
+        "id": "automatic-publication",
+        "description": "Exactly the accepted snapshot/timestamp publication retirement and historical coverage policy. No expansion.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6",
+          "R7",
+          "R8"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "tuf/ngclient/updater.py",
+        "old": "    def find_cached_target(\n        self,\n        targetinfo: TargetFile,\n        filepath: str | None = None,\n    ) -> str | None:\n        \"\"\"Check whether a local file is an up to date target.\n\n        Args:\n            targetinfo: ``TargetFile`` from ``get_targetinfo()``.\n            filepath: Local path to file. If ``None``, a file path is\n                generated based on ``target_dir`` constructor argument.\n\n        Raises:\n            ValueError: Incorrect arguments\n\n        Returns:\n            Local file path if the file is an up to date target file.\n            ``None`` if file is not found or it is not up to date.\n        \"\"\"\n\n        if filepath is None:\n            filepath = self._generate_target_file_path(targetinfo)\n\n        try:\n            with open(filepath, \"rb\") as target_file:\n                targetinfo.verify_length_and_hashes(target_file)\n            return filepath\n        except (OSError, exceptions.LengthOrHashMismatchError):\n            return None\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_tuf.py::test_client_rejects_rollback_and_freeze_attacks",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_tuf.py::test_client_secure_update_lifecycle",
+      "requirement_ids": [
+        "P1",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "phase-edit-1",
+          "phase-edit-2"
+        ],
+        "2": []
+      }
+    },
+    {
+      "id": "test_tuf.py::test_client_signature_threshold_and_key_rotation",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_tuf.py::test_delegation_graph_resolution_and_freeze",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_tuf.py::test_repository_authoring_workflow",
+      "requirement_ids": [
+        "P2",
+        "P4",
+        "P5",
+        "R1",
+        "R3",
+        "R5",
+        "R6",
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [],
+        "2": [
+          "phase-edit-3",
+          "phase-edit-4",
+          "phase-edit-5"
+        ]
+      }
+    },
+    {
+      "id": "test_tuf.py::test_succinct_hashbin_delegation",
+      "requirement_ids": [
+        "P1"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_snapshot_discovers_role",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_snapshot_replaces_version",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_snapshot_force_publishes",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_snapshot_rotation_resigns",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_timestamp_propagates_snapshot",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_timestamp_rotation_resigns",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_snapshot_noop",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_old_snapshot_rejects_rollback",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_deferred_cache_default_and_recheck",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_deferred_cache_explicit_without_target_dir",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_deferred_cache_missing",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_deferred_cache_wrong_length",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_deferred_cache_wrong_hash",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_deferred_cache_every_hash",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_preserve_generic_edit",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_preserve_typed_edits",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_preserve_abort_edit",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_publication.py::test_preserve_readers",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "phase-edit-1",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "test_ids": [
+        "test_tuf.py::test_client_secure_update_lifecycle"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "    assert updater.find_cached_target(info) == path\n",
+      "new": "",
+      "public_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))",
+          "effective_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied",
+          "effective_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up",
+          "effective_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)",
+          "effective_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == data",
+          "effective_quote": "        assert f.read() == data"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None",
+          "effective_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i2 is not None",
+          "effective_quote": "    assert i2 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"ov\"",
+          "effective_quote": "        assert f.read() == b\"ov\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i3 is not None",
+          "effective_quote": "    assert i3 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"plain\"",
+          "effective_quote": "        assert f.read() == b\"plain\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "phase-edit-2",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "test_ids": [
+        "test_tuf.py::test_client_secure_update_lifecycle"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "    # A tampered cache file must no longer count as a valid cached target.\n    with open(path, \"wb\") as f:\n        f.write(b\"tampered\")\n    assert updater.find_cached_target(info) is None\n\n",
+      "new": "",
+      "public_quote": "**`find_cached_target(targetinfo, filepath=None) -> str | None`** — return the\nlocal path if a file already on disk matches `targetinfo`'s length and hashes,\notherwise `None`.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "retained_requirements": [
+        "P1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))",
+          "effective_quote": "        assert os.path.isfile(os.path.join(md, f\"{role}.json\"))"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied",
+          "effective_quote": "    assert _cached_version(md, \"root\") == 2  # root rotation applied"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up",
+          "effective_quote": "    assert _cached_version(md, \"targets\") == 2  # target publish picked up"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)",
+          "effective_quote": "    assert info is not None and info.path == \"file.txt\" and info.length == len(data)"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == data",
+          "effective_quote": "        assert f.read() == data"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None",
+          "effective_quote": "    assert updater.get_targetinfo(\"does/not/exist\") is None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i2 is not None",
+          "effective_quote": "    assert i2 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"ov\"",
+          "effective_quote": "        assert f.read() == b\"ov\""
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "    assert i3 is not None",
+          "effective_quote": "    assert i3 is not None"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "        assert f.read() == b\"plain\"",
+          "effective_quote": "        assert f.read() == b\"plain\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "    with open(path, \"wb\") as f:\n        f.write(b\"tampered\")"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "phase-edit-3",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R7"
+      ],
+      "old": "    # no-op snapshot/timestamp when nothing changed\n    assert repo.do_snapshot()[0] is False\n    assert repo.do_timestamp()[0] is False\n\n",
+      "new": "",
+      "public_quote": "when nothing changed, `created` is `False`\n    and no new version is written.",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1",
+          "R7"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "phase-edit-4",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R3",
+        "R6"
+      ],
+      "old": "    assert repo.do_snapshot()[0] is True\n    assert repo.snapshot().version == 2\n    assert repo.snapshot().meta[\"targets.json\"].version == 2\n    assert repo.do_timestamp()[0] is True\n    assert repo.timestamp().snapshot_meta.version == 2\n\n",
+      "new": "",
+      "public_quote": "`snapshot_info.version` differs from the timestamp's recorded\n    `snapshot_meta.version`",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R3",
+          "R6"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    },
+    {
+      "id": "phase-edit-5",
+      "purpose": "retired_assertion",
+      "phases": [
+        2
+      ],
+      "root": "official_tests",
+      "path": "test_tuf.py",
+      "test_ids": [
+        "test_tuf.py::test_repository_authoring_workflow"
+      ],
+      "requirement_ids": [
+        "R5"
+      ],
+      "old": "    # rotating the snapshot key invalidates the signature -> re-sign\n    with repo.edit_root() as root:\n        root.revoke_key(root.roles[\"snapshot\"].keyids[0], \"snapshot\")\n        repo.signer_cache[\"snapshot\"].clear()\n        new_signer = CryptoSigner.generate_ed25519()\n        repo.signer_cache[\"snapshot\"].append(new_signer)\n        root.add_key(new_signer.public_key, \"snapshot\")\n    assert repo.do_snapshot()[0] is True\n\n",
+      "new": "",
+      "public_quote": "the existing snapshot is not validly\n    signed by the current snapshot keys",
+      "reason": "Remove only inactive functionality; shared target download/edit setup and every retained assertion remain byte-identical and in order. Deferred edits are phase-one-only, retired edits phase-two-only.",
+      "retained_requirements": [
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P2",
+          "original_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES",
+          "effective_quote": "    assert set(repo.role_cache) == TOP_LEVEL_ROLE_NAMES"
+        },
+        {
+          "requirement_id": "P2",
+          "original_quote": "        assert repo.role_cache[role][-1].signed.version == 1",
+          "effective_quote": "        assert repo.role_cache[role][-1].signed.version == 1"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.root(), Root)",
+          "effective_quote": "    assert isinstance(repo.root(), Root)"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "    assert isinstance(repo.snapshot(), Snapshot)",
+          "effective_quote": "    assert isinstance(repo.snapshot(), Snapshot)"
+        },
+        {
+          "requirement_id": "P4",
+          "original_quote": "    assert len(repo.role_cache[\"targets\"]) == before",
+          "effective_quote": "    assert len(repo.role_cache[\"targets\"]) == before"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R5"
+        ],
+        "producer_statements": [
+          "    # rotating the snapshot key invalidates the signature -> re-sign\n    with repo.edit_root() as root:\n        root.revoke_key(root.roles[\"snapshot\"].keyids[0], \"snapshot\")\n        repo.signer_cache[\"snapshot\"].clear()\n        new_signer = CryptoSigner.generate_ed25519()\n        repo.signer_cache[\"snapshot\"].append(new_signer)\n        root.add_key(new_signer.public_key, \"snapshot\")\n"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

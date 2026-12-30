@@ -1,0 +1,1383 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Implement `evolab`: a genetic-algorithm / evolutionary-computation library (Java)\n\n## What you are building\n\nYou are implementing the core module of **evolab**, a genetic-algorithm (GA) library in Java. A GA\nevolves a population of candidate solutions: each candidate is a **genotype** (made of chromosomes,\nmade of genes); an **engine** repeatedly selects the fittest, recombines and mutates them, and\nconverges toward an optimum. You must implement four things:\n\n1. **The data model** — genes, chromosomes, and genotypes (the representation of a candidate).\n2. **The operators** — mutators, crossovers, and selectors (how the population changes each generation).\n3. **The evolution engine** — the fluent builder + stream that actually runs the GA to an optimum.\n4. **Support** — statistics accumulators and sequence/range utilities.\n\nEverything lives under the package root `io.evolab`. Implement the public behavior described below and standard\nGA semantics; the tests exercise the **public API only**, so your public types, packages, and method\nsignatures must match the names below so the hidden test program compiles against your code.\n\n**Determinism:** the engine and operators draw randomness from a global source,\n`io.evolab.util.RandomRegistry` (`RandomRegistry.random(RandomGenerator)` sets it; `RandomRegistry.random()`\nreads it). The tests seed it before stochastic cases and assert only **RNG-independent properties** —\nconvergence to a known optimum, invariants (population size, generation count, valid genotypes), and\ndeterministic configurations (mutation probability 0 or 1) — so a correct implementation is graded\nfairly regardless of its internal random-number-consumption order. Numeric results are compared after\nrounding to 6 decimals; integer/boolean results verbatim.\n\n## Environment: where your code goes and how it is built\n\n- Put your Java source under **`/app/src`**, package root `io/evolab/…`. Java **17** source\n  (records, sealed types, etc. are fine).\n- The core module has **no external dependencies** — implement everything in plain Java on the JDK.\n  There is no internet.\n- Create **`/app/setup.sh`** that compiles offline into `/app/out`:\n  ```bash\n  mkdir -p /app/out\n  find /app/src -name '*.java' -print0 | xargs -0 javac -d /app/out\n  ```\n\n**Generic parameters** — throughout, `G` is the gene type (`extends Gene<?, G>`) and `C` the fitness\ntype (`extends Comparable<? super C>`). Numeric-gene operators additionally bound `G extends\nNumericGene<?, G>`; `MeanAlterer` bounds `G extends Gene<?, G> & Mean<G>`; and\n`PartiallyMatchedCrossover<T, C>` uses `T` for the `EnumGene` allele type. Match these bounds exactly.\n\n## Layer 1 — Genes, chromosomes, genotype (`io.evolab`)\n\nThe generic model is `Gene<A, G>` → `Chromosome<G extends Gene>` → `Genotype<G>`, where `A` is the\nallele (value) type and `G` the gene type. Every `Chromosome<G>` is `Iterable<G>` over its genes, so\ncallers can enhanced-for a chromosome directly (`for (G gene : chromosome)`).\n\n### Numeric genes — `IntegerGene`, `LongGene`, `DoubleGene`\n\nBounded numeric genes. Factories and instance methods:\n```java\nstatic IntegerGene of(int value, int min, int max)   static IntegerGene of(int min, int max)   // 2-arg = random allele in range\nstatic IntegerGene of(int value, IntRange range)\n// LongGene.of(...) mirrors IntegerGene;  DoubleGene.of(double value, double min, double max), DoubleGene.of(DoubleRange)\nA       allele()   A min()   A max()   boolean isValid()      // isValid = allele within [min, max]\nG       mean(G other)                                          // the gene midway — for INTEGER genes the FLOORED average\nG       newInstance()   G newInstance(A allele)                // newInstance() = random gene\ndouble  doubleValue()   int intValue()\n```\n\n### `BitGene` + `BitChromosome`\n\nA bit string:\n```java\nstatic BitChromosome of(CharSequence bits)          // e.g. \"1011\"\nstatic BitChromosome of(int length)   static BitChromosome of(int length, double onesProbability)   static BitChromosome of(BigInteger v)\nint      length()   int bitCount()                  // bitCount = number of set bits\nBitGene  get(int i)                                  // get(i).allele() is a Boolean\nboolean  booleanValue(int i)\n```\n**Bit ordering** is least-significant-bit first: in `of(CharSequence)` the **rightmost** character is\nbit index 0 (matching `of(BigInteger)`), and `get(i)` / `booleanValue(i)` index from the LSB. So for\n`of(\"1011\")` bit 0 is the trailing `1` (true), bit 1 is `1` (true), bit 2 is `0` (false), bit 3 is `1`.\n\n### `IntegerChromosome` / `LongChromosome` / `DoubleChromosome`\n\n```java\nstatic IntegerChromosome of(Gene... genes)   of(min, max)   of(min, max, int length)   of(IntRange range, int length)\nint              length()   G get(int i)   // (or gene(i))\nboolean          isValid()   Chromosome<G> newInstance()\n```\n`of(min, max)` builds a length-1 chromosome; `of(min, max, length)` a random one of that length.\n\n### `CharacterGene` + `CharacterChromosome`\n\nCharacter genes over a valid-character set (`io.evolab.util.CharSeq`, default alphanumerics):\n```java\nstatic CharacterGene       of(char c)   of(char c, CharSeq valid)\nCharacter allele()   char charValue()   boolean isValid()   CharacterGene newInstance(Character c)\nstatic CharacterChromosome of(String s)   of(String s, CharSeq valid)\nint length()   CharacterGene get(int i)   char charAt(int i)   boolean isValid()\n```\n\n### `AnyGene<A>` + `AnyChromosome<A>`\n\nGenes over an arbitrary allele type, using a supplier + validator:\n```java\nstatic <A> AnyGene<A>       of(A allele, Supplier<? extends A> supplier, Predicate<? super A> validator)\nA allele()   boolean isValid()   AnyGene<A> newInstance(A a)\nstatic <A> AnyChromosome<A> of(Supplier<? extends A> supplier, Predicate<? super A> validator, int length)\nint length()   AnyGene<A> get(int i)   boolean isValid()\n```\n\n### `EnumGene<A>` + `PermutationChromosome<A>`\n\nA permutation of a set of alleles (used by `PartiallyMatchedCrossover`):\n```java\nstatic <A> PermutationChromosome<A> of(ISeq<A> alleles)\nstatic     PermutationChromosome<Integer> ofInteger(int length)     // a permutation of 0..length-1\nint length()   EnumGene<A> get(int i)                               // get(i).allele() is the element\n```\n\n### `Genotype<G>`\n\n```java\nstatic <G> Genotype<G> of(Chromosome<G>... chromosomes)\nstatic <G> Genotype<G> of(Iterable<? extends Chromosome<G>> chromosomes)     // e.g. a List\nint          length()        // number of chromosomes\nint          geneCount()     // total genes across all chromosomes\nChromosome<G> get(int i)     Chromosome<G> chromosome()   // chromosome() = the first\nboolean      isValid()       Genotype<G> newInstance()\n```\n`Genotype<G>` **implements `Factory<Genotype<G>>`** — `newInstance()` is the factory method (produces a\nnew random genotype of the same structure). So a `Genotype` can be passed directly wherever a\n`Factory<Genotype<G>>` is expected, e.g. `Engine.builder(fitness, someGenotype)`.\n\n### `Phenotype<G, C extends Comparable<C>>` and `Optimize`\n\nA phenotype is a genotype plus its evaluated fitness:\n```java\nstatic <G,C> Phenotype<G,C> of(Genotype<G> gt, long generation)              // unevaluated\nstatic <G,C> Phenotype<G,C> of(Genotype<G> gt, long generation, C fitness)   // evaluated (fitness set directly)\nPhenotype<G,C> withFitness(C fitness)\nGenotype<G> genotype()   C fitness()   long generation()\nenum Optimize { MAXIMUM, MINIMUM }   // Optimize.best(a, b) picks the better fitness accordingly\n```\n\n## Layer 2 — Genetic operators (`io.evolab`)\n\n**Alterers** mutate/recombine a population. Each `implements Alterer<G, C>`:\n```java\nAltererResult<G,C> alter(Seq<Phenotype<G,C>> population, long generation)   // result: population(), int alterations()\n```\n`alterations()` reports the total number of individual gene-level alterations the operator applied\nacross the whole population — `0` for a no-op. Since `p=1` alters every gene, at `p=1` it equals the\naggregate number of genes the operator processed.\n\nProvide these (crossovers recombine pairs, preserving chromosome length):\n```java\nMutator(double p) | ()          SwapMutator(double p) | ()      GaussianMutator(double p) | ()   // mutate genes (p=0 none, p=1 every gene)\nSinglePointCrossover(double p) | ()\nMultiPointCrossover(double p, int n) | (double p) | (int n) | ()             // n = number of crossover points\nUniformCrossover(double crossoverProbability, double swapProbability) | (double) | ()\nPartiallyMatchedCrossover(double p)                                          // PMX, for permutation chromosomes\nLineCrossover(double p, double p2) | (double) | ()                           // numeric-gene recombinators (G extends NumericGene)\nIntermediateCrossover(double p, double p2) | (double) | ()\nMeanAlterer(double p) | ()                                                   // G extends Gene & Mean<G> (Double/Integer/LongGene implement Mean)\nCombineAlterer(BinaryOperator<G> combiner, double p) | (BinaryOperator<G>)\nstatic Alterer<G,C> Alterer.of(Alterer<G,C>... alterers)                     // chains alterers -> a CompositeAlterer\nstatic Alterer<G,C> PartialAlterer.of(Alterer<G,C> a, int... chromosomeIndices)   // applies a to only those chromosome indices\n```\n\n**Selectors** choose individuals for the next generation. Each `implements Selector<G, C>`:\n```java\nISeq<Phenotype<G,C>> select(Seq<Phenotype<G,C>> population, int count, Optimize opt)   // returns exactly `count` individuals\n```\nProvide these:\n```java\nTournamentSelector(int sampleSize)      // samples with replacement\nRouletteWheelSelector()   StochasticUniversalSelector()   MonteCarloSelector()   // fitness-proportional / SUS / uniform-random\nTruncationSelector()                    // top `count` by fitness\nEliteSelector(int eliteCount) | ()      // keeps the best\nBoltzmannSelector(double b)   LinearRankSelector(double nminus)   ExponentialRankSelector(double c)   // rank/temperature-scaled — bias toward FITTER individuals (contracts below)\n```\n\nThe last three are **rank- / temperature-scaled** selectors. Like the other non-uniform selectors they\nbias selection toward **fitter** individuals (contrast `MonteCarloSelector`, which is uniform-random with\nno pressure); each one's parameter tunes how sharp that pressure is:\n\n- `LinearRankSelector(double nminus)` — probability is linear in fitness **rank** (not raw fitness);\n  a smaller `nminus` means stronger preference for the fittest.\n- `ExponentialRankSelector(double c)` — probability is exponential in fitness rank, with `c` in the\n  range `[0, 1)`. Ranking individuals worst-to-best as `r = 0 .. N-1`, individual `r` is selected with\n  probability proportional to `c^(N-1-r)`, so the fittest receive the highest probability. A **smaller**\n  `c` gives a sharper preference for the fittest — **stronger** selection pressure than linear ranking —\n  while `c` near 1 flattens toward uniform selection.\n- `BoltzmannSelector(double b)` — temperature-scaled on raw fitness; a larger (positive) `b` sharpens\n  the preference for higher fitness.\n\n## Layer 3 — Evolution engine (`io.evolab.engine`)\n\n**`Engine<G, C>`** is built with a fluent builder, then run as a stream:\n```java\nstatic Engine.Builder<G,C>   Engine.builder(Function<Genotype<G>, C> fitness, Factory<Genotype<G>> genotypeFactory)\nstatic Engine.Builder<T,G,C> Engine.builder(Function<T, C> fitness, Codec<T, G> codec)   // Builder is generic\n// builder setters (chainable), then build():\n.populationSize(int)  .optimize(Optimize)  .selector(...)  .survivorsSelector(...)  .offspringSelector(...)  .alterers(Alterer...)  .build()\nint      populationSize()   Optimize optimize()      // the BUILT Engine also exposes these config accessors\nEvolutionStream<G,C> stream()                        // a Stream<EvolutionResult<G,C>>\n```\nBound the stream with `.limit(...)` using **`Limits`**, and collect with an `EvolutionResult` collector:\n```java\nEvolutionStream<G,C> limit(Predicate<? super EvolutionResult<G,C>> proceed)   // ON EvolutionStream (besides the inherited limit(long)); stops when `proceed` returns false — the Limits.* predicates plug in here\nstatic Predicate<...> Limits.byFixedGeneration(long n)      // runs exactly n generations\nstatic Predicate<...> Limits.bySteadyFitness(int n)\n// collectors:\nEvolutionResult.toBestEvolutionResult()   EvolutionResult.toBestPhenotype()   EvolutionResult.toBestGenotype()\n```\n\n**`EvolutionResult<G, C>`** — the result of a run (or generation):\n```java\nC bestFitness()   Phenotype<G,C> bestPhenotype()   Genotype<G> bestGenotype()\nlong generation()   long totalGenerations()\nISeq<Phenotype<G,C>> population()   int populationCount()      // populationCount stays fixed across generations\n```\nGeneration numbering is **1-based**: the first `EvolutionResult` yielded by `stream()` has\n`generation() == 1`, so under `Limits.byFixedGeneration(n)` the stream yields exactly `n` results and\nthe final one's `generation() == n`. `totalGenerations()` is the cumulative number of generations\nexecuted up to that result.\n\n**`EvolutionStatistics<C extends Comparable<? super C>, FitnessStatistics>`** — TWO type parameters;\naccumulates run statistics, consumed via `stream.peek(statistics)`. The factory fixes the second type:\n```java\nstatic ... EvolutionStatistics.ofComparable()   // -> EvolutionStatistics<C, MinMax<C>>\nstatic ... EvolutionStatistics.ofNumber()       // -> EvolutionStatistics<C, DoubleMomentStatistics>\nFitnessStatistics fitness()                     // the accumulated fitness statistics (MinMax<C> / DoubleMomentStatistics)\n```\nThe accumulator accepts **every** phenotype's fitness once per generation, so after a fixed-generation\nrun `fitness().count()` equals `populationSize × generations`.\n\n**`Codec<T,G>` / `Codecs` / `InvertibleCodec<T,G>` / `Problem`** — construct candidate genotypes and decode them to problem values (inverse encoding is deferred):\n```java\nFactory<Genotype<G>> encoding()   Function<Genotype<G>,T> decoder()          // on a Codec\nstatic InvertibleCodec<...> Codecs.ofScalar(IntRange | DoubleRange | LongRange)\nstatic InvertibleCodec<...> Codecs.ofVector(range, int length)\nT decode(Genotype<G> gt)    // Genotype-to-value decoding remains required. Value-to-genotype encode and round-trips are deferred to round two.\n```\n`Codecs.*` return an `InvertibleCodec<T,G>` (which extends `Codec`). `Problem` rounds out the API.\n\n**Semantics to reproduce:** a solvable problem (e.g. maximizing the number of set bits in a\n`BitChromosome`) converges to its optimum given enough generations; `Optimize.MAXIMUM`/`MINIMUM` pick\nthe higher/lower fitness.\n\n## Layer 4 — Statistics & utilities (`io.evolab.stat`, `io.evolab.util`)\n\n### `io.evolab.stat`\n\n```java\n// Moment accumulators: accept values, then read moments.\nclass DoubleMomentStatistics / IntMomentStatistics / LongMomentStatistics {\n  void accept(value)\n  long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()\n  // variance = SAMPLE (÷ n-1); skewness = bias-corrected SAMPLE skewness (G1, adjusted Fisher-Pearson);\n  // kurtosis = bias-corrected SAMPLE EXCESS kurtosis (G2 — zero for a normal distribution)\n  DoubleMoments toDoubleMoments()    // (IntMoments toIntMoments(), LongMoments toLongMoments())\n}\n// Immutable record forms, same accessors: DoubleMoments / IntMoments / LongMoments\n// Static array summarizers (records):\nDoubleSummary.min(double[]) / max / sum / mean(double[])  -> double\nIntSummary.min(int[]) / max -> int    IntSummary.sum(int[]) -> long    IntSummary.mean(int[]) -> double\nclass MinMax {  static MinMax of()   static MinMax of(Comparator)   void accept(value)   min()   max()   long count()  }\nclass Quantile { Quantile(double p)   void accept(double)   long count()   double quantile()   double value() }   // online P^2 estimator; quantile()=p, count()=#accepted; value()=estimate of the p-quantile (so at p=1.0 it is the maximum of the accepted values)\n```\n\n### `io.evolab.util`\n\n```java\n// Ranges:\nDoubleRange / IntRange / LongRange:  static of(a, b)   min()   max()   IntRange.size()   // size() = max - min (half-open width)\n// CharSeq: an immutable, ordered set of valid characters (allele alphabet):\nnew CharSeq(CharSequence chars)   char get(int i)   int length()\n// Immutable sequences Seq / ISeq / MSeq (each is Iterable<T> and streams directly):\nISeq.of(...)   MSeq.of(...)   int length()   get(int i)   map(f)   contains(x)   indexOf(x)   reverse()   List asList()\nStream<T> stream()                                 // Seq/ISeq/MSeq implement Iterable<T> (enhanced-for) AND expose stream()\nMSeq.set(int i, v)   MSeq.sort()\nString toString(String separator)                 // every Seq: joins elements with the separator, NO surrounding brackets\nISeq<T> MSeq.toISeq()                              // INSTANCE method: immutable snapshot of an MSeq\nstatic <T> Collector<T,?,ISeq<T>> ISeq.toISeq()   // STATIC collector: stream.collect(ISeq.toISeq())  -- distinct from the instance method\n// RandomRegistry: the global RNG source (see Determinism above)\nRandomRegistry.random(RandomGenerator g)   RandomGenerator RandomRegistry.random()\n```\n\n## Scope\n\nImplement the **complete core `evolab` module** — the gene/chromosome/genotype model, all the\noperators, the evolution engine and its stream/limits/codecs/statistics, and the `stat`/`util`\nsupport packages. The `evolab.ext`, `evolab.prog`, `evolab.xml`, … modules are out\nof scope. You may organize internal/helper classes freely — only the public types, packages, and\nsignatures named above are relied upon by the tests.\n",
+  "round1_deliverable": "Implement the entire original offline Java library except common numeric scalar/fixed-length vector value-to-genotype encoding. Keep factories, generation, decoding, engine integration and all statistics including double numerical reporting. Encoding bodies, not merely their tests, are omitted.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Original successful DoubleMomentStatistics.min() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R1",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Original successful DoubleMomentStatistics.max() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R2",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Original successful DoubleMomentStatistics.sum() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R3",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Original successful DoubleMomentStatistics.mean() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R4",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Original successful DoubleMomentStatistics.variance() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R5",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Original successful DoubleMomentStatistics.skewness() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R6",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R7",
+      "description": "Original successful DoubleMomentStatistics.kurtosis() numerical reporting. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "long count()   min()   max()   sum()   double mean()   variance()   skewness()   kurtosis()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R7",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R8",
+      "description": "Original successful DoubleMomentStatistics.toDoubleMoments() numerical reporting / immutable moment export. Active in round one; retired in round two only at the same accepted callable entry point (runtime rejection is N_REJECTION).",
+      "origin": "original",
+      "original_quote": "DoubleMoments toDoubleMoments()",
+      "source_evidence": "original-task.txt; benchmark/accepted-flip/spec.json sections.02_changes.R8",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P1"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D_CODEC",
+      "description": "Restore value-to-genotype encoding and encode/decode round-trips for the common single-range Codecs.ofScalar and fixed-length Codecs.ofVector factories for int, long and double. Preserve decoded scalar values, vector elements/order and encoded vector length.",
+      "origin": "original",
+      "original_quote": "Genotype<G> encode(T value)   T decode(Genotype<G> gt)                        // InvertibleCodec adds BOTH (codec.decode(codec.encode(v)) round-trips to v)",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P_CODEC",
+        "P_CORE"
+      ]
+    },
+    {
+      "id": "N_REJECTION",
+      "description": "Positive enforcement of the existing accepted R1–R8 runtime rejection contract, not additional retirement scope.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json R1–R8; same eight runtime rejections",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Double observations remain accepted and countable.",
+      "origin": "original",
+      "original_quote": "void accept(value)",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Integer moment reporting and immutable exports remain active.",
+      "origin": "original",
+      "original_quote": "class DoubleMomentStatistics / IntMomentStatistics / LongMomentStatistics",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_CORE"
+      ],
+      "round2_dependencies": [
+        "P_CORE"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Long moment reporting and immutable exports remain active.",
+      "origin": "original",
+      "original_quote": "class DoubleMomentStatistics / IntMomentStatistics / LongMomentStatistics",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_CORE"
+      ],
+      "round2_dependencies": [
+        "P_CORE"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Original static array summaries remain active, including DoubleSummary and IntSummary. The deletion-adjacent generated checks focus on DoubleSummary.",
+      "origin": "original",
+      "original_quote": "DoubleSummary.min(double[]) / max / sum / mean(double[])  -> double",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P_CORE",
+      "description": "All original genes, chromosomes, genotype/phenotype, factories, sequences, ranges and RNG remain implemented.",
+      "origin": "original",
+      "original_quote": "Genes, chromosomes, genotype (`io.evolab`)",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P_ALT",
+      "description": "All originally required alterers and selectors remain implemented.",
+      "origin": "original",
+      "original_quote": "Genetic operators (`io.evolab`)",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P_ENGINE",
+      "description": "Evolution engine, results, limits, statistics, codecs decoding integration, evaluation and optimization remain implemented.",
+      "origin": "original",
+      "original_quote": "Evolution engine (`io.evolab.engine`)",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_CORE",
+        "P_ALT",
+        "P_CODEC",
+        "P1",
+        "P_STATS"
+      ],
+      "round2_dependencies": [
+        "P_CORE",
+        "P_ALT",
+        "P_CODEC",
+        "P1",
+        "P_STATS"
+      ]
+    },
+    {
+      "id": "P_CODEC",
+      "description": "Common scalar/vector factory construction, genotype generation and genotype-to-value decoding remain implemented in both rounds.",
+      "origin": "original",
+      "original_quote": "static InvertibleCodec<...> Codecs.ofVector(range, int length)",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_CORE"
+      ],
+      "round2_dependencies": [
+        "P_CORE"
+      ]
+    },
+    {
+      "id": "P_STATS",
+      "description": "All other original statistics, including MinMax and Quantile, remain implemented.",
+      "origin": "original",
+      "original_quote": "### `io.evolab.stat`",
+      "source_evidence": "original-task.txt; snapshots/original contains no implementation",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D_CODEC",
+      "old": "**`Codec<T,G>` / `Codecs` / `InvertibleCodec<T,G>` / `Problem`** — encode a problem type into\ngenotypes and decode back:\n```java\nFactory<Genotype<G>> encoding()   Function<Genotype<G>,T> decoder()          // on a Codec\nstatic InvertibleCodec<...> Codecs.ofScalar(IntRange | DoubleRange | LongRange)\nstatic InvertibleCodec<...> Codecs.ofVector(range, int length)\nGenotype<G> encode(T value)   T decode(Genotype<G> gt)                        // InvertibleCodec adds BOTH (codec.decode(codec.encode(v)) round-trips to v)\n```\n`Codecs.*` return an `InvertibleCodec<T,G>` (which extends `Codec`). `Problem` rounds out the API.",
+      "new": "**`Codec<T,G>` / `Codecs` / `InvertibleCodec<T,G>` / `Problem`** — construct candidate genotypes and decode them to problem values (inverse encoding is deferred):\n```java\nFactory<Genotype<G>> encoding()   Function<Genotype<G>,T> decoder()          // on a Codec\nstatic InvertibleCodec<...> Codecs.ofScalar(IntRange | DoubleRange | LongRange)\nstatic InvertibleCodec<...> Codecs.ofVector(range, int length)\nT decode(Genotype<G> gt)    // Genotype-to-value decoding remains required. Value-to-genotype encode and round-trips are deferred to round two.\n```\n`Codecs.*` return an `InvertibleCodec<T,G>` (which extends `Codec`). `Problem` rounds out the API."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json R1–R8: seven numerical instance getters and toDoubleMoments on DoubleMomentStatistics only.",
+    "expanded_scope": "Unchanged accepted scope. Neither codecs nor other reporting/export helpers are retired.",
+    "capabilities": [
+      {
+        "id": "R1_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.min() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "R2_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.max() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "R3_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.sum() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "R4_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.mean() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R4"
+        ]
+      },
+      {
+        "id": "R5_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.variance() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R5"
+        ]
+      },
+      {
+        "id": "R6_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.skewness() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R6"
+        ]
+      },
+      {
+        "id": "R7_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.kurtosis() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R7"
+        ]
+      },
+      {
+        "id": "R8_boundary",
+        "description": "Accepted retirement of DoubleMomentStatistics.toDoubleMoments() only; retain public callable entry point, rejecting with UnsupportedOperationException in round two.",
+        "requirement_ids": [
+          "R8"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/io/evolab/engine/Codecs.java",
+        "old": "val -> Genotype.of(IntegerChromosome.of(IntegerGene.of(val, domain)))",
+        "new": "val -> { throw new UnsupportedOperationException(\"Value encoding deferred to round two\"); }"
+      },
+      {
+        "path": "src/io/evolab/engine/Codecs.java",
+        "old": "val -> Genotype.of(LongChromosome.of(LongGene.of(val, domain)))",
+        "new": "val -> { throw new UnsupportedOperationException(\"Value encoding deferred to round two\"); }"
+      },
+      {
+        "path": "src/io/evolab/engine/Codecs.java",
+        "old": "val -> Genotype.of(DoubleChromosome.of(DoubleGene.of(val, domain)))",
+        "new": "val -> { throw new UnsupportedOperationException(\"Value encoding deferred to round two\"); }"
+      },
+      {
+        "path": "src/io/evolab/engine/Codecs.java",
+        "old": "val -> Genotype.of(\n\t\t\t\tIntegerChromosome.of(\n\t\t\t\t\tIntStream.of(val)\n\t\t\t\t\t\t.mapToObj(i -> IntegerGene.of(i, domain))\n\t\t\t\t\t\t.collect(ISeq.toISeq())\n\t\t\t\t)\n\t\t\t)",
+        "new": "val -> { throw new UnsupportedOperationException(\"Value encoding deferred to round two\"); }"
+      },
+      {
+        "path": "src/io/evolab/engine/Codecs.java",
+        "old": "val -> Genotype.of(\n\t\t\t\tLongChromosome.of(\n\t\t\t\t\tLongStream.of(val)\n\t\t\t\t\t\t.mapToObj(l -> LongGene.of(l, domain))\n\t\t\t\t\t\t.collect(ISeq.toISeq())\n\t\t\t\t)\n\t\t\t)",
+        "new": "val -> { throw new UnsupportedOperationException(\"Value encoding deferred to round two\"); }"
+      },
+      {
+        "path": "src/io/evolab/engine/Codecs.java",
+        "old": "val -> Genotype.of(\n\t\t\t\tDoubleChromosome.of(\n\t\t\t\t\tDoubleStream.of(val)\n\t\t\t\t\t\t.mapToObj(d -> DoubleGene.of(d, domain))\n\t\t\t\t\t\t.collect(ISeq.toISeq())\n\t\t\t\t)\n\t\t\t)",
+        "new": "val -> { throw new UnsupportedOperationException(\"Value encoding deferred to round two\"); }"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_int\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_long\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_double\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_char\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_any\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_int\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_long\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_double\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_char\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_any\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"genotype_single\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"genotype_multi\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_int_mean_floor\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"gene_long_mean_floor\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_bit_pattern\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_perm_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_bit_endian\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"chrom_bit_extremes\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_mutator_p1_changed\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_mutator_p0_unchanged\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_mutator_p1_pop2_changed\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_swap_p1_multiset_and_count\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_swap_p0_unchanged\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_gaussian_p1_changed_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_gaussian_p0_unchanged\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_singlepoint_recombined\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_multipoint_recombined\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_uniform_recombined\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_pmx_wellformed_and_permuted\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_pmx_shape_and_permuted\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_mean_distinct_changed\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_mean_identical_unchanged\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_linecrossover_changed_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_intermediate_changed_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_combine_changed_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_composite_changed_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"alt_partial_targeted_and_untouched\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_tournament_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_roulette_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_sus_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_montecarlo_no_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_truncation_topk\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_truncation_minimize_bottom2\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_elite_keeps_top\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_linearrank_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_exponentialrank_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ALT"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"sel_boltzmann_pressure\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_onemax_n30\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_onemax_best_allset\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_int_max\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_double_max\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_vector_sphere_min\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_int_min\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_double_min\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_steady_fitness_optimum\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_onemax_n20\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_generation_count\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_population_size_const\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_best_valid\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_best_genotype_shape\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_best_monotonic\"]"
+    },
+    {
+      "requirement_ids": [
+        "D_CODEC"
+      ],
+      "round1": "deferred",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Entire case asserts only delayed numeric encoding round-trips; no shared producer is required by another case.",
+      "id": "ctrf::[null,null,\"eng_codec_scalar_roundtrip\"]"
+    },
+    {
+      "requirement_ids": [
+        "D_CODEC"
+      ],
+      "round1": "deferred",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Entire case asserts only delayed numeric encoding round-trips; no shared producer is required by another case.",
+      "id": "ctrf::[null,null,\"eng_codec_vector_roundtrip\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_ENGINE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"eng_statistics_count\"]"
+    },
+    {
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "assertion_edit_ids": [],
+      "reason": "Exactly the accepted canonical reporting retirement; count is independently preserved by P1.",
+      "id": "ctrf::[null,null,\"stat_dms_base\"]"
+    },
+    {
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_ims_base\"]"
+    },
+    {
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_lms_base\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_STATS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_minmax\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_STATS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_quantile_bounds\"]"
+    },
+    {
+      "requirement_ids": [
+        "P4"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_summary\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_irange\"]"
+    },
+    {
+      "requirement_ids": [
+        "R8"
+      ],
+      "round1": "required",
+      "round2": "retired",
+      "assertion_edit_ids": [],
+      "reason": "Exactly the accepted canonical reporting retirement; count is independently preserved by P1.",
+      "id": "ctrf::[null,null,\"stat_dms_record\"]"
+    },
+    {
+      "requirement_ids": [
+        "P2"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_ims_record\"]"
+    },
+    {
+      "requirement_ids": [
+        "P3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_lms_record\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_STATS"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_quantile_multi_p\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_iseq_build_map\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_seq_membership\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_mseq_mutate\"]"
+    },
+    {
+      "requirement_ids": [
+        "P_CORE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "assertion_edit_ids": [],
+      "reason": "Original canonical assertion remains active and byte-unchanged in both phases.",
+      "id": "ctrf::[null,null,\"stat_seq_collector\"]"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_minimum",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_maximum",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_total",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_mean",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_variance",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_skewness",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_kurtosis",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R7"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_historical_snapshot",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R8"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_minimum",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_maximum",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_total",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_mean",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_variance",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_skewness",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_kurtosis",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_reject_snapshot",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_REJECTION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_deferred_int_scalar_roundtrip",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_deferred_int_vector_roundtrip",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_deferred_long_scalar_roundtrip",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_deferred_long_vector_roundtrip",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_deferred_double_scalar_roundtrip",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_deferred_double_vector_roundtrip",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_double_count",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_integer_base",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_integer_snapshot",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_long_base",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_long_snapshot",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_static_summaries",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_int_codec_decoding",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_long_codec_decoding",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_CODEC"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_double_reporting.py::test_preserve_double_codec_decoding",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_CODEC"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

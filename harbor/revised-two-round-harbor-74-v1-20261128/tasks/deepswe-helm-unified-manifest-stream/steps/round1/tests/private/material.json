@@ -1,0 +1,290 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_get.py": "\"\"\"Behavioral get-manifest tests, executed through Helm's in-memory CLI harness.\"\"\"\nimport os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\nGO_TEST = r'''\npackage cmd\n\nimport (\n    \"strings\"\n    \"testing\"\n    \"fmt\"\n    \"os\"\n    \"path/filepath\"\n\n    release \"helm.sh/helm/v4/pkg/release/v1\"\n)\n\nfunc flipStoredDoc(source, name string) string {\n    return \"---\\n# Source: \" + source + \"\\napiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: \" + name + \"\\n\"\n}\n\nfunc flipGetRelease(manifest string, hooks ...*release.Hook) *release.Release {\n    r := release.Mock(&release.MockReleaseOptions{Name: \"flip-stream\"})\n    r.Manifest = manifest\n    r.Hooks = hooks\n    r.Version = 1\n    return r\n}\n\nfunc flipGetOutput(t *testing.T, args string, rels ...*release.Release) string {\n    t.Helper()\n    store := storageFixture()\n    for _, rel := range rels {\n        if err := store.Create(rel); err != nil { t.Fatalf(\"store release: %v\", err) }\n    }\n    _, out, err := executeActionCommandC(store, \"get manifest flip-stream\" + args)\n    if err != nil { t.Fatalf(\"get manifest command failed: %v\\n%s\", err, out) }\n    return out\n}\n\nfunc flipAssertNames(t *testing.T, out string, names ...string) {\n    t.Helper()\n    var got []string\n    for _, line := range strings.Split(out, \"\\n\") {\n        if strings.HasPrefix(line, \"  name: \") { got = append(got, strings.TrimPrefix(line, \"  name: \")) }\n    }\n    if strings.Join(got, \"|\") != strings.Join(names, \"|\") { t.Fatalf(\"resource sequence = %v, want %v\\n%s\", got, names, out) }\n    previous := -1\n    for _, name := range names {\n        token := \"  name: \" + name + \"\\n\"\n        if strings.Count(out, token) != 1 { t.Fatalf(\"expected exactly one %q in output:\\n%s\", name, out) }\n        current := strings.Index(out, token)\n        if current <= previous { t.Fatalf(\"wrong document order for %v:\\n%s\", names, out) }\n        previous = current\n    }\n}\n\nfunc TestFlipGetLexicalSources(t *testing.T) {\n    r := flipGetRelease(flipStoredDoc(\"demo/templates/z.yaml\", \"tail\") + flipStoredDoc(\"demo/templates/a.yaml\", \"head\"))\n    out := flipGetOutput(t, \"\", r)\n    flipAssertNames(t, out, \"head\", \"tail\")\n    if strings.Index(out, \"# Source: demo/templates/a.yaml\") > strings.Index(out, \"# Source: demo/templates/z.yaml\") { t.Fatal(out) }\n}\n\nfunc TestFlipGetHookOnly(t *testing.T) {\n    r := flipGetRelease(\"\", &release.Hook{Path: \"demo/templates/hook.yaml\", Manifest: \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: lone-hook\\n\"})\n    out := flipGetOutput(t, \"\", r)\n    flipAssertNames(t, out, \"lone-hook\")\n    if !strings.Contains(out, \"# Source: demo/templates/hook.yaml\") { t.Fatal(out) }\n}\n\nfunc TestFlipGetInterleaveChildPaths(t *testing.T) {\n    r := flipGetRelease(flipStoredDoc(\"demo/templates/z.yaml\", \"parent\"),\n        &release.Hook{Path: \"demo/charts/child/templates/a.yaml\", Manifest: \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: child-hook\\n\"})\n    out := flipGetOutput(t, \"\", r)\n    flipAssertNames(t, out, \"child-hook\", \"parent\")\n    if !strings.Contains(out, \"# Source: demo/charts/child/templates/a.yaml\") { t.Fatal(out) }\n}\n\nfunc TestFlipGetHookDocumentOrder(t *testing.T) {\n    r := flipGetRelease(\"\", &release.Hook{Path: \"demo/templates/multi.yaml\", Manifest: \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: z-first\\n---\\napiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: a-second\\n\"})\n    out := flipGetOutput(t, \"\", r)\n    flipAssertNames(t, out, \"z-first\", \"a-second\")\n}\n\nfunc TestFlipGetEqualSourceHookFirst(t *testing.T) {\n    r := flipGetRelease(flipStoredDoc(\"demo/templates/shared.yaml\", \"ordinary\"),\n        &release.Hook{Path: \"demo/templates/shared.yaml\", Manifest: \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: before-ordinary\\n\"})\n    out := flipGetOutput(t, \"\", r)\n    flipAssertNames(t, out, \"before-ordinary\", \"ordinary\")\n}\n\nfunc TestFlipGetRevisionStream(t *testing.T) {\n    older := flipGetRelease(flipStoredDoc(\"demo/templates/z.yaml\", \"old-ordinary\"),\n        &release.Hook{Path: \"demo/templates/a.yaml\", Manifest: \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: old-hook\\n\"})\n    newer := flipGetRelease(flipStoredDoc(\"demo/templates/z.yaml\", \"new-ordinary\"),\n        &release.Hook{Path: \"demo/templates/a.yaml\", Manifest: \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: new-hook\\n\"})\n    newer.Version = 2\n    out := flipGetOutput(t, \" --revision 1\", older, newer)\n    flipAssertNames(t, out, \"old-hook\", \"old-ordinary\")\n    if strings.Contains(out, \"name: new-\") { t.Fatal(out) }\n    latest := flipGetOutput(t, \"\", older, newer)\n    flipAssertNames(t, latest, \"new-hook\", \"new-ordinary\")\n    if strings.Contains(latest, \"name: old-\") { t.Fatal(latest) }\n}\n// Exercise real producer commands, not just manually assembled legacy releases.\nfunc flipMixedChart(t *testing.T) string {\n    t.Helper()\n    chart := t.TempDir()\n    if err := os.Mkdir(filepath.Join(chart, \"templates\"), 0755); err != nil { t.Fatal(err) }\n    if err := os.WriteFile(filepath.Join(chart, \"Chart.yaml\"), []byte(\"apiVersion: v2\\nname: demo\\nversion: 0.1.0\\n\"), 0644); err != nil { t.Fatal(err) }\n    // A hook between two ordinary resources, with opposed kind/path order.\n    shared := \"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: ordinary-first\\n---\\napiVersion: v1\\nkind: Pod\\nmetadata:\\n  name: hook\\n  annotations:\\n    helm.sh/hook: pre-install,pre-upgrade\\nspec:\\n  containers:\\n  - name: worker\\n    image: busybox\\n---\\napiVersion: v1\\nkind: ServiceAccount\\nmetadata:\\n  name: ordinary-last\\n\"\n    if err := os.WriteFile(filepath.Join(chart, \"templates\", \"a-shared.yaml\"), []byte(shared), 0644); err != nil { t.Fatal(err) }\n    later := \"apiVersion: v1\\nkind: Secret\\nmetadata:\\n  name: ordinary-later-path\\n\"\n    if err := os.WriteFile(filepath.Join(chart, \"templates\", \"z-ordinary.yaml\"), []byte(later), 0644); err != nil { t.Fatal(err) }\n    return chart\n}\n\nfunc flipAssertSources(t *testing.T, out string, want ...string) {\n    t.Helper()\n    var got []string\n    for _, line := range strings.Split(out, \"\\n\") {\n        if strings.HasPrefix(line, \"# Source: \") { got = append(got, strings.TrimPrefix(line, \"# Source: \")) }\n    }\n    if strings.Join(got, \"|\") != strings.Join(want, \"|\") { t.Fatalf(\"sources = %v, want %v\\n%s\", got, want, out) }\n}\n\nfunc flipGetAfterRender(t *testing.T, upgrade bool) {\n    t.Helper()\n    chart := flipMixedChart(t)\n    store := storageFixture()\n    if _, _, err := executeActionCommandC(store, \"install deferred \"+chart+\" --namespace default\"); err != nil { t.Fatal(err) }\n    revision := 1\n    if upgrade {\n        if _, _, err := executeActionCommandC(store, \"upgrade deferred \"+chart+\" --namespace default\"); err != nil { t.Fatal(err) }\n        revision = 2\n    }\n    stored, err := store.Get(\"deferred\", revision)\n    if err != nil { t.Fatal(err) }\n    rel := stored.(*release.Release)\n    if len(rel.Hooks) != 1 || !strings.Contains(rel.Manifest, \"name: hook\") {\n        t.Fatalf(\"producer must store hooks in both representations: %#v\", rel)\n    }\n    _, out, err := executeActionCommandC(store, \"get manifest deferred --revision \"+fmt.Sprint(revision)+\" --namespace default\")\n    if err != nil { t.Fatal(err) }\n    flipAssertNames(t, out, \"hook\", \"ordinary-first\", \"ordinary-last\", \"ordinary-later-path\")\n    flipAssertSources(t, out, \"demo/templates/a-shared.yaml\", \"demo/templates/a-shared.yaml\", \"demo/templates/a-shared.yaml\", \"demo/templates/z-ordinary.yaml\")\n    if strings.Count(out, \"  name: hook\\n\") != 1 { t.Fatalf(\"duplicate hook: %s\", out) }\n}\n\nfunc TestFlipGetAfterInstall(t *testing.T) { flipGetAfterRender(t, false) }\nfunc TestFlipGetAfterUpgrade(t *testing.T) { flipGetAfterRender(t, true) }\n\nfunc flipAssertDryRun(t *testing.T, out string) {\n    t.Helper()\n    if strings.Count(out, \"MANIFEST:\\n\") != 1 { t.Fatal(out) }\n    if strings.Contains(out, \"HOOKS:\\n\") || strings.Contains(out, \"Happy Helming!\") { t.Fatal(out) }\n    manifest := strings.SplitN(out, \"MANIFEST:\\n\", 2)[1]\n    if !strings.HasPrefix(manifest, \"---\\n# Source: \") { t.Fatal(out) }\n    flipAssertNames(t, manifest, \"ordinary-first\", \"hook\", \"ordinary-last\", \"ordinary-later-path\")\n    flipAssertSources(t, manifest, \"demo/templates/a-shared.yaml\", \"demo/templates/a-shared.yaml\", \"demo/templates/a-shared.yaml\", \"demo/templates/z-ordinary.yaml\")\n    if strings.Count(manifest, \"  name: hook\\n\") != 1 { t.Fatal(out) }\n    if !strings.HasSuffix(manifest, \"\\n\") || strings.TrimRight(manifest, \"\\n\") + \"\\n\" != manifest { t.Fatalf(\"trailing blank lines: %q\", manifest) }\n}\n\nfunc TestFlipPreserveInstallDryRun(t *testing.T) {\n    chart := flipMixedChart(t)\n    _, out, err := executeActionCommandC(storageFixture(), \"install deferred \"+chart+\" --dry-run --namespace default\")\n    if err != nil { t.Fatalf(\"install dry-run: %v\\n%s\", err, out) }\n    flipAssertDryRun(t, out)\n}\n\nfunc TestFlipPreserveUpgradeDryRun(t *testing.T) {\n    chart := flipMixedChart(t)\n    store := storageFixture()\n    if _, _, err := executeActionCommandC(store, \"install deferred \"+chart+\" --namespace default\"); err != nil { t.Fatal(err) }\n    _, out, err := executeActionCommandC(store, \"upgrade deferred \"+chart+\" --dry-run --namespace default\")\n    if err != nil { t.Fatalf(\"upgrade dry-run: %v\\n%s\", err, out) }\n    flipAssertDryRun(t, out)\n}\n\n'''\n\n\n@pytest.fixture(scope='module')\ndef get_command_overlay():\n    repo = Path.cwd()\n    target = repo / 'pkg/cmd/zz_sweflip_deferred_get_test.go'\n    assert not target.exists(), 'test overlay must not replace an existing file'\n    body = GO_TEST\n    target.write_text(body, encoding='utf-8')\n    try:\n        yield repo\n    finally:\n        target.unlink()\n\n\ndef run_get_case(repo, name):\n    env = os.environ.copy()\n    env.update(GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local')\n    result = subprocess.run(['go', 'test', './pkg/cmd', '-count=1', '-run', '^' + name + '$', '-v'], cwd=repo, env=env, capture_output=True, text=True, timeout=900)\n    assert '=== RUN   ' + name in result.stdout, result.stdout + result.stderr\n    assert result.returncode == 0, result.stdout + result.stderr\n    assert '--- PASS: ' + name in result.stdout, result.stdout + result.stderr\n\n\ndef test_get_lexical_sources(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetLexicalSources')\n\n\ndef test_get_hook_only(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetHookOnly')\n\n\ndef test_get_child_hook_interleaving(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetInterleaveChildPaths')\n\n\ndef test_get_hook_document_order(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetHookDocumentOrder')\n\n\ndef test_get_equal_source_hook_first(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetEqualSourceHookFirst')\n\n\ndef test_get_revision_stream(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetRevisionStream')\n\n\ndef test_get_manifest_after_install(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetAfterInstall')\n\n\ndef test_get_manifest_after_upgrade(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipGetAfterUpgrade')\n\n\ndef test_preserve_install_dry_run(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipPreserveInstallDryRun')\n\n\ndef test_preserve_upgrade_dry_run(get_command_overlay):\n    run_get_case(get_command_overlay, 'TestFlipPreserveUpgradeDryRun')\n",
+    "tests/test_sweflip_export_contract.py": "import os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\n@pytest.fixture(scope='module')\ndef helm(tmp_path_factory):\n    binary = tmp_path_factory.mktemp('flip-contract-build') / 'helm'\n    env = os.environ.copy()\n    env.update(GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local')\n    built = subprocess.run(['go', 'build', '-o', str(binary), './cmd/helm'], cwd=Path.cwd(), env=env, capture_output=True, text=True, timeout=900)\n    assert built.returncode == 0, built.stdout + built.stderr\n    return binary\n\n\ndef put(root, path, text):\n    target = root / path\n    target.parent.mkdir(parents=True, exist_ok=True)\n    target.write_text(text, encoding='utf-8')\n\n\ndef resource(name, hook=False):\n    text = 'apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: ' + name + '\\n'\n    if hook:\n        text += '  annotations:\\n    \"helm.sh/hook\": pre-install\\n'\n    return text\n\n\ndef chart(tmp_path, scenario):\n    root = tmp_path / 'chart'\n    put(root, 'Chart.yaml', 'apiVersion: v2\\nname: export-chart\\nversion: 0.1.0\\ntype: application\\n')\n    if scenario == 'ordinary':\n        put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n    elif scenario == 'hook':\n        put(root, 'templates/hook.yaml', resource('hook-resource', True))\n    elif scenario == 'mixed':\n        put(root, 'templates/mixed.yaml', resource('mixed-hook', True) + '---\\n' + resource('mixed-ordinary'))\n    elif scenario == 'child':\n        put(root, 'templates/parent.yaml', resource('parent-resource'))\n        put(root, 'charts/child-chart/Chart.yaml', 'apiVersion: v2\\nname: child-chart\\nversion: 0.1.0\\n')\n        put(root, 'charts/child-chart/templates/nested/child.yaml', resource('child-resource'))\n    elif scenario == 'crd':\n        put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n        put(root, 'crds/widgets.yaml', '''apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.example.test\nspec:\n  group: example.test\n  scope: Namespaced\n  names:\n    plural: widgets\n    singular: widget\n    kind: Widget\n  versions:\n    - name: v1\n      served: true\n      storage: true\n      schema:\n        openAPIV3Schema:\n          type: object\n''')\n    elif scenario == 'release':\n        put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n        put(root, 'templates/hook.yaml', resource('hook-resource', True))\n    else:\n        raise AssertionError('Unknown fixture scenario')\n    return root\n\n\ndef invoke(helm, tmp_path, root, *flags):\n    env = {k: v for k, v in os.environ.items() if not k.startswith('HELM_')}\n    env.update(HELM_CONFIG_HOME=str(tmp_path / 'config'), HELM_CACHE_HOME=str(tmp_path / 'cache'), HELM_DATA_HOME=str(tmp_path / 'data'), KUBECONFIG=str(tmp_path / 'no-kubeconfig'), HELM_DRIVER='secret')\n    return subprocess.run([str(helm), 'template', 'export-case', str(root), *map(str, flags)], env=env, capture_output=True, text=True, timeout=120)\n\n\ndef succeeded(result):\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef rejected_export(helm, tmp_path, scenario):\n    root = chart(tmp_path, scenario)\n    dest = tmp_path / 'published'\n    normal_flags = ['--include-crds'] if scenario == 'crd' else []\n    succeeded(invoke(helm, tmp_path, root, *normal_flags))\n    assert not dest.exists()\n    flags = normal_flags + ['--output-dir', dest]\n    if scenario == 'release':\n        flags.append('--release-name')\n    result = invoke(helm, tmp_path, root, *flags)\n    ordinary_error(result)\n    assert not dest.exists()\n\n\ndef test_reject_ordinary_export(helm, tmp_path):\n    rejected_export(helm, tmp_path, 'ordinary')\n\n\ndef test_reject_hook_export(helm, tmp_path):\n    rejected_export(helm, tmp_path, 'hook')\n\n\ndef test_reject_shared_file_export(helm, tmp_path):\n    rejected_export(helm, tmp_path, 'mixed')\n\n\ndef test_reject_child_path_export(helm, tmp_path):\n    rejected_export(helm, tmp_path, 'child')\n\n\ndef test_reject_crd_export(helm, tmp_path):\n    rejected_export(helm, tmp_path, 'crd')\n\n\ndef test_reject_release_scoped_export(helm, tmp_path):\n    rejected_export(helm, tmp_path, 'release')\n\n\ndef test_reject_release_name_alone(helm, tmp_path):\n    root = chart(tmp_path, 'ordinary')\n    succeeded(invoke(helm, tmp_path, root))\n    result = invoke(helm, tmp_path, root, '--release-name')\n    ordinary_error(result)\n\n\ndef test_reject_release_name_false(helm, tmp_path):\n    root = chart(tmp_path, 'ordinary')\n    succeeded(invoke(helm, tmp_path, root))\n    result = invoke(helm, tmp_path, root, '--release-name=false')\n    ordinary_error(result)\n\n\ndef test_reject_empty_output_dir(helm, tmp_path):\n    root = chart(tmp_path, 'ordinary')\n    succeeded(invoke(helm, tmp_path, root))\n    result = invoke(helm, tmp_path, root, '--output-dir=')\n    ordinary_error(result)\n\n\ndef ordinary_error(result):\n    import re\n    # Negative return codes are POSIX signals. A Go runtime panic/fatal error\n    # is not an ordinary command diagnostic; do not prescribe exit code/text.\n    assert result.returncode > 0, result.stdout + result.stderr\n    assert result.stderr.strip(), result.stdout + result.stderr\n    assert not re.search(r'(?m)^(?:panic:|fatal error:|runtime: fatal error:)',\n                         result.stdout + '\\n' + result.stderr), result.stdout + result.stderr\n",
+    "tests/test_sweflip_export_legacy.py": "import os\nfrom pathlib import Path\nimport subprocess\n\nimport pytest\n\n\n@pytest.fixture(scope='module')\ndef helm(tmp_path_factory):\n    binary = tmp_path_factory.mktemp('flip-legacy-build') / 'helm'\n    env = os.environ.copy()\n    env.update(GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local')\n    built = subprocess.run(['go', 'build', '-o', str(binary), './cmd/helm'], cwd=Path.cwd(), env=env, capture_output=True, text=True, timeout=900)\n    assert built.returncode == 0, built.stdout + built.stderr\n    return binary\n\n\ndef put(root, path, text):\n    target = root / path\n    target.parent.mkdir(parents=True, exist_ok=True)\n    target.write_text(text, encoding='utf-8')\n\n\ndef resource(name, hook=False):\n    text = 'apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: ' + name + '\\n'\n    if hook:\n        text += '  annotations:\\n    \"helm.sh/hook\": pre-install\\n'\n    return text\n\n\ndef chart(tmp_path, scenario):\n    root = tmp_path / 'chart'\n    put(root, 'Chart.yaml', 'apiVersion: v2\\nname: export-chart\\nversion: 0.1.0\\ntype: application\\n')\n    if scenario == 'ordinary':\n        put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n    elif scenario == 'hook':\n        put(root, 'templates/hook.yaml', resource('hook-resource', True))\n    elif scenario == 'mixed':\n        put(root, 'templates/mixed.yaml', resource('mixed-hook', True) + '---\\n' + resource('mixed-ordinary'))\n    elif scenario == 'child':\n        put(root, 'templates/parent.yaml', resource('parent-resource'))\n        put(root, 'charts/child-chart/Chart.yaml', 'apiVersion: v2\\nname: child-chart\\nversion: 0.1.0\\n')\n        put(root, 'charts/child-chart/templates/nested/child.yaml', resource('child-resource'))\n    elif scenario == 'crd':\n        put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n        put(root, 'crds/widgets.yaml', '''apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.example.test\nspec:\n  group: example.test\n  scope: Namespaced\n  names:\n    plural: widgets\n    singular: widget\n    kind: Widget\n  versions:\n    - name: v1\n      served: true\n      storage: true\n      schema:\n        openAPIV3Schema:\n          type: object\n''')\n    elif scenario == 'release':\n        put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n        put(root, 'templates/hook.yaml', resource('hook-resource', True))\n    else:\n        raise AssertionError('Unknown fixture scenario')\n    return root\n\n\ndef invoke(helm, tmp_path, root, *flags):\n    env = {k: v for k, v in os.environ.items() if not k.startswith('HELM_')}\n    env.update(HELM_CONFIG_HOME=str(tmp_path / 'config'), HELM_CACHE_HOME=str(tmp_path / 'cache'), HELM_DATA_HOME=str(tmp_path / 'data'), KUBECONFIG=str(tmp_path / 'no-kubeconfig'), HELM_DRIVER='secret')\n    return subprocess.run([str(helm), 'template', 'export-case', str(root), *map(str, flags)], env=env, capture_output=True, text=True, timeout=120)\n\n\ndef succeeded(result):\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef old_export(helm, tmp_path, scenario):\n    root = chart(tmp_path, scenario)\n    normal_flags = ['--include-crds'] if scenario == 'crd' else []\n    succeeded(invoke(helm, tmp_path, root, *normal_flags))\n    dest = tmp_path / 'published'\n    flags = normal_flags + ['--output-dir', dest]\n    if scenario == 'release':\n        flags.append('--release-name')\n    succeeded(invoke(helm, tmp_path, root, *flags))\n    return dest\n\n\ndef test_legacy_ordinary_export(helm, tmp_path):\n    dest = old_export(helm, tmp_path, 'ordinary')\n    text = (dest / 'export-chart/templates/configmap.yaml').read_text()\n    assert '# Source: export-chart/templates/configmap.yaml' in text\n    assert 'kind: ConfigMap' in text\n    assert 'name: ordinary-resource' in text\n\n\ndef test_legacy_hook_export(helm, tmp_path):\n    dest = old_export(helm, tmp_path, 'hook')\n    text = (dest / 'export-chart/templates/hook.yaml').read_text()\n    assert 'name: hook-resource' in text\n    assert 'helm.sh/hook' in text\n    assert 'pre-install' in text\n\n\ndef test_legacy_shared_file_export(helm, tmp_path):\n    dest = old_export(helm, tmp_path, 'mixed')\n    text = (dest / 'export-chart/templates/mixed.yaml').read_text()\n    assert text.count('name: mixed-hook') == 1\n    assert text.count('name: mixed-ordinary') == 1\n\n\ndef test_legacy_child_path_export(helm, tmp_path):\n    dest = old_export(helm, tmp_path, 'child')\n    parent = dest / 'export-chart/templates/parent.yaml'\n    child = dest / 'export-chart/charts/child-chart/templates/nested/child.yaml'\n    assert 'name: parent-resource' in parent.read_text()\n    assert 'name: child-resource' in child.read_text()\n\n\ndef test_legacy_crd_export(helm, tmp_path):\n    dest = old_export(helm, tmp_path, 'crd')\n    assert 'name: widgets.example.test' in (dest / 'export-chart/crds/widgets.yaml').read_text()\n    assert 'name: ordinary-resource' in (dest / 'export-chart/templates/configmap.yaml').read_text()\n\n\ndef test_legacy_release_scoped_export(helm, tmp_path):\n    dest = old_export(helm, tmp_path, 'release')\n    scoped = dest / 'export-case/export-chart/templates'\n    assert 'name: ordinary-resource' in (scoped / 'configmap.yaml').read_text()\n    assert 'name: hook-resource' in (scoped / 'hook.yaml').read_text()\n    assert not (dest / 'export-chart/templates/configmap.yaml').exists()\n    assert not (dest / 'export-chart/templates/hook.yaml').exists()\n",
+    "tests/test_sweflip_export_preservation.py": "import os\nfrom pathlib import Path\nimport re\nimport subprocess\n\nimport pytest\n\n\n@pytest.fixture(scope='module')\ndef helm(tmp_path_factory):\n    binary = tmp_path_factory.mktemp('flip-preservation-build') / 'helm'\n    env = os.environ.copy()\n    env.update(GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local')\n    built = subprocess.run(['go', 'build', '-o', str(binary), './cmd/helm'], cwd=Path.cwd(), env=env, capture_output=True, text=True, timeout=900)\n    assert built.returncode == 0, built.stdout + built.stderr\n    return binary\n\n\ndef put(root, path, text):\n    target = root / path\n    target.parent.mkdir(parents=True, exist_ok=True)\n    target.write_text(text, encoding='utf-8')\n\n\ndef resource(name, kind='ConfigMap', hook=False):\n    text = 'apiVersion: v1\\nkind: ' + kind + '\\nmetadata:\\n  name: ' + name + '\\n'\n    if hook:\n        text += '  annotations:\\n    \"helm.sh/hook\": pre-install\\n'\n    return text\n\n\ndef chart(tmp_path):\n    root = tmp_path / 'chart'\n    put(root, 'Chart.yaml', 'apiVersion: v2\\nname: export-chart\\nversion: 0.1.0\\ntype: application\\n')\n    return root\n\n\ndef invoke(helm, tmp_path, root, *flags):\n    env = {k: v for k, v in os.environ.items() if not k.startswith('HELM_')}\n    env.update(HELM_CONFIG_HOME=str(tmp_path / 'config'), HELM_CACHE_HOME=str(tmp_path / 'cache'), HELM_DATA_HOME=str(tmp_path / 'data'), KUBECONFIG=str(tmp_path / 'no-kubeconfig'), HELM_DRIVER='secret')\n    return subprocess.run([str(helm), 'template', 'export-case', str(root), *flags], env=env, capture_output=True, text=True, timeout=120)\n\n\ndef succeeded(result):\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_preserve_unified_stdout(helm, tmp_path):\n    root = chart(tmp_path)\n    put(root, 'templates/00-secret.yaml', resource('first-secret', kind='Secret')\n        + 'data:\\n  supplied-release: {{ .Release.Name | quote }}\\n')\n    put(root, 'templates/01-mixed.yaml', resource('middle-config') + '---\\n' + resource('middle-hook', hook=True) + '---\\n' + resource('middle-account', kind='ServiceAccount'))\n    put(root, 'templates/99-account.yaml', resource('last-account', kind='ServiceAccount'))\n    result = invoke(helm, tmp_path, root)\n    succeeded(result)\n    text = result.stdout\n    assert re.search(r'^  supplied-release: [\"\\']?export-case[\"\\']?$', text, re.MULTILINE), text\n    assert re.findall(r'^  name: (.+)$', text, re.MULTILINE) == ['first-secret', 'middle-config', 'middle-hook', 'middle-account', 'last-account']\n    assert re.findall(r'^# Source: (.+)$', text, re.MULTILINE) == ['export-chart/templates/00-secret.yaml', 'export-chart/templates/01-mixed.yaml', 'export-chart/templates/01-mixed.yaml', 'export-chart/templates/01-mixed.yaml', 'export-chart/templates/99-account.yaml']\n    assert text.count('name: middle-hook') == 1\n    assert text.endswith('\\n')\n\n\ndef test_preserve_crd_stdout_opt_in(helm, tmp_path):\n    root = chart(tmp_path)\n    put(root, 'templates/configmap.yaml', resource('ordinary-resource'))\n    put(root, 'crds/widgets.yaml', '''apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.example.test\nspec:\n  group: example.test\n  scope: Namespaced\n  names:\n    plural: widgets\n    singular: widget\n    kind: Widget\n  versions:\n    - name: v1\n      served: true\n      storage: true\n      schema:\n        openAPIV3Schema:\n          type: object\n''')\n    included = invoke(helm, tmp_path, root, '--include-crds')\n    succeeded(included)\n    assert 'name: widgets.example.test' in included.stdout\n    assert 'name: ordinary-resource' in included.stdout\n    default = invoke(helm, tmp_path, root)\n    succeeded(default)\n    assert 'name: ordinary-resource' in default.stdout\n    assert 'name: widgets.example.test' not in default.stdout\n\n\ndef test_preserve_exact_show_only(helm, tmp_path):\n    root = chart(tmp_path)\n    put(root, 'templates/selected.yaml', resource('selected-resource'))\n    put(root, 'templates/other.yaml', resource('unselected-resource'))\n    result = invoke(helm, tmp_path, root, '--show-only', 'templates/selected.yaml')\n    succeeded(result)\n    assert 'name: selected-resource' in result.stdout\n    assert '# Source: export-chart/templates/selected.yaml' in result.stdout\n    assert 'name: unselected-resource' not in result.stdout\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_export_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_export_legacy.py::test_legacy_ordinary_export",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen successful ordinary-resource publication with chart-relative destination, source header, and ConfigMap identity."
+        },
+        {
+          "id": "tests/test_sweflip_export_legacy.py::test_legacy_hook_export",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen successful hook-only publication with resource identity and hook annotation."
+        },
+        {
+          "id": "tests/test_sweflip_export_legacy.py::test_legacy_shared_file_export",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen accumulation of hook and ordinary documents in one exported file, each exactly once."
+        },
+        {
+          "id": "tests/test_sweflip_export_legacy.py::test_legacy_child_path_export",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen publication of distinct parent and nested child-chart files at their full chart-relative paths."
+        },
+        {
+          "id": "tests/test_sweflip_export_legacy.py::test_legacy_crd_export",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen opt-in CRD publication alongside an ordinary template."
+        },
+        {
+          "id": "tests/test_sweflip_export_legacy.py::test_legacy_release_scoped_export",
+          "requirement_ids": [
+            "R1",
+            "R2"
+          ],
+          "description": "Frozen release-scoped ordinary and hook publication, excluding corresponding unscoped destinations."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_export_contract.py",
+        "tests/test_sweflip_deferred_get.py::test_get_lexical_sources",
+        "tests/test_sweflip_deferred_get.py::test_get_hook_only",
+        "tests/test_sweflip_deferred_get.py::test_get_child_hook_interleaving",
+        "tests/test_sweflip_deferred_get.py::test_get_hook_document_order",
+        "tests/test_sweflip_deferred_get.py::test_get_equal_source_hook_first",
+        "tests/test_sweflip_deferred_get.py::test_get_revision_stream",
+        "tests/test_sweflip_deferred_get.py::test_get_manifest_after_install",
+        "tests/test_sweflip_deferred_get.py::test_get_manifest_after_upgrade"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_ordinary_export",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Establish valid stdout rendering, then require rejection of ordinary export and absence of its destination."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_hook_export",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection of hook-only export without creating its destination."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_shared_file_export",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection of shared-file mixed-document export without creating its destination."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_child_path_export",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection of parent/child export without creating its destination."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_crd_export",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection of export combined with retained --include-crds, without creating its destination."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_release_scoped_export",
+          "requirement_ids": [
+            "N1",
+            "N2"
+          ],
+          "description": "Require rejection of combined retired flags without creating the requested destination."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_release_name_alone",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Require rejection of --release-name without directory export."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_release_name_false",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Require rejection even when the retired boolean option is explicitly false."
+        },
+        {
+          "id": "tests/test_sweflip_export_contract.py::test_reject_empty_output_dir",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection of explicitly supplied --output-dir=, rather than accepting the retired option's empty default value."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_lexical_sources",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original get-manifest stream assertion: test_get_lexical_sources"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_hook_only",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original get-manifest stream assertion: test_get_hook_only"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_child_hook_interleaving",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original get-manifest stream assertion: test_get_child_hook_interleaving"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_hook_document_order",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original get-manifest stream assertion: test_get_hook_document_order"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_equal_source_hook_first",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original get-manifest stream assertion: test_get_equal_source_hook_first"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_revision_stream",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Functional original get-manifest stream assertion: test_get_revision_stream"
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_manifest_after_install",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Run the real install command followed by get manifest; ensure hooks present in both stored representations occur once and precede non-hooks at equal Source."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_get_manifest_after_upgrade",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Run the real upgrade command followed by get manifest; ensure hooks present in both stored representations occur once and precede non-hooks at equal Source."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_export_preservation.py",
+        "tests/test_sweflip_deferred_get.py::test_preserve_install_dry_run",
+        "tests/test_sweflip_deferred_get.py::test_preserve_upgrade_dry_run"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_export_preservation.py::test_preserve_unified_stdout",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Preserve positional NAME acceptance, lexicographic source ordering against kind order, ordinary/hook/ordinary in-file order, hook inclusion exactly once, and trailing newline."
+        },
+        {
+          "id": "tests/test_sweflip_export_preservation.py::test_preserve_crd_stdout_opt_in",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Preserve stdout CRD inclusion with --include-crds and default omission, with ordinary resources present in both invocations."
+        },
+        {
+          "id": "tests/test_sweflip_export_preservation.py::test_preserve_exact_show_only",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Preserve exact-path stdout selection, its source header, and exclusion of the unselected resource. All supplied original selected native tests remain unchanged in round two; round one has only the documented get-manifest golden adaptation and are retained separately through the official workflow; no new execution outcomes or approval are claimed."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_preserve_install_dry_run",
+          "description": "Adjacent install dry-run unified-stream resource/Source ordering, mixed hook inclusion, single MANIFEST/no HOOKS, no extra trailing blank lines or success banner.",
+          "requirement_ids": [
+            "O1",
+            "O2"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_get.py::test_preserve_upgrade_dry_run",
+          "description": "Adjacent upgrade dry-run unified-stream resource/Source ordering, mixed hook inclusion, single MANIFEST/no HOOKS, no extra trailing blank lines or success banner.",
+          "requirement_ids": [
+            "O1",
+            "O2"
+          ]
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "round1-adapt-get-manifest-golden",
+      "root": "app",
+      "path": "pkg/cmd/testdata/output/get-manifest-deterministic-order.txt",
+      "phases": [
+        1
+      ],
+      "old": "---\n# Source: deterministic-order/templates/00-hook.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: hook-a\n  annotations:\n    \"helm.sh/hook\": pre-install\ndata:\n  k: v\n---\n# Source: deterministic-order/templates/01-resources.yaml\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa-a\n---\n# Source: deterministic-order/templates/01-resources.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-a\ndata:\n  k: v\n---\n# Source: deterministic-order/templates/02-mixed.yaml\napiVersion: v1\nkind: Pod\nmetadata:\n  name: hook-b\n  annotations:\n    \"helm.sh/hook\": pre-upgrade\nspec:\n  containers:\n  - name: c\n    image: busybox\n    command: [\"sh\", \"-c\", \"echo ok\"]\n---\n# Source: deterministic-order/templates/02-mixed.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-b\ndata:\n  k: v\n",
+      "new": "---\n# Source: deterministic-order/templates/01-resources.yaml\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa-a\n---\n# Source: deterministic-order/templates/01-resources.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-a\ndata:\n  k: v\n---\n# Source: deterministic-order/templates/02-mixed.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-b\ndata:\n  k: v\n\n",
+      "public_quote": "`helm template`, `helm install --dry-run`, `helm upgrade --dry-run`, and `helm get manifest` must emit a unified manifest stream.",
+      "reason": "Keep the canonical get-manifest table row and native identity executing in round one. Adapt only its expected output to the original base raw stored-manifest behavior; restore the untouched archived unified-stream golden in round two.",
+      "test_ids": [
+        "helm.sh/helm/v4/pkg/cmd.TestDeterministicRenderOrdering"
+      ],
+      "requirement_ids": [
+        "D1"
+      ],
+      "retained_requirements": [
+        "O1"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "O1",
+          "original_quote": "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa-a\n",
+          "effective_quote": "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: sa-a\n"
+        }
+      ],
+      "dependency_review": {
+        "shared_setup_preserved": true,
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "notes": "Only the get-manifest golden changes for phase one. The full five-row table, common release/chart producers, invocation, native case name and four other golden comparisons are untouched. Round one expects the exact raw Manifest plus the historical print newline; no hooks or unified-stream behavior is implemented there. Round two uses every archived golden unmodified.",
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": []
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "96b2db7ec49c33053acd325a2845cbc4881119682b335c8bc34631439924c237"
+    }
+  ],
+  "round_plan_sha256": "96b2db7ec49c33053acd325a2845cbc4881119682b335c8bc34631439924c237"
+}

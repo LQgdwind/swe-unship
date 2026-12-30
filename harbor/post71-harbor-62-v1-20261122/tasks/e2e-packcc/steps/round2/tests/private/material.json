@@ -1,0 +1,659 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_history.py": "import subprocess\n\n\ndef generate(path, grammar):\n    (path / 'input.peg').write_text(grammar)\n    return subprocess.run(['packcc', '-o', 'parser', 'input.peg'], cwd=path, capture_output=True, text=True, timeout=30)\n\n\ndef execute(path, grammar, data, separate=False):\n    result = generate(path, grammar)\n    assert result.returncode == 0, result.stderr\n    calls = 'while (pcc_parse(ctx, &ret));'\n    if separate:\n        calls = 'if (!pcc_parse(ctx, &ret)) return 2; if (!pcc_parse(ctx, &ret)) return 3; if (pcc_parse(ctx, &ret)) return 4;'\n    main = '''#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"parser.h\"\n#include \"parser.c\"\nint main(void) {\n int ret;\n pcc_context_t *ctx = pcc_create(NULL);\n CALLS\n pcc_destroy(ctx);\n return 0;\n}\n'''.replace('CALLS', calls)\n    (path / 'main.c').write_text(main)\n    result = subprocess.run(['gcc', '-std=c99', 'main.c', '-o', 'driver'], cwd=path, capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stderr\n    result = subprocess.run([str(path / 'driver')], input=data, capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stderr\n    return result.stdout\n\n\ndef test_history_live(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- (&{ @tag.set_string(\"ready\"); @@ = 1; } 'a'\n         &{ @@ = (strcmp(@tag.get_string(), \"ready\") == 0); }\n         { printf(\"selected\\n\"); }) / . { printf(\"fallback\\n\"); }\n'''\n    assert execute(tmp_path, grammar, 'a') == 'selected\\n'\n\n\ndef test_history_delimiters(tmp_path):\n    grammar = r'''\n%marker @quote\nFILE <- (LINE '\\n')*\nLINE <- QUOTED / OTHER\nQUOTED <- start body end { printf(\"OK:%s\\n\", $0); }\nstart <- < ['\"] > &{ @quote.set_string($1); @@ = 1; }\nbody <- (!@quote !'\\n' .)*\nend <- @quote\nOTHER <- [^\\n]* { printf(\"OTHER:%s\\n\", $0); }\n'''\n    assert execute(tmp_path, grammar, \"'foo'\\n\\\"bar\\\"\\n'baz\\\"\\n\") == \"OK:'foo'\\nOK:\\\"bar\\\"\\nOTHER:'baz\\\"\\n\"\n\n\ndef test_history_append(tmp_path):\n    grammar = r'''\n%marker @acc\nFILE <- (LINE '\\n')*\nLINE <- &{ @acc.set_string(\"\"); @@ = 1; }\n        (< [A-Z] > &{ @acc.append_string($1); @@ = 1; })+\n        { printf(\"acc=%s\\n\", @acc.get_string()); }\n'''\n    assert execute(tmp_path, grammar, 'ABC\\nMNOP\\n') == 'acc=ABC\\nacc=MNOP\\n'\n\n\ndef test_history_restore(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- (LINE '\\n')*\nLINE <- &{ @tag.set_string(\"baseline\"); @@ = 1; }\n        &{ @tag.save(); @@ = 1; }\n        ('A' &{ @tag.set_string(\"mutated\"); @@ = 1; })+\n        &{ @tag.restore(); @@ = 1; }\n        { printf(\"after=%s\\n\", @tag.get_string()); }\n'''\n    assert execute(tmp_path, grammar, 'AAA\\nA\\n') == 'after=baseline\\nafter=baseline\\n'\n\n\ndef test_history_snapshots(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- &{ @tag.set_string(\"before\"); @@ = 1; }\n        { printf(\"%s\\n\", @tag.get_string()); } 'a'\n        &{ @tag.set_string(\"after\"); @@ = 1; }\n        { printf(\"%s\\n\", @tag.get_string()); }\n'''\n    assert execute(tmp_path, grammar, 'a') == 'before\\nafter\\n'\n\n\ndef test_history_persistence(tmp_path):\n    grammar = r'''\n%marker @tag\nRECORD <- 'S' &{ @tag.set_string(\"retained\"); @@ = 1; }\n        / 'R' { printf(\"%s\\n\", @tag.get_string()); }\n'''\n    assert execute(tmp_path, grammar, 'SR', separate=True) == 'retained\\n'\n",
+    "tests/test_sweflip_rejection.py": "import subprocess\n\n\ndef reject(path, expression, unused=False):\n    grammar = '%marker @tag\\n'\n    if unused:\n        grammar += 'FILE <- .\\nUNUSED <- ' + expression + '\\n'\n    else:\n        grammar += 'FILE <- ' + expression + '\\n'\n    (path / 'input.peg').write_text(grammar)\n    result = subprocess.run(['packcc', '-o', 'parser', 'input.peg'], cwd=path, capture_output=True, text=True, timeout=30)\n    assert result.returncode > 0, 'Expected normal unsuccessful generation, got %s: %s' % (result.returncode, result.stderr)\n    assert result.stderr.strip(), 'Expected a diagnostic'\n\n\ndef test_n01(tmp_path):\n    reject(tmp_path, '&{ @tag.set_string(\"text\"); @@ = 1; } .')\n\n\ndef test_n02(tmp_path):\n    reject(tmp_path, '&{ @tag.set_string(\"text\"); @@ = 1; } .', True)\n\n\ndef test_n03(tmp_path):\n    reject(tmp_path, '!{ @tag.set_string(\"text\"); @@ = 0; } .')\n\n\ndef test_n04(tmp_path):\n    reject(tmp_path, '!{ @tag.set_string(\"text\"); @@ = 0; } .', True)\n\n\ndef test_n05(tmp_path):\n    reject(tmp_path, '&{ @tag.append_string(\"text\"); @@ = 1; } .')\n\n\ndef test_n06(tmp_path):\n    reject(tmp_path, '&{ @tag.append_string(\"text\"); @@ = 1; } .', True)\n\n\ndef test_n07(tmp_path):\n    reject(tmp_path, '!{ @tag.append_string(\"text\"); @@ = 0; } .')\n\n\ndef test_n08(tmp_path):\n    reject(tmp_path, '!{ @tag.append_string(\"text\"); @@ = 0; } .', True)\n\n\ndef test_n09(tmp_path):\n    reject(tmp_path, '&{ (void)@tag.get_string(); @@ = 1; } .')\n\n\ndef test_n10(tmp_path):\n    reject(tmp_path, '&{ (void)@tag.get_string(); @@ = 1; } .', True)\n\n\ndef test_n11(tmp_path):\n    reject(tmp_path, '!{ (void)@tag.get_string(); @@ = 0; } .')\n\n\ndef test_n12(tmp_path):\n    reject(tmp_path, '!{ (void)@tag.get_string(); @@ = 0; } .', True)\n\n\ndef test_n13(tmp_path):\n    reject(tmp_path, '. { (void)@tag.get_string(); }')\n\n\ndef test_n14(tmp_path):\n    reject(tmp_path, '. { (void)@tag.get_string(); }', True)\n\n\ndef test_n15(tmp_path):\n    reject(tmp_path, \"'a' ~{ (void)@tag.get_string(); }\")\n\n\ndef test_n16(tmp_path):\n    reject(tmp_path, \"'a' ~{ (void)@tag.get_string(); }\", True)\n\n\ndef test_n17(tmp_path):\n    reject(tmp_path, '@tag .')\n\n\ndef test_n18(tmp_path):\n    reject(tmp_path, '@tag .', True)\n\n\ndef test_n19(tmp_path):\n    reject(tmp_path, '&@tag .')\n\n\ndef test_n20(tmp_path):\n    reject(tmp_path, '&@tag .', True)\n\n\ndef test_n21(tmp_path):\n    reject(tmp_path, '!@tag .')\n\n\ndef test_n22(tmp_path):\n    reject(tmp_path, '!@tag .', True)\n\n\ndef test_n23_executable_after_escaped_literal(tmp_path):\n    reject(tmp_path, r'''&{ (void)\"quoted \\\" @tag.get_string()\"; @tag.set_string(\"text\"); @@ = 1; } .''')\n\n\ndef test_n24_executable_after_line_comment(tmp_path):\n    fixtures = (\n        ('line', 'FILE <- .\\nUNUSED <- &{ // @tag.get_string() is comment text\\n @tag.set_string(\"text\"); @@ = 1; } .\\n'),\n        ('closed-block', 'FILE <- &{ /* @tag.get_string() is comment text */ @tag.set_string(\"text\"); @@ = 1; } .\\n'),\n    )\n    results = []\n    # Invoke both grammars before asserting, so baseline acceptance of the\n    # first cannot prevent observation of the second.\n    for name, rules in fixtures:\n        directory = tmp_path / name\n        directory.mkdir()\n        (directory / 'input.peg').write_text('%marker @tag\\n' + rules)\n        result = subprocess.run(\n            ['packcc', '-o', 'parser', 'input.peg'], cwd=directory,\n            capture_output=True, text=True, timeout=30,\n        )\n        results.append((name, result))\n    observed = [(name, result.returncode, result.stderr) for name, result in results]\n    assert all(result.returncode > 0 for name, result in results), observed\n    assert all(result.stderr.strip() for name, result in results), observed\n",
+    "tests/test_sweflip_preservation.py": "import re\nimport subprocess\n\n\nMAIN = '''#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"parser.h\"\n#include \"parser.c\"\nint main(void) {\n int ret;\n PREFIX_context_t *ctx = PREFIX_create(NULL);\n CALLS\n PREFIX_destroy(ctx);\n return 0;\n}\n'''\n\n\ndef generate(path, grammar):\n    (path / 'input.peg').write_text(grammar)\n    return subprocess.run(['packcc', '-o', 'parser', 'input.peg'], cwd=path, capture_output=True, text=True, timeout=30)\n\n\ndef compile_driver(path, prefix='pcc', separate=False, null_result=False):\n    calls = 'while (PREFIX_parse(ctx, &ret));'\n    if separate:\n        calls = 'if (!PREFIX_parse(ctx, &ret)) return 2; if (!PREFIX_parse(ctx, &ret)) return 3; if (PREFIX_parse(ctx, &ret)) return 4;'\n    if null_result:\n        calls = 'while (PREFIX_parse(ctx, NULL));'\n    (path / 'main.c').write_text(MAIN.replace('CALLS', calls).replace('PREFIX', prefix))\n    return subprocess.run(['gcc', '-std=c99', '-pedantic-errors', 'main.c', '-o', 'driver'], cwd=path, capture_output=True, text=True, timeout=30)\n\n\ndef execute(path, grammar, data, prefix='pcc', separate=False, null_result=False):\n    result = generate(path, grammar)\n    assert result.returncode == 0, result.stderr\n    result = compile_driver(path, prefix, separate, null_result)\n    assert result.returncode == 0, result.stderr\n    result = subprocess.run([str(path / 'driver')], input=data, capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stderr\n    return result.stdout\n\n\ndef disallow_action_write(path, control, invalid, expected):\n    good = path / 'control'\n    good.mkdir()\n    assert execute(good, control, 'a') == expected\n    bad = path / 'invalid'\n    bad.mkdir()\n    result = generate(bad, invalid)\n    assert result.returncode >= 0, result.stderr\n    if result.returncode == 0:\n        result = compile_driver(bad)\n        assert result.returncode > 0, 'An action-time marker write was accepted'\n        assert result.stderr.strip(), 'Expected a C constraint diagnostic'\n    else:\n        assert result.returncode > 0\n        assert result.stderr.strip(), 'Expected a generation diagnostic'\n\n\ndef test_integer_snapshots(tmp_path):\n    grammar = r'''\n%marker @count\nFILE <- &{ @count = 3; @@ = 1; }\n        { printf(\"%d\\n\", (int)@count); } 'a'\n        &{ @count += 4; @@ = (@count == 7); }\n        { printf(\"%d\\n\", (int)@count); }\n'''\n    assert execute(tmp_path, grammar, 'a') == '3\\n7\\n'\n    # Original regular actions observe their own current-rule spans, rather\n    # than every action inheriting the eventual endpoint of its rule.\n    spans = tmp_path / 'regular-current-spans'\n    spans.mkdir()\n    grammar = r\"\"\"\nFILE <- 'a' { printf(\"first=%s\\n\", $0); }\n        'b' { printf(\"last=%s\\n\", $0); } !.\n\"\"\"\n    assert execute(spans, grammar, 'ab') == 'first=a\\nlast=ab\\n'\n    predicate = tmp_path / 'predicate-capture-positions'\n    predicate.mkdir()\n    grammar = r\"\"\"\nFILE <- < 'a' > 'b'\n        &{ printf(\"predicate=%d,%d;%d,%d\\n\", (int)$1s, (int)$1e, (int)$0s, (int)$0e); @@ = 1; } !.\n\"\"\"\n    assert execute(predicate, grammar, 'ab') == 'predicate=0,1;0,2\\n'\n    errors = tmp_path / 'immediate-error-capture-positions'\n    errors.mkdir()\n    grammar = r\"\"\"\nFILE <- (< 'a' > 'b' 'x'\n         ~{ printf(\"error=%d,%d;%d,%d\\n\", (int)$1s, (int)$1e, (int)$0s, (int)$0e); }\n        / 'ab') !.\n\"\"\"\n    assert execute(errors, grammar, 'ab') == 'error=0,1;0,2\\n'\n\n\n\ndef test_integer_lifo(tmp_path):\n    grammar = r'''\n%marker @count\nFILE <- &{ @count = 10; @count.save(); @count = 20; @count.save(); @count = 30; @@ = 1; }\n        'a' &{ @count.restore(); @@ = 1; }\n        { printf(\"%d\\n\", (int)@count); }\n        &{ @count.restore(); @@ = 1; }\n        { printf(\"%d\\n\", (int)@count); }\n'''\n    assert execute(tmp_path, grammar, 'a') == '20\\n10\\n'\n\n\ndef test_integer_independence(tmp_path):\n    grammar = r'''\n%marker @left @right\nFILE <- &{ @left = 1; @right = 2; @left.save(); @right.save(); @left = 3; @right = 4; @@ = 1; }\n        'a' &{ @left.restore(); @@ = 1; }\n        { printf(\"%d,%d\\n\", (int)@left, (int)@right); }\n        &{ @right.restore(); @@ = 1; }\n        { printf(\"%d,%d\\n\", (int)@left, (int)@right); }\n'''\n    assert execute(tmp_path, grammar, 'a') == '1,4\\n1,2\\n'\n\n\ndef test_integer_persistence(tmp_path):\n    grammar = r'''\n%marker @count\nRECORD <- 'S' &{ @count = 42; @@ = 1; }\n        / 'R' { printf(\"%d\\n\", (int)@count); }\n'''\n    assert execute(tmp_path, grammar, 'SR', separate=True) == '42\\n'\n\n\ndef test_reachable_comment(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a'\n        { /* @tag.set_string(\"x\"); @tag.append_string(\"y\"); @tag.get_string(); */ printf(\"ok\\n\"); }\n'''\n    assert execute(tmp_path, grammar, 'a') == 'ok\\n'\n\n\ndef test_unused_comment(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a' { printf(\"ok\\n\"); }\nUNUSED <- . { /* @tag.set_string(\"x\"); @tag.append_string(\"y\"); @tag.get_string(); */ }\n'''\n    assert execute(tmp_path, grammar, 'a') == 'ok\\n'\n\n\ndef test_reachable_literal(tmp_path):\n    grammar = r'''\n%prefix \"demo\"\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a'\n        { puts(\"@tag.set_string(x) @tag.append_string(y) @tag.get_string() ${prefix}\"); }\n'''\n    assert execute(tmp_path, grammar, 'a', prefix='demo') == '@tag.set_string(x) @tag.append_string(y) @tag.get_string() demo\\n'\n\n\ndef test_unused_literal(tmp_path):\n    grammar = r'''\n%prefix \"demo\"\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a'\n        { puts(\"@tag.set_string(x) @tag.append_string(y) @tag.get_string() ${prefix}\"); }\nUNUSED <- . { puts(\"@tag.set_string(x) @tag.append_string(y) @tag.get_string() ${prefix}\"); }\n'''\n    assert execute(tmp_path, grammar, 'a', prefix='demo') == '@tag.set_string(x) @tag.append_string(y) @tag.get_string() demo\\n'\n\n\ndef test_integer_zero_and_ptrdiff(tmp_path):\n    grammar = r'''\n%marker @count\nFILE <- &{\n            @@ = (@count == 0 && sizeof(@count) == sizeof(ptrdiff_t) && sizeof(@@) == sizeof(int));\n        }\n        'a' { printf(\"initial=%td\\n\", @count); }\n        &{ @count = @@; }\n        &{ @@ = (@count == 1); }\n        { printf(\"positive-default=%td\\n\", @count); } !.\n'''\n    assert execute(tmp_path, grammar, 'a') == 'initial=0\\npositive-default=1\\n'\n\n\ndef test_integer_signed_arithmetic(tmp_path):\n    grammar = r'''\n%source {\n#include <limits.h>\n}\n%marker @count\nFILE <- &{\n            @count = -9;\n            @count -= 3;\n            @count--;\n            @@ = (@count == -13 && @count < 0);\n            @count++;\n            @count++;\n            @@ = @@ && (@count == -11 && @count < 0);\n            if (sizeof(ptrdiff_t) > sizeof(int)) {\n                @count = (ptrdiff_t)INT_MAX;\n                @count++;\n                @@ = @@ && (@count > (ptrdiff_t)INT_MAX);\n            }\n            @count = -11;\n        } !{ (void)@@; } 'a' { printf(\"signed=%td\\n\", @count); }\n'''\n    assert execute(tmp_path, grammar, 'a') == 'signed=-11\\n'\n\n\ndef test_integer_action_read_only(tmp_path):\n    control = r'''\n%marker @count\nFILE <- &{ @count = 7; @@ = 1; } 'a' { printf(\"value=%td\\n\", @count); }\n'''\n    invalid = control.replace('printf(\"value=%td\\\\n\", @count);', '@count = 8; printf(\"value=%td\\\\n\", @count);')\n    assert invalid != control\n    disallow_action_write(tmp_path, control, invalid, 'value=7\\n')\n\n\ndef test_integer_backtracking_restoration(tmp_path):\n    grammar = r'''\n%marker @count\nFILE <- &{ @count = 7; @@ = 1; }\n        ('a' &{ @count = 99; @@ = 1; } 'z'\n         / 'a' { printf(\"restored=%td\\n\", @count); }) !.\n'''\n    assert execute(tmp_path, grammar, 'a') == 'restored=7\\n'\n\n\n\ndef test_failed_alternative_discards_action(tmp_path):\n    grammar = r'''\nFILE <- ('a' { puts(\"discarded\"); } 'x'\n         / 'a' { puts(\"committed\"); }) !.\n'''\n    assert execute(tmp_path, grammar, 'a') == 'committed\\n'\n\n\ndef test_undefined_reference_identified(tmp_path):\n    result = generate(tmp_path, 'FILE <- missing_reference_7\\n')\n    assert result.returncode > 0, result.stderr\n    assert result.stderr.strip()\n    assert re.search(r'(?<![A-Za-z0-9_])missing_reference_7(?![A-Za-z0-9_])', result.stderr), result.stderr\n\n\ndef test_integer_error_action_read(tmp_path):\n    grammar = r'''\n%marker @count\nFILE <- &{ @count = 7; @@ = 1; }\n        ('a' &{ @count = 9; @@ = 1; }\n         'z' ~{ printf(\"error=%td\\n\", @count); }\n         / 'a' { puts(\"ok\"); }) !.\n'''\n    assert execute(tmp_path, grammar, 'a') == 'error=9\\nok\\n'\n\n\ndef test_integer_error_action_read_only(tmp_path):\n    control = r'''\n%marker @count\nFILE <- &{ @count = 7; @@ = 1; }\n        ('z' ~{ printf(\"error=%td\\n\", @count); } / 'a' { puts(\"ok\"); }) !.\n'''\n    invalid = control.replace('printf(\"error=%td\\\\n\", @count);', '@count = 8; printf(\"error=%td\\\\n\", @count);')\n    assert invalid != control\n    disallow_action_write(tmp_path, control, invalid, 'error=7\\nok\\n')\n\n\ndef test_null_result_pointer(tmp_path):\n    grammar = r'''\nFILE <- 'a' { $$ = 42; puts(\"ok\"); }\n'''\n    assert execute(tmp_path, grammar, 'a', null_result=True) == 'ok\\n'\n\n\ndef test_reachable_line_comment(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a' {\n    // @tag.set_string(\"x\"); @tag.append_string(\"y\"); @tag.get_string();\n    puts(\"line-comment-ok\");\n}\n'''\n    assert execute(tmp_path, grammar, 'a') == 'line-comment-ok\\n'\n\n\ndef test_unused_line_comment(tmp_path):\n    grammar = r'''\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a' { puts(\"line-comment-ok\"); }\nUNUSED <- . {\n    // @tag.set_string(\"x\"); @tag.append_string(\"y\"); @tag.get_string();\n    (void)0;\n}\n'''\n    assert execute(tmp_path, grammar, 'a') == 'line-comment-ok\\n'\n\n\ndef test_reachable_escaped_literal(tmp_path):\n    grammar = r'''\n%prefix \"demo\"\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a' {\n    puts(\"quoted \\\" @tag.set_string(x) @tag.append_string(y) @tag.get_string() \\\" ${prefix}\");\n} &{ @tag += 1; @@ = (@tag == 1); } { puts(\"after-literal\"); }\n'''\n    assert execute(tmp_path, grammar, 'a', prefix='demo') == 'quoted \" @tag.set_string(x) @tag.append_string(y) @tag.get_string() \" demo\\nafter-literal\\n'\n\n\ndef test_unused_escaped_literal(tmp_path):\n    grammar = r'''\n%prefix \"demo\"\n%marker @tag\nFILE <- &{ @tag = 0; @@ = 1; } 'a' {\n    puts(\"quoted \\\" @tag.set_string(x) @tag.append_string(y) @tag.get_string() \\\" ${prefix}\");\n} &{ @tag += 1; @@ = (@tag == 1); } { puts(\"after-literal\"); }\nUNUSED <- . {\n    puts(\"quoted \\\" @tag.set_string(x) @tag.append_string(y) @tag.get_string() \\\" ${prefix}\");\n}\n'''\n    assert execute(tmp_path, grammar, 'a', prefix='demo') == 'quoted \" @tag.set_string(x) @tag.append_string(y) @tag.get_string() \" demo\\nafter-literal\\n'\n\n\ndef test_programmable_predicate_integer_truth(tmp_path):\n    positive = tmp_path / 'positive'\n    positive.mkdir()\n    grammar = r\"\"\"\nFILE <- &{ @@ = -2; } 'a' { puts(\"positive\"); } !.\n\"\"\"\n    assert execute(positive, grammar, 'a') == 'positive\\n'\n    negative = tmp_path / 'negative'\n    negative.mkdir()\n    grammar = r\"\"\"\nFILE <- (!{ @@ = -2; } 'a' { puts(\"wrong\"); }\n       / 'a' { puts(\"fallback\"); }) !.\n\"\"\"\n    assert execute(negative, grammar, 'a') == 'fallback\\n'\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "F1-path-discovery",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "PACKCC_BIN = \"/usr/local/bin/packcc\"",
+      "new": "PACKCC_BIN = \"packcc\"",
+      "public_quote": "Provide `packcc` as an executable on `PATH` — reachable simply as\n  `packcc`, without a directory prefix.",
+      "reason": "Remove only the unsupported executable installation location. All real subprocess arguments, working directories, timeouts, generation, compilation, execution, and output assertions remain intact."
+    },
+    {
+      "id": "F2-nonempty-diagnostic",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        assert \"undefined\" in r.stderr.lower(), (\n            f\"packcc should emit a diagnostic mentioning the undefined rule; \"\n            f\"got STDERR:\\n{r.stderr}\"\n        )",
+      "new": "        assert r.stderr.strip(), (\n            f\"packcc should emit a nonempty diagnostic; \"\n            f\"got STDERR:\\n{r.stderr}\"\n        )",
+      "public_quote": "Any error — unknown option, ambiguous long option, extra input file,\n  missing option argument, unresolvable input path, unresolvable\n  `%import`, malformed grammar, undefined rule reference, version\n  constraint failure — exits with a non-zero code and prints a diagnostic\n  to stderr.",
+      "reason": "Remove the phase-1 vocabulary restriction while retaining the diagnostic obligation. The separate nonoverlapping F2-phase2-identification repair inserts the actual offending-reference check directly into the same original case in phase 2; no planned or external test substitutes for that retained check."
+    },
+    {
+      "id": "F2-phase2-identification",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        assert r.returncode != 0, (\n            f\"packcc should reject grammar with undefined rule reference; \"\n            f\"got rc={r.returncode}\\nSTDOUT:\\n{r.stdout}\\nSTDERR:\\n{r.stderr}\"\n        )",
+      "new": "        assert r.returncode != 0, (\n            f\"packcc should reject grammar with undefined rule reference; \"\n            f\"got rc={r.returncode}\\nSTDOUT:\\n{r.stdout}\\nSTDERR:\\n{r.stderr}\"\n        )\n        assert re.search(\n            r\"(?<![A-Za-z0-9_])undefined_rule(?![A-Za-z0-9_])\", r.stderr\n        ), f\"diagnostic should identify undefined_rule; got STDERR:\\n{r.stderr}\"",
+      "public_quote": "Undefined rule references must still fail generation with a stderr diagnostic identifying the undefined reference.",
+      "reason": "Complete the phase-specific semantic replacement in the effective original test itself. Preserve its original grammar, invocation, unsuccessful-generation assertion, following nonempty-diagnostic assertion, identity, and execution context. Require the actual identifier, not a generic English word. This anchor is canonical, unique, and disjoint from F2-nonempty-diagnostic."
+    },
+    {
+      "id": "F3-semantic-earlysource-order",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        # In parser.c, :EARLYSOURCE: must appear before pcc_context_t as well.\n        s_early = source.index(\":EARLYSOURCE:\")\n        s_pcc = source.index(\"pcc_context_t\")\n        assert (\n            s_early < s_pcc\n        ), f\"earlysource at {s_early} should precede pcc_context_t at {s_pcc}\"",
+      "new": "        # Apply C line splicing before recognizing introductory comments.\n        source = re.sub(r\"\\\\(?:\\r\\n|\\n|\\r)\", \"\", source)\n        s_early = source.index(\":EARLYSOURCE:\")\n        before_marker = source[:s_early]\n        comment_start = before_marker.rfind(\"/*\")\n        assert comment_start >= 0, \"earlysource marker should be in its emitted comment\"\n        assert before_marker.rfind(\"*/\") < comment_start, \"earlysource marker should remain inside its comment\"\n        preceding = source[:comment_start]\n        preceding = re.sub(r\"/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*\", \"\", preceding)\n        preceding = re.sub(\n            r\"(?m)^[ \\t]*#[ \\t]*(?:line[ \\t]+)?[0-9]+[^\\r\\n]*(?:\\r?\\n|$)\",\n            \"\", preceding\n        )\n        assert not preceding.strip(), (\n            f\"earlysource must precede generated code and includes; got {preceding!r}\"\n        )",
+      "public_quote": "same as above, but the code is placed at the very BEGINNING of the\n  output file, before any code or `#include`s generated by PackCC itself.",
+      "reason": "Retain semantic early-source placement without a prescribed implementation typedef spelling. Normalize C backslash-newline splices before comment recognition, so continued introductory line comments are not mistaken for generated code. Keep marker presence, generation, file reads, rejection of preceding declarations/includes, the independent header check, and the original identity. This revised exact replacement requires fresh full-body approval in both phases."
+    },
+    {
+      "id": "F4-supported-class-fixture",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "SLASH  <- [\\\\\\]]+",
+      "new": "SLASH  <- ([\\\\] / ']')+",
+      "public_quote": "Escape sequences inside strings and classes: the usual C set.",
+      "reason": "Proposed narrowed evaluation-copy correction: retain the supported escaped backslash inside a character class, and move only the unsupported backslash-right-bracket escape to a separate right-bracket literal alternative. Keep the existing repetition, input, hexadecimal class, tab behavior, exact expected output, generation/compilation/runtime checks, test identity, and sibling assertions. The revised correction requires independent full-body review and controller approval before application. It neither changes frozen artifacts or production nor adds a public promise for the unsupported escape."
+    },
+    {
+      "id": "F3-semantic-earlyheader-order",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        # In parser.h, :EARLYHEADER: must appear before pcc_context_t typedef.\n        h_early = header.index(\":EARLYHEADER:\")\n        h_pcc = header.index(\"pcc_context_t\")\n        assert (\n            h_early < h_pcc\n        ), f\"earlyheader at {h_early} should precede pcc_context_t at {h_pcc}\"",
+      "new": "        # Apply C line splicing before recognizing introductory comments.\n        header = re.sub(r\"\\\\(?:\\r\\n|\\n|\\r)\", \"\", header)\n        h_early = header.index(\":EARLYHEADER:\")\n        before_marker = header[:h_early]\n        comment_start = before_marker.rfind(\"/*\")\n        assert comment_start >= 0, \"earlyheader marker should be in its emitted comment\"\n        assert before_marker.rfind(\"*/\") < comment_start, \"earlyheader marker should remain inside its comment\"\n        preceding = header[:comment_start]\n        preceding = re.sub(r\"/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*\", \"\", preceding)\n        preceding = re.sub(\n            r\"(?m)^[ \\t]*#[ \\t]*(?:line[ \\t]+)?[0-9]+[^\\r\\n]*(?:\\r?\\n|$)\",\n            \"\", preceding\n        )\n        assert not preceding.strip(), (\n            f\"earlyheader must precede generated code and includes; got {preceding!r}\"\n        )",
+      "public_quote": "same as above, but the code is placed at the very BEGINNING of the\n  output file, before any code or `#include`s generated by PackCC itself.",
+      "reason": "Retain the independent early-header obligation while removing first-typedef-substring coupling and handling C backslash-newline splicing before comment recognition. Introductory comments and source mappings remain permissible; preceding generated declarations/includes remain failures. Keep the complete grammar, generation check, file reads, source-side execution, public API compilation elsewhere, and all original identities. Fresh exact approval is required."
+    },
+    {
+      "id": "F-output-naming-outcome-coverage",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "    def test_output_flag_renames_output_files(self, tmp_path):\n        \"\"\"`packcc -o BASE` writes BASE.c and BASE.h (not parser.c/parser.h).\"\"\"\n        peg = \"FILE <- .*\\n\"\n        (tmp_path / \"input.peg\").write_text(peg)\n        r = subprocess.run(\n            [PACKCC_BIN, \"-o\", \"myparser\", \"input.peg\"],\n            cwd=tmp_path,\n            capture_output=True,\n            text=True,\n            timeout=RUN_TIMEOUT,\n        )\n        assert r.returncode == 0, r.stderr\n        assert (tmp_path / \"myparser.c\").exists()\n        assert (tmp_path / \"myparser.h\").exists()\n        assert not (tmp_path / \"parser.c\").exists()\n        assert not (tmp_path / \"parser.h\").exists()",
+      "new": "    def test_output_flag_renames_output_files(self, tmp_path):\n        \"\"\"`packcc -o BASE` writes BASE.c and BASE.h (not parser.c/parser.h).\"\"\"\n        peg = \"FILE <- .*\\n\"\n        (tmp_path / \"input.peg\").write_text(peg)\n        r = subprocess.run(\n            [PACKCC_BIN, \"-o\", \"myparser\", \"input.peg\"],\n            cwd=tmp_path,\n            capture_output=True,\n            text=True,\n            timeout=RUN_TIMEOUT,\n        )\n        assert r.returncode == 0, r.stderr\n        assert (tmp_path / \"myparser.c\").exists()\n        assert (tmp_path / \"myparser.h\").exists()\n        assert not (tmp_path / \"parser.c\").exists()\n        assert not (tmp_path / \"parser.h\").exists()\n        # With input.peg, the default pair is input.c/input.h, not parser.*.\n        assert not (tmp_path / \"input.c\").exists()\n        assert not (tmp_path / \"input.h\").exists()\n        default_dir = tmp_path / \"default_output\"\n        default_dir.mkdir()\n        default_result = _run_packcc(default_dir, peg, output_base=\"\")\n        assert default_result.returncode == 0, default_result.stderr\n        assert (default_dir / \"input.c\").exists()\n        assert (default_dir / \"input.h\").exists()\n        assert not (default_dir / \"parser.c\").exists()\n        assert not (default_dir / \"parser.h\").exists()",
+      "public_quote": "Otherwise the input is the given file and the output base name is the input's stem",
+      "reason": "Minimal proven outcome-underchecking correction: retain every original existence/absence assertion and named parent; add actual input-stem absence for explicit -o and an independent default-naming invocation through the unchanged public helper without -o. No implementation path/layout restriction."
+    },
+    {
+      "id": "CR1-operative-source-line-mapping",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        assert \"#line\" in preceding and \"input.peg\" in preceding, (\n            'there should be a `#line N \"input.peg\"` directive before the '\n            \"user's %source block\"\n        )",
+      "new": "        assert \"#line\" in preceding and \"input.peg\" in preceding, (\n            'there should be a `#line N \"input.peg\"` directive before the '\n            \"user's %source block\"\n        )\n        # A test-owned grammar creates a real C diagnostic independently of\n        # emitted comment formatting, duplication, or elimination.\n        mapping_dir = tmp_path / \"mapping-diagnostic\"\n        mapping_dir.mkdir()\n        mapping_peg = '%source {\\n#error SWEFLIP_MAPPING_DIAGNOSTIC\\n}\\nFILE <- .*\\n'\n        mapped = _run_packcc(mapping_dir, mapping_peg, extra_args=[\"--lines\"])\n        assert mapped.returncode == 0, mapped.stderr\n        diagnostic = subprocess.run(\n            [\"cc\", \"-fsyntax-only\", \"-I\", str(mapping_dir), str(mapping_dir / \"parser.c\")],\n            capture_output=True, text=True, timeout=30,\n        )\n        assert diagnostic.returncode > 0, (diagnostic.stdout, diagnostic.stderr)\n        assert re.search(\n            r'(?:^|\\n)[^\\n]*input\\.peg:[0-9]+(?::[0-9]+)?:[^\\n]*SWEFLIP_MAPPING_DIAGNOSTIC',\n            diagnostic.stderr,\n        ), diagnostic.stderr",
+      "public_quote": "Emit `#line N \"input.peg\"` directives in the generated `.c`/`.h` so that C-compiler diagnostics on embedded user code point back at the PEG source.",
+      "reason": "Keep every genuine canonical grammar/generation/substring assertion. Independently generate a second public grammar containing a deliberate embedded preprocessor error, compile its generated source, and require the real diagnostic to associate that error with a numeric PEG source location. This observes operative --lines mapping without searching for or rewriting emitted comments, requiring uniqueness or exact comment bytes, or fixing generated filenames beyond the existing helper contract. The exact complete phase-specific correction requires fresh independent controller approval before execution."
+    },
+    {
+      "id": "VERSION-FIRST-NUMERIC-TOKEN",
+      "root": "official_tests",
+      "path": "test_packcc.py",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "        m = re.search(r\"\\d+\\.\\d+\\.\\d+\", ver_proc.stdout)\n        assert m, f\"packcc --version did not report an X.Y.Z version: {ver_proc.stdout!r}\"\n        assert parts[2] == m.group(0), (\n            f\"${{packcc.version}} should expand to packcc's own version \"\n            f\"{m.group(0)!r} (as reported by `packcc --version`), got {parts[2]!r}\"\n        )",
+      "new": "        reported_versions = list(dict.fromkeys(re.findall(r\"\\d+\\.\\d+\\.\\d+\", ver_proc.stdout)))\n        assert reported_versions, (\n            f\"packcc --version did not report an X.Y.Z version: {ver_proc.stdout!r}\"\n        )\n        own_versions = []\n        for index, reported_version in enumerate(reported_versions):\n            probe_dir = tmp_path / f\"own_version_probe_{index}\"\n            probe_dir.mkdir()\n            probe_file = probe_dir / \"version.peg\"\n            probe_file.write_text(\n                f\"%requires packcc == {reported_version}\\nFILE <- .*\\n\"\n            )\n            probe = subprocess.run(\n                [PACKCC_BIN, str(probe_file)], cwd=probe_dir,\n                capture_output=True, text=True, timeout=RUN_TIMEOUT,\n            )\n            if probe.returncode == 0:\n                own_versions.append(reported_version)\n            else:\n                assert probe.stderr.strip(), (\n                    f\"Rejected version constraint requires a diagnostic: {reported_version!r}, {probe!r}\"\n                )\n        assert len(own_versions) == 1, (\n            f\"Exactly one reported version must satisfy the public own-version equality constraint; \"\n            f\"accepted={own_versions!r}, banner={ver_proc.stdout!r}\"\n        )\n        assert parts[2] == own_versions[0], (\n            f\"${{packcc.version}} should agree with PackCC's own public version constraint; \"\n            f\"expected={own_versions[0]!r}, got={parts[2]!r}\"\n        )",
+      "public_quote": "| `${packcc.version}` | the version of PackCC itself, X.Y.Z |",
+      "reason": "Remove only banner-token ordering. Independently identify the tool version by its original public %requires packcc == VER equality semantics, for every distinct banner version, then require exact agreement with ${packcc.version}. Preserve successful version invocation, both prefix assertions, generation, compilation, execution, original score identity and all existing version-constraint assertions. No banner-label or token-order format is imposed."
+    }
+  ],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_packcc.py::TestMarkers::test_marker_string_set_and_get",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged test directly requires marker-string storage and cross-rule marker-pattern matching, both expressly retired by R1. Despite its name, it does not invoke get_string(). This mapping does not retire captures, capture back-references, or ordinary lookahead.",
+      "assertion_evidence": "The canonical original and supplied effective test bodies declare `%marker @quote`, store a captured opening delimiter using `start <- < ['\"] > &{ @quote.set_string($1); }`, scan with `body <- ( !@quote !'\\n' . )*`, and match the closing delimiter with `end <- @quote`. The unchanged output assertion requires `OK:'foo'\\nOK:\"bar\"\\nOTHER:'baz\"\\nOTHER:\"qux'\\n`, directly depending on stored marker text to distinguish balanced from mismatched delimiters. before.statuses records this exact test PASSED on the verified GOLD-COMPLETED baseline identified by before.source_sha256; after.statuses records FAILED. The phase-specific executed_assertion_attestation records report verified_after_native_execution and bind the effective files to their canonical source and repair policy. The native traceback fails the unchanged `r.returncode == 0` assertion in run_peg at /tests/test_packcc.py:149: packcc returned positive exit code 10, with one `Marker string methods are not supported` diagnostic and two `Marker string patterns are not supported` diagnostics. Compilation was not reached. This is a named assertion failure caused by normal generation-time rejection of retired syntax, not a missing, collection, infrastructure, or build outcome."
+    },
+    {
+      "test_id": "test_packcc.py::TestMarkers::test_marker_append_string_accumulates_across_quantified_matches",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged test directly requires marker-string initialization, append accumulation, and action-time string reads, all expressly retired by R1. Captures, quantifiers, deferred actions, and integer markers remain required.",
+      "assertion_evidence": "The canonical original and supplied effective test bodies retain `%marker @acc`, `&{ @acc.set_string(\"\"); }`, `( < [A-Z] > &{ @acc.append_string($1); } )+`, and `{ printf(\"acc=%s\\n\", @acc.get_string()); }`. For input `ABC\\nX\\nMNOPQ\\n`, the unchanged assertion requires `acc=ABC\\nacc=X\\nacc=MNOPQ\\n`; its result directly requires the retired string operations rather than merely capture or repetition support. before.statuses records this exact test PASSED on the verified GOLD-COMPLETED baseline identified by before.source_sha256; after.statuses records FAILED. Both executed_assertion_attestation records report verified_after_native_execution with canonical, policy, and phase-effective source bindings. The native traceback fails the unchanged generation-success assertion `r.returncode == 0` at /tests/test_packcc.py:149. The actual generator returned positive exit code 10 with three `Marker string methods are not supported` diagnostics, corresponding to the setter, append operation, and getter. Compilation was not reached; the measured failure is normal rejection of expressly retired executable constructs, not setup, collection, or compilation failure."
+    },
+    {
+      "test_id": "test_packcc.py::TestMarkers::test_marker_save_restore_returns_string_slot_to_previous_value",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured reclassification proposal awaiting subsequent independent critical review. The unchanged assertion directly requires saving, restoring, and observing marker string state after intervening replacements, expressly retired by R1. It asserts no independent integer restoration result. Integer save/restore and independent integer stacks remain mandatory.",
+      "assertion_evidence": "The canonical original and supplied effective test bodies declare `%marker @tag`, set its string to `\"baseline\"`, call `@tag.save()`, consume A/B input while replacing the string with `\"mutated-A\"` or `\"mutated-B\"`, call `@tag.restore()`, and print `@tag.get_string()`. For input `AAA\\nB\\nBABA\\n`, the unchanged assertion requires `after=baseline\\nafter=baseline\\nafter=baseline\\n`. Thus the observed restoration result is specifically string-valued, not a retained integer-stack assertion. before.statuses records this exact test PASSED on the verified GOLD-COMPLETED baseline identified by before.source_sha256; after.statuses records FAILED. Both executed_assertion_attestation records report verified_after_native_execution and bind their respective effective files to the canonical source and matching repair policy. The native traceback fails the unchanged `r.returncode == 0` assertion at /tests/test_packcc.py:149. The actual generator returned positive exit code 10 with four `Marker string methods are not supported` diagnostics, corresponding to the three setters and the getter. Compilation was not reached. This establishes a named failure from rejection of retired string operations, without providing any basis to retire integer save/restore."
+    }
+  ],
+  "upstream_subcase_retirements": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_history.py::test_history_live",
+        "tests/test_sweflip_history.py::test_history_delimiters",
+        "tests/test_sweflip_history.py::test_history_append",
+        "tests/test_sweflip_history.py::test_history_restore",
+        "tests/test_sweflip_history.py::test_history_snapshots",
+        "tests/test_sweflip_history.py::test_history_persistence"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_history.py::test_history_live",
+          "requirement_ids": [
+            "R1",
+            "H1"
+          ],
+          "description": "Live predicate string communication."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_history_delimiters",
+          "requirement_ids": [
+            "R1",
+            "H2"
+          ],
+          "description": "Cross-rule marker delimiter matching."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_history_append",
+          "requirement_ids": [
+            "R1",
+            "H3"
+          ],
+          "description": "Quantified string concatenation."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_history_restore",
+          "requirement_ids": [
+            "R1",
+            "H4"
+          ],
+          "description": "Saved string restoration."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_history_snapshots",
+          "requirement_ids": [
+            "R1",
+            "H5"
+          ],
+          "description": "Distinct deferred string snapshots."
+        },
+        {
+          "id": "tests/test_sweflip_history.py::test_history_persistence",
+          "requirement_ids": [
+            "R1",
+            "H6"
+          ],
+          "description": "Cross-call string persistence."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_rejection.py::test_n01",
+        "tests/test_sweflip_rejection.py::test_n02",
+        "tests/test_sweflip_rejection.py::test_n03",
+        "tests/test_sweflip_rejection.py::test_n04",
+        "tests/test_sweflip_rejection.py::test_n05",
+        "tests/test_sweflip_rejection.py::test_n06",
+        "tests/test_sweflip_rejection.py::test_n07",
+        "tests/test_sweflip_rejection.py::test_n08",
+        "tests/test_sweflip_rejection.py::test_n09",
+        "tests/test_sweflip_rejection.py::test_n10",
+        "tests/test_sweflip_rejection.py::test_n11",
+        "tests/test_sweflip_rejection.py::test_n12",
+        "tests/test_sweflip_rejection.py::test_n13",
+        "tests/test_sweflip_rejection.py::test_n14",
+        "tests/test_sweflip_rejection.py::test_n15",
+        "tests/test_sweflip_rejection.py::test_n16",
+        "tests/test_sweflip_rejection.py::test_n17",
+        "tests/test_sweflip_rejection.py::test_n18",
+        "tests/test_sweflip_rejection.py::test_n19",
+        "tests/test_sweflip_rejection.py::test_n20",
+        "tests/test_sweflip_rejection.py::test_n21",
+        "tests/test_sweflip_rejection.py::test_n22",
+        "tests/test_sweflip_rejection.py::test_n23_executable_after_escaped_literal",
+        "tests/test_sweflip_rejection.py::test_n24_executable_after_line_comment"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n01",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable positive setter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n02",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused positive setter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n03",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable negative setter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n04",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused negative setter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n05",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable positive append."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n06",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused positive append."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n07",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable negative append."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n08",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused negative append."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n09",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable positive getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n10",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused positive getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n11",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable negative getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n12",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused negative getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n13",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable action getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n14",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused action getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n15",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable error-action getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n16",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused error-action getter."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n17",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable direct marker pattern."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n18",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused direct marker pattern."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n19",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable positive marker lookahead."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n20",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused positive marker lookahead."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n21",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reachable negative marker lookahead."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n22",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Unused negative marker lookahead."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n23_executable_after_escaped_literal",
+          "requirement_ids": [
+            "R1",
+            "R5"
+          ],
+          "description": "A retired executable setter following a correctly closed escaped-quote literal is still rejected."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_n24_executable_after_line_comment",
+          "requirement_ids": [
+            "R1",
+            "R5"
+          ],
+          "description": "Executable retired setters after either a terminated line comment in an unused rule or a closed block comment in a reachable rule are rejected; comment-shaped text itself remains accepted in separate P2P cases."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py::test_integer_snapshots",
+        "tests/test_sweflip_preservation.py::test_integer_lifo",
+        "tests/test_sweflip_preservation.py::test_integer_independence",
+        "tests/test_sweflip_preservation.py::test_integer_persistence",
+        "tests/test_sweflip_preservation.py::test_reachable_comment",
+        "tests/test_sweflip_preservation.py::test_unused_comment",
+        "tests/test_sweflip_preservation.py::test_reachable_literal",
+        "tests/test_sweflip_preservation.py::test_unused_literal",
+        "tests/test_sweflip_preservation.py::test_integer_zero_and_ptrdiff",
+        "tests/test_sweflip_preservation.py::test_integer_signed_arithmetic",
+        "tests/test_sweflip_preservation.py::test_integer_action_read_only",
+        "tests/test_sweflip_preservation.py::test_integer_backtracking_restoration",
+        "tests/test_sweflip_preservation.py::test_failed_alternative_discards_action",
+        "tests/test_sweflip_preservation.py::test_undefined_reference_identified",
+        "tests/test_sweflip_preservation.py::test_integer_error_action_read",
+        "tests/test_sweflip_preservation.py::test_integer_error_action_read_only",
+        "tests/test_sweflip_preservation.py::test_null_result_pointer",
+        "tests/test_sweflip_preservation.py::test_reachable_line_comment",
+        "tests/test_sweflip_preservation.py::test_unused_line_comment",
+        "tests/test_sweflip_preservation.py::test_reachable_escaped_literal",
+        "tests/test_sweflip_preservation.py::test_unused_escaped_literal",
+        "tests/test_sweflip_preservation.py::test_programmable_predicate_integer_truth"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_snapshots",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Distinct queued integers and live arithmetic."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_lifo",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Nested nonempty restoration."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_independence",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Independent marker stacks."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_persistence",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Separate successful record calls followed by exhaustion."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_reachable_comment",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Reachable block-comment acceptance."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_unused_comment",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Unused block-comment acceptance."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_reachable_literal",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Reachable literal text and prefix substitution."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_unused_literal",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Unused literal acceptance and reachable literal output."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_zero_and_ptrdiff",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Read the initial zero marker value and compare its public expression width with ptrdiff_t. Separately copy a fresh positive programmable predicate's initial @@ into the marker without assigning @@, require that observed value to equal one in the next predicate, and assert its action output. Retain the earlier zero-valued action snapshot. Signed arithmetic, increment/decrement, negative-predicate initial zero, and beyond-int range behavior remain separately checked. No marker address or private storage representation is required."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_signed_arithmetic",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Observe decrement and increment, negative values through signed-order comparisons, and values beyond int where ptrdiff_t is wider. A negative programmable predicate reads but does not assign @@, observing its initial zero through successful matching."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_action_read_only",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Executable read control and normal diagnostic rejection of action-time writes."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_backtracking_restoration",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Preserve the existing advancing-position failed-alternative rollback assertion. No unrelated same-position automatic-rollback repair is added to this marker-string retirement."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_failed_alternative_discards_action",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Earlier queued action in a failed alternative never fires."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_undefined_reference_identified",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Require actual offending-reference identification. Measured on both completed-baseline states; phase-1 solver scoring remains originals only."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_error_action_read",
+          "requirement_ids": [
+            "R2",
+            "R6"
+          ],
+          "description": "Immediate error action reads the current integer snapshot before deferred fallback output."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_integer_error_action_read_only",
+          "requirement_ids": [
+            "R2",
+            "R6"
+          ],
+          "description": "Error-action read control and diagnostic rejection of a write."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_null_result_pointer",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "With a NULL result pointer, a nonempty start-rule match assigns $$ and executes its observable action successfully. This tests output-discard behavior rather than only an action that never uses the output slot."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_reachable_line_comment",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Reachable C line-comment method text."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_unused_line_comment",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Unused C line-comment method text."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_reachable_escaped_literal",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Escaped quotes preserve literal method text and do not swallow subsequent integer syntax."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_unused_escaped_literal",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Unused escaped-quote text remains acceptable while reachable literal and following integer behavior execute."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_programmable_predicate_integer_truth",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Observe a nonzero integer other than one accepting a positive programmable predicate and rejecting the complementary negative predicate through real generated parser execution."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "CURRENT PROPOSAL STATUS: The latest full publication audit rejected the preceding composition. This candidate retains its correct repairs and all production-only reference edits, revises both early-placement repairs for C line splicing, adds a canonical-anchored version-order correction, and makes both n24 generator calls precede assertions. No new execution or approval is claimed. The supplied detailed tracebacks now locate all nine historical retirement failures at generation-success assertions with positive rc=10 and nonempty stderr, before compilation. Complete actual baseline/export membership remains unavailable. Supplied absolute-runtime controls block the concrete PATH startup wrapper but do not establish a controller-owned isolated evaluator runtime; that residual infrastructure defect remains unresolved and is not repaired here. Fresh exact assertion approval, phase-effective native runs and attestations, individual reclassification review, final critical and scope review, public alignment, export membership reconciliation, and actual exported no-op/oracle checks are required. Existing source hashes and prior records remain historical evidence, not authorization for these revised bytes. Four public headings, original task text, frozen tests, original identities/count, retained mixed-parent checks, core retirement, all other generated preservation checks, and completed production baseline remain unchanged.\n\nARCHIVED AUTHORING NARRATIVE — not the current candidate's approval or release status:\nAUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nCURRENT STATUS: This is a documentary-only repair following latest_reviews.critical_review.json.spec_revision, not a new execution report. The supplied native_observations and current_material_test_identity establish execution of the current generated bytes in all six state/group records: six legacy PASS-to-FAIL transitions, 24 new FAIL-to-PASS transitions, and 22 generated preservation functions passing on both states. All 39 original cases pass before retirement; afterward, the 36 retained cases pass and exactly the three declared marker-string cases fail by normal generation rejection. Current exact evaluation-copy authorization comes from controller_assertion_approval.receipt and its matching policy, canonical-source, and phase-effective-source identity fields, with matching executed_assertion_attestation fields establishing completed native attestation. The supplied independent critical review explicitly APPROVES functional coverage and each of the three mappings. The operative embedded-#error mapping observation, corrected output naming, and general integer-truth probe have already executed successfully in the applicable comparisons. Notes below labeled HISTORICAL preserve authoring/construction provenance, including older 21-function inventories and then-pending approval/native/critical work; those statements are not current status. The reason fields in upstream_reclassifications are frozen HISTORICAL classifier PROPOSALS written before the later critical review. They did not grant approval when authored and are not current approval authority; current individual approval comes from the supplied critical review. Historical prospective reasons inside assertion_repairs also remain unchanged and are not authorization receipts. No construction_history field is present in this material; existing construction provenance is retained in the historical notes rather than adding or rewriting executable metadata. No source, test, assertion repair, policy, selector, group, accounting, or identity binding is changed by this response. No new execution of this revised prose is claimed. Publication, public alignment, and actual exported no-op/oracle verification remain mandatory pending controller gates, as do required exact binding and documentary-alignment checks for this revised composition. Withhold release until they pass.",
+    "HISTORICAL authoring evidence summary, superseded for current inventory and approval status by validation_notes[0]: The supplied actual_observations and actual_baseline contain native records for six historical transitions, 24 rejection transitions, 21 preservation comparisons, 39 original before-state passes, and 36 retained original after-state passes with three named retirement failures. Preserve those records and their identity bindings. They must not be described as missing, nor reused as execution receipts for a different correction composition.",
+    "HISTORICAL authoring status before later exact authorization and execution; current authority is identified in validation_notes[0]. The inventory retains eight assertion-repair entries. The fixed proposed material keeps the seven other corrections and uses an independently generated embedded-#error grammar for the added operative --lines observation. The added check has no exact emitted-comment prerequisite. Determine current authorization from controller_assertion_approval and its matching policy, canonical-source, and phase-effective-source identity fields; do not substitute a hardcoded approval-artifact hash or assume an earlier receipt authorizes new bytes. Fresh full-body approval of the exact revised composition is required before execution. Correction approval, mapping approval, native evidence, and final acceptance remain separate gates.",
+    "HISTORICAL pre-execution construction requirements, not a statement that current approval or attestation is absent: All eight repair entries must have exact unique anchors in the complete canonical original test_packcc.py. Review both complete effective phase bodies with the revised mapping correction before controller approval and execution. The two F2 anchors remain unchanged and disjoint. Apply approved corrections only to authorized evaluation copies; never edit frozen originals, baseline production, setup, configuration, runner, or grading machinery.",
+    "HISTORICAL review instruction issued before the supplied completed review: Fresh review must inspect all 39 original identities, both UTF-8/ASCII subcases, every retained assertion and execution context, and the three unchanged pure-retirement bodies.",
+    "HISTORICAL construction scope clarification, retained and unchanged in substance: Scope correction: the same-position automatic rollback defect remains archived as an original reference limitation. Only its repair-appended extra subcase is withdrawn; existing consuming-input rollback, all original official cases, original eight generated preservation cases, and all other substantive checks remain mandatory. No baseline production edit, expectation change to the defective value, explicit save/restore substitution, or original requirement waiver is made.",
+    "HISTORICAL authoring expectation, now established by current native records: test_undefined_reference_identified is expected to pass in both completed-baseline comparison states, but generated comparison probes are not phase-1 solver score obligations. Phase-2 identification is additionally enforced inside the effective original case.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHISTORICAL proposal-stage mapping note; its prospective final-composition approval language predates the supplied current attestations and explicit individual critical approvals. See validation_notes[0] for current authority. Keep the three exact original marker-string mappings and their unchanged-assertion grounding. The supplied native before/after records establish their named PASSED-to-FAILED transitions and the 36 retained passes for the identified composition; the supplied latest critical review explicitly confirms all three mappings. No mixed parent is retired and no original assertion is deleted. The final revised composition still requires matching native identity evidence and explicit independent critical approval of every declared mapping. Missing, setup, collection, build, signal, and timeout outcomes may never substitute for behavioral transitions.",
+    "HISTORICAL construction boundary, still preserved: The reference edit remains production-only and unchanged in purpose. It does not repair the baseline or introduce private representation obligations.",
+    "HISTORICAL construction scope clarification, retained and unchanged in substance: Scope correction: the same-position automatic rollback defect remains archived as an original reference limitation. Only its repair-appended extra subcase is withdrawn; existing consuming-input rollback, all original official cases, original eight generated preservation cases, and all other substantive checks remain mandatory. No baseline production edit, expectation change to the defective value, explicit save/restore substitution, or original requirement waiver is made.",
+    "HISTORICAL supplemental-probe and construction record; its remeasurement instruction predates current completed comparisons: Supplemental verified-source probes generated, compiled, and executed FILE <- 'a' { $$ = 42; puts(\"ok\"); } using pcc_parse(ctx,NULL), with exit zero and output ok newline. The node thunk carries the substituted sink, disproving the earlier NULL-dereference inference. Preserve the original NULL-result contract and remeasure the strengthened fixture on both states. Exact generator flags gcc -std=c90 -pedantic also returned zero with warnings, with and without POSIX feature declarations. Do not upgrade that generator command to -pedantic-errors or -Werror, and do not treat successful compilation as proof of warning-free ISO conformance or every portability claim. No generator-source build test, setup, dependency, runner, or baseline edit is introduced here.",
+    "HISTORICAL construction scope clarification, retained and unchanged in substance: Scope correction: the same-position automatic rollback defect remains archived as an original reference limitation. Only its repair-appended extra subcase is withdrawn; existing consuming-input rollback, all original official cases, original eight generated preservation cases, and all other substantive checks remain mandatory. No baseline production edit, expectation change to the defective value, explicit save/restore substitution, or original requirement waiver is made.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHISTORICAL authoring inventory and approval status: the 21-function count and prospective validation statements below predate the current 22-function receipt, exact authorization, native attestations, and independent critical approval described in validation_notes[0]. Retain the narrowed F4 fixture correction: escaped backslash remains exercised through a character class, and right bracket uses a literal alternative under the existing repetition. Preserve its input, exact output, hexadecimal and tab coverage, generation, compilation, runtime checks, and identity. Do not restore the rejected literal-only replacement. Authorized additional-Flip-scope corrections leave the original task and genuine retained official assertions unchanged. The executable inventory remains six historical functions, 24 rejection functions, 21 preservation functions, 36 retained original cases, and three original marker-string mappings. Supplied native and critical records support their identified composition; new bytes still require fresh matching approval, execution evidence, and independent review before release.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHISTORICAL construction proposal before later approval and execution; not current pending functional work: Final comprehensive CR1 repair: header early placement now tolerates permissible leading comments mentioning pcc_context_t and source mappings while still rejecting preceding generated code/includes. Actual early-block presence, generation, header/source reads and full source-side checks remain. No production or frozen-original edits. New exact correction requires approval, actual native attestations and all final export controls.",
+    "HISTORICAL construction scope record, retained without altering original obligations: Final comprehensive repairs retain corrected output naming coverage and public @@ width observation. The AST scope correction withdraws only construction-added broad unary-constructor and custom-data-hook behavioral certification. Preserve the complete original AST fixture, all assertions and actions, hook definitions, constructor compilation prerequisites, original tree output and child traversal, nullary and binary runtime cases, and exercised lifecycle availability. Unary runtime behavior and hook dispatch were not measured. This clarification does not waive original obligations or authorize an original assertion failure. All generated core checks, existing corrections, immutable production, and prior scope clarifications remain intact.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nHISTORICAL authoring status before the supplied exact approval, matching native execution/attestation, and independent critical review; the then-pending stages below are completed for the supplied executable composition, as described in validation_notes[0]. The fixed proposed operative --lines correction preserves the complete original fixture and every genuine original assertion. Its added observation independently generates a grammar containing an embedded #error, compiles the generated source, and requires the real diagnostic to identify the PEG source and a numeric source location. It neither searches for nor rewrites an exact emitted comment and imposes no emitted-comment uniqueness or formatting prerequisite. Fresh exact controller approval, native execution with matching assertion identities, independent critical review, and later export gates remain mandatory. No execution or acceptance of the revised bytes is claimed here.",
+    "HISTORICAL construction rationale, retained without changing assertion-repair bytes: CR2 operative-source mapping no longer depends on verbatim emitted comment spelling. The new test-owned diagnostic grammar observes actual compiler mapping independently. Withdraw only ancillary Flip certification of unary AST constructor behavior and custom-data-hook dispatch, which no retained current runtime assertion observes; retain every scored original AST fixture/action/constructor declaration/link prerequisite, runtime tree output, lifecycle call and original requirement.",
+    "HISTORICAL authoring instruction: the integer-truth case requested below is already present and executed in the current 22-function preservation inventory; no test addition is proposed here. Final comprehensive F1 identifies a genuine declared boundary, not exhaustive input coverage: @@ positive predicate acceptance must use nonzero integer truth rather than ==1. Add an actual public grammar/parser preservation case and complementary negative fallback. F2 clarifies only construction-added AST certification: enumerate existing nullary/binary runtime, unary compilation, child/custom-text and manager/node lifecycle checks, not an untested variadic facility or gold-only variadic signature. Every original AST fixture/assertion/compilation prerequisite remains mandatory. No source, original assertion repair or core retirement changes.",
+    "Close both concrete latest comprehensive-review gaps through actual generated-and-compiled runtime subcases: regular actions before/after additional consumption see distinct $0 spans; programmable predicates and immediate error actions observe already completed capture positions and established current-rule positions. Existing ordinary-span, immediate error text, snapshot, lifetime and original assertions remain. No unavailable-capture, lifetime extension or unspecified default-position behavior is added."
+  ],
+  "prior_history": [
+    {
+      "source": "prior_repair_failures/status.json",
+      "status": "rejected_test_quality",
+      "attempts": 3,
+      "baseline_contract_conflict": false,
+      "execution": "No generated run records; generated outcomes and post-removal original outcomes MISSING.",
+      "assertion_review": {
+        "F1-path-discovery": "Previously approved exact correction; approval is not execution.",
+        "F2-diagnostic-contract": "Rejected because its phase-2 replacement only required nonempty stderr and did not directly preserve offending-reference identification in the supplied effective original body.",
+        "F3-semantic-earlysource-order": "Previously approved correction; approval is not execution."
+      },
+      "other_failures": [
+        "Three reclassification records failed actual-assertion-evidence validation.",
+        "Specification preservation counts contradicted the executable inventory.",
+        "Identification comparison expectations and phase-1 scoring descriptions conflicted.",
+        "Line-comment and escaped-quote lexical boundaries lacked focused coverage."
+      ]
+    },
+    {
+      "source": "user_directed_revision.previous_result",
+      "status": "quarantined_validation",
+      "audit_protocol_version": 3,
+      "record": "The user authorized a new audit-directed candidate with at most three quality rounds; previous failures are not erased. Subsequent supplied attempt-1 observations successfully measured six historical transitions, 24 rejection transitions, 21 generated preservation passes on both states, and 36 retained original passes with three named retirement failures. Its quality review rejected the baseline contract. The supplied exact-repair review approved all four evaluation-copy repairs, without approving retirements or final acceptance. Later verified-source supplemental measurements disproved the NULL-result suspicion, established success with the documented C90 build flags, and confirmed the same-position rollback defect against a genuine original obligation. This repair preserves that latest rejection and diagnostic history rather than substituting the older MISSING-run account."
+    }
+  ]
+}

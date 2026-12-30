@@ -1,0 +1,355 @@
+{
+  "reference_edits": [
+    {
+      "path": "repo/include/ureact/adaptor/fold.hpp",
+      "old": "//\n//         Copyright (C) 2014-2017 Sebastian Jeckel.\n//         Copyright (C) 2020-2023 Krylov Yaroslav.\n//\n// Distributed under the Boost Software License, Version 1.0.\n//    (See accompanying file LICENSE_1_0.txt or copy at\n//          http://www.boost.org/LICENSE_1_0.txt)\n//\n\n#ifndef UREACT_ADAPTOR_FOLD_HPP\n#define UREACT_ADAPTOR_FOLD_HPP\n\n#include <functional>\n\n#include <ureact/detail/adaptor.hpp>\n#include <ureact/detail/linker_functor.hpp>\n#include <ureact/signal.hpp>\n#include <ureact/utility/event_range.hpp>\n#include <ureact/utility/signal_pack.hpp>\n#include <ureact/utility/type_traits.hpp>\n\nUREACT_BEGIN_NAMESPACE\n\nnamespace detail\n{\n\ntemplate <typename E, typename S, typename F, typename... Args>\nclass add_fold_range_wrapper\n{\npublic:\n    template <typename InF, class = disable_if_same_t<InF, add_fold_range_wrapper>>\n    explicit add_fold_range_wrapper( InF&& func )\n        : m_func( std::forward<InF>( func ) )\n    {}\n\n    // TODO: possible optimization - move accum as much as possible. See std::accumulate\n    // TODO: move 'typename... Args' here\n    S operator()( event_range<E> range, S accum, const Args&... args )\n    {\n        for( const auto& e : range )\n        {\n            accum = std::invoke( m_func, e, accum, args... );\n        }\n\n        return accum;\n    }\n\nprivate:\n    F m_func;\n};\n\ntemplate <typename E, typename S, typename F, typename... Args>\nclass add_fold_by_ref_range_wrapper\n{\npublic:\n    template <typename InF, class = disable_if_same_t<InF, add_fold_by_ref_range_wrapper>>\n    explicit add_fold_by_ref_range_wrapper( InF&& func )\n        : m_func( std::forward<InF>( func ) )\n    {}\n\n    // TODO: move 'typename... Args' here\n    void operator()( event_range<E> range, S& accum, const Args&... args )\n    {\n        for( const auto& e : range )\n        {\n            std::invoke( m_func, e, accum, args... );\n        }\n    }\n\nprivate:\n    F m_func;\n};\n\ntemplate <typename S, typename E, typename F, typename... Deps>\nclass fold_node final : public signal_node<S>\n{\npublic:\n    template <typename InS, typename InF>\n    fold_node( const context& context,\n        InS&& init,\n        const events<E>& source,\n        InF&& func,\n        const signal_pack<Deps...>& deps )\n        : fold_node::signal_node( context, std::forward<InS>( init ) )\n        , m_source( source )\n        , m_func( std::forward<InF>( func ) )\n        , m_deps( deps )\n    {\n        this->attach_to( source );\n        this->attach_to( deps.data );\n    }\n\n    ~fold_node() override\n    {\n        this->detach_from_all();\n    }\n\n    UREACT_WARN_UNUSED_RESULT update_result update() override\n    {\n        const auto& src_events = get_internals( m_source ).get_events();\n\n        if( src_events.empty() )\n            return update_result::unchanged;\n\n        if constexpr( std::is_invocable_r_v<S, F, event_range<E>, S, Deps...> )\n        {\n            return this->try_change_value( std::apply(\n                [this, &src_events]( const signal<Deps>&... args ) {\n                    UREACT_CALLBACK_GUARD( this->get_graph() );\n                    return std::invoke( m_func,\n                        event_range<E>( src_events ),\n                        this->m_value,\n                        get_internals( args ).value_ref()... );\n                },\n                m_deps.data ) );\n        }\n        else if constexpr( std::is_invocable_r_v<void, F, event_range<E>, S&, Deps...> )\n        {\n            std::apply(\n                [this, &src_events]( const signal<Deps>&... args ) {\n                    UREACT_CALLBACK_GUARD( this->get_graph() );\n                    std::invoke( m_func,\n                        event_range<E>( src_events ),\n                        this->m_value,\n                        get_internals( args ).value_ref()... );\n                },\n                m_deps.data );\n\n            // Always assume change\n            return update_result::changed;\n        }\n        else\n        {\n            static_assert( always_false<S>, \"Unsupported function signature\" );\n        }\n    }\n\nprivate:\n    events<E> m_source;\n    F m_func;\n    signal_pack<Deps...> m_deps;\n};\n\nstruct FoldAdaptor : Adaptor\n{\n    /*!\n\t * @brief Folds values from an event stream into a signal\n\t *\n\t *  Iteratively combines signal value with values from event stream.\n\t *  Synchronized values of signals in dep_pack are passed to func as additional arguments.\n\t *\n\t *  The signature of func should be equivalent to:\n\t *  * S func(const E& event, const S& accum, const Deps& ...)\n\t *  * S func(event_range<E> range, const S& accum, const Deps& ...)\n\t *  * void func(const E& event, S& accum, const Deps& ...)\n\t *  * void func(event_range<E> range, S& accum, const Deps& ...)\n\t *\n\t *  The fold parameters:\n\t *    [const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack]\n\t *  match the corresponding arguments of the given function\n\t *    [const E& event_value, const S& accumulator, const Deps& ...deps]\n\t *\n\t *  Creates a signal with an initial value v = init.\n\t *  * If the return type of func is S: For every received event e in events, v is updated to v = func(e,v, deps).\n\t *  * If the return type of func is void: For every received event e in events,\n\t *    v is passed by non-cost reference to func(v, e, deps), making it mutable.\n\t *    This variant can be used if copying and comparing S is prohibitively expensive.\n\t *    Because the old and new values cannot be compared, updates will always trigger a change.\n\t *\n\t *  @note order of arguments is inverse compared with std::accumulate() to correspond fold parameters\n\t *  @note The event_range<E> option allows to explicitly batch process single turn events\n\t *  @note Changes of signals in dep_pack do not trigger an update - only received events do\n\t */\n    template <typename E, typename V, typename InF, typename... Deps>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack, InF&& func ) const\n    {\n        using F = std::decay_t<InF>;\n        using S = std::decay_t<V>;\n\n        // clang-format off\n        using Node =\n            select_t<\n                // S func(const S&, event_range<E> range, const Deps& ...)\n                condition<std::is_invocable_r_v<S, F, event_range<E>, S, Deps...>,\n                                      fold_node<S, E, F, Deps...>>,\n                // S func(const S&, const E&, const Deps& ...)\n                condition<std::is_invocable_r_v<S, F, E, S, Deps...>,\n                                      fold_node<S, E, add_fold_range_wrapper<E, S, F, Deps...>, Deps...>>,\n                // void func(S&, event_range<E> range, const Deps& ...)\n                condition<std::is_invocable_r_v<void, F, event_range<E>, S&, Deps...>,\n                                      fold_node<S, E, F, Deps...>>,\n                // void func(S&, const E&, const Deps& ...)\n                condition<std::is_invocable_r_v<void, F, E, S&, Deps...>,\n                                      fold_node<S, E, add_fold_by_ref_range_wrapper<E, S, F, Deps...>, Deps...>>,\n                signature_mismatches>;\n        // clang-format on\n\n        static_assert( !std::is_same_v<Node, signature_mismatches>,\n            \"fold: Passed function does not match any of the supported signatures\" );\n\n        const context& context = events.get_context();\n\n        return detail::create_wrapped_node<signal<S>, Node>(\n            context, std::forward<V>( init ), events, std::forward<InF>( func ), dep_pack );\n    }\n\n    /*!\n\t * @brief Curried version of fold(const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack, InF&& func)\n\t */\n    template <typename V, typename InF, typename... Deps>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        V&& init, const signal_pack<Deps...>& dep_pack, InF&& func ) const\n    {\n        return make_partial<FoldAdaptor>(\n            std::forward<V>( init ), dep_pack, std::forward<InF>( func ) );\n    }\n\n    /*!\n\t * @brief Folds values from an event stream into a signal\n\t *\n\t *  Version without synchronization with additional signals\n\t *\n\t *  See fold(const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack, InF&& func)\n\t */\n    template <typename E, typename V, typename InF>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& events, V&& init, InF&& func ) const\n    {\n        return operator()(\n            events, std::forward<V>( init ), signal_pack<>{}, std::forward<InF>( func ) );\n    }\n\n    /*!\n\t * @brief Curried version of fold(const events<E>& events, V&& init, InF&& func)\n\t */\n    template <typename V, typename InF>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()( V&& init, InF&& func ) const\n    {\n        return make_partial<FoldAdaptor>( std::forward<V>( init ), std::forward<InF>( func ) );\n    }\n};\n\n} // namespace detail\n\ninline constexpr detail::FoldAdaptor fold;\n\nUREACT_END_NAMESPACE\n\n#endif // UREACT_ADAPTOR_FOLD_HPP\n",
+      "new": "//\n//         Copyright (C) 2014-2017 Sebastian Jeckel.\n//         Copyright (C) 2020-2023 Krylov Yaroslav.\n//\n// Distributed under the Boost Software License, Version 1.0.\n//    (See accompanying file LICENSE_1_0.txt or copy at\n//          http://www.boost.org/LICENSE_1_0.txt)\n//\n\n#ifndef UREACT_ADAPTOR_FOLD_HPP\n#define UREACT_ADAPTOR_FOLD_HPP\n\n#include <functional>\n#include <stdexcept>\n\n#include <ureact/detail/adaptor.hpp>\n#include <ureact/detail/linker_functor.hpp>\n#include <ureact/signal.hpp>\n#include <ureact/utility/event_range.hpp>\n#include <ureact/utility/signal_pack.hpp>\n#include <ureact/utility/type_traits.hpp>\n\nUREACT_BEGIN_NAMESPACE\n\nnamespace detail\n{\n\ntemplate <typename E, typename S, typename F, typename... Args>\nclass add_fold_range_wrapper\n{\npublic:\n    template <typename InF, class = disable_if_same_t<InF, add_fold_range_wrapper>>\n    explicit add_fold_range_wrapper( InF&& func )\n        : m_func( std::forward<InF>( func ) )\n    {}\n\n    // TODO: possible optimization - move accum as much as possible. See std::accumulate\n    // TODO: move 'typename... Args' here\n    S operator()( event_range<E> range, S accum, const Args&... args )\n    {\n        for( const auto& e : range )\n        {\n            accum = std::invoke( m_func, e, accum, args... );\n        }\n\n        return accum;\n    }\n\nprivate:\n    F m_func;\n};\n\ntemplate <typename E, typename S, typename F, typename... Args>\nclass add_fold_by_ref_range_wrapper\n{\npublic:\n    template <typename InF, class = disable_if_same_t<InF, add_fold_by_ref_range_wrapper>>\n    explicit add_fold_by_ref_range_wrapper( InF&& func )\n        : m_func( std::forward<InF>( func ) )\n    {}\n\n    // TODO: move 'typename... Args' here\n    void operator()( event_range<E> range, S& accum, const Args&... args )\n    {\n        for( const auto& e : range )\n        {\n            std::invoke( m_func, e, accum, args... );\n        }\n    }\n\nprivate:\n    F m_func;\n};\n\ntemplate <typename S, typename E, typename F, typename... Deps>\nclass fold_node final : public signal_node<S>\n{\npublic:\n    template <typename InS, typename InF>\n    fold_node( const context& context,\n        InS&& init,\n        const events<E>& source,\n        InF&& func,\n        const signal_pack<Deps...>& deps )\n        : fold_node::signal_node( context, std::forward<InS>( init ) )\n        , m_source( source )\n        , m_func( std::forward<InF>( func ) )\n        , m_deps( deps )\n    {\n        this->attach_to( source );\n        this->attach_to( deps.data );\n    }\n\n    ~fold_node() override\n    {\n        this->detach_from_all();\n    }\n\n    UREACT_WARN_UNUSED_RESULT update_result update() override\n    {\n        const auto& src_events = get_internals( m_source ).get_events();\n\n        if( src_events.empty() )\n            return update_result::unchanged;\n\n        if constexpr( std::is_invocable_r_v<S, F, event_range<E>, S, Deps...> )\n        {\n            return this->try_change_value( std::apply(\n                [this, &src_events]( const signal<Deps>&... args ) {\n                    UREACT_CALLBACK_GUARD( this->get_graph() );\n                    return std::invoke( m_func,\n                        event_range<E>( src_events ),\n                        this->m_value,\n                        get_internals( args ).value_ref()... );\n                },\n                m_deps.data ) );\n        }\n        else if constexpr( std::is_invocable_r_v<void, F, event_range<E>, S&, Deps...> )\n        {\n            std::apply(\n                [this, &src_events]( const signal<Deps>&... args ) {\n                    UREACT_CALLBACK_GUARD( this->get_graph() );\n                    std::invoke( m_func,\n                        event_range<E>( src_events ),\n                        this->m_value,\n                        get_internals( args ).value_ref()... );\n                },\n                m_deps.data );\n\n            // Always assume change\n            return update_result::changed;\n        }\n        else\n        {\n            static_assert( always_false<S>, \"Unsupported function signature\" );\n        }\n    }\n\nprivate:\n    events<E> m_source;\n    F m_func;\n    signal_pack<Deps...> m_deps;\n};\n\nstruct FoldAdaptor : Adaptor\n{\n    /*!\n\t * @brief Folds values from an event stream into a signal\n\t *\n\t *  Iteratively combines signal value with values from event stream.\n\t *  Synchronized values of signals in dep_pack are passed to func as additional arguments.\n\t *\n\t *  The signature of func should be equivalent to:\n\t *  * S func(const E& event, const S& accum, const Deps& ...)\n\t *  * S func(event_range<E> range, const S& accum, const Deps& ...)\n\t *  * void func(const E& event, S& accum, const Deps& ...)\n\t *  * void func(event_range<E> range, S& accum, const Deps& ...)\n\t *\n\t *  The fold parameters:\n\t *    [const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack]\n\t *  match the corresponding arguments of the given function\n\t *    [const E& event_value, const S& accumulator, const Deps& ...deps]\n\t *\n\t *  Creates a signal with an initial value v = init.\n\t *  * If the return type of func is S: For every received event e in events, v is updated to v = func(e,v, deps).\n\t *  * If the return type of func is void: For every received event e in events,\n\t *    v is passed by non-cost reference to func(v, e, deps), making it mutable.\n\t *    This variant can be used if copying and comparing S is prohibitively expensive.\n\t *    Because the old and new values cannot be compared, updates will always trigger a change.\n\t *\n\t *  @note order of arguments is inverse compared with std::accumulate() to correspond fold parameters\n\t *  @note The event_range<E> option allows to explicitly batch process single turn events\n\t *  @note Changes of signals in dep_pack do not trigger an update - only received events do\n\t */\n    template <typename E, typename V, typename InF, typename... Deps>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack, InF&& func ) const\n    {\n        using F = std::decay_t<InF>;\n        using S = std::decay_t<V>;\n\n        // clang-format off\n        using Node =\n            select_t<\n                // S func(const S&, event_range<E> range, const Deps& ...)\n                condition<std::is_invocable_r_v<S, F, event_range<E>, S, Deps...>,\n                                      fold_node<S, E, F, Deps...>>,\n                // S func(const S&, const E&, const Deps& ...)\n                condition<std::is_invocable_r_v<S, F, E, S, Deps...>,\n                                      fold_node<S, E, add_fold_range_wrapper<E, S, F, Deps...>, Deps...>>,\n                // void func(S&, event_range<E> range, const Deps& ...)\n                condition<std::is_invocable_r_v<void, F, event_range<E>, S&, Deps...>,\n                                      fold_node<S, E, F, Deps...>>,\n                // void func(S&, const E&, const Deps& ...)\n                condition<std::is_invocable_r_v<void, F, E, S&, Deps...>,\n                                      fold_node<S, E, add_fold_by_ref_range_wrapper<E, S, F, Deps...>, Deps...>>,\n                signature_mismatches>;\n        // clang-format on\n\n        static_assert( !std::is_same_v<Node, signature_mismatches>,\n            \"fold: Passed function does not match any of the supported signatures\" );\n\n        const context& context = events.get_context();\n\n        return detail::create_wrapped_node<signal<S>, Node>(\n            context, std::forward<V>( init ), events, std::forward<InF>( func ), dep_pack );\n    }\n\n    /*!\n\t * @brief Curried version of fold(const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack, InF&& func)\n\t */\n    template <typename V, typename InF, typename... Deps>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        V&& init, const signal_pack<Deps...>& dep_pack, InF&& func ) const\n    {\n        return make_partial<FoldAdaptor>(\n            std::forward<V>( init ), dep_pack, std::forward<InF>( func ) );\n    }\n\n    /*!\n\t * @brief Folds values from an event stream into a signal\n\t *\n\t *  Version without synchronization with additional signals\n\t *\n\t *  See fold(const events<E>& events, V&& init, const signal_pack<Deps...>& dep_pack, InF&& func)\n\t */\n    template <typename E, typename V, typename InF>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& events, V&& init, InF&& func ) const\n    {\n        using F = std::decay_t<InF>;\n        using S = std::decay_t<V>;\n\n        // Retire the direct per-event, value-returning accumulation API.\n        // Other signatures can still serve retained adaptors such as hold.\n        if constexpr( std::is_invocable_r_v<S, F, E, S> )\n        {\n            throw std::logic_error( \"Direct fold accumulation has been retired\" );\n        }\n\n        // Retain result-type deduction and the neighboring signature paths.\n        return operator()(\n            events, std::forward<V>( init ), signal_pack<>{}, std::forward<InF>( func ) );\n    }\n\n    /*!\n\t * @brief Curried version of fold(const events<E>& events, V&& init, InF&& func)\n\t */\n    template <typename V, typename InF>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()( V&& init, InF&& func ) const\n    {\n        return make_partial<FoldAdaptor>( std::forward<V>( init ), std::forward<InF>( func ) );\n    }\n};\n\n} // namespace detail\n\ninline constexpr detail::FoldAdaptor fold;\n\nUREACT_END_NAMESPACE\n\n#endif // UREACT_ADAPTOR_FOLD_HPP\n"
+    },
+    {
+      "path": "repo/include/ureact/adaptor/snapshot.hpp",
+      "old": "//\n//         Copyright (C) 2014-2017 Sebastian Jeckel.\n//         Copyright (C) 2020-2023 Krylov Yaroslav.\n//\n// Distributed under the Boost Software License, Version 1.0.\n//    (See accompanying file LICENSE_1_0.txt or copy at\n//          http://www.boost.org/LICENSE_1_0.txt)\n//\n\n#ifndef UREACT_ADAPTOR_SNAPSHOT_HPP\n#define UREACT_ADAPTOR_SNAPSHOT_HPP\n\n#include <stdexcept>\n\n#include <ureact/adaptor/fold.hpp>\n#include <ureact/detail/adaptor.hpp>\n\nUREACT_BEGIN_NAMESPACE\n\nnamespace detail\n{\n\nstruct SnapshotAdaptor : Adaptor\n{\n    /*!\n\t * @brief Sets the signal value to the value of a target signal when an event is received\n\t *\n\t *  Creates a signal with value v = target.get().\n\t *  The value is set on construction and updated only when receiving an event from trigger\n\t */\n    template <typename S, typename E>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\n        const events<E>& trigger, const signal<S>& target ) const -> signal<S>\n    {\n        // Declaration scaffolding only; sampling is deferred to round two.\n        throw std::logic_error( \"snapshot sampling is deferred\" );\n    }\n\n    /*!\n\t * @brief Curried version of snapshot()\n\t */\n    template <typename S>\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()( const signal<S>& target ) const\n    {\n        return make_partial<SnapshotAdaptor>( target );\n    }\n};\n\n} // namespace detail\n\ninline constexpr detail::SnapshotAdaptor snapshot;\n\nUREACT_END_NAMESPACE\n\n#endif // UREACT_ADAPTOR_SNAPSHOT_HPP\n",
+      "new": "//\r\n//         Copyright (C) 2014-2017 Sebastian Jeckel.\r\n//         Copyright (C) 2020-2023 Krylov Yaroslav.\r\n//\r\n// Distributed under the Boost Software License, Version 1.0.\r\n//    (See accompanying file LICENSE_1_0.txt or copy at\r\n//          http://www.boost.org/LICENSE_1_0.txt)\r\n//\r\n\r\n#ifndef UREACT_ADAPTOR_SNAPSHOT_HPP\r\n#define UREACT_ADAPTOR_SNAPSHOT_HPP\r\n\r\n#include <ureact/adaptor/fold.hpp>\r\n#include <ureact/detail/adaptor.hpp>\r\n\r\nUREACT_BEGIN_NAMESPACE\r\n\r\nnamespace detail\r\n{\r\n\r\nstruct SnapshotAdaptor : Adaptor\r\n{\r\n    /*!\r\n\t * @brief Sets the signal value to the value of a target signal when an event is received\r\n\t *\r\n\t *  Creates a signal with value v = target.get().\r\n\t *  The value is set on construction and updated only when receiving an event from trigger\r\n\t */\r\n    template <typename S, typename E>\r\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()(\r\n        const events<E>& trigger, const signal<S>& target ) const\r\n    {\r\n        // Sampling uses the dependency-pack overload, not retired direct accumulation.\r\n        return fold( trigger,\r\n            target.get(),\r\n            with( target ),\r\n            []( event_range<E>, const S&, const S& value ) { //\r\n                return value;\r\n            } );\r\n    }\r\n\r\n    /*!\r\n\t * @brief Curried version of snapshot()\r\n\t */\r\n    template <typename S>\r\n    UREACT_WARN_UNUSED_RESULT constexpr auto operator()( const signal<S>& target ) const\r\n    {\r\n        return make_partial<SnapshotAdaptor>( target );\r\n    }\r\n};\r\n\r\n} // namespace detail\r\n\r\ninline constexpr detail::SnapshotAdaptor snapshot;\r\n\r\nUREACT_END_NAMESPACE\r\n\r\n#endif // UREACT_ADAPTOR_SNAPSHOT_HPP\r\n"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred.py": "import subprocess\n\n\ndef _run(tmp_path, body):\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text('#include <ureact/ureact.hpp>\\n#include <cassert>\\n#include <vector>\\n#include <stdexcept>\\nusing namespace ureact;\\nint main() {\\n' + body + '\\n}\\n')\n    build = subprocess.run(['c++', '-std=c++17', '-I/usr/local/include', str(source), '-o', str(executable)], capture_output=True, text=True, timeout=120)\n    assert build.returncode == 0, 'Invalid transition: compilation failed\\n' + build.stdout + build.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_snapshot_sampling(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto trigger = make_source<int>(ctx);\nauto target = make_var(ctx, 42);\nureact::signal<int> sampled = snapshot(trigger, target);\n{ transaction t(ctx); target <<= 50; trigger.emit(0); }\nassert(sampled.get() == 50);\n''')\n\n\ndef test_snapshot_samples_target_not_payload(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto target = make_var(ctx, 23);\nauto trigger = make_source<int>(ctx);\nauto sampled = snapshot(trigger, target);\ntrigger.emit(97);\nassert(sampled.get() == 23);\nauto twice = lift(sampled, [](int x) { return 2 * x; });\nassert(twice.get() == 46);\n''')\n\n\ndef test_snapshot_remembers_between_triggers(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto target = make_var(ctx, 2);\nauto trigger = make_source<int>(ctx);\nauto sampled = snapshot(trigger, target);\ntrigger.emit(0);\nstd::vector<int> values;\nauto observer = observe(sampled, [&](int v) { values.push_back(v); });\ntarget <<= 7;\ntarget <<= 9;\nassert(sampled.get() == 2 && values.empty());\ntrigger.emit(50);\nassert(sampled.get() == 9 && (values == std::vector<int>{9}));\ntarget <<= 12;\nassert(sampled.get() == 9 && (values == std::vector<int>{9}));\n''')\n\n\ndef test_snapshot_trigger_before_target_write(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto input = make_var(ctx, 1);\nureact::signal<int> target = input * 3 + 2;\nauto trigger = make_source<int>(ctx);\nauto sampled = snapshot(trigger, target);\ntrigger.emit(0);\nstd::vector<int> values;\nauto observer = observe(sampled, [&](int v) { values.push_back(v); });\n{\n    transaction tx(ctx);\n    trigger.emit(5);\n    input <<= 18;\n    assert(sampled.get() == 5 && values.empty());\n}\nassert(sampled.get() == 56 && (values == std::vector<int>{56}));\n''')\n\n\ndef test_snapshot_nested_batch(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto target = make_var(ctx, 3);\nauto trigger = make_source<int>(ctx);\nauto sampled = snapshot(trigger, target);\ntrigger.emit(0);\nstd::vector<int> values;\nauto observer = observe(sampled, [&](int v) { values.push_back(v); });\n{\n    transaction outer(ctx);\n    target <<= 8;\n    trigger.emit(1);\n    {\n        transaction inner(ctx);\n        target <<= 11;\n        trigger.emit(2);\n    }\n    assert(sampled.get() == 3 && values.empty());\n    target <<= 14;\n    trigger.emit(3);\n}\nassert(sampled.get() == 14 && (values == std::vector<int>{14}));\n''')\n\n\ndef test_snapshot_equal_sample_prunes(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto target = make_var(ctx, 4);\nauto trigger = make_source<int>(ctx);\nauto sampled = snapshot(trigger, target);\ntrigger.emit(0);\nint computes = 0;\nauto downstream = lift(sampled, [&](int v) { ++computes; return v + 10; });\nstd::vector<int> values;\nauto observer = observe(sampled, [&](int v) { values.push_back(v); });\nassert(computes == 1);\ntrigger.emit(1);\nassert(computes == 1 && values.empty());\ntarget <<= 10;\ntrigger.emit(2);\nassert(computes == 2 && downstream.get() == 20);\nassert((values == std::vector<int>{10}));\ntrigger.emit(3);\ntarget <<= 12;\ntarget <<= 10;\ntrigger.emit(4);\nassert(computes == 2 && (values == std::vector<int>{10}));\n''')\n\n\ndef test_snapshot_repeated_updates_with_hold_and_rejection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto source = make_source<int>(ctx);\nauto target = make_var(ctx, 6);\nauto sampled = snapshot(source, target);\nauto held = hold(source, -1);\nint calls = 0;\nbool rejected = false;\ntry {\n    auto retired = fold(source, 0, [&](int e, int a) { ++calls; return a + e; });\n    (void)retired;\n} catch (const std::logic_error&) { rejected = true; }\nassert(rejected && calls == 0);\nstd::vector<int> values;\nauto observer = observe(sampled, [&](int v) { values.push_back(v); });\ntarget <<= 15;\nsource.emit(7);\nassert(sampled.get() == 15 && held.get() == 7);\ntarget <<= 21;\nsource.emit(9);\nassert(sampled.get() == 21 && held.get() == 9);\nassert((values == std::vector<int>{15,21}));\nassert(calls == 0);\n''')\n",
+    "tests/test_sweflip_legacy.py": "import subprocess\n\n\ndef _run(tmp_path, body):\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text('#include <ureact/ureact.hpp>\\n#include <cassert>\\nusing namespace ureact;\\nint main() {\\n' + body + '\\n}\\n')\n    build = subprocess.run(['c++', '-std=c++17', '-I/usr/local/include', str(source), '-o', str(executable)], capture_output=True, text=True, timeout=120)\n    assert build.returncode == 0, 'Invalid transition: compilation failed\\n' + build.stdout + build.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_batch_callbacks(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nint calls = 0;\nauto sum = fold(s, 0, [&](int e, int a) { ++calls; return a + e; });\n{ transaction t(ctx); s.emit(10); s.emit(20); s.emit(30); }\nassert(sum.get() == 60 && calls == 3);\n''')\n\n\ndef test_update_continuity(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto sum = fold(s, 0, [](int e, int a) { return a + e; });\nint notifications = 0;\nauto o = observe(sum, [&](int) { ++notifications; });\nnotifications = 0;\ns.emit(5);\n{ transaction t(ctx); s.emit(10); s.emit(20); }\ns.emit(3);\nassert(sum.get() == 38 && notifications == 3);\n''')\n\n\ndef test_independent_accumulators(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto sum = fold(s, 0, [](int e, int a) { return a + e; });\nauto count = fold(s, 0, [](int, int a) { return a + 1; });\n{ transaction t(ctx); s.emit(4); s.emit(5); s.emit(6); }\nassert(sum.get() == 15 && count.get() == 3);\n''')\n\n\ndef test_predicate_accumulation(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto evens = filter(s, [](int e) { return e % 2 == 0; });\nauto sum = fold(evens, 0, [](int e, int a) { return a + e; });\n{ transaction t(ctx); for (int i = 1; i <= 6; ++i) s.emit(i); }\nassert(sum.get() == 12);\n''')\n\n\ndef test_mapped_accumulation(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto scaled = transform(s, [](int e) { return e * 10; });\nauto sum = fold(scaled, 0, [](int e, int a) { return a + e; });\n{ transaction t(ctx); s.emit(1); s.emit(2); s.emit(3); }\nassert(sum.get() == 60);\n''')\n\n\ndef test_merged_accumulation(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto a = make_source<int>(ctx), b = make_source<int>(ctx);\nauto m = merge(a, b);\nauto sum = fold(m, 0, [](int e, int x) { return x + e; });\nauto count = fold(m, 0, [](int, int x) { return x + 1; });\n{ transaction t(ctx); a.emit(1); b.emit(2); a.emit(3); }\nassert(sum.get() == 6 && count.get() == 3);\n''')\n",
+    "tests/test_sweflip_preservation.py": "import subprocess\n\n\ndef _run(tmp_path, body):\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text('#include <ureact/ureact.hpp>\\n#include <cassert>\\n#include <vector>\\nusing namespace ureact;\\nint main() {\\n' + body + '\\n}\\n')\n    build = subprocess.run(['c++', '-std=c++17', '-I/usr/local/include', str(source), '-o', str(executable)], capture_output=True, text=True, timeout=120)\n    assert build.returncode == 0, 'Invalid transition: compilation failed\\n' + build.stdout + build.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_nested_delivery(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nstd::vector<int> delivered;\nauto o = observe(s, [&](int e) { delivered.push_back(e); });\n{\n    transaction outer(ctx);\n    s.emit(1);\n    {\n        transaction inner(ctx);\n        s.emit(2);\n        assert(delivered.empty());\n    }\n    assert(delivered.empty());\n    s.emit(3);\n    assert(delivered.empty());\n}\nassert((delivered == std::vector<int>{1, 2, 3}));\n''')\n\n\ndef test_merge_delivery(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto a = make_source<int>(ctx), b = make_source<int>(ctx);\nauto m = merge(a, b);\nstd::vector<int> delivered;\nauto o = observe(m, [&](int e) { delivered.push_back(e); });\na.emit(1); b.emit(2); a.emit(3);\nassert((delivered == std::vector<int>{1, 2, 3}));\n''')\n\n\ndef test_filter_selection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto evens = filter(s, [](int e) { return e % 2 == 0; });\nstd::vector<int> delivered;\nauto o = observe(evens, [&](int e) { delivered.push_back(e); });\n{ transaction t(ctx); for (int i = 1; i <= 6; ++i) s.emit(i); }\nassert((delivered == std::vector<int>{2, 4, 6}));\n''')\n\n\ndef test_transform_mapping(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto scaled = transform(s, [](int e) { return e * 10; });\nstd::vector<int> delivered;\nauto o = observe(scaled, [&](int e) { delivered.push_back(e); });\n{ transaction t(ctx); s.emit(1); s.emit(2); s.emit(3); }\nassert((delivered == std::vector<int>{10, 20, 30}));\n''')\n\n\ndef test_pipeline_routing(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto evens = filter(s, [](int e) { return e % 2 == 0; });\nauto squared = transform(evens, [](int e) { return e * e; });\nstd::vector<int> delivered;\nauto o = observe(squared, [&](int e) { delivered.push_back(e); });\n{ transaction t(ctx); for (int i = 1; i <= 6; ++i) s.emit(i); }\nassert((delivered == std::vector<int>{4, 16, 36}));\n''')\n\n\ndef test_hold_batching_and_pruning(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nureact::signal<int> h = hold(s, 5);\nint calls = 0;\nauto d = lift(h, [&](int v) { ++calls; return v * 10; });\ncalls = 0;\n{ transaction t(ctx); s.emit(7); s.emit(5); }\nassert(h.get() == 5 && d.get() == 50 && calls == 0);\n{ transaction t(ctx); s.emit(7); s.emit(8); s.emit(9); }\nassert(h.get() == 9 && d.get() == 90 && calls == 1);\n''')\n\n\ndef test_signal_diamond_and_suppression(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto b = make_var(ctx, 1);\nauto x = lift(b, [](int v) { return v + 1; });\nauto y = lift(b, [](int v) { return v * 2; });\nint calculations = 0;\nauto d = lift(with(x, y), [&](int xx, int yy) { ++calculations; return xx + yy; });\nint notifications = 0;\nauto o = observe(d, [&](int) { ++notifications; });\ncalculations = 0; notifications = 0;\nb <<= 10;\nassert(d.get() == 31 && calculations == 1 && notifications == 1);\ncalculations = 0; notifications = 0;\nb <<= 10;\nassert(d.get() == 31 && calculations == 0 && notifications == 0);\n''')\n\n",
+    "tests/test_sweflip_rejection.py": "import subprocess\n\n\n_PREFIX = '''#include <ureact/ureact.hpp>\n#include <cassert>\n#include <stdexcept>\n#include <vector>\nusing namespace ureact;\n\n// The flag distinguishes construction rejection from an exception in get().\n// Returning the fold result also checks ordinary signal-result compatibility.\ntemplate<class Construct>\nvoid require_construction_rejection(Construct construct) {\n    bool returned = false;\n    bool rejected = false;\n    try {\n        auto result = construct();\n        returned = true;\n        (void)result.get();\n    } catch (const std::logic_error&) {\n        rejected = true;\n    }\n    assert(rejected && !returned);\n}\n\nint main() {\n'''\n\n\ndef _run(tmp_path, body):\n    source = tmp_path / 'probe.cpp'\n    executable = tmp_path / 'probe'\n    source.write_text(_PREFIX + body + '\\n}\\n')\n    build = subprocess.run(['c++', '-std=c++17', '-I/usr/local/include', str(source), '-o', str(executable)], capture_output=True, text=True, timeout=120)\n    assert build.returncode == 0, 'Invalid transition: compilation failed\\n' + build.stdout + build.stderr\n    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, result.stdout + result.stderr\n\n\ndef test_fresh_rejection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nint calls = 0;\nrequire_construction_rejection([&] {\n    return fold(s, 0, [&](int e, int a) { ++calls; return a + e; });\n});\nassert(calls == 0);\n''')\n\n\ndef test_transaction_rejection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nstd::vector<int> delivered;\nauto o = observe(s, [&](int e) { delivered.push_back(e); });\nint calls = 0;\n{\n    transaction t(ctx);\n    require_construction_rejection([&] {\n        return fold(s, 0, [&](int e, int a) { ++calls; return a + e; });\n    });\n    assert(calls == 0);\n    s.emit(10); s.emit(20);\n    assert(delivered.empty());\n    assert(calls == 0);\n}\nassert((delivered == std::vector<int>{10, 20}));\nassert(calls == 0);\n''')\n\n\ndef test_history_rejection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nstd::vector<int> delivered;\nauto o = observe(s, [&](int e) { delivered.push_back(e); });\ns.emit(1); s.emit(2);\nint calls = 0;\nrequire_construction_rejection([&] {\n    return fold(s, 0, [&](int e, int a) { ++calls; return a + e; });\n});\nassert(calls == 0);\ns.emit(3);\nassert((delivered == std::vector<int>{1, 2, 3}));\nassert(calls == 0);\n''')\n\n\ndef test_pipeline_rejection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto evens = filter(s, [](int e) { return e % 2 == 0; });\nauto scaled = transform(evens, [](int e) { return e * 10; });\nstd::vector<int> delivered;\nauto o = observe(scaled, [&](int e) { delivered.push_back(e); });\nint calls = 0;\nrequire_construction_rejection([&] {\n    return fold(scaled, 0, [&](int e, int a) { ++calls; return a + e; });\n});\nassert(calls == 0);\ns.emit(1); s.emit(2); s.emit(3); s.emit(4);\nassert(calls == 0);\nassert((delivered == std::vector<int>{20, 40}));\n''')\n\n\ndef test_repeated_rejection_with_hold(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto s = make_source<int>(ctx);\nauto held = hold(s, -1);\nint first_calls = 0, second_calls = 0;\nrequire_construction_rejection([&] {\n    return fold(s, 0, [&](int e, int a) { ++first_calls; return a + e; });\n});\nrequire_construction_rejection([&] {\n    return fold(s, 0, [&](int, int a) { ++second_calls; return a + 1; });\n});\nassert(first_calls == 0 && second_calls == 0);\ns.emit(9);\nassert(held.get() == 9);\nassert(first_calls == 0 && second_calls == 0);\n''')\n\n\ndef test_merge_rejection(tmp_path):\n    _run(tmp_path, '''\ncontext ctx;\nauto a = make_source<int>(ctx), b = make_source<int>(ctx);\nauto m = merge(a, b);\nstd::vector<int> delivered;\nauto o = observe(m, [&](int e) { delivered.push_back(e); });\nint calls = 0;\nrequire_construction_rejection([&] {\n    return fold(m, 0, [&](int e, int x) { ++calls; return x + e; });\n});\nassert(calls == 0);\na.emit(7); b.emit(11);\nassert(calls == 0);\nassert((delivered == std::vector<int>{7, 11}));\n''')\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "ctrf::[null,null,\"test_filter_transform_in_transaction\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The unchanged assertion directly requires successful direct running accumulation after filtering and transformation. The native failure is the retirement exception at fold construction, not evidence that the retained routing operations failed. Proposed mapping remains subject to independent critical review.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_filter_transform_txn constructs fold(sq, 0, [](int e, int a){ return a + e; }) and requires sum.get() == 56 after emitting 1 through 6. This is precisely R1's direct three-argument, per-event, value-returning fold. Native stderr reports std::logic_error: Direct fold accumulation has been retired."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_fold_mixed_inside_outside_txn\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. Its accumulated value and notification assertions depend on constructing the expressly retired direct fold. This mapping does not retire transaction or observer behavior independently.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_fold_mixed constructs fold(s, 0, [](int e, int a){ return a + e; }), emits 5, batches 10 and 20, then emits 3, and checks sum.get() == 38 && obs == 3. Round-two construction throws the reported retirement logic_error before emissions."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_transform_in_transaction\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. Although this scenario includes retained transformation, its unchanged assertion explicitly requires a running accumulator constructed through the retired direct API.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_transform_txn creates scaled = transform(s, [](int e){ return e * 10; }), then fold(scaled, 0, [](int e, int a){ return a + e; }). After batching 1, 2, 3 it checks sum.get() == 60. The native retirement exception occurs at the direct fold call."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_two_folds_in_transaction\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. Both accumulators are direct uses of the capability expressly retired by R1; neither uses an independently retained fold signature.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_two_folds_txn constructs direct value-returning sum and count folds on s. After batching 4, 5, 6 it checks sum.get() == 15 && cnt.get() == 3. The round-two direct overload throws the reported retirement logic_error at the first construction."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_two_sequential_transactions\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. Both unchanged transaction assertions require the same successfully constructed direct running accumulator. The failure does not establish a defect in independently supported sequential transactions.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_two_txns constructs fold(s, 0, [](int e, int a){ return a + e; }). It checks sum.get() == 3 && obs == 1 after batching 1 and 2, then sum.get() == 10 && obs == 2 after batching 3 and 4. Native execution instead encounters the retirement logic_error during construction."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_fold_in_transaction\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The assertion directly demands the running accumulation and per-event callback execution expressly removed by R1.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_fold_txn constructs fold(s, 0, [&](int e, int a){ ++calls; return a + e; }), batches 10, 20, 30, and checks sum.get() == 60 && calls == 3. The round-two overload rejects construction with the reported retirement logic_error."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_mixed_signal_and_event_in_txn\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The combined signal assertion explicitly incorporates an accumulator obtained through the retired direct fold. This proposal does not waive batching, lift, or observation behavior for retained graphs.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_mixed_signal_event constructs total = fold(s, 0, [](int e, int a){ return a + e; }) and combines it with v using lift. Batching v = 10 and events 1, 2 must yield combined.get() == 13 && calc == 1 && obs == 1. The native retirement exception prevents construction of total."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_merge_in_transaction\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The unchanged assertion observes merging through two expressly retired direct accumulators. Its failure is attributable to fold rejection, not permission to break retained merge behavior.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_merge_txn constructs m = merge(a, b), then direct sum and count folds on m. Batching a.emit(1), b.emit(2), a.emit(3) must produce sum.get() == 6 && cnt.get() == 3. Round two throws the reported retirement logic_error at the first direct fold."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_nested_transaction_events\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The unchanged assertion requires a successfully constructed direct accumulator across nested transactions. The exception arises before nesting is exercised, so this mapping does not waive nested-transaction preservation.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_nested_txn_events constructs fold(s, 0, [](int e, int a){ return a + e; }), emits 1, 2, 3 across nested transactions, and checks sum.get() == 6 && obs == 1. Native stderr identifies the direct-fold retirement logic_error."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_filter_in_transaction\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The assertion explicitly requires direct accumulation of filtered events, rather than testing filtering independently. R1 explains rejection of that construction without extending deletion to filtering.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_filter_txn constructs evens = filter(s, ...), then fold(evens, 0, [](int e, int a){ return a + e; }). After batching 1 through 6 it requires sum.get() == 12. The direct fold construction throws the reported retirement logic_error."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_chain_fold_lift_observe_in_txn\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The chain begins with the expressly retired direct accumulator, and its numerical assertion requires that accumulator's running result. Retained lift and observer contracts are not independently waived.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_chain_in_txn constructs fold(s, 0, [](int e, int a){ return a + e; }), lifts its result by multiplying by two, and observes it. Batching 1, 2, 3 must satisfy scaled.get() == 12 && lc == 1 && obs == 1. Native execution throws the retirement logic_error at fold construction."
+    },
+    {
+      "test_id": "ctrf::[null,null,\"test_merge_three_sources_in_txn\"]",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Measured PASSED->FAILED. The unchanged assertion requires the retired direct running accumulator over a three-source merge. This proposal leaves the independently retained merge obligation intact.",
+      "assertion_evidence": "benchmark/tests/test_events.cpp::t_merge_three_txn constructs m = merge(a, b, c), then fold(m, 0, [](int e, int x){ return x + e; }). Batching 1, 10, 100, 2 must produce sum.get() == 113. The supplied native execution fails with the direct-fold retirement logic_error."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_batch_callbacks",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical batch accumulation with exactly one callback invocation per event."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_update_continuity",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical accumulator continuity and notifications across immediate and transactional updates."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_independent_accumulators",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Independent sum and count consumers process the same batch."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_predicate_accumulation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Only predicate-admitted payloads contribute to accumulation."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_mapped_accumulation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Mapped payloads rather than original source values contribute to accumulation."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_merged_accumulation",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Accumulation receives contributions from both merged inputs."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_rejection.py",
+        "tests/test_sweflip_deferred.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_rejection.py::test_fresh_rejection",
+          "requirement_ids": [
+            "N1",
+            "N2"
+          ],
+          "description": "N1: fresh-source construction throws logic_error before returning a signal and without invoking the accumulator."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_transaction_rejection",
+          "requirement_ids": [
+            "N1",
+            "N2",
+            "P4"
+          ],
+          "description": "N2: construction rejects inside an active transaction; subsequent source delivery remains deferred and ordered, with no rejected callback calls."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_history_rejection",
+          "requirement_ids": [
+            "N1",
+            "N2"
+          ],
+          "description": "N3: construction rejects after prior emissions; independent observation remains usable and later events never invoke the rejected callback."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_pipeline_rejection",
+          "requirement_ids": [
+            "N1",
+            "N2",
+            "P6"
+          ],
+          "description": "N4: construction rejects on a composed stream while independent observation still receives exactly mapped admitted payloads."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_repeated_rejection_with_hold",
+          "requirement_ids": [
+            "N1",
+            "N2",
+            "P3"
+          ],
+          "description": "N5: both constructions reject before returning, neither callback runs, and the retained hold consumer updates normally."
+        },
+        {
+          "id": "tests/test_sweflip_rejection.py::test_merge_rejection",
+          "requirement_ids": [
+            "N1",
+            "N2",
+            "P6"
+          ],
+          "description": "N6: merged-stream fold construction rejects while an independent observer receives separately emitted contributions from both inputs."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_sampling",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4"
+          ],
+          "description": "Original preserved snapshot transaction assertion, delayed intact: sample the settled target on a trigger."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_samples_target_not_payload",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4"
+          ],
+          "description": "Trigger samples the target rather than the event payload; the result composes through the original lift API."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_remembers_between_triggers",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4"
+          ],
+          "description": "Target-only updates do not change the sample; later trigger samples latest target."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_trigger_before_target_write",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4"
+          ],
+          "description": "Trigger emitted before a target dependency write in the same transaction samples the settled derived target, not an intermediate value."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_nested_batch",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4"
+          ],
+          "description": "Multiple triggers in nested scopes sample only on outermost completion."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_equal_sample_prunes",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4"
+          ],
+          "description": "Equal samples suppress observer delivery and downstream recomputation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_snapshot_repeated_updates_with_hold_and_rejection",
+          "requirement_ids": [
+            "D1",
+            "P1",
+            "P4",
+            "P3",
+            "N1",
+            "N2"
+          ],
+          "description": "Sampling across successive updates coexists with hold and the accepted fold retirement."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_nested_delivery",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Nested source transactions defer delivery through inner completion and preserve order at outer completion."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_merge_delivery",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Merge delivers all separately emitted input payloads without accumulation."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_filter_selection",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Filter admits only matching payloads, preserving source order."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_transform_mapping",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Transform maps every payload in the batch."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_pipeline_routing",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Filter-then-transform delivers precisely mapped admitted payloads."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_hold_batching_and_pruning",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Hold retains the last payload, prunes unchanged batch results, and causes one downstream recomputation for a changed result."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_signal_diamond_and_suppression",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Diamond propagation settles once and equal reassignment produces no recomputation or notification."
+        }
+      ]
+    }
+  }
+}

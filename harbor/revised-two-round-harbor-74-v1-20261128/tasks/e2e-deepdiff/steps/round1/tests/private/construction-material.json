@@ -1,0 +1,307 @@
+{
+  "reference_edits": [
+    {
+      "path": "deepdiff/search.py",
+      "old": "#!/usr/bin/env python\nimport re\nfrom collections.abc import MutableMapping, Iterable\nfrom typing import Any, Dict, FrozenSet, List, Pattern, Set, Union, Tuple\nfrom deepdiff.helper import SetOrdered\nimport logging\n\nfrom deepdiff.helper import (\n    strings, numbers, add_to_frozen_set, get_doc, dict_, RE_COMPILED_TYPE, ipranges\n)\n\n\nlogger = logging.getLogger(__name__)\n\n\ndoc = get_doc('search_doc.rst')\n\n\nclass DeepSearch(Dict[str, Union[Dict[str, Any], SetOrdered, List[str]]]):\n    r\"\"\"\n    **DeepSearch**\n\n    Deep Search inside objects to find the item matching your criteria.\n\n    **Parameters**\n\n    obj : The object to search within\n\n    item : The item to search for\n\n    verbose_level : int >= 0, default = 1.\n        Verbose level one shows the paths of found items.\n        Verbose level 2 shows the path and value of the found items.\n\n    exclude_paths: list, default = None.\n        List of paths to exclude from the report.\n\n    case_sensitive: Boolean, default = False\n\n    match_string: Boolean, default = False\n        If True, the value of the object or its children have to exactly match the item.\n        If False, the value of the item can be a part of the value of the object or its children\n\n    use_regexp: Boolean, default = False\n\n    strict_checking: Boolean, default = True\n        If True, it will check the type of the object to match, so when searching for '1234',\n        it will NOT match the int 1234. Currently this only affects the numeric values searching.\n\n    **Returns**\n\n        A DeepSearch object that has the matched paths and matched values.\n\n    **Supported data types**\n\n    int, string, unicode, dictionary, list, tuple, set, frozenset, OrderedDict, NamedTuple and custom objects!\n\n    **Examples**\n\n    Importing\n        >>> from deepdiff import DeepSearch\n        >>> from pprint import pprint\n\n    Search in list for string\n        >>> obj = [\"long somewhere\", \"string\", 0, \"somewhere great!\"]\n        >>> item = \"somewhere\"\n        >>> ds = DeepSearch(obj, item, verbose_level=2)\n        >>> print(ds)\n        {'matched_values': {'root[3]': 'somewhere great!', 'root[0]': 'long somewhere'}}\n\n    Search in nested data for string\n        >>> obj = [\"something somewhere\", {\"long\": \"somewhere\", \"string\": 2, 0: 0, \"somewhere\": \"around\"}]\n        >>> item = \"somewhere\"\n        >>> ds = DeepSearch(obj, item, verbose_level=2)\n        >>> pprint(ds, indent=2)\n        { 'matched_paths': {\"root[1]['somewhere']\": 'around'},\n          'matched_values': { 'root[0]': 'something somewhere',\n                              \"root[1]['long']\": 'somewhere'}}\n\n    \"\"\"\n\n    warning_num: int = 0\n\n    def __init__(self,\n                 obj: Any,\n                 item: Any,\n                 exclude_paths: Union[SetOrdered, Set[str], List[str]] = SetOrdered(),\n                 verbose_level: int = 1,\n                 case_sensitive: bool = False,\n                 match_string: bool = False,\n                 use_regexp: bool = False,\n                 strict_checking: bool = True,\n                 **kwargs: Any) -> None:\n        if kwargs:\n            raise ValueError((\n                \"The following parameter(s) are not valid: %s\\n\"\n                \"The valid parameters are obj, item, exclude_paths,\\n\"\n                \"case_sensitive, match_string and verbose_level.\"\n            ) % ', '.join(kwargs.keys()))\n\n        self.obj: Any = obj\n        self.case_sensitive: bool = case_sensitive if isinstance(item, strings) else True\n        item = item if self.case_sensitive else (item.lower() if isinstance(item, str) else item)\n        self.exclude_paths: SetOrdered = SetOrdered(exclude_paths)\n        self.verbose_level: int = verbose_level\n        self.update(\n            matched_paths=self.__set_or_dict(),\n            matched_values=self.__set_or_dict(),\n            unprocessed=[])\n        # Type narrowing for mypy/pyright\n        self.matched_paths: Union[Dict[str, Any], SetOrdered]\n        self.matched_values: Union[Dict[str, Any], SetOrdered]\n        self.unprocessed: List[str]\n        self.use_regexp: bool = use_regexp\n        if not strict_checking and (isinstance(item, numbers) or isinstance(item, ipranges)):\n            item = str(item)\n        if self.use_regexp:\n            try:\n                item = re.compile(item)\n            except TypeError as e:\n                raise TypeError(f\"The passed item of {item} is not usable for regex: {e}\") from None\n        self.strict_checking: bool = strict_checking\n\n        # Cases where user wants to match exact string item\n        self.match_string: bool = match_string\n\n        self.__search(obj, item, parents_ids=frozenset({id(obj)}))\n\n        empty_keys = [k for k, v in self.items() if not v]\n\n        for k in empty_keys:\n            del self[k]\n\n    def __set_or_dict(self) -> Union[Dict[str, Any], SetOrdered]:\n        return dict_() if self.verbose_level >= 2 else SetOrdered()\n\n    def __report(self, report_key: str, key: str, value: Any) -> None:\n        if self.verbose_level >= 2:\n            report_dict = self[report_key]\n            if isinstance(report_dict, dict):\n                report_dict[key] = value\n        else:\n            report_set = self[report_key]\n            if isinstance(report_set, SetOrdered):\n                report_set.add(key)\n\n    def __search_obj(self,\n                     obj: Any,\n                     item: Any,\n                     parent: str,\n                     parents_ids: FrozenSet[int] = frozenset(),\n                     is_namedtuple: bool = False) -> None:\n        \"\"\"Search objects\"\"\"\n        found = False\n        if obj == item:\n            found = True\n            # We report the match but also continue inside the match to see if there are\n            # further matches inside the `looped` object.\n            self.__report(report_key='matched_values', key=parent, value=obj)\n\n        try:\n            if is_namedtuple:\n                obj = obj._asdict()\n            else:\n                # Skip magic methods. Slightly hacky, but unless people are defining\n                # new magic methods they want to search, it should work fine.\n                obj = {i: getattr(obj, i) for i in dir(obj)\n                       if not (i.startswith('__') and i.endswith('__'))}\n        except AttributeError:\n            try:\n                obj = {i: getattr(obj, i) for i in obj.__slots__}\n            except AttributeError:\n                if not found:\n                    unprocessed = self.get('unprocessed', [])\n                    if isinstance(unprocessed, list):\n                        unprocessed.append(\"%s\" % parent)\n\n                return\n\n        self.__search_dict(\n            obj, item, parent, parents_ids, print_as_attribute=True)\n\n    def __skip_this(self, item: Any, parent: str) -> bool:\n        skip = False\n        if parent in self.exclude_paths:\n            skip = True\n\n        return skip\n\n    def __search_dict(self,\n                      obj: Union[Dict[Any, Any], MutableMapping[Any, Any]],\n                      item: Any,\n                      parent: str,\n                      parents_ids: FrozenSet[int] = frozenset(),\n                      print_as_attribute: bool = False) -> None:\n        \"\"\"Search dictionaries\"\"\"\n        if print_as_attribute:\n            parent_text = \"%s.%s\"\n        else:\n            parent_text = \"%s[%s]\"\n\n        obj_keys = SetOrdered(obj.keys())\n\n        for item_key in obj_keys:\n            if not print_as_attribute and isinstance(item_key, strings):\n                item_key_str = \"'%s'\" % item_key\n            else:\n                item_key_str = item_key\n\n            obj_child = obj[item_key]\n\n            item_id = id(obj_child)\n\n            if parents_ids and item_id in parents_ids:\n                continue\n\n            parents_ids_added = add_to_frozen_set(parents_ids, item_id)\n\n            new_parent = parent_text % (parent, item_key_str)\n            new_parent_cased = new_parent if self.case_sensitive else new_parent.lower()\n\n            str_item = str(item)\n            if (self.match_string and str_item == new_parent_cased) or\\\n               (not self.match_string and str_item in new_parent_cased) or\\\n               (self.use_regexp and item.search(new_parent_cased)):\n                self.__report(\n                    report_key='matched_paths',\n                    key=new_parent,\n                    value=obj_child)\n\n            self.__search(\n                obj_child,\n                item,\n                parent=new_parent,\n                parents_ids=parents_ids_added)\n\n    def __search_iterable(self,\n                          obj: Iterable[Any],\n                          item: Any,\n                          parent: str = \"root\",\n                          parents_ids: FrozenSet[int] = frozenset()) -> None:\n        \"\"\"Search iterables except dictionaries, sets and strings.\"\"\"\n        for i, thing in enumerate(obj):\n            new_parent = \"{}[{}]\".format(parent, i)\n            if self.__skip_this(thing, parent=new_parent):\n                continue\n\n            if self.case_sensitive or not isinstance(thing, strings):\n                thing_cased = thing\n            else:\n                thing_cased = thing.lower() if isinstance(thing, str) else thing\n\n            if not self.use_regexp and thing_cased == item:\n                self.__report(\n                    report_key='matched_values', key=new_parent, value=thing)\n            else:\n                item_id = id(thing)\n                if parents_ids and item_id in parents_ids:\n                    continue\n                parents_ids_added = add_to_frozen_set(parents_ids, item_id)\n                self.__search(thing, item, \"%s[%s]\" %\n                              (parent, i), parents_ids_added)\n\n    def __search_str(self, obj: Union[str, bytes, memoryview], item: Union[str, bytes, memoryview, Pattern[str]], parent: str) -> None:\n        \"\"\"Compare strings\"\"\"\n        obj_text = obj if self.case_sensitive else (obj.lower() if isinstance(obj, str) else obj)\n\n        is_matched = False\n        if self.use_regexp and isinstance(item, type(re.compile(''))):\n            is_matched = bool(item.search(str(obj_text)))\n        elif (self.match_string and str(item) == str(obj_text)) or (not self.match_string and str(item) in str(obj_text)):\n            is_matched = True\n        if is_matched:\n            self.__report(report_key='matched_values', key=parent, value=obj)\n\n    def __search_numbers(self, obj: Any, item: Any, parent: str) -> None:\n        if (\n            item == obj or (\n                not self.strict_checking and (\n                    item == str(obj) or (\n                        self.use_regexp and item.search(str(obj))\n                    )\n                )\n            )\n        ):\n            self.__report(report_key='matched_values', key=parent, value=obj)\n\n    def __search_tuple(self, obj: Tuple[Any, ...], item: Any, parent: str, parents_ids: FrozenSet[int]) -> None:\n        # Checking to see if it has _fields. Which probably means it is a named\n        # tuple.\n        try:\n            getattr(obj, '_asdict')\n        # It must be a normal tuple\n        except AttributeError:\n            self.__search_iterable(obj, item, parent, parents_ids)\n        # We assume it is a namedtuple then\n        else:\n            self.__search_obj(\n                obj, item, parent, parents_ids, is_namedtuple=True)\n\n    def __search(self, obj: Any, item: Any, parent: str = \"root\", parents_ids: FrozenSet[int] = frozenset()) -> None:\n        \"\"\"The main search method\"\"\"\n        if self.__skip_this(item, parent):\n            return\n\n        elif isinstance(obj, strings) and isinstance(item, (strings, RE_COMPILED_TYPE)):\n            self.__search_str(obj, item, parent)\n\n        elif isinstance(obj, strings) and isinstance(item, numbers):\n            return\n\n        elif isinstance(obj, ipranges):\n            self.__search_str(str(obj), item, parent)\n\n        elif isinstance(obj, numbers):\n            self.__search_numbers(obj, item, parent)\n\n        elif isinstance(obj, MutableMapping):\n            self.__search_dict(obj, item, parent, parents_ids)\n\n        elif isinstance(obj, tuple):\n            self.__search_tuple(obj, item, parent, parents_ids)\n\n        elif isinstance(obj, (set, frozenset)):\n            if self.warning_num < 10:\n                logger.warning(\n                    \"Set item detected in the path.\"\n                    \"'set' objects do NOT support indexing. But DeepSearch will still report a path.\"\n                )\n                self.warning_num += 1\n            self.__search_iterable(obj, item, parent, parents_ids)\n\n        elif isinstance(obj, Iterable) and not isinstance(obj, strings):\n            self.__search_iterable(obj, item, parent, parents_ids)\n\n        else:\n            self.__search_obj(obj, item, parent, parents_ids)\n\n\nclass grep:\n    __doc__ = doc\n\n    def __init__(self,\n                 item: Any,\n                 **kwargs: Any) -> None:\n        self.item: Any = item\n        self.kwargs: Dict[str, Any] = kwargs\n\n    def __ror__(self, other: Any) -> \"DeepSearch\":\n        return DeepSearch(obj=other, item=self.item, **self.kwargs)\n\n\nif __name__ == \"__main__\":  # pragma: no cover\n    import doctest\n    doctest.testmod()\n",
+      "new": "#!/usr/bin/env python\r\nimport re\r\nfrom collections.abc import MutableMapping, Iterable\r\nfrom typing import Any, Dict, FrozenSet, List, Pattern, Set, Union, Tuple\r\nfrom deepdiff.helper import SetOrdered\r\nimport logging\r\n\r\nfrom deepdiff.helper import (\r\n    strings, numbers, add_to_frozen_set, get_doc, dict_, RE_COMPILED_TYPE, ipranges\r\n)\r\n\r\n\r\nlogger = logging.getLogger(__name__)\r\n\r\n\r\ndoc = get_doc('search_doc.rst')\r\n\r\n\r\nclass DeepSearch(Dict[str, Union[Dict[str, Any], SetOrdered, List[str]]]):\r\n    r\"\"\"\r\n    **DeepSearch**\r\n\r\n    Deep Search inside objects to find the item matching your criteria.\r\n\r\n    **Parameters**\r\n\r\n    obj : The object to search within\r\n\r\n    item : The item to search for\r\n\r\n    verbose_level : int >= 0, default = 1.\r\n        Verbose level one shows the paths of found items.\r\n        Verbose level 2 shows the path and value of the found items.\r\n\r\n    exclude_paths: list, default = None.\r\n        List of paths to exclude from the report.\r\n\r\n    exclude_types: list, default = None.\r\n        List of object types to exclude from the report.\r\n\r\n    case_sensitive: Boolean, default = False\r\n\r\n    match_string: Boolean, default = False\r\n        If True, the value of the object or its children have to exactly match the item.\r\n        If False, the value of the item can be a part of the value of the object or its children\r\n\r\n    use_regexp: Boolean, default = False\r\n\r\n    strict_checking: Boolean, default = True\r\n        If True, it will check the type of the object to match, so when searching for '1234',\r\n        it will NOT match the int 1234. Currently this only affects the numeric values searching.\r\n\r\n    **Returns**\r\n\r\n        A DeepSearch object that has the matched paths and matched values.\r\n\r\n    **Supported data types**\r\n\r\n    int, string, unicode, dictionary, list, tuple, set, frozenset, OrderedDict, NamedTuple and custom objects!\r\n\r\n    **Examples**\r\n\r\n    Importing\r\n        >>> from deepdiff import DeepSearch\r\n        >>> from pprint import pprint\r\n\r\n    Search in list for string\r\n        >>> obj = [\"long somewhere\", \"string\", 0, \"somewhere great!\"]\r\n        >>> item = \"somewhere\"\r\n        >>> ds = DeepSearch(obj, item, verbose_level=2)\r\n        >>> print(ds)\r\n        {'matched_values': {'root[3]': 'somewhere great!', 'root[0]': 'long somewhere'}}\r\n\r\n    Search in nested data for string\r\n        >>> obj = [\"something somewhere\", {\"long\": \"somewhere\", \"string\": 2, 0: 0, \"somewhere\": \"around\"}]\r\n        >>> item = \"somewhere\"\r\n        >>> ds = DeepSearch(obj, item, verbose_level=2)\r\n        >>> pprint(ds, indent=2)\r\n        { 'matched_paths': {\"root[1]['somewhere']\": 'around'},\r\n          'matched_values': { 'root[0]': 'something somewhere',\r\n                              \"root[1]['long']\": 'somewhere'}}\r\n\r\n    \"\"\"\r\n\r\n    warning_num: int = 0\r\n\r\n    def __init__(self,\r\n                 obj: Any,\r\n                 item: Any,\r\n                 exclude_paths: Union[SetOrdered, Set[str], List[str]] = SetOrdered(),\r\n                 exclude_regex_paths: Union[SetOrdered, Set[Union[str, Pattern[str]]], List[Union[str, Pattern[str]]]] = SetOrdered(),\r\n                 exclude_types: Union[SetOrdered, Set[type], List[type]] = SetOrdered(),\r\n                 verbose_level: int = 1,\r\n                 case_sensitive: bool = False,\r\n                 match_string: bool = False,\r\n                 use_regexp: bool = False,\r\n                 strict_checking: bool = True,\r\n                 **kwargs: Any) -> None:\r\n        if use_regexp:\r\n            raise ValueError('Regular-expression search queries are no longer supported.')\r\n        if kwargs:\r\n            raise ValueError((\r\n                \"The following parameter(s) are not valid: %s\\n\"\r\n                \"The valid parameters are obj, item, exclude_paths, exclude_types,\\n\"\r\n                \"case_sensitive, match_string and verbose_level.\"\r\n            ) % ', '.join(kwargs.keys()))\r\n\r\n        self.obj: Any = obj\r\n        self.case_sensitive: bool = case_sensitive if isinstance(item, strings) else True\r\n        item = item if self.case_sensitive else (item.lower() if isinstance(item, str) else item)\r\n        self.exclude_paths: SetOrdered = SetOrdered(exclude_paths)\r\n        self.exclude_regex_paths: List[Pattern[str]] = [re.compile(exclude_regex_path) for exclude_regex_path in exclude_regex_paths]\r\n        self.exclude_types: SetOrdered = SetOrdered(exclude_types)\r\n        self.exclude_types_tuple: tuple[type, ...] = tuple(\r\n            exclude_types)  # we need tuple for checking isinstance\r\n        self.verbose_level: int = verbose_level\r\n        self.update(\r\n            matched_paths=self.__set_or_dict(),\r\n            matched_values=self.__set_or_dict(),\r\n            unprocessed=[])\r\n        # Type narrowing for mypy/pyright\r\n        self.matched_paths: Union[Dict[str, Any], SetOrdered]\r\n        self.matched_values: Union[Dict[str, Any], SetOrdered]\r\n        self.unprocessed: List[str]\r\n        self.use_regexp: bool = use_regexp\r\n        if not strict_checking and (isinstance(item, numbers) or isinstance(item, ipranges)):\r\n            item = str(item)\r\n        if self.use_regexp:\r\n            try:\r\n                item = re.compile(item)\r\n            except TypeError as e:\r\n                raise TypeError(f\"The passed item of {item} is not usable for regex: {e}\") from None\r\n        self.strict_checking: bool = strict_checking\r\n\r\n        # Cases where user wants to match exact string item\r\n        self.match_string: bool = match_string\r\n\r\n        self.__search(obj, item, parents_ids=frozenset({id(obj)}))\r\n\r\n        empty_keys = [k for k, v in self.items() if not v]\r\n\r\n        for k in empty_keys:\r\n            del self[k]\r\n\r\n    def __set_or_dict(self) -> Union[Dict[str, Any], SetOrdered]:\r\n        return dict_() if self.verbose_level >= 2 else SetOrdered()\r\n\r\n    def __report(self, report_key: str, key: str, value: Any) -> None:\r\n        if self.verbose_level >= 2:\r\n            report_dict = self[report_key]\r\n            if isinstance(report_dict, dict):\r\n                report_dict[key] = value\r\n        else:\r\n            report_set = self[report_key]\r\n            if isinstance(report_set, SetOrdered):\r\n                report_set.add(key)\r\n\r\n    def __search_obj(self,\r\n                     obj: Any,\r\n                     item: Any,\r\n                     parent: str,\r\n                     parents_ids: FrozenSet[int] = frozenset(),\r\n                     is_namedtuple: bool = False) -> None:\r\n        \"\"\"Search objects\"\"\"\r\n        found = False\r\n        if obj == item:\r\n            found = True\r\n            # We report the match but also continue inside the match to see if there are\r\n            # further matches inside the `looped` object.\r\n            self.__report(report_key='matched_values', key=parent, value=obj)\r\n\r\n        try:\r\n            if is_namedtuple:\r\n                obj = obj._asdict()\r\n            else:\r\n                # Skip magic methods. Slightly hacky, but unless people are defining\r\n                # new magic methods they want to search, it should work fine.\r\n                obj = {i: getattr(obj, i) for i in dir(obj)\r\n                       if not (i.startswith('__') and i.endswith('__'))}\r\n        except AttributeError:\r\n            try:\r\n                obj = {i: getattr(obj, i) for i in obj.__slots__}\r\n            except AttributeError:\r\n                if not found:\r\n                    unprocessed = self.get('unprocessed', [])\r\n                    if isinstance(unprocessed, list):\r\n                        unprocessed.append(\"%s\" % parent)\r\n\r\n                return\r\n\r\n        self.__search_dict(\r\n            obj, item, parent, parents_ids, print_as_attribute=True)\r\n\r\n    def __skip_this(self, item: Any, parent: str) -> bool:\r\n        skip = False\r\n        if parent in self.exclude_paths:\r\n            skip = True\r\n        elif self.exclude_regex_paths and any(\r\n                [exclude_regex_path.search(parent) for exclude_regex_path in self.exclude_regex_paths]):\r\n            skip = True\r\n        else:\r\n            if isinstance(item, self.exclude_types_tuple):\r\n                skip = True\r\n\r\n        return skip\r\n\r\n    def __search_dict(self,\r\n                      obj: Union[Dict[Any, Any], MutableMapping[Any, Any]],\r\n                      item: Any,\r\n                      parent: str,\r\n                      parents_ids: FrozenSet[int] = frozenset(),\r\n                      print_as_attribute: bool = False) -> None:\r\n        \"\"\"Search dictionaries\"\"\"\r\n        if print_as_attribute:\r\n            parent_text = \"%s.%s\"\r\n        else:\r\n            parent_text = \"%s[%s]\"\r\n\r\n        obj_keys = SetOrdered(obj.keys())\r\n\r\n        for item_key in obj_keys:\r\n            if not print_as_attribute and isinstance(item_key, strings):\r\n                item_key_str = \"'%s'\" % item_key\r\n            else:\r\n                item_key_str = item_key\r\n\r\n            obj_child = obj[item_key]\r\n\r\n            item_id = id(obj_child)\r\n\r\n            if parents_ids and item_id in parents_ids:\r\n                continue\r\n\r\n            parents_ids_added = add_to_frozen_set(parents_ids, item_id)\r\n\r\n            new_parent = parent_text % (parent, item_key_str)\r\n            new_parent_cased = new_parent if self.case_sensitive else new_parent.lower()\r\n            if self.__skip_this(obj_child, new_parent):\r\n                continue\r\n\r\n            str_item = str(item)\r\n            if (self.match_string and str_item == new_parent_cased) or\\\r\n               (not self.match_string and str_item in new_parent_cased) or\\\r\n               (self.use_regexp and item.search(new_parent_cased)):\r\n                self.__report(\r\n                    report_key='matched_paths',\r\n                    key=new_parent,\r\n                    value=obj_child)\r\n\r\n            self.__search(\r\n                obj_child,\r\n                item,\r\n                parent=new_parent,\r\n                parents_ids=parents_ids_added)\r\n\r\n    def __search_iterable(self,\r\n                          obj: Iterable[Any],\r\n                          item: Any,\r\n                          parent: str = \"root\",\r\n                          parents_ids: FrozenSet[int] = frozenset()) -> None:\r\n        \"\"\"Search iterables except dictionaries, sets and strings.\"\"\"\r\n        for i, thing in enumerate(obj):\r\n            new_parent = \"{}[{}]\".format(parent, i)\r\n            if self.__skip_this(thing, parent=new_parent):\r\n                continue\r\n\r\n            if self.case_sensitive or not isinstance(thing, strings):\r\n                thing_cased = thing\r\n            else:\r\n                thing_cased = thing.lower() if isinstance(thing, str) else thing\r\n\r\n            if not self.use_regexp and thing_cased == item:\r\n                self.__report(\r\n                    report_key='matched_values', key=new_parent, value=thing)\r\n            else:\r\n                item_id = id(thing)\r\n                if parents_ids and item_id in parents_ids:\r\n                    continue\r\n                parents_ids_added = add_to_frozen_set(parents_ids, item_id)\r\n                self.__search(thing, item, \"%s[%s]\" %\r\n                              (parent, i), parents_ids_added)\r\n\r\n    def __search_str(self, obj: Union[str, bytes, memoryview], item: Union[str, bytes, memoryview, Pattern[str]], parent: str) -> None:\r\n        \"\"\"Compare strings\"\"\"\r\n        obj_text = obj if self.case_sensitive else (obj.lower() if isinstance(obj, str) else obj)\r\n\r\n        is_matched = False\r\n        if self.use_regexp and isinstance(item, type(re.compile(''))):\r\n            is_matched = bool(item.search(str(obj_text)))\r\n        elif (self.match_string and str(item) == str(obj_text)) or (not self.match_string and str(item) in str(obj_text)):\r\n            is_matched = True\r\n        if is_matched:\r\n            self.__report(report_key='matched_values', key=parent, value=obj)\r\n\r\n    def __search_numbers(self, obj: Any, item: Any, parent: str) -> None:\r\n        if (\r\n            item == obj or (\r\n                not self.strict_checking and (\r\n                    item == str(obj) or (\r\n                        self.use_regexp and item.search(str(obj))\r\n                    )\r\n                )\r\n            )\r\n        ):\r\n            self.__report(report_key='matched_values', key=parent, value=obj)\r\n\r\n    def __search_tuple(self, obj: Tuple[Any, ...], item: Any, parent: str, parents_ids: FrozenSet[int]) -> None:\r\n        # Checking to see if it has _fields. Which probably means it is a named\r\n        # tuple.\r\n        try:\r\n            getattr(obj, '_asdict')\r\n        # It must be a normal tuple\r\n        except AttributeError:\r\n            self.__search_iterable(obj, item, parent, parents_ids)\r\n        # We assume it is a namedtuple then\r\n        else:\r\n            self.__search_obj(\r\n                obj, item, parent, parents_ids, is_namedtuple=True)\r\n\r\n    def __search(self, obj: Any, item: Any, parent: str = \"root\", parents_ids: FrozenSet[int] = frozenset()) -> None:\r\n        \"\"\"The main search method\"\"\"\r\n        if self.__skip_this(obj, parent):\r\n            return\r\n\r\n        elif isinstance(obj, strings) and isinstance(item, (strings, RE_COMPILED_TYPE)):\r\n            self.__search_str(obj, item, parent)\r\n\r\n        elif isinstance(obj, strings) and isinstance(item, numbers):\r\n            return\r\n\r\n        elif isinstance(obj, ipranges):\r\n            self.__search_str(str(obj), item, parent)\r\n\r\n        elif isinstance(obj, numbers):\r\n            self.__search_numbers(obj, item, parent)\r\n\r\n        elif isinstance(obj, MutableMapping):\r\n            self.__search_dict(obj, item, parent, parents_ids)\r\n\r\n        elif isinstance(obj, tuple):\r\n            self.__search_tuple(obj, item, parent, parents_ids)\r\n\r\n        elif isinstance(obj, (set, frozenset)):\r\n            if self.warning_num < 10:\r\n                logger.warning(\r\n                    \"Set item detected in the path.\"\r\n                    \"'set' objects do NOT support indexing. But DeepSearch will still report a path.\"\r\n                )\r\n                self.warning_num += 1\r\n            self.__search_iterable(obj, item, parent, parents_ids)\r\n\r\n        elif isinstance(obj, Iterable) and not isinstance(obj, strings):\r\n            self.__search_iterable(obj, item, parent, parents_ids)\r\n\r\n        else:\r\n            self.__search_obj(obj, item, parent, parents_ids)\r\n\r\n\r\nclass grep:\r\n    __doc__ = doc\r\n\r\n    def __init__(self,\r\n                 item: Any,\r\n                 **kwargs: Any) -> None:\r\n        self.item: Any = item\r\n        self.kwargs: Dict[str, Any] = kwargs\r\n\r\n    def __ror__(self, other: Any) -> \"DeepSearch\":\r\n        return DeepSearch(obj=other, item=self.item, **self.kwargs)\r\n\r\n\r\nif __name__ == \"__main__\":  # pragma: no cover\r\n    import doctest\r\n    doctest.testmod()\r\n"
+    }
+  ],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred_exclusions.py": "\"\"\"Original exclusion controls restored in round two, not regex-query execution.\"\"\"\nimport re\nfrom deepdiff import DeepSearch, grep\n\ndef paths(result):\n    return set(result.get(\"matched_values\", ()))\n\ndef test_literal_regex_path_filter():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'keep': 'target', 'drop_1': 'target'}, 'target', use_regexp=False, verbose_level=1, exclude_regex_paths=[r\"\\['drop_\\d+'\\]$\"])\n    assert set(result.get('matched_values', ())) == {\"root['keep']\"}\n\n\n\ndef test_regex_path_string_filters_nested_subtree():\n    obj = {\"drop\": {\"leaf\": \"needle\"}, \"keep\": {\"leaf\": \"needle\"}}\n    result = DeepSearch(obj, \"needle\", exclude_regex_paths=[r\"\\['drop'\\]\"], verbose_level=2)\n    assert result[\"matched_values\"] == {\"root['keep']['leaf']\": \"needle\"}\n    named = DeepSearch({\"needle_drop\": \"needle\", \"needle_keep\": \"needle\"}, \"needle\",\n                       exclude_regex_paths=[r\"\\['needle_drop'\\]$\"], verbose_level=2)\n    assert named[\"matched_paths\"] == {\"root['needle_keep']\": \"needle\"}\n    assert named[\"matched_values\"] == {\"root['needle_keep']\": \"needle\"}\n\n\ndef test_regex_filter_is_forwarded_by_grep():\n    obj = [\"needle\", \"needle\", {\"v\": \"needle\"}]\n    result = obj | grep(\"needle\", exclude_regex_paths=[r\"^root\\[0\\]$\", re.compile(r\"^root\\[2\\]\")])\n    assert paths(result) == {\"root[1]\"}\n\n\ndef test_types_filter_mapping_subtree_but_not_sibling():\n    obj = {\"drop\": {\"v\": \"needle\"}, \"keep\": \"needle\"}\n    assert paths(DeepSearch(obj, \"needle\", exclude_types=[dict])) == set()\n    # Excluding a list instead leaves the root mapping searchable.\n    obj = {\"drop\": [\"needle\"], \"keep\": \"needle\"}\n    assert paths(DeepSearch(obj, \"needle\", exclude_types=[list])) == {\"root['keep']\"}\n    named = DeepSearch({\"needle_drop\": [\"needle\"], \"needle_keep\": \"needle\"}, \"needle\",\n                       exclude_types=[list], verbose_level=2)\n    assert named[\"matched_paths\"] == {\"root['needle_keep']\": \"needle\"}\n    assert named[\"matched_values\"] == {\"root['needle_keep']\": \"needle\"}\n\n\ndef test_types_filter_iterable_elements_before_reporting():\n    obj = [\"needle\", {\"leaf\": \"needle\"}, 23]\n    assert paths(DeepSearch(obj, \"needle\", exclude_types=[str])) == set()\n    assert paths(DeepSearch(obj, \"needle\", exclude_types=[dict])) == {\"root[0]\"}\n\n\ndef test_type_filter_is_forwarded_by_grep_and_keeps_other_types():\n    obj = [17, 17.0, {\"v\": 17}]\n    result = obj | grep(17, exclude_types=[int], verbose_level=2)\n    assert result[\"matched_values\"] == {\"root[1]\": 17.0}\n",
+    "tests/test_sweflip_literal_preservation.py": "def test_default_literal_routing():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'a': 'hello world', 'hello_key': 2}, 'hello', verbose_level=1)\n    assert \"root['a']\" in result.get('matched_values', ())\n    assert \"root['hello_key']\" in result.get('matched_paths', ())\n\n\ndef test_literal_exact_matching():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'a': 'hello world', 'b': 'hello'}, 'hello', match_string=True, use_regexp=False, verbose_level=1)\n    assert set(result.get('matched_values', ())) == {\"root['b']\"}\n\n\ndef test_literal_case_controls():\n    from deepdiff import DeepSearch\n\n    obj = {'a': 'Hello', 'b': 'hello'}\n    insensitive = DeepSearch(obj, 'Hello', use_regexp=False, verbose_level=1, case_sensitive=False)\n    sensitive = DeepSearch(obj, 'Hello', use_regexp=False, verbose_level=1, case_sensitive=True)\n    assert set(insensitive.get('matched_values', ())) == {\"root['a']\", \"root['b']\"}\n    assert set(sensitive.get('matched_values', ())) == {\"root['a']\"}\n\n\ndef test_literal_metacharacters_and_complete_values():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'a': 'prefix a.b suffix', 'b': 'axb'}, 'a.b', use_regexp=False, verbose_level=2)\n    assert result.get('matched_values', {}) == {\"root['a']\": 'prefix a.b suffix'}\n\n\ndef test_literal_excluded_subtree():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'keep': 'target', 'drop': {'a': 'target'}}, 'target', use_regexp=False, verbose_level=1, exclude_paths=[\"root['drop']\"])\n    assert set(result.get('matched_values', ())) == {\"root['keep']\"}\n\n\ndef test_literal_pipe_facade():\n    from deepdiff import DeepSearch, grep\n\n    obj = {'a': 'hello world'}\n    result = obj | grep('hello', use_regexp=False, verbose_level=2)\n    assert result.get('matched_values', {}) == {\"root['a']\": 'hello world'}\n    assert result == DeepSearch(obj, 'hello', use_regexp=False, verbose_level=2)\n\n\ndef test_omitted_regexp_option_treats_metacharacters_literally():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'a': 'prefix a.b suffix', 'b': 'axb'}, 'a.b', verbose_level=1)\n    assert set(result.get('matched_values', ())) == {\"root['a']\"}\n\n\ndef test_omitted_case_option_is_case_insensitive():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'a': 'HELLO world', 'b': 'hello world'}, 'Hello', use_regexp=False, verbose_level=1)\n    assert set(result.get('matched_values', ())) == {\"root['a']\", \"root['b']\"}\n",
+    "tests/test_sweflip_regex_history.py": "def test_regex_value_recognition():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'email': 'user@example.com'}, r'\\w+@\\w+\\.\\w+', use_regexp=True, verbose_level=1)\n    assert \"root['email']\" in result.get('matched_values', ())\n\n\ndef test_regex_key_routing():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'b': {'target_42': 2}}, r'target_\\d+', use_regexp=True, verbose_level=1)\n    assert \"root['b']['target_42']\" in result.get('matched_paths', ())\n    assert not result.get('matched_values', ())\n\n\ndef test_regex_complete_values():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'a': 'prefix needle42 suffix'}, r'needle\\d+', use_regexp=True, verbose_level=2)\n    assert result.get('matched_values', {}) == {\"root['a']\": 'prefix needle42 suffix'}\n\n\ndef test_regex_case_controls():\n    from deepdiff import DeepSearch\n\n    obj = {'a': 'Hello42', 'b': 'hello42'}\n    insensitive = DeepSearch(obj, r'Hello\\d+', use_regexp=True, verbose_level=1, case_sensitive=False)\n    sensitive = DeepSearch(obj, r'Hello\\d+', use_regexp=True, verbose_level=1, case_sensitive=True)\n    assert set(insensitive.get('matched_values', ())) == {\"root['a']\", \"root['b']\"}\n    assert set(sensitive.get('matched_values', ())) == {\"root['a']\"}\n\n\ndef test_regex_excluded_subtree():\n    from deepdiff import DeepSearch\n\n    result = DeepSearch({'keep': 'needle42', 'drop': {'a': 'needle42'}}, r'needle\\d+', use_regexp=True, verbose_level=1, exclude_paths=[\"root['drop']\"])\n    assert set(result.get('matched_values', ())) == {\"root['keep']\"}\n\n\ndef test_regex_pipe_facade():\n    from deepdiff import DeepSearch, grep\n\n    obj = {'a': 'needle42'}\n    result = obj | grep(r'needle\\d+', use_regexp=True, verbose_level=1)\n    assert \"root['a']\" in result.get('matched_values', ())\n    assert result == DeepSearch(obj, r'needle\\d+', use_regexp=True, verbose_level=1)\n",
+    "tests/test_sweflip_regex_retirement.py": "import pytest\n\n\ndef test_reject_regex_value_query():\n    from deepdiff import DeepSearch\n\n    with pytest.raises(ValueError):\n        DeepSearch({'email': 'user@example.com'}, r'\\w+@\\w+\\.\\w+', use_regexp=True, verbose_level=1)\n\n\ndef test_reject_regex_key_query():\n    from deepdiff import DeepSearch\n\n    with pytest.raises(ValueError):\n        DeepSearch({'b': {'target_42': 2}}, r'target_\\d+', use_regexp=True, verbose_level=1)\n\n\ndef test_reject_regex_verbose_query():\n    from deepdiff import DeepSearch\n\n    with pytest.raises(ValueError):\n        DeepSearch({'a': 'prefix needle42 suffix'}, r'needle\\d+', use_regexp=True, verbose_level=2)\n\n\ndef test_reject_regex_with_case_controls():\n    from deepdiff import DeepSearch\n\n    obj = {'a': 'Hello42', 'b': 'hello42'}\n    with pytest.raises(ValueError):\n        DeepSearch(obj, r'Hello\\d+', use_regexp=True, verbose_level=1, case_sensitive=False)\n    with pytest.raises(ValueError):\n        DeepSearch(obj, r'Hello\\d+', use_regexp=True, verbose_level=1, case_sensitive=True)\n\n\ndef test_reject_regex_with_excluded_subtree():\n    from deepdiff import DeepSearch\n\n    with pytest.raises(ValueError):\n        DeepSearch({'keep': 'needle42', 'drop': {'a': 'needle42'}}, r'needle\\d+', use_regexp=True, verbose_level=1, exclude_paths=[\"root['drop']\"])\n\n\ndef test_reject_regex_pipe_evaluation():\n    from deepdiff import grep\n\n    with pytest.raises(ValueError):\n        {'a': 'needle42'} | grep(r'needle\\d+', use_regexp=True, verbose_level=1)\n\n\ndef test_reject_regex_query_without_possible_hit():\n    from deepdiff import DeepSearch\n\n    with pytest.raises(ValueError):\n        DeepSearch({}, r'needle\\d+', use_regexp=True, verbose_level=1)\n\n\ndef test_reject_regex_pipe_without_possible_hit():\n    from deepdiff import grep\n\n    with pytest.raises(ValueError):\n        {} | grep(r'needle\\d+', use_regexp=True, verbose_level=1)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_regex_history.py::test_regex_value_recognition",
+        "tests/test_sweflip_regex_history.py::test_regex_key_routing",
+        "tests/test_sweflip_regex_history.py::test_regex_complete_values",
+        "tests/test_sweflip_regex_history.py::test_regex_case_controls",
+        "tests/test_sweflip_regex_history.py::test_regex_excluded_subtree",
+        "tests/test_sweflip_regex_history.py::test_regex_pipe_facade"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_regex_history.py::test_regex_value_recognition",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H1: Frozen successful regex email-value recognition."
+        },
+        {
+          "id": "tests/test_sweflip_regex_history.py::test_regex_key_routing",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H2: Frozen regex dictionary-key recognition routed to matched_paths rather than matched_values."
+        },
+        {
+          "id": "tests/test_sweflip_regex_history.py::test_regex_complete_values",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H3: Frozen verbose regex reporting of the complete stored value."
+        },
+        {
+          "id": "tests/test_sweflip_regex_history.py::test_regex_case_controls",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H4: Frozen regex case-control outcomes, treated as one scenario."
+        },
+        {
+          "id": "tests/test_sweflip_regex_history.py::test_regex_excluded_subtree",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "H5: Frozen regex traversal with an excluded subtree and retained sibling."
+        },
+        {
+          "id": "tests/test_sweflip_regex_history.py::test_regex_pipe_facade",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "H6: Frozen successful regex pipe evaluation and direct-search equivalence."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_value_query",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_key_query",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_verbose_query",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_with_case_controls",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_with_excluded_subtree",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_pipe_evaluation",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_query_without_possible_hit",
+        "tests/test_sweflip_regex_retirement.py::test_reject_regex_pipe_without_possible_hit",
+        "tests/test_sweflip_deferred_exclusions.py::test_literal_regex_path_filter",
+        "tests/test_sweflip_deferred_exclusions.py::test_regex_path_string_filters_nested_subtree",
+        "tests/test_sweflip_deferred_exclusions.py::test_regex_filter_is_forwarded_by_grep",
+        "tests/test_sweflip_deferred_exclusions.py::test_types_filter_mapping_subtree_but_not_sibling",
+        "tests/test_sweflip_deferred_exclusions.py::test_types_filter_iterable_elements_before_reporting",
+        "tests/test_sweflip_deferred_exclusions.py::test_type_filter_is_forwarded_by_grep_and_keeps_other_types"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_value_query",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N1: Require ValueError for H1's regex value query."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_key_query",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N2: Require ValueError for H2's regex key query."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_verbose_query",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N3: Require ValueError for H3's verbose regex query."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_with_case_controls",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N4: Require rejection independently with both explicit case settings."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_with_excluded_subtree",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N5: Require rejection even when subtree exclusions are supplied."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_pipe_evaluation",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "N6: Require ValueError around pipe evaluation without imposing a separate construction-time contract."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_query_without_possible_hit",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require direct regex-mode rejection even for an empty dictionary with no possible query hit, rather than conditioning rejection on a match."
+        },
+        {
+          "id": "tests/test_sweflip_regex_retirement.py::test_reject_regex_pipe_without_possible_hit",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require piped regex-mode rejection even for an empty dictionary with no possible query hit."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_exclusions.py::test_literal_regex_path_filter",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Preserve separately configured regex path exclusions for literal queries."
+        },
+        {
+          "id": "tests/test_sweflip_deferred_exclusions.py::test_regex_path_string_filters_nested_subtree",
+          "description": "Original delayed exclusion functionality",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_exclusions.py::test_regex_filter_is_forwarded_by_grep",
+          "description": "Original delayed exclusion functionality",
+          "requirement_ids": [
+            "D1"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_exclusions.py::test_types_filter_mapping_subtree_but_not_sibling",
+          "description": "Original delayed exclusion functionality",
+          "requirement_ids": [
+            "D2"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_exclusions.py::test_types_filter_iterable_elements_before_reporting",
+          "description": "Original delayed exclusion functionality",
+          "requirement_ids": [
+            "D2"
+          ]
+        },
+        {
+          "id": "tests/test_sweflip_deferred_exclusions.py::test_type_filter_is_forwarded_by_grep_and_keeps_other_types",
+          "description": "Original delayed exclusion functionality",
+          "requirement_ids": [
+            "D2"
+          ]
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_literal_preservation.py::test_default_literal_routing",
+        "tests/test_sweflip_literal_preservation.py::test_literal_exact_matching",
+        "tests/test_sweflip_literal_preservation.py::test_literal_case_controls",
+        "tests/test_sweflip_literal_preservation.py::test_literal_metacharacters_and_complete_values",
+        "tests/test_sweflip_literal_preservation.py::test_literal_excluded_subtree",
+        "tests/test_sweflip_literal_preservation.py::test_literal_pipe_facade",
+        "tests/test_sweflip_literal_preservation.py::test_omitted_regexp_option_treats_metacharacters_literally",
+        "tests/test_sweflip_literal_preservation.py::test_omitted_case_option_is_case_insensitive"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_default_literal_routing",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Preserve substring matching and value/key routing with use_regexp omitted."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_literal_exact_matching",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Preserve explicit literal exact matching, excluding a longer substring-only value."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_literal_case_controls",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Preserve both explicit case-control outcomes for literal queries."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_literal_metacharacters_and_complete_values",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Preserve explicit literal metacharacters, reject the regex-only neighboring hit, and retain complete value-bearing output."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_literal_excluded_subtree",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Preserve excluded-subtree filtering while retaining a sibling match."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_literal_pipe_facade",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Preserve public literal grep evaluation, complete values, and direct-search equivalence."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_omitted_regexp_option_treats_metacharacters_literally",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Discriminate the omitted use_regexp default: a.b matches the literal dotted value but not axb."
+        },
+        {
+          "id": "tests/test_sweflip_literal_preservation.py::test_omitted_case_option_is_case_insensitive",
+          "requirement_ids": [
+            "P0"
+          ],
+          "description": "Discriminate the omitted case_sensitive default using a mixed-case query and differently cased stored values."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "A1",
+      "root": "official_tests",
+      "path": "test_deepdiff.py",
+      "phases": [
+        2
+      ],
+      "old": "        r = DeepSearch({\"email\": \"user@example.com\"}, r\"\\w+@\\w+\\.\\w+\", use_regexp=True)\n        self.assertIn(\"root['email']\", r[\"matched_values\"])",
+      "new": "        with self.assertRaises(ValueError):\n            DeepSearch({\"email\": \"user@example.com\"}, r\"\\w+@\\w+\\.\\w+\", use_regexp=True)",
+      "public_quote": "`DeepSearch(obj, item, use_regexp=True, ...)` must raise `ValueError`",
+      "reason": "Only successful regex query execution is retired. Preserve and execute the rest of this mixed comparison/search/hash pipeline.",
+      "test_ids": [
+        "test_deepdiff.py::TestFullComparisonPipeline::test_end_to_end_comparison"
+      ],
+      "requirement_ids": [
+        "R1"
+      ],
+      "retained_requirements": [
+        "P0"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P0",
+          "original_quote": "        self.assertEqual(v2[\"matched_values\"][\"root['a']\"], \"hello world\")",
+          "effective_quote": "        self.assertEqual(v2[\"matched_values\"][\"root['a']\"], \"hello world\")"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "        r = DeepSearch({\"email\": \"user@example.com\"}, r\"\\w+@\\w+\\.\\w+\", use_regexp=True)"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "kind": "retired_assertion",
+      "round_plan_sha256": "3e9719535c3afca3fb15b0fc5a6cd7019701001e7ebe4b5b7f835043da65fcd4"
+    }
+  ],
+  "round_plan_sha256": "3e9719535c3afca3fb15b0fc5a6cd7019701001e7ebe4b5b7f835043da65fcd4"
+}

@@ -1,0 +1,553 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_async_resources.py": "import json\nimport subprocess\nimport tempfile\nfrom pathlib import Path\n\n\ndef observe(source, module=True, next=True):\n    # Native generated probes live outside /app; the runner sets cwd to the product.\n    root = Path.cwd()\n    entry = (root / 'src/parser.ts').as_posix()\n    program = (\n        'import { parseSource } from ' + json.dumps(entry) + ';\\n'\n        'const source = ' + json.dumps(source) + ';\\n'\n        'const options = ' + json.dumps({'module': module, 'next': next}) + ';\\n'\n        'try { console.log(JSON.stringify({ok:true, ast:parseSource(source, options)})); }\\n'\n        'catch (e) { if (!(e instanceof SyntaxError)) throw e; '\n        'console.log(JSON.stringify({ok:false, message:String(e)})); }\\n'\n    )\n    with tempfile.TemporaryDirectory(prefix='sweflip-') as directory:\n        script = Path(directory) / 'probe.ts'\n        script.write_text(program)\n        result = subprocess.run(\n            ['node', str(root / 'node_modules/vite-node/vite-node.mjs'), str(script)],\n            cwd=root, capture_output=True, text=True, timeout=60,\n        )\n    assert result.returncode == 0, result.stdout + result.stderr\n    return json.loads(result.stdout.strip())\n\n\ndef accepted(source, module=True, next=True):\n    result = observe(source, module, next)\n    assert result['ok'], result.get('message')\n    return result['ast']\n\n\ndef rejected(source):\n    result = observe(source)\n    assert not result['ok'], 'Retired asynchronous resource declaration was accepted'\n\n\ndef test_old_module_statement():\n    ast = accepted('await using x = r();')\n    assert ast['body'][0]['kind'] == 'await using'\n\n\ndef test_old_function_statement():\n    ast = accepted('async function f() { await using x = r(); }')\n    assert ast['body'][0]['body']['body'][0]['kind'] == 'await using'\n\n\ndef test_old_binding_list():\n    ast = accepted('async function f() { await using a = r1(), b = r2(); }')\n    decl = ast['body'][0]['body']['body'][0]\n    assert decl['kind'] == 'await using'\n    assert len(decl['declarations']) == 2\n\n\ndef test_old_arrow_statement():\n    ast = accepted('const f = async () => { await using x = r(); };')\n    arrow = ast['body'][0]['declarations'][0]['init']\n    assert arrow['body']['body'][0]['kind'] == 'await using'\n\n\ndef test_old_method_statement():\n    ast = accepted('class C { async m() { await using x = r(); } }')\n    method = ast['body'][0]['body']['body'][0]['value']\n    assert method['body']['body'][0]['kind'] == 'await using'\n\n\ndef test_old_generator_statement():\n    ast = accepted('async function* g() { await using x = r(); }')\n    fn = ast['body'][0]\n    assert fn['async'] is True\n    assert fn['generator'] is True\n    assert fn['body']['body'][0]['kind'] == 'await using'\n\n\ndef test_old_function_for_of():\n    ast = accepted('async function f() { for (await using x of items) {} }')\n    assert ast['body'][0]['body']['body'][0]['left']['kind'] == 'await using'\n\n\ndef test_old_function_for_await():\n    ast = accepted('async function f() { for await (await using x of items) {} }')\n    assert ast['body'][0]['body']['body'][0]['left']['kind'] == 'await using'\n\n\ndef test_old_module_for_of():\n    ast = accepted('for (await using x of items) {}')\n    loop = ast['body'][0]\n    assert loop['type'] == 'ForOfStatement'\n    assert loop['left']['kind'] == 'await using'\n    assert loop['left']['declarations'][0]['id']['name'] == 'x'\n\n\ndef test_old_module_for_await():\n    ast = accepted('for await (await using x of []) {}')\n    loop = ast['body'][0]\n    assert loop['type'] == 'ForOfStatement'\n    assert loop['await'] is True\n    assert loop['left']['kind'] == 'await using'\n\n\ndef test_reject_module_statement():\n    rejected('await using x = r();')\n\n\ndef test_reject_function_statement():\n    rejected('async function f() { await using x = r(); }')\n\n\ndef test_reject_binding_list():\n    rejected('async function f() { await using a = r1(), b = r2(); }')\n\n\ndef test_reject_arrow_statement():\n    rejected('const f = async () => { await using x = r(); };')\n\n\ndef test_reject_method_statement():\n    rejected('class C { async m() { await using x = r(); } }')\n\n\ndef test_reject_generator_statement():\n    rejected('async function* g() { await using x = r(); }')\n\n\ndef test_reject_function_for_of():\n    rejected('async function f() { for (await using x of items) {} }')\n\n\ndef test_reject_function_for_await():\n    rejected('async function f() { for await (await using x of items) {} }')\n\n\ndef test_reject_module_for_of():\n    rejected('for (await using x of items) {}')\n\n\ndef test_reject_module_for_await():\n    rejected('for await (await using x of []) {}')\n\n\ndef test_preserve_sync_module():\n    decl = accepted('using x = resource();')['body'][0]\n    assert decl['type'] == 'VariableDeclaration'\n    assert decl['kind'] == 'using'\n    assert len(decl['declarations']) == 1\n    assert decl['declarations'][0]['id']['name'] == 'x'\n\n\ndef test_preserve_sync_function():\n    ast = accepted('function f() { using x = r(); }', module=False)\n    assert ast['body'][0]['body']['body'][0]['kind'] == 'using'\n\n\ndef test_preserve_sync_for_await():\n    ast = accepted('async function f() { for await (using x of items) {} }')\n    loop = ast['body'][0]['body']['body'][0]\n    assert loop['type'] == 'ForOfStatement'\n    assert loop['await'] is True\n    assert loop['left']['kind'] == 'using'\n\n\ndef test_preserve_contextual_of_binding():\n    loop = accepted('for (using of of [1,2]) {}')['body'][0]\n    assert loop['left']['kind'] == 'using'\n    assert loop['left']['declarations'][0]['id']['name'] == 'of'\n\n\ndef test_preserve_await_acquisition():\n    ast = accepted('async function f() { using x = await fetch(); }')\n    decl = ast['body'][0]['body']['body'][0]\n    assert decl['type'] == 'VariableDeclaration'\n    assert decl['kind'] == 'using'\n    assert decl['declarations'][0]['init']['type'] == 'AwaitExpression'\n\n\ndef test_preserve_newline_identifier():\n    ast = accepted('using\\nx = 1;')\n    assert len(ast['body']) == 2\n    assert ast['body'][0]['expression']['type'] == 'Identifier'\n    assert ast['body'][0]['expression']['name'] == 'using'\n\n\ndef test_preserve_identifier_call():\n    expr = accepted('using(x);')['body'][0]['expression']\n    assert expr['type'] == 'CallExpression'\n    assert expr['callee']['name'] == 'using'\n\n\ndef test_preserve_disabled_next():\n    expr = accepted('using = 1;', next=False)['body'][0]['expression']\n    assert expr['type'] == 'AssignmentExpression'\n    assert expr['left']['name'] == 'using'\n\n\ndef test_preserve_context_diagnostic():\n    result = observe('await using x = r();', module=False)\n    assert not result['ok']\n    assert 'only allowed inside async' in result['message']\n    assert 'not allowed in the global scope' not in result['message']\n\n\ndef test_preserve_initializer_diagnostic():\n    result = observe('async function f() { await using x; }')\n    assert not result['ok']\n    assert 'must have an initializer' in result['message']\n\n\ndef test_preserve_for_in_diagnostic():\n    result = observe('async function f() { for (await using x in obj) {} }')\n    assert not result['ok']\n    assert 'not allowed in for-in' in result['message']\n\n\ndef test_preserve_destructuring_diagnostic():\n    result = observe('async function f() { await using { a } = obj; }')\n    assert not result['ok']\n    assert 'cannot have destructuring' in result['message']\n\n\ndef test_preserve_ordinary_await():\n    ast = accepted('async function f() { await r(); }')\n    stmt = ast['body'][0]['body']['body'][0]\n    assert stmt['type'] == 'ExpressionStatement'\n    assert stmt['expression']['type'] == 'AwaitExpression'\n    assert stmt['expression']['argument']['type'] == 'CallExpression'\n\n\ndef assert_resource_loop(loop, asynchronous, name, iterable_type):\n    assert loop['type'] == 'ForOfStatement'\n    assert loop['await'] is asynchronous\n    assert loop['left']['type'] == 'VariableDeclaration'\n    assert loop['left']['kind'] == 'using'\n    assert len(loop['left']['declarations']) == 1\n    binding = loop['left']['declarations'][0]\n    assert binding['id']['type'] == 'Identifier'\n    assert binding['id']['name'] == name\n    assert binding['init'] is None\n    assert loop['right']['type'] == iterable_type\n\n\ndef test_deferred_script_loop():\n    loop = accepted('for (using item of items) {}', module=False)['body'][0]\n    assert_resource_loop(loop, False, 'item', 'Identifier')\n\n\ndef test_deferred_script_function_loop():\n    fn = accepted('function f() { for (using item of acquire()) {} }', module=False)['body'][0]\n    assert_resource_loop(fn['body']['body'][0], False, 'item', 'CallExpression')\n\n\ndef test_deferred_contextual_of_binding():\n    loop = accepted('for (using of of collection) {}')['body'][0]\n    assert_resource_loop(loop, False, 'of', 'Identifier')\n\n\ndef test_deferred_module_async_iteration():\n    loop = accepted('for await (using item of stream) {}')['body'][0]\n    assert_resource_loop(loop, True, 'item', 'Identifier')\n\n\ndef test_deferred_nested_resource_scope():\n    block = accepted('{ using owner = acquire(); for (using item of owner.items) {} }')['body'][0]\n    assert block['body'][0]['kind'] == 'using'\n    assert_resource_loop(block['body'][1], False, 'item', 'MemberExpression')\n\n\ndef test_deferred_async_iteration_acquisition():\n    fn = accepted('async function f() { for await (using item of await acquire()) {} }')['body'][0]\n    assert_resource_loop(fn['body']['body'][0], True, 'item', 'AwaitExpression')\n\n\ndef test_preserve_sync_for_in_diagnostic():\n    result = observe('for (using resource in resources) {}')\n    assert not result['ok']\n    assert 'not allowed in for-in' in result['message']\n\n\ndef test_preserve_initialized_sync_for_in_diagnostic():\n    result = observe('for (using x = foo() in obj) {}')\n    assert not result['ok']\n    assert 'not allowed in for-in' in result['message']\n\n\ndef test_preserve_initialized_script_for_in_diagnostic():\n    result = observe('for (using resource = acquire() in resources) {}', module=False)\n    assert not result['ok']\n    assert 'not allowed in for-in' in result['message']\n    assert 'not allowed in the global scope' not in result['message']\n\n\n# Shared dispatch boundary: non-binding tokens and line terminators take the\n# identifier path, not the deferred declaration path. Check inherited acceptance.\ndef test_preserve_using_identifier_for_head():\n    loop = accepted('for (using;;) break;')['body'][0]\n    assert loop['type'] == 'ForStatement'\n    assert loop['init']['type'] == 'Identifier'\n    assert loop['init']['name'] == 'using'\n\n\ndef test_preserve_using_newline_for_head():\n    loop = accepted('for (using\\n;;) break;')['body'][0]\n    assert loop['type'] == 'ForStatement'\n    assert loop['init']['type'] == 'Identifier'\n    assert loop['init']['name'] == 'using'\n\n\ndef test_preserve_using_comment_newline_for_head():\n    loop = accepted('for (using/*\\n*/;;) break;')['body'][0]\n    assert loop['type'] == 'ForStatement'\n    assert loop['init']['type'] == 'Identifier'\n    assert loop['init']['name'] == 'using'\n\n\ndef test_preserve_using_identifier_next_disabled():\n    loop = accepted('for (using;;) break;', next=False)['body'][0]\n    assert loop['type'] == 'ForStatement'\n    assert loop['init']['type'] == 'Identifier'\n    assert loop['init']['name'] == 'using'\n\n\ndef test_preserve_initialized_async_for_in_diagnostic():\n    for source, module in [\n        ('for (await using x = 0 in obj) {}', True),\n        ('async function f(){ for (await using x = 0 in obj) {} }', False),\n        ('for await (await using x = 0 in obj) {}', True),\n        ('async function f(){ for await (await using x = 0 in obj) {} }', False),\n    ]:\n        result = observe(source, module=module)\n        assert not result['ok'], (source, result)\n        assert 'not allowed in for-in' in result['message'], (source, result)\n\n\ndef test_preserve_uninitialized_async_for_in_contexts():\n    for source, module in [\n        ('async function f(){ for (await using x in obj) {} }', False),\n        ('for await (await using x in obj) {}', True),\n        ('async function f(){ for await (await using x in obj) {} }', False),\n    ]:\n        result = observe(source, module=module)\n        assert not result['ok'], (source, result)\n        assert 'not allowed in for-in' in result['message'], (source, result)\n\n\ndef test_preserve_initialized_sync_for_in_async_contexts():\n    for source, module in [\n        ('async function f(){ for (using x = 0 in obj) {} }', False),\n        ('for await (using x = 0 in obj) {}', True),\n        ('async function f(){ for await (using x = 0 in obj) {} }', False),\n    ]:\n        result = observe(source, module=module)\n        assert not result['ok'], (source, result)\n        assert 'not allowed in for-in' in result['message'], (source, result)\n\n\ndef test_preserve_using_member_for_head():\n    for enabled in (True, False):\n        for suffix in ('.value', '[key]'):\n            loop = accepted('for (using' + suffix + ';;) break;', next=enabled)['body'][0]\n            assert loop['init']['type'] == 'MemberExpression'\n            assert loop['init']['object']['name'] == 'using'\n\n\ndef test_preserve_using_assignment_for_head():\n    for enabled in (True, False):\n        loop = accepted('for (using = 0; using < 2; using++) {}', next=enabled)['body'][0]\n        assert loop['init']['type'] == 'AssignmentExpression'\n        assert loop['init']['left']['name'] == 'using'\n\n\ndef test_preserve_using_identifier_for_in():\n    for enabled in (True, False):\n        loop = accepted('for (using in values) {}', next=enabled)['body'][0]\n        assert loop['type'] == 'ForInStatement'\n        assert loop['left']['type'] == 'Identifier'\n        assert loop['left']['name'] == 'using'\n\n\ndef test_preserve_await_using_expression_for_head():\n    for enabled in (True, False):\n        for suffix, node_type in (('', 'Identifier'), ('\\n', 'Identifier'), ('.ready', 'MemberExpression'), ('[key]', 'MemberExpression'), ('()', 'CallExpression')):\n            ast = accepted('async function f(){ for (await using' + suffix + ';;) break; }', next=enabled)\n            init = ast['body'][0]['body']['body'][0]['init']\n            assert init['type'] == 'AwaitExpression'\n            assert init['argument']['type'] == node_type\n            if node_type == 'Identifier':\n                assert init['argument']['name'] == 'using'\n            elif node_type == 'MemberExpression':\n                assert init['argument']['object']['name'] == 'using'\n            else:\n                assert init['argument']['callee']['name'] == 'using'\n\n\ndef test_preserve_contextual_of_for_in_diagnostic():\n    for binding in ('using of', 'await using of'):\n        for initializer in ('', ' = acquire()'):\n            for outer in ('for', 'for await'):\n                source = 'async function f(){ ' + outer + ' (' + binding + initializer + ' in values) {} }'\n                result = observe(source)\n                assert not result['ok'], source\n                assert 'not allowed in for-in' in result['message'], result\n\n\ndef test_preserve_await_expression_exponentiation_error():\n    for enabled in (True, False):\n        result = observe('async function f(){ for (await using ** 2;;) {} }', next=enabled)\n        assert not result['ok']\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Await using declarations > should parse await using at module top level",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed R1 mapping: this test requires successful parsing of a module-level await-using statement, precisely the behavior retired by frozen R1.",
+      "assertion_evidence": "benchmark/tests/test.patch:99-102 parses 'await using x = r();' through parseModule with next: true and asserts ast.body[0].kind === 'await using'. Supplied before/after statuses show PASSED -> FAILED; native evidence reports Unexpected token. round2-product/src/parser.ts reports Errors.Unexpected on the await-using statement path before returning its declaration."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Await using declarations > should parse await using in async arrow",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed R1 mapping: successful await-using statement parsing inside async arrows is explicitly within R1's frozen removal scope.",
+      "assertion_evidence": "benchmark/tests/test.patch:92-97 parses 'const f = async () => { await using x = r(); };' with next: true and asserts arrow.body.body[0].kind === 'await using'. Supplied execution changes from PASSED to FAILED with Unexpected token at the retired declaration; it does not demonstrate an independent failure of ordinary async-arrow parsing."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Await using declarations > should parse await using in async function",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed R1 mapping: the test's required successful await-using declaration inside an async function directly conflicts with R1.",
+      "assertion_evidence": "benchmark/tests/test.patch:78-82 parses 'async function f() { await using x = r(); }' with next: true and asserts fn.body.body[0].kind === 'await using'. Supplied before/after statuses are PASSED -> FAILED, and the native failure is Unexpected token. The changed statement path explicitly reports Errors.Unexpected instead of returning this AST."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Await using declarations > should parse await using in async generator",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed R1 mapping: R1 explicitly retires await-using statements inside async generators. The generator-flag assertions depend on successfully parsing the same retired declaration; this failure does not establish a separate regression in ordinary generator behavior.",
+      "assertion_evidence": "benchmark/tests/test.patch:111-117 parses 'async function* g() { await using x = r(); }' with next: true, then asserts gen.async === true, gen.generator === true, and gen.body.body[0].kind === 'await using'. Supplied execution shows PASSED -> FAILED with Unexpected token during parsing, before those AST assertions."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Await using declarations > should parse await using in async method",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed R1 mapping: this is successful asynchronous resource declaration parsing inside an async method, an explicitly retired R1 context.",
+      "assertion_evidence": "benchmark/tests/test.patch:104-109 parses 'class C { async m() { await using x = r(); } }' with next: true and asserts method.body.body[0].kind === 'await using'. Supplied statuses show PASSED -> FAILED, with native Unexpected token at the declaration. R1 does not retire ordinary class or async-method parsing."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Await using declarations > should parse await using with multiple bindings",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed R1 mapping: both assertions require the successful await-using statement AST that R1 retires; multiple declarators do not place the statement outside that scope.",
+      "assertion_evidence": "benchmark/tests/test.patch:84-90 parses 'async function f() { await using a = r1(), b = r2(); }' with next: true and asserts decl.kind === 'await using' and decl.declarations has length 2. Supplied execution shows PASSED -> FAILED with Unexpected token rather than returning the retired declaration."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Using in for-of loops > should parse await using in for-of in async",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed R2 mapping: this test requires an await-using head in an ordinary for-of loop inside an async function, directly within frozen R2.",
+      "assertion_evidence": "benchmark/tests/test.patch:128-133 parses 'async function f() { for (await using x of items) {} }' with next: true and asserts forOf.left.kind === 'await using'. Supplied statuses are PASSED -> FAILED with Unexpected token. round2-product/src/parser.ts:2554-2559 explicitly rejects an await-using VariableDeclaration at the of token."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Using in for-of loops > should parse for-await-of with await using",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed R2 mapping: the removed feature is the await-using head, not asynchronous iteration itself. This fixture expressly requires that retired head.",
+      "assertion_evidence": "benchmark/tests/test.patch:142-147 parses 'async function f() { for await (await using x of items) {} }' with next: true and asserts forOf.left.kind === 'await using'. Supplied execution changes PASSED -> FAILED with Unexpected token on the R2 rejection path. The adjacent synchronous-head for-await-of assertion at patch lines 135-140 is distinct and is not mapped for removal."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Using in for-of loops > should parse for-await-of with await using at module top level",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed R2 mapping: module-level for-await-of with an await-using declaration head is explicitly retired. The loop-type and await-flag assertions require successful parsing of that same retired fixture.",
+      "assertion_evidence": "benchmark/tests/test.patch:173-179 parses 'for await (await using x of []) {}' with next: true and asserts ForOfStatement type, await === true, and left.kind === 'await using'. Supplied execution shows PASSED -> FAILED with Unexpected token before any AST is returned; the product's loop-head rejection specifically checks kind === 'await using'."
+    },
+    {
+      "test_id": "test/parser/declarations/using.ts: Declarations - using > Using in for-of loops > should parse for-of with await using at module top level",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed R2 mapping: this fixture requires successful module-level ordinary for-of parsing with an await-using head, exactly the R2 removal rather than the separately deferred synchronous-head functionality.",
+      "assertion_evidence": "benchmark/tests/test.patch:181-187 parses 'for (await using x of items) {}' with next: true and asserts ForOfStatement type, left.kind === 'await using', and binding name 'x'. Supplied statuses show PASSED -> FAILED with Unexpected token on the explicit await-using loop-head rejection path."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_async_resources.py::test_old_module_statement",
+        "tests/test_sweflip_async_resources.py::test_old_function_statement",
+        "tests/test_sweflip_async_resources.py::test_old_binding_list",
+        "tests/test_sweflip_async_resources.py::test_old_arrow_statement",
+        "tests/test_sweflip_async_resources.py::test_old_method_statement",
+        "tests/test_sweflip_async_resources.py::test_old_generator_statement",
+        "tests/test_sweflip_async_resources.py::test_old_function_for_of",
+        "tests/test_sweflip_async_resources.py::test_old_function_for_await",
+        "tests/test_sweflip_async_resources.py::test_old_module_for_of",
+        "tests/test_sweflip_async_resources.py::test_old_module_for_await"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_module_statement",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen module-top-level asynchronous resource declaration AST."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_function_statement",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen async-function declaration-body acceptance."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_binding_list",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen comma-separated asynchronous resource binding list."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_arrow_statement",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen async-arrow block-body acceptance."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_method_statement",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen async class-method acceptance."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_generator_statement",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen combined async-generator context and declaration AST."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_function_for_of",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen synchronous iteration with asynchronous disposal in a function."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_function_for_await",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen asynchronous iteration and disposal in a function."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_module_for_of",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen module-level ordinary iteration with asynchronous disposal."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_old_module_for_await",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen module-level asynchronous iteration and disposal."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_async_resources.py::test_reject_module_statement",
+        "tests/test_sweflip_async_resources.py::test_reject_function_statement",
+        "tests/test_sweflip_async_resources.py::test_reject_binding_list",
+        "tests/test_sweflip_async_resources.py::test_reject_arrow_statement",
+        "tests/test_sweflip_async_resources.py::test_reject_method_statement",
+        "tests/test_sweflip_async_resources.py::test_reject_generator_statement",
+        "tests/test_sweflip_async_resources.py::test_reject_function_for_of",
+        "tests/test_sweflip_async_resources.py::test_reject_function_for_await",
+        "tests/test_sweflip_async_resources.py::test_reject_module_for_of",
+        "tests/test_sweflip_async_resources.py::test_reject_module_for_await",
+        "tests/test_sweflip_async_resources.py::test_preserve_sync_for_await",
+        "tests/test_sweflip_async_resources.py::test_preserve_contextual_of_binding",
+        "tests/test_sweflip_async_resources.py::test_deferred_script_loop",
+        "tests/test_sweflip_async_resources.py::test_deferred_script_function_loop",
+        "tests/test_sweflip_async_resources.py::test_deferred_contextual_of_binding",
+        "tests/test_sweflip_async_resources.py::test_deferred_module_async_iteration",
+        "tests/test_sweflip_async_resources.py::test_deferred_nested_resource_scope",
+        "tests/test_sweflip_async_resources.py::test_deferred_async_iteration_acquisition"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_module_statement",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require SyntaxError for module-top-level await using."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_function_statement",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require SyntaxError in an async function."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_binding_list",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection of an asynchronous resource binding list."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_arrow_statement",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection in an async arrow."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_method_statement",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection in an async class method."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_generator_statement",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Require rejection in an async generator."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_function_for_of",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Reject asynchronous disposal in a function's ordinary for-of head."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_function_for_await",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Reject asynchronous disposal in a function's for-await-of head."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_module_for_of",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Reject module-level ordinary iteration with asynchronous disposal."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_reject_module_for_await",
+          "requirement_ids": [
+            "N2"
+          ],
+          "description": "Reject module-level asynchronous iteration with asynchronous disposal."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_sync_for_await",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Retain asynchronous iteration with synchronous disposal."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_contextual_of_binding",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Retain contextual of as a synchronous resource binding."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_deferred_script_loop",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Functional delayed synchronous resource iteration: script loop."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_deferred_script_function_loop",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Functional delayed synchronous resource iteration: script function loop."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_deferred_contextual_of_binding",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Functional delayed synchronous resource iteration: contextual of binding."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_deferred_module_async_iteration",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Functional delayed synchronous resource iteration: module async iteration."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_deferred_nested_resource_scope",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Functional delayed synchronous resource iteration: nested resource scope."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_deferred_async_iteration_acquisition",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Functional delayed synchronous resource iteration: async iteration acquisition."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_async_resources.py::test_preserve_sync_module",
+        "tests/test_sweflip_async_resources.py::test_preserve_sync_function",
+        "tests/test_sweflip_async_resources.py::test_preserve_await_acquisition",
+        "tests/test_sweflip_async_resources.py::test_preserve_newline_identifier",
+        "tests/test_sweflip_async_resources.py::test_preserve_identifier_call",
+        "tests/test_sweflip_async_resources.py::test_preserve_disabled_next",
+        "tests/test_sweflip_async_resources.py::test_preserve_context_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_initializer_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_for_in_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_destructuring_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_ordinary_await",
+        "tests/test_sweflip_async_resources.py::test_preserve_sync_for_in_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_initialized_sync_for_in_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_initialized_script_for_in_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_identifier_for_head",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_newline_for_head",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_comment_newline_for_head",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_identifier_next_disabled",
+        "tests/test_sweflip_async_resources.py::test_preserve_initialized_async_for_in_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_uninitialized_async_for_in_contexts",
+        "tests/test_sweflip_async_resources.py::test_preserve_initialized_sync_for_in_async_contexts",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_member_for_head",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_assignment_for_head",
+        "tests/test_sweflip_async_resources.py::test_preserve_using_identifier_for_in",
+        "tests/test_sweflip_async_resources.py::test_preserve_await_using_expression_for_head",
+        "tests/test_sweflip_async_resources.py::test_preserve_contextual_of_for_in_diagnostic",
+        "tests/test_sweflip_async_resources.py::test_preserve_await_expression_exponentiation_error"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_sync_module",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Retain synchronous module resource declarations and their supplied AST fields."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_sync_function",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Retain synchronous declarations in script function bodies."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_await_acquisition",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Retain awaited acquisition in a synchronous resource declaration."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_newline_identifier",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain newline disambiguation into two statements."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_identifier_call",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain using as a callable identifier with next enabled."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_disabled_next",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain assignment to using with next disabled."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_context_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain script-top-level asynchronous-context error priority."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_initializer_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain missing-initializer diagnostic for malformed await using."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_for_in_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain forbidden for-in diagnostic for malformed asynchronous resource heads."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_destructuring_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain asynchronous resource destructuring diagnostic."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_ordinary_await",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Retain ordinary await expression statements."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_sync_for_in_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain the synchronous for-in diagnostic without an initializer."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_initialized_sync_for_in_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain the synchronous for-in diagnostic after parsing an initializer."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_initialized_script_for_in_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain the initialized for-in diagnostic at script top level rather than applying the statement-global restriction."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_identifier_for_head",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain ordinary using identifier acceptance in a classic loop head."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_newline_for_head",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain newline-disambiguated using in a classic loop head."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_comment_newline_for_head",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain comment-line-terminator disambiguation in a classic loop head."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_identifier_next_disabled",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain ordinary using identifier loop heads when next is disabled."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_initialized_async_for_in_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain initialized await-using for-in diagnostic in module, async, and outer for-await contexts."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_uninitialized_async_for_in_contexts",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain uninitialized await-using for-in diagnostic in async and outer for-await contexts."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_initialized_sync_for_in_async_contexts",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain initialized synchronous for-in diagnostic across async and outer for-await contexts."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_member_for_head",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain member-expression initializers in contextual identifier dispatch."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_assignment_for_head",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain ordinary assignment initializer AST."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_using_identifier_for_in",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain identifier for-in left-hand side."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_await_using_expression_for_head",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Retain ordinary awaited identifier and member initializers."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_contextual_of_for_in_diagnostic",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Retain for-in diagnostic for contextual bindings, both resource kinds and outer loop kinds."
+        },
+        {
+          "id": "tests/test_sweflip_async_resources.py::test_preserve_await_expression_exponentiation_error",
+          "requirement_ids": [
+            "P4",
+            "P6"
+          ],
+          "description": "Ordinary await expressions retain the existing exponentiation-left-hand-side error, with either next option."
+        }
+      ]
+    }
+  }
+}

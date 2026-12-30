@@ -1,0 +1,1176 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# PipelineDP\n\nBuild `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets. The library encapsulates the complexities of differential privacy — noise injection, privacy budget accounting, and contribution bounding — behind a pipeline-oriented API that supports pluggable processing backends.\n\n## Dependencies\n\nThe environment is **offline**: every dependency below is **already installed**, and the project is\ninstalled for you by a `setup.sh` (at the repo root) that runs offline. **Do not install anything**\nand do not attempt any network access — there is none.\n\nRuntime dependencies (pre-installed):\n\n- `python-dp` (PyDP) >= 1.1.5 — Google's C++ differential privacy library with Python bindings. Provides the core noise generation primitives (Laplace/Gaussian mechanisms via `pydp.algorithms.laplace.BoundedMean` etc.) and partition selection strategies (`pydp.algorithms.partition_selection`).\n- `numpy` >= 1.20.1\n- `scipy` >= 1.7.3\n- `dill` >= 0.3.7\n\nOptional-backend dependencies, also pre-installed so the Apache Beam and Apache Spark backends work\nout of the box: `apache-beam`, `pyspark` (plus `pandas` for the Spark DataFrame API), and\n`dp-accounting` (used by `PLDBudgetAccountant`). The Python runtime is 3.11.\n\n## Overview\n\nThe library's core workflow:\n\n1. Create a **budget accountant** that tracks the total privacy budget (epsilon, delta).\n2. Create a **pipeline backend** (e.g., `LocalBackend` for in-memory processing).\n3. Create a **`DPEngine`** with the accountant and backend.\n4. Call `engine.aggregate()` with parameters specifying which DP metrics to compute, contribution bounds, and noise type. This builds a lazy computation graph.\n5. Call `accountant.compute_budgets()` to finalize budget distribution.\n6. Materialize results by iterating the returned collection. Each element is `(partition_key, MetricsTuple)` where `MetricsTuple` is a named tuple with fields corresponding to the requested metrics.\n\n## Top-level exports\n\nThe package `pipeline_dp` re-exports these from its `__init__.py`:\n\n- `DPEngine`, `AggregateParams`, `SelectPartitionsParams`, `AddDPNoiseParams`\n- `CountParams`, `SumParams`, `MeanParams`, `VarianceParams`, `PrivacyIdCountParams`\n- `CalculatePrivateContributionBoundsParams`, `PrivateContributionBounds`\n- `Metrics`, `NoiseKind`, `PartitionSelectionStrategy`\n- `NaiveBudgetAccountant`, `PLDBudgetAccountant`, `BudgetAccountant`\n- `DataExtractors`, `PreAggregateExtractors`\n- `PipelineBackend`, `LocalBackend`, `SparkRDDBackend`, `BeamBackend`\n- `ExplainComputationReport`\n\n## DPEngine (`pipeline_dp.dp_engine`)\n\n`DPEngine(budget_accountant, backend)` — the central orchestrator for DP aggregations.\n\n### `aggregate(col, params, data_extractors, public_partitions=None, out_explain_computation_report=None)`\n\nComputes DP aggregate metrics. The pipeline:\n1. Extracts `(privacy_id, partition_key, value)` from each element using `data_extractors`.\n2. If `public_partitions` is provided and `params.public_partitions_already_filtered` is False, drops records whose partition key is not in `public_partitions`.\n3. Unless `params.contribution_bounds_already_enforced` is True, applies contribution bounding:\n   - **Cross-partition bounding**: samples at most `max_partitions_contributed` partitions per privacy ID.\n   - **Per-partition bounding**: samples at most `max_contributions_per_partition` records per (privacy_id, partition_key).\n   - If `max_contributions` is set instead, samples at most that many total records per privacy ID across all partitions.\n4. Creates accumulators via a `CompoundCombiner` and merges them per partition key.\n5. If `public_partitions` is provided, adds empty accumulators for missing public partitions.\n6. If no public partitions and `post_aggregation_thresholding` is False, performs private partition selection using the strategy in `params.partition_selection_strategy`.\n7. Computes DP metrics by adding calibrated noise to each accumulator.\n8. If `post_aggregation_thresholding` is True, drops partitions whose noised `privacy_id_count` is below the threshold (partitions that don't survive have `privacy_id_count` set to `None`). The keep/drop decision is made by a `ThresholdingMechanism` built for the aggregation's `noise_kind`.\n\nReturns a collection of `(partition_key, MetricsTuple)`. `MetricsTuple` is a `collections.namedtuple` whose fields are the lowercase metric names (e.g., `count`, `sum`, `mean`, `variance`, `privacy_id_count`).\n\n### `select_partitions(col, params, data_extractors)`\n\nSelects partition keys in a differentially private manner without computing metrics. Applies cross-partition contribution bounding, then uses partition selection (the strategy from `params.partition_selection_strategy`) to decide which partitions to keep. Returns a collection of partition keys (not tuples).\n\n### `add_dp_noise(col, params, out_explain_computation_report=None)`\n\nAdds DP noise to pre-aggregated data. `col` is a collection of `(partition_key, value)`. Does **not** apply contribution bounding — the caller must ensure sensitivities are correct. If `params.output_noise_stddev` is True, returns `(partition_key, DpNoiseAdditionResult)` where `DpNoiseAdditionResult` is a named tuple with fields `noised_value` and `noise_stddev`. Otherwise returns `(partition_key, noised_value)`.\n\n`DpNoiseAdditionResult` is importable from `pipeline_dp.dp_engine`; it is a named tuple exposing exactly two fields in this order: `noised_value` then `noise_stddev` (so `r._fields == (\"noised_value\", \"noise_stddev\")`).\n\n### `explain_computations_report()`\n\nReturns a list of report strings, one per `aggregate()` call made on this engine.\n\n### `calculate_private_contribution_bounds(col, params, data_extractors, partitions, partitions_already_filtered=False)`\n\nExperimental. Uses the exponential mechanism to privately choose `max_partitions_contributed`. Returns a 1-element collection of `PrivateContributionBounds`.\n\n## AggregateParams (`pipeline_dp.aggregate_params`)\n\n`@dataclass` specifying aggregation parameters. Key fields:\n\n- `metrics: list[Metric]` — which metrics to compute (required, non-empty).\n- `max_partitions_contributed: int` — max partitions one privacy ID can contribute to.\n- `max_contributions_per_partition: int` — max records per (privacy_id, partition).\n- `max_contributions: int` — alternative to the above two; total records per privacy ID. **Mutually exclusive** with `max_partitions_contributed`/`max_contributions_per_partition` — setting both raises `ValueError`.\n- `min_value, max_value: float` — per-contribution value clipping range. Required for SUM, MEAN, VARIANCE.\n- `min_sum_per_partition, max_sum_per_partition: float` — alternative per-partition sum clipping. When set, the sum of all contributions from one privacy ID to one partition is clipped to this range instead of clipping individual values.\n- `noise_kind: NoiseKind` — LAPLACE or GAUSSIAN. Gaussian requires `delta > 0`.\n- `partition_selection_strategy: PartitionSelectionStrategy` — used when no public partitions are provided.\n- `post_aggregation_thresholding: bool` — if True, drops partitions with low noised privacy_id_count. Requires `PRIVACY_ID_COUNT` in metrics.\n- `contribution_bounds_already_enforced: bool` — if True, skips contribution bounding.\n- `public_partitions_already_filtered: bool` — if True, skips partition filtering.\n- `budget_weight: float` — relative weight for budget allocation (default 1).\n- `custom_combiners` — for user-defined combiners.\n\nValidation in `__post_init__`:\n- `metrics` must be non-empty.\n- `max_contributions` and `max_partitions_contributed` cannot both be set.\n- SUM/MEAN/VARIANCE require value bounds (`min_value`/`max_value` or `min_sum_per_partition`/`max_sum_per_partition`).\n\n## Other parameter classes\n\n- `SelectPartitionsParams(max_partitions_contributed, partition_selection_strategy=TRUNCATED_GEOMETRIC, pre_threshold=None, budget_weight=1, contribution_bounds_already_enforced=False)` — for `select_partitions()`.\n- `AddDPNoiseParams(noise_kind, l0_sensitivity, linf_sensitivity, l1_sensitivity=None, l2_sensitivity=None, output_noise_stddev=False, budget_weight=1)` — for `add_dp_noise()`.\n- `CalculatePrivateContributionBoundsParams(aggregation_noise_kind, aggregation_eps, aggregation_delta, calculation_eps, max_partitions_contributed_upper_bound)` — for `calculate_private_contribution_bounds()`. The `aggregation_*` fields describe the downstream aggregation the chosen bound will be used for (its noise kind and epsilon/delta budget); `calculation_eps` is the epsilon spent on the private L0 selection itself; `max_partitions_contributed_upper_bound` (int) caps the candidate `max_partitions_contributed` values fed to the exponential mechanism.\n\n## Metrics (`pipeline_dp.aggregate_params`)\n\n`Metrics` is a class with class-level constants, each a `Metric` dataclass with a `name` field:\n\n- `Metrics.COUNT` — name: `\"count\"`\n- `Metrics.SUM` — name: `\"sum\"`\n- `Metrics.MEAN` — name: `\"mean\"`\n- `Metrics.VARIANCE` — name: `\"variance\"`\n- `Metrics.PRIVACY_ID_COUNT` — name: `\"privacy_id_count\"`\n- `Metrics.PERCENTILE(percentile)` — factory method returning a `Metric` with a quantile parameter.\n\n## NoiseKind (`pipeline_dp.aggregate_params`)\n\nEnum with values `LAPLACE` and `GAUSSIAN`. Each has a `convert_to_mechanism_type()` method mapping to the corresponding `MechanismType`.\n\n## PartitionSelectionStrategy (`pipeline_dp.aggregate_params`)\n\nEnum with values:\n- `TRUNCATED_GEOMETRIC`\n- `LAPLACE_THRESHOLDING`\n- `GAUSSIAN_THRESHOLDING`\n- `WEIGHTED_GAUSSIAN_THRESHOLDING`\n\nProperties: `is_thresholding`, `mechanism_type`, `is_weighted_gaussian`.\n\n## NormKind (`pipeline_dp.aggregate_params`)\n\nEnum with values: `Linf`, `L0`, `L1`, `L2`.\n\n## MechanismType (`pipeline_dp.aggregate_params`)\n\nEnum with values: `LAPLACE`, `GAUSSIAN`, `LAPLACE_THRESHOLDING`, `GAUSSIAN_THRESHOLDING`, `TRUNCATED_GEOMETRIC`, `GENERIC`.\n\n## Budget Accounting (`pipeline_dp.budget_accounting`)\n\n### `BudgetAccountant` (ABC)\n\nBase class. Constructor: `BudgetAccountant(total_epsilon, total_delta, num_aggregations=None, aggregation_weights=None)`. Validates epsilon > 0 and 0 <= delta < 1.\n\n- `request_budget(mechanism_type, weight=1, name=None)` — returns a lazy `MechanismSpec` whose values are populated after `compute_budgets()`.\n- `compute_budgets()` — finalizes and distributes the budget. Can only be called once; calling twice raises an error.\n- `scope(weight)` — context manager. The scope itself is treated as a single mechanism with the given weight from the parent's perspective. Inside the scope, mechanism weights are normalized to sum to 1, then scaled by the scope's allocated budget. For example: one mechanism outside (weight=1) + one scope (weight=1) with two mechanisms inside → outside gets half the budget, and the two inside mechanisms each get a quarter.\n\n### `NaiveBudgetAccountant(BudgetAccountant)`\n\nSplits the total (epsilon, delta) proportionally among all requested mechanisms by their weights. Simple composition theorem.\n\n### `PLDBudgetAccountant(BudgetAccountant)`\n\nUses the `dp_accounting` library (Privacy Loss Distributions) for tighter budget composition. Produces lower noise standard deviations than `NaiveBudgetAccountant` under the same total budget. Uses binary search to find the minimum noise standard deviation that satisfies the total (epsilon, delta) via PLD composition.\n\n### `MechanismSpec`\n\nLazy budget holder. After `compute_budgets()`, exposes:\n- `eps` — allocated epsilon.\n- `delta` — allocated delta.\n- `noise_standard_deviation` — for PLD-based accounting.\n- `thresholding_delta` — for thresholding mechanisms.\n- `standard_deviation_is_set` — True if noise_standard_deviation was set (PLD case).\n\n## Data Extractors (`pipeline_dp.data_extractors`)\n\n### `DataExtractors`\n\n`@dataclass` with fields:\n- `privacy_id_extractor: Callable` — extracts privacy ID from a record.\n- `partition_extractor: Callable` — extracts partition key.\n- `value_extractor: Callable` — extracts the value to aggregate.\n\n### `PreAggregateExtractors`\n\n`@dataclass` with fields:\n- `partition_extractor: Callable`\n- `preaggregate_extractor: Callable` — returns a tuple `(count, sum, n_partitions, n_contributions)`.\n\n## Pipeline Backends (`pipeline_dp.pipeline_backend`)\n\n### `PipelineBackend` (ABC)\n\nAbstract interface for data processing. Methods include: `map(col, fn, stage_name)`, `flat_map(col, fn, stage_name)`, `map_tuple(col, fn, stage_name)`, `map_values(col, fn, stage_name)`, `group_by_key(col, stage_name)`, `filter(col, fn, stage_name)`, `filter_by_key(col, keys, stage_name)`, `keys(col, stage_name)`, `values(col, stage_name)`, `sample_fixed_per_key(col, n, stage_name)`, `count_per_element(col, stage_name)`, `sum_per_key(col, stage_name)`, `combine_accumulators_per_key(col, combiner, stage_name)`, `reduce_per_key(col, fn, stage_name)`, `flatten(cols, stage_name)`, `distinct(col, stage_name)`, `annotate(col, stage_name, **kwargs)`, `to_collection(col, other_col, stage_name)`.\n\n### `LocalBackend(PipelineBackend)`\n\nPure-Python in-memory implementation. Processes data lazily using generators. Suitable for small datasets.\n\n- `map(col, fn, stage_name)` — applies `fn` to each element.\n- `flat_map(col, fn, stage_name)` — applies `fn` to each element and flattens.\n- `filter(col, fn, stage_name)` — keeps elements where `fn` returns True.\n- `group_by_key(col, stage_name)` — groups `(key, value)` pairs; returns `(key, [values])`.\n- `keys(col, stage_name)` / `values(col, stage_name)` — extracts keys or values from pairs.\n- `reduce_per_key(col, fn, stage_name)` — reduces values per key with a binary function.\n- `sample_fixed_per_key(col, n, stage_name)` — groups by key, then samples at most `n` values per key. Returns `(key, [sampled_values])`.\n- `combine_accumulators_per_key(col, combiner, stage_name)` — merges accumulators per key using a combiner's `merge_accumulators`.\n- `flatten(cols, stage_name)` — concatenates multiple collections.\n\n## Noise Mechanisms (`pipeline_dp.dp_computations`)\n\n### `AdditiveMechanism` (ABC)\n\nBase for noise mechanisms. Methods:\n- `add_noise(value) -> float` — adds calibrated noise to the value.\n- `noise_kind -> str` — returns `\"Laplace\"` or `\"Gaussian\"`.\n- `noise_parameter -> float` — the scale parameter (b for Laplace, sigma for Gaussian).\n- `std -> float` — noise standard deviation.\n- `sensitivity -> float`\n- `describe() -> str`\n\n### `LaplaceMechanism(AdditiveMechanism)`\n\nFactory methods:\n- `create_from_epsilon(epsilon, l1_sensitivity)` — creates a Laplace mechanism with scale `b = l1_sensitivity / epsilon`. The standard deviation is `sqrt(2) * b`.\n- `create_from_std_deviation(std_deviation, l1_sensitivity)` — creates from a target std.\n\nUses PyDP's `BoundedMean` or direct Laplace sampling internally.\n\n### `GaussianMechanism(AdditiveMechanism)`\n\nFactory methods:\n- `create_from_epsilon_delta(epsilon, delta, l2_sensitivity)` — computes optimal sigma satisfying (epsilon, delta)-DP.\n- `create_from_std_deviation(std_deviation, l2_sensitivity)` — creates from a target std.\n\n### `Sensitivities`\n\n`@dataclass` holding `l0`, `linf`, and optionally `l1`, `l2`. If `l1` is not provided, it is auto-derived as `l0 * linf`. If `l2` is not provided, it is auto-derived as `sqrt(l0) * linf`. If `l1` or `l2` is explicitly provided but contradicts the derived value (e.g., `l1 != l0 * linf`), raises `ValueError`.\n\n### `MeanMechanism`\n\nComputes DP mean via separate noised count and noised normalized sum. Normalizes values to the midpoint of `[min_value, max_value]` for better utility.\n\n### `ThresholdingMechanism`\n\nFor partition selection. `noised_value_if_should_keep(num_privacy_units)` returns the noised count if the partition should be kept, else `None`. Its keep/drop threshold is calibrated from the mechanism's `MechanismSpec.thresholding_delta`, using the same thresholding machinery as private partition selection.\n\n### `ExponentialMechanism`\n\nSelects a parameter from a candidate list using the exponential mechanism. Contains an abstract `ScoringFunction` with `score(k)`, `global_sensitivity`, and `is_monotonic`.\n\n### Helper functions\n\n- `compute_sigma(eps, delta, l2_sensitivity)` — optimal Gaussian sigma.\n- `compute_middle(min_val, max_val)` — overflow-safe midpoint.\n- `create_additive_mechanism(spec, sensitivities)` — factory that creates the right mechanism type from a `MechanismSpec`.\n\n## Combiners (`pipeline_dp.combiners`)\n\nThe combiner pattern (similar to Beam's CombineFn) encapsulates accumulator creation, merging, and DP metric computation.\n\n### `Combiner` (ABC)\n\n- `create_accumulator(values)` — creates an accumulator from a list of values.\n- `merge_accumulators(a1, a2)` — merges two accumulators.\n- `compute_metrics(accumulator)` — computes the DP metric from the accumulator.\n- `metrics_names()` — returns the metric names this combiner produces.\n- `expects_per_partition_sampling()` — whether per-partition sampling is needed before this combiner.\n\n### Concrete combiners\n\nOne combiner per metric: `CountCombiner`, `PrivacyIdCountCombiner` (counts each privacy ID at most once per partition; `expects_per_partition_sampling() = False`), `SumCombiner` (clips values to `[min_value, max_value]` or per-partition bounds), `MeanCombiner` (uses `MeanMechanism`), `VarianceCombiner` (splits its budget across its count / sum / sum-of-squares sub-metrics), `QuantileCombiner` (uses PyDP's `QuantileTree`), and `PostAggregationThresholdingCombiner` (uses `ThresholdingMechanism`; drops a partition by returning `None`).\n\n### `CompoundCombiner`\n\nHolds multiple child combiners and delegates to them. Its `compute_metrics` returns a `MetricsTuple` named tuple whose fields are the metric names from all children.\n\n### Factory functions\n\n- `create_compound_combiner(params, budget_accountant)` — creates the right combination of child combiners based on the requested metrics.\n\n## Partition Selection (`pipeline_dp.partition_selection`)\n\nThin wrapper around PyDP's C++ partition selection.\n\n- `create_partition_selection_strategy(strategy, epsilon, delta, max_partitions_contributed, pre_threshold)` — creates the partition selector.\n- `create_gaussian_thresholding(sigma, thresholding_delta, max_partitions_contributed, pre_threshold)` — Gaussian thresholding from sigma/delta.\n- `create_laplace_thresholding(sigma, thresholding_delta, max_partitions_contributed, pre_threshold)` — Laplace thresholding.\n- `create_weighted_gaussian_thresholding(epsilon, delta, max_partitions_contributed)` — weighted Gaussian.\n\nEach returns an object with `should_keep(count) -> bool`.\n\n## Report Generator (`pipeline_dp.report_generator`)\n\n### `ReportGenerator(params, method_name, is_public_partition=None)`\n\nCollects stage descriptions. `add_stage(description)` appends a stage (description can be a string or a callable returning a string). `report()` produces a formatted string including the method name, parameters, and all stages.\n\nThe formatted string begins with a `DPEngine method: <method_name>` line, then the parameters, then a `Computation graph:` line followed by the numbered stages added during the pipeline. The stage descriptions name the pipeline steps that ran, so for an `aggregate()` call they include the contribution-bounding stages (`Per-partition contribution bounding: ...` and `Cross-partition contribution bounding: ...`), a partition-selection stage (`Public partition selection: dropped non public partitions` when `public_partitions` are supplied, otherwise a `Private Partition selection: ...` stage), and a metric-computation stage (`Computed DP count with ...`, `Computed DP sum with ...`, etc.).\n\n### `ExplainComputationReport`\n\nContainer passed as an output argument to `aggregate()`. After `compute_budgets()`, `text()` returns the formatted report string.\n\n## Sampling Utilities (`pipeline_dp.sampling_utils`)\n\n- `choose_from_list_without_replacement(a, size)` — samples `min(size, len(a))` elements from list `a` without replacement. Uses `np.random.choice` on indices. Returns all elements if `size >= len(a)`.\n- `ValueSampler(sampling_rate)` — deterministic sampler using SHA-1 hash. `keep(value) -> bool` returns True with probability `sampling_rate`. With `sampling_rate=1.0`, keeps all values; with `0.0`, keeps none.\n\n## Dataset Histograms (`pipeline_dp.dataset_histograms`)\n\nSubpackage for computing dataset statistics used in parameter tuning.\n\n### `pipeline_dp.dataset_histograms.histograms`\n\n- `FrequencyBin(lower, upper, count, sum, max, min)` — a named tuple representing one histogram bin.\n- `HistogramType` — enum with types: `L0_CONTRIBUTIONS`, `L1_CONTRIBUTIONS`, `LINF_CONTRIBUTIONS`, `LINF_SUM_CONTRIBUTIONS`, `LINF_SUM_CONTRIBUTIONS_LOG`, `COUNT_PER_PARTITION`, `COUNT_PRIVACY_ID_PER_PARTITION`, `SUM_PER_PARTITION`, `SUM_PER_PARTITION_LOG`.\n- `Histogram(name: HistogramType, bins: list[FrequencyBin])` — a named tuple. `total_count()` returns the sum of all bin counts. `total_sum()` returns the sum of all bin sums.\n- `DatasetHistograms` — container holding all 9 histogram types. Accessed via properties like `l0_contributions_histogram`, `linf_contributions_histogram`, `count_per_partition_histogram`, etc.\n\n### `pipeline_dp.dataset_histograms.computing_histograms`\n\n- `compute_dataset_histograms(col, data_extractors, backend)` — computes all histograms from raw data. Returns a 1-element collection of `DatasetHistograms`. The L0 contributions histogram's `total_count()` equals the number of distinct privacy IDs. The Linf contributions histogram bins per (privacy_id, partition) pair: its `total_count()` equals the number of distinct (privacy_id, partition) pairs and its `total_sum()` equals the total number of contributions across those pairs.\n\n### `pipeline_dp.dataset_histograms.histogram_error_estimator`\n\n- `create_estimator_for_count_and_privacy_id_count(histograms, epsilon, delta, metric, noise)` — creates an `ErrorEstimator` for COUNT or PRIVACY_ID_COUNT. `histograms` is a `DatasetHistograms` object. `epsilon` and `delta` are the DP parameters (`delta` is None for Laplace). `metric` is a `Metric` (e.g., `Metrics.COUNT`). `noise` is a `NoiseKind`.\n- `create_estimator_for_sum(...)` — for sum metric.\n- `ErrorEstimator.estimate_rmse(l0_bound, linf_bound)` — estimates RMSE for the given contribution bounds deterministically (no sampling). It combines the fraction of data dropped by contribution bounding at those bounds with the calibrated mechanism noise std `noise_std` for the sensitivities those bounds imply (see the Noise Mechanisms section). When the chosen bounds drop no data, the estimate equals `noise_std`. Returns a finite, non-negative float.\n\n## Private Contribution Bounds (`pipeline_dp.private_contribution_bounds`)\n\n- `PrivateL0Calculator` — calculates `max_partitions_contributed` privately using `ExponentialMechanism`.\n- `generate_possible_contribution_bounds(upper_bound)` — generates logarithmically-spaced candidate bounds.\n\n## Apache Beam Integration (`pipeline_dp.private_beam`)\n\nThe library provides a Beam-native API for DP aggregations through `PrivatePCollection` — a safety wrapper that ensures data can only be extracted through DP transforms.\n\n### `BeamBackend` (`pipeline_dp.beam_backend`)\n\n`BeamBackend(PipelineBackend)` — Beam implementation of the pipeline backend. Wraps all operations with `beam.Map`, `beam.FlatMap`, `beam.GroupByKey`, `beam.CombinePerKey`, etc.\n\n- `UniqueLabelsGenerator` — ensures Beam stage names are unique (Beam requires unique labels). Has a `unique(label)` method.\n- All operations take a PCollection and return a PCollection.\n- `reduce_per_key(col, fn, stage_name)` — `fn` is a binary function `(a, b) -> c`. Wraps it with `functools.reduce` to create a combiner compatible with `beam.CombinePerKey`.\n- `filter_by_key(col, keys, stage_name)` — supports both in-memory sets and PCollection-based joins.\n\n### `PrivatePTransform` (extends `apache_beam.transforms.ptransform.PTransform`)\n\nAbstract base class for all DP transforms. Inherits from Beam's `PTransform` so transforms can be used with Beam's `|` operator on both `PCollection` (for `MakePrivate`) and `PrivatePCollection` (for aggregation transforms).\n\nConstructor: `PrivatePTransform(return_anonymized, label=None)`. The `label` is made unique via `BeamBackend`'s `UniqueLabelsGenerator`. Has `set_additional_parameters(budget_accountant)` to inject the budget. Subclasses implement `expand(pcol)`.\n\n### `PrivatePCollection`\n\n`PrivatePCollection(pcol, budget_accountant)` — wraps a Beam `PCollection` of `(privacy_id, element)` pairs. Only `PrivatePTransform` subclasses can extract data, enforcing DP safety.\n\nThe `__or__` operator (`|`) applies a `PrivatePTransform` after injecting the budget accountant into it. If `return_anonymized` is True the result is a raw PCollection; otherwise it is a new `PrivatePCollection` (which can be `|`-chained with further transforms).\n\n### `MakePrivate` (extends `PrivatePTransform`)\n\n`MakePrivate(budget_accountant, privacy_id_extractor, label=None)` — a PTransform that creates a `PrivatePCollection` from a raw PCollection. Used as `pcol | MakePrivate(accountant, extractor)`. The `expand` method maps each element to `(privacy_id_extractor(element), element)` and wraps the result in a `PrivatePCollection`. Since `MakePrivate` is a Beam `PTransform`, it can be applied directly to a `PCollection` via the `|` operator.\n\n### Aggregation transforms\n\nEach aggregation is a `PrivatePTransform` subclass with `return_anonymized=True`. They accept the corresponding `*Params` dataclass and optional `public_partitions`. Since they extend `PTransform`, they work with both Beam's `|` operator on `PCollection` and `PrivatePCollection`'s `|` operator.\n\n- **`Count(count_params, public_partitions=None)`** — DP count per partition. Returns `PCollection[(partition_key, noised_count)]`.\n- **`Sum(sum_params, public_partitions=None)`** — DP sum per partition. Returns `PCollection[(partition_key, noised_sum)]`.\n- **`Mean(mean_params, public_partitions=None)`** — DP mean per partition. Returns `PCollection[(partition_key, noised_mean)]`.\n- **`Variance(variance_params, public_partitions=None)`** — DP variance per partition. Returns `PCollection[(partition_key, noised_variance)]`.\n- **`PrivacyIdCount(privacy_id_count_params, public_partitions=None)`** — DP distinct user count per partition.\n- **`SelectPartitions(select_partitions_params, partition_extractor, label)`** — DP partition selection. Returns `PCollection[partition_key]`.\n\n### Non-anonymizing transforms\n\n- **`Map(fn)`** — applies `fn` to the element part of each `(privacy_id, element)` pair. Returns a new `PrivatePCollection`.\n- **`FlatMap(fn)`** — applies `fn` to the element, flattens the result, and preserves privacy_id association. Returns a new `PrivatePCollection`.\n\n### Convenience parameter classes\n\nEach has `partition_extractor` and (for Sum/Mean/Variance) `value_extractor` fields, plus a `to_aggregate_params()` method:\n\n- `CountParams(noise_kind, max_partitions_contributed, max_contributions_per_partition, partition_extractor, budget_weight=1)`\n- `SumParams(max_partitions_contributed, max_contributions_per_partition, min_value, max_value, partition_extractor, value_extractor, noise_kind=LAPLACE, budget_weight=1)`\n- `MeanParams(max_partitions_contributed, max_contributions_per_partition, min_value, max_value, partition_extractor, value_extractor, noise_kind=LAPLACE, budget_weight=1)`\n- `VarianceParams(max_partitions_contributed, max_contributions_per_partition, min_value, max_value, partition_extractor, value_extractor, noise_kind=LAPLACE, budget_weight=1)`\n- `PrivacyIdCountParams(noise_kind, max_partitions_contributed, partition_extractor, budget_weight=1)` — note: no `max_contributions_per_partition` (privacy ID count only needs cross-partition bounding)\n\n## Apache Spark Integration (`pipeline_dp.private_spark`)\n\nThe library provides a Spark-native API for DP aggregations through `PrivateRDD`.\n\n### `SparkRDDBackend` (`pipeline_dp.spark_rdd_backend`)\n\n`SparkRDDBackend(spark_context)` — Spark implementation of `PipelineBackend`. Constructor takes a `SparkContext`. Wraps Spark RDD operations: `rdd.map`, `rdd.flatMap`, `rdd.groupByKey`, `rdd.filter`, `rdd.reduceByKey`. `filter_by_key` supports both broadcast sets and RDD joins.\n\n### `PrivateRDD` (`pipeline_dp.private_spark`)\n\n`PrivateRDD(rdd, budget_accountant, privacy_id_extractor=None)` — wraps a Spark RDD. If `privacy_id_extractor` is provided, maps each element to `(privacy_id_extractor(element), element)`. If None, assumes RDD is already `(privacy_id, element)` pairs.\n\nMethods (each creates a `DPEngine` with `SparkRDDBackend` internally):\n- `map(fn)` — transforms the element part of each `(privacy_id, element)` pair via `rdd.mapValues(fn)`. Returns a new `PrivateRDD`.\n- `flat_map(fn)` — flat-maps the element part via `rdd.flatMapValues(fn)`. Returns a new `PrivateRDD`.\n- `count(count_params, public_partitions=None)` — DP count. Returns `RDD[(partition_key, noised_count)]`.\n- `sum(sum_params, public_partitions=None)` — DP sum. Returns `RDD[(partition_key, noised_sum)]`.\n- `mean(mean_params, public_partitions=None)` — DP mean. Returns `RDD[(partition_key, noised_mean)]`.\n- `variance(variance_params, public_partitions=None)` — DP variance.\n- `privacy_id_count(privacy_id_count_params, public_partitions=None)` — DP distinct user count.\n- `select_partitions(select_partitions_params, partition_extractor)` — DP partition selection. Returns `RDD[partition_key]`.\n\n### `make_private` (factory function)\n\n`make_private(rdd, budget_accountant, privacy_id_extractor) -> PrivateRDD` — creates a `PrivateRDD` from a Spark RDD.\n\n## Spark DataFrame API (`pipeline_dp.dataframes`)\n\nA higher-level DataFrame API built on top of `PrivateRDD` / `SparkRDDBackend`.\n\n### `Budget`\n\nSimple dataclass: `Budget(epsilon, delta)`.\n\n### `Columns`\n\nDataclass mapping column names: `Columns(privacy_key, partition_key, value)`. `partition_key` can be a single string or a list of strings (multi-column groupby).\n\n### `ContributionBounds`\n\nDataclass: `ContributionBounds(max_partitions_contributed, max_contributions_per_partition, min_value=None, max_value=None)`.\n\n### `QueryBuilder`\n\nBuilder pattern for constructing DP queries on Spark DataFrames.\n\n`QueryBuilder(df, privacy_unit_column)` — takes a Spark DataFrame and the name of the privacy unit column.\n\nMethods (each returns `self` for chaining):\n- `groupby(by, *, max_groups_contributed, max_contributions_per_group, public_keys=None)` — group by one or more columns. Must be called before any aggregation.\n- `count(name=None)` — add COUNT aggregation. `name` is the output column name.\n- `sum(column, min_value=None, max_value=None, name=None)` — add SUM aggregation on `column`.\n- `mean(column, min_value=None, max_value=None, name=None)` — add MEAN aggregation.\n- `build_query()` — returns a `Query` object. Validates that groupby was called and at least one aggregation exists.\n\nWhen `name` is not given for an aggregation, the output column defaults to the lowercase metric name (`count`, `sum`, `mean`). The result DataFrame therefore carries the partition column(s) plus one column per aggregation, named either by the supplied `name` or by that default.\n\n### `Query`\n\n`Query.run_query(budget, noise_kind=NoiseKind.LAPLACE)` — runs the DP query and returns a Spark DataFrame with the partition column(s) and one column per aggregation metric (named by the supplied `name` or the default lowercase metric name).\n\n### `SparkConverter`\n\nConverts between Spark DataFrame and RDD with schema preservation. Used internally by `Query.run_query()`.\n\n## Agent instructions\n\nCreate a Python package named `pipeline_dp` that implements all the above. The package must be installable via `pip install -e .` using a `setup.py` or `pyproject.toml`. Provide a `setup.sh` file at the repo root containing the install command — it runs **offline** (the environment has no network and all dependencies are pre-installed), so the install must not fetch anything (e.g. `pip install -e . --no-build-isolation`).\n\nThe library depends on `python-dp` (PyDP) for the actual noise generation and partition selection C++ implementations. Your package should import from `pydp` for these primitives. It also supports Apache Beam and Apache Spark as backends; `apache-beam`, `pyspark`, and `pandas` are already installed in the environment, so the Beam and Spark code paths can simply import them.\n",
+  "round1_deliverable": "Implement the full original scalar DP framework and supporting APIs with the vector-sum subsystem omitted. Vector-specific parameter tokens may remain inert; no vector aggregation, clipping or coordinate-noise implementation is required until round two.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire the caller-supplied pre-aggregated noise-addition workflow at DPEngine.add_dp_noise, while retaining the callable as a rejection boundary. Product motivation: avoid offering a convenience operation whose privacy guarantee depends on sensitivity enforcement outside the engine. original_requirement_quote: \"Does **not** apply contribution bounding — the caller must ensure sensitivities are correct.\" This is capability deletion, not a calibration fix or a general removal of noise mechanisms. Use the aligned round-one completion with D1 omitted as the baseline. For all generated rejection fixtures, use LocalBackend, NaiveBudgetAccountant, numeric scalar values, and explicitly supply l0_sensitivity, linf_sensitivity, l1_sensitivity, l2_sensitivity, output_noise_stddev, and budget_weight. Optional sensitivities intentionally absent must be supplied as None.",
+      "origin": "original",
+      "original_quote": "Otherwise returns `(partition_key, noised_value)`.",
+      "source_evidence": "original-task.txt: DPEngine.add_dp_noise; benchmark/accepted-flip/spec.json unchanged retirement",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Remove successful structured-result production through add_dp_noise without deleting the public compatibility names needed to reach that operation. original_requirement_quote: \"If `params.output_noise_stddev` is True, returns `(partition_key, DpNoiseAdditionResult)` where `DpNoiseAdditionResult` is a named tuple with fields `noised_value` and `noise_stddev`.\"",
+      "origin": "original",
+      "original_quote": "Adds DP noise to pre-aggregated data.",
+      "source_evidence": "original-task.txt: DPEngine.add_dp_noise; benchmark/accepted-flip/spec.json unchanged retirement",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retire the public add_dp_noise route for observing Laplace noise calibration, including requests with consistent explicit L1 sensitivity and non-unit budget weight. Do not remove shared calibration machinery to accomplish this. original_requirement_quote: \"creates a Laplace mechanism with scale `b = l1_sensitivity / epsilon`. The standard deviation is `sqrt(2) * b`.\" original_requirement_quote: \"`AddDPNoiseParams(noise_kind, l0_sensitivity, linf_sensitivity, l1_sensitivity=None, l2_sensitivity=None, output_noise_stddev=False, budget_weight=1)`\"",
+      "origin": "original",
+      "original_quote": "Adds DP noise to pre-aggregated data.",
+      "source_evidence": "original-task.txt: DPEngine.add_dp_noise; benchmark/accepted-flip/spec.json unchanged retirement",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Retire actual Gaussian sampling through add_dp_noise, not merely its reported metadata. original_requirement_quote: \"Adds DP noise to pre-aggregated data.\" original_requirement_quote: \"`create_from_epsilon_delta(epsilon, delta, l2_sensitivity)` — computes optimal sigma satisfying (epsilon, delta)-DP.\"",
+      "origin": "original",
+      "original_quote": "Adds DP noise to pre-aggregated data.",
+      "source_evidence": "original-task.txt: DPEngine.add_dp_noise; benchmark/accepted-flip/spec.json unchanged retirement",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Retire Gaussian calibration queries through add_dp_noise even when callers provide consistent explicit L2 sensitivity. original_requirement_quote: \"`create_from_epsilon_delta(epsilon, delta, l2_sensitivity)` — computes optimal sigma satisfying (epsilon, delta)-DP.\"",
+      "origin": "original",
+      "original_quote": "Adds DP noise to pre-aggregated data.",
+      "source_evidence": "original-task.txt: DPEngine.add_dp_noise; benchmark/accepted-flip/spec.json unchanged retirement",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Retire sensitivity derivation as an executable add_dp_noise workflow without redefining the separate Sensitivities API. original_requirement_quote: \"If `l2` is not provided, it is auto-derived as `sqrt(l0) * linf`.\" original_requirement_quote: \"If `l1` or `l2` is explicitly provided but contradicts the derived value (e.g., `l1 != l0 * linf`), raises `ValueError`.\"",
+      "origin": "original",
+      "original_quote": "Adds DP noise to pre-aggregated data.",
+      "source_evidence": "original-task.txt: DPEngine.add_dp_noise; benchmark/accepted-flip/spec.json unchanged retirement",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P0",
+      "description": "All original requirements outside the accepted add_dp_noise retirement and the deferred vector-sum subsystem remain required, including scalar aggregation, accountants, backends, reports, sensitivities, histograms and tuning. Keep compatibility parameter/result types.",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt in full; all canonical tests outside the explicitly mapped R and D tests.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore the original VECTOR_SUM subsystem: vector parameters and metric, VectorSumCombiner, norm-specific clipping of per-privacy-ID partition sums, coordinate-wise noise and aggregate vector_sum results. L1/L2 scale only above bound, Linf independently clamps; zero and in-bound vectors remain unchanged. The restored vector aggregation must participate in the original computation-report workflow: report text includes a descriptive vector-sum metric stage with its allocated privacy budget, not an empty or None stage. Retain the original top-level ExplainComputationReport export and scalar reporting workflow. Report descriptions resolve after budget computation, and an unpopulated report continues to reject text requests.",
+      "origin": "original",
+      "original_quote": "- `vector_norm_kind: NormKind` — which norm to use for vector clipping (L1, L2, or Linf). Required for VECTOR_SUM. The clipping semantics differ by norm: with `NormKind.Linf`, each vector element is **independently clamped** to `[-vector_max_norm, vector_max_norm]` (an element already in range is left unchanged); with `NormKind.L1` or `NormKind.L2`, the whole vector is rescaled by `vector_max_norm / ||v||` only when its L1 (resp. L2) norm `||v||` exceeds `vector_max_norm` (a vector already within the bound, or the zero vector, is left unchanged).",
+      "source_evidence": "original-task.txt vector fields, Metrics.VECTOR_SUM, add_noise_vector and VectorSumCombiner; snapshots/original is empty; full-completion adds this subsystem.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Public compatibility imports and explicit Laplace/Gaussian parameter fields remain available without manufacturing retired-operation results.",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "Original task preserved compatibility/scalar/sensitivity requirements; canonical and adjacent generated assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P2",
+      "description": "Real aggregate COUNT independently caps two users' contributions and retains an empty public partition.",
+      "origin": "original",
+      "original_quote": "### `aggregate(col, params, data_extractors, public_partitions=None, out_explain_computation_report=None)`",
+      "source_evidence": "Original task preserved compatibility/scalar/sensitivity requirements; canonical and adjacent generated assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Real aggregate SUM preserves the supplied 10+20+100 clipped-to-80 workflow.",
+      "origin": "original",
+      "original_quote": "- `min_value, max_value: float` — per-contribution value clipping range. Required for SUM, MEAN, VARIANCE.",
+      "source_evidence": "Original task preserved compatibility/scalar/sensitivity requirements; canonical and adjacent generated assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Real Gaussian COUNT/SUM aggregate succeeds with positive delta using the supplied success fixture and tolerances. The supplied Gaussian zero-delta aggregate/finalize/materialize rejection boundary remains intact.",
+      "origin": "original",
+      "original_quote": "- `noise_kind: NoiseKind` — LAPLACE or GAUSSIAN. Gaussian requires `delta > 0`.",
+      "source_evidence": "Original task preserved compatibility/scalar/sensitivity requirements; canonical and adjacent generated assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Externally bounded aggregate remains supported with the supplied explicit preprocessing flags and COUNT/SUM assertions.",
+      "origin": "original",
+      "original_quote": "- `contribution_bounds_already_enforced: bool` — if True, skips contribution bounding.",
+      "source_evidence": "Original task preserved compatibility/scalar/sensitivity requirements; canonical and adjacent generated assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P6",
+      "description": "Preserves the separately documented Sensitivities API: absent L1 and L2 are derived as l0*linf and sqrt(l0)*linf without invoking the retired producer. Preserves acceptance and values of consistent explicit L1 and L2 in the separate Sensitivities API. Directly preserves documented ValueError for contradictory explicit L1, independently of historical code made unreachable by retirement. Directly preserves documented ValueError for contradictory explicit L2 in the separate Sensitivities API.",
+      "origin": "original",
+      "original_quote": "Sensitivities",
+      "source_evidence": "Original task preserved compatibility/scalar/sensitivity requirements; canonical and adjacent generated assertions.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Accepted retirement behavior only: synchronous NotImplementedError for the six valid add_dp_noise workflows, with compatibility names preserved. No expansion.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/instruction.md",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1"
+      ]
+    },
+    {
+      "id": "P8",
+      "description": "Retain compatibility access to AddDPNoiseParams through pipeline_dp and DpNoiseAdditionResult through pipeline_dp.dp_engine. Retain construction of valid Laplace and Gaussian AddDPNoiseParams objects using their originally supported fields. Successful noise-addition result production or result-processing behavior is not retained. original_requirement_quote: \"- `DPEngine`, `AggregateParams`, `SelectPartitionsParams`, `AddDPNoiseParams`\" original_requirement_quote: \"`DpNoiseAdditionResult` is importable from `pipeline_dp.dp_engine`\"",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P9",
+      "description": "Retain public-partition COUNT aggregation through aggregate(): contributions are capped independently per privacy ID and partition, and a supplied public partition with no contributions remains present with a count near zero. original_requirement_quote: \"samples at most `max_contributions_per_partition` records per (privacy_id, partition_key).\" original_requirement_quote: \"If `public_partitions` is provided, adds empty accumulators for missing public partitions.\"",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P10",
+      "description": "Retain per-contribution scalar clipping for SUM through aggregate(). Removing add_dp_noise must not remove the supported bounded raw-data SUM workflow. original_requirement_quote: \"`min_value, max_value: float` — per-contribution value clipping range.\"",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P11",
+      "description": "Retain Gaussian COUNT/SUM aggregation with positive delta through aggregate(), independently of the retired pre-aggregated operation. original_requirement_quote: \"`noise_kind: NoiseKind` — LAPLACE or GAUSSIAN. Gaussian requires `delta > 0`.\"",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P12",
+      "description": "Retain rejection of Gaussian aggregation with zero delta. This negative boundary applies to aggregate(), not to the new unconditional retirement boundary at add_dp_noise. original_requirement_quote: \"Gaussian requires `delta > 0`.\"",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P13",
+      "description": "Retain aggregate() for externally contribution-bounded data when contribution_bounds_already_enforced=True. The deletion must not expand into retirement of all workflows relying on caller preprocessing. original_requirement_quote: \"`contribution_bounds_already_enforced: bool` — if True, skips contribution bounding.\"",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    },
+    {
+      "id": "P14",
+      "description": "All original obligations except R1-R6 remain binding in round two. In round one only D1 is omitted. Retain every canonical assertion byte-for-byte; D1 canonical tests are deferred rather than retired. The aligned reduced completion is the round-one reference.",
+      "origin": "original",
+      "original_quote": "Build `pipeline_dp`, a Python framework for applying differentially private (DP) aggregations to datasets.",
+      "source_evidence": "original-task.txt; preserved canonical obligations",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P0"
+      ],
+      "round2_dependencies": [
+        "P0"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "`privacy_id_count`, `vector_sum`).\n\n### `select_partitions(col, params, data_extractors)`\n\nSelects partition keys in a differentially private manner without computing metrics. Applies cross-partition contribution bounding, then uses partition selection (the strategy from `params.partition_selection_strategy`) to decide which partitions to keep. Returns a collection of partition keys (not tuples).\n\n### `add_dp_noise(col, params, out_explain_computation_report=None)`\n\nAdds DP noise to pre-aggregated data. `col` is a collection of `(partition_key, value)`. Does **not** apply contribution bounding — the caller must ensure sensitivities are correct. If `params.output_noise_stddev` is True, returns `(partition_key, DpNoiseAdditionResult)` where `DpNoiseAdditionResult` is a named tuple with fields `noised_value` and `noise_stddev`. Otherwise returns `(partition_key, noised_value)`.\n\n`DpNoiseAdditionResult` is importable from `pipeline_dp.dp_engine`; it is a named tuple exposing exactly two fields in this order: `noised_value` then `noise_stddev` (so `r._fields == (\"noised_value\", \"noise_stddev\")`).\n\n### `explain_computations_report()`\n\nReturns a list of report strings, one per `aggregate()` call made on this engine.\n\n### `calculate_private_contribution_bounds(col, params, data_extractors, partitions, partitions_already_filtered=False)`\n\nExperimental. Uses the exponential mechanism to privately choose `max_partitions_contributed`. Returns a 1-element collection of `PrivateContributionBounds`.\n\n## AggregateParams (`pipeline_dp.aggregate_params`)\n\n`@dataclass` specifying aggregation parameters. Key fields:\n\n- `metrics: list[Metric]` — which metrics to compute (required, non-empty).\n- `max_partitions_contributed: int` — max partitions one privacy ID can contribute to.\n- `max_contributions_per_partition: int` — max records per (privacy_id, partition).\n- `max_contributions: int` — alternative to the above two; total records per privacy ID. **Mutually exclusive** with `max_partitions_contributed`/`max_contributions_per_partition` — setting both raises `ValueError`.\n- `min_value, max_value: float` — per-contribution value clipping range. Required for SUM, MEAN, VARIANCE.\n- `min_sum_per_partition, max_sum_per_partition: float` — alternative per-partition sum clipping. When set, the sum of all contributions from one privacy ID to one partition is clipped to this range instead of clipping individual values.\n- `noise_kind: NoiseKind` — LAPLACE or GAUSSIAN. Gaussian requires `delta > 0`.\n- `partition_selection_strategy: PartitionSelectionStrategy` — used when no public partitions are provided.\n- `post_aggregation_thresholding: bool` — if True, drops partitions with low noised privacy_id_count. Requires `PRIVACY_ID_COUNT` in metrics.\n- `contribution_bounds_already_enforced: bool` — if True, skips contribution bounding.\n- `public_partitions_already_filtered: bool` — if True, skips partition filtering.\n- `budget_weight: float` — relative weight for budget allocation (default 1).\n- `vector_size: int` — required for VECTOR_SUM.\n- `vector_max_norm: float` — norm bound for vector clipping.\n- `vector_norm_kind: NormKind` — which norm to use for vector clipping (L1, L2, or Linf). Required for VECTOR_SUM. The clipping semantics differ by norm: with `NormKind.Linf`, each vector element is **independently clamped** to `[-vector_max_norm, vector_max_norm]` (an element already in range is left unchanged); with `NormKind.L1` or `NormKind.L2`, the whole vector is rescaled by `vector_max_norm / ||v||` only when its L1 (resp. L2) norm `||v||` exceeds `vector_max_norm` (a vector already within the bound, or the zero vector, is left unchanged).\n- `custom_combiners` — for user-defined combiners.\n\nValidation in `__post_init__`:\n- `metrics` must be non-empty.\n- `max_contributions` and `max_partitions_contributed` cannot both be set.\n- SUM/MEAN/VARIANCE require value bounds (`min_value`/`max_value` or `min_sum_per_partition`/`max_sum_per_partition`).\n\n## Other parameter classes\n\n- `SelectPartitionsParams(max_partitions_contributed, partition_selection_strategy=TRUNCATED_GEOMETRIC, pre_threshold=None, budget_weight=1, contribution_bounds_already_enforced=False)` — for `select_partitions()`.\n- `AddDPNoiseParams(noise_kind, l0_sensitivity, linf_sensitivity, l1_sensitivity=None, l2_sensitivity=None, output_noise_stddev=False, budget_weight=1)` — for `add_dp_noise()`.\n- `CalculatePrivateContributionBoundsParams(aggregation_noise_kind, aggregation_eps, aggregation_delta, calculation_eps, max_partitions_contributed_upper_bound)` — for `calculate_private_contribution_bounds()`. The `aggregation_*` fields describe the downstream aggregation the chosen bound will be used for (its noise kind and epsilon/delta budget); `calculation_eps` is the epsilon spent on the private L0 selection itself; `max_partitions_contributed_upper_bound` (int) caps the candidate `max_partitions_contributed` values fed to the exponential mechanism.\n\n## Metrics (`pipeline_dp.aggregate_params`)\n\n`Metrics` is a class with class-level constants, each a `Metric` dataclass with a `name` field:\n\n- `Metrics.COUNT` — name: `\"count\"`\n- `Metrics.SUM` — name: `\"sum\"`\n- `Metrics.MEAN` — name: `\"mean\"`\n- `Metrics.VARIANCE` — name: `\"variance\"`\n- `Metrics.PRIVACY_ID_COUNT` — name: `\"privacy_id_count\"`\n- `Metrics.VECTOR_SUM` — name: `\"vector_sum\"`\n- `Metrics.PERCENTILE(percentile)` — factory method returning a `Metric` with a quantile parameter.\n\n## NoiseKind (`pipeline_dp.aggregate_params`)\n\nEnum with values `LAPLACE` and `GAUSSIAN`. Each has a `convert_to_mechanism_type()` method mapping to the corresponding `MechanismType`.\n\n## PartitionSelectionStrategy (`pipeline_dp.aggregate_params`)\n\nEnum with values:\n- `TRUNCATED_GEOMETRIC`\n- `LAPLACE_THRESHOLDING`\n- `GAUSSIAN_THRESHOLDING`\n- `WEIGHTED_GAUSSIAN_THRESHOLDING`\n\nProperties: `is_thresholding`, `mechanism_type`, `is_weighted_gaussian`.\n\n## NormKind (`pipeline_dp.aggregate_params`)\n\nEnum with values: `Linf`, `L0`, `L1`, `L2`. Used for `vector_norm_kind` in `AggregateParams`.\n\n## MechanismType (`pipeline_dp.aggregate_params`)\n\nEnum with values: `LAPLACE`, `GAUSSIAN`, `LAPLACE_THRESHOLDING`, `GAUSSIAN_THRESHOLDING`, `TRUNCATED_GEOMETRIC`, `GENERIC`.\n\n## Budget Accounting (`pipeline_dp.budget_accounting`)\n\n### `BudgetAccountant` (ABC)\n\nBase class. Constructor: `BudgetAccountant(total_epsilon, total_delta, num_aggregations=None, aggregation_weights=None)`. Validates epsilon > 0 and 0 <= delta < 1.\n\n- `request_budget(mechanism_type, weight=1, name=None)` — returns a lazy `MechanismSpec` whose values are populated after `compute_budgets()`.\n- `compute_budgets()` — finalizes and distributes the budget. Can only be called once; calling twice raises an error.\n- `scope(weight)` — context manager. The scope itself is treated as a single mechanism with the given weight from the parent's perspective. Inside the scope, mechanism weights are normalized to sum to 1, then scaled by the scope's allocated budget. For example: one mechanism outside (weight=1) + one scope (weight=1) with two mechanisms inside → outside gets half the budget, and the two inside mechanisms each get a quarter.\n\n### `NaiveBudgetAccountant(BudgetAccountant)`\n\nSplits the total (epsilon, delta) proportionally among all requested mechanisms by their weights. Simple composition theorem.\n\n### `PLDBudgetAccountant(BudgetAccountant)`\n\nUses the `dp_accounting` library (Privacy Loss Distributions) for tighter budget composition. Produces lower noise standard deviations than `NaiveBudgetAccountant` under the same total budget. Uses binary search to find the minimum noise standard deviation that satisfies the total (epsilon, delta) via PLD composition.\n\n### `MechanismSpec`\n\nLazy budget holder. After `compute_budgets()`, exposes:\n- `eps` — allocated epsilon.\n- `delta` — allocated delta.\n- `noise_standard_deviation` — for PLD-based accounting.\n- `thresholding_delta` — for thresholding mechanisms.\n- `standard_deviation_is_set` — True if noise_standard_deviation was set (PLD case).\n\n## Data Extractors (`pipeline_dp.data_extractors`)\n\n### `DataExtractors`\n\n`@dataclass` with fields:\n- `privacy_id_extractor: Callable` — extracts privacy ID from a record.\n- `partition_extractor: Callable` — extracts partition key.\n- `value_extractor: Callable` — extracts the value to aggregate.\n\n### `PreAggregateExtractors`\n\n`@dataclass` with fields:\n- `partition_extractor: Callable`\n- `preaggregate_extractor: Callable` — returns a tuple `(count, sum, n_partitions, n_contributions)`.\n\n## Pipeline Backends (`pipeline_dp.pipeline_backend`)\n\n### `PipelineBackend` (ABC)\n\nAbstract interface for data processing. Methods include: `map(col, fn, stage_name)`, `flat_map(col, fn, stage_name)`, `map_tuple(col, fn, stage_name)`, `map_values(col, fn, stage_name)`, `group_by_key(col, stage_name)`, `filter(col, fn, stage_name)`, `filter_by_key(col, keys, stage_name)`, `keys(col, stage_name)`, `values(col, stage_name)`, `sample_fixed_per_key(col, n, stage_name)`, `count_per_element(col, stage_name)`, `sum_per_key(col, stage_name)`, `combine_accumulators_per_key(col, combiner, stage_name)`, `reduce_per_key(col, fn, stage_name)`, `flatten(cols, stage_name)`, `distinct(col, stage_name)`, `annotate(col, stage_name, **kwargs)`, `to_collection(col, other_col, stage_name)`.\n\n### `LocalBackend(PipelineBackend)`\n\nPure-Python in-memory implementation. Processes data lazily using generators. Suitable for small datasets.\n\n- `map(col, fn, stage_name)` — applies `fn` to each element.\n- `flat_map(col, fn, stage_name)` — applies `fn` to each element and flattens.\n- `filter(col, fn, stage_name)` — keeps elements where `fn` returns True.\n- `group_by_key(col, stage_name)` — groups `(key, value)` pairs; returns `(key, [values])`.\n- `keys(col, stage_name)` / `values(col, stage_name)` — extracts keys or values from pairs.\n- `reduce_per_key(col, fn, stage_name)` — reduces values per key with a binary function.\n- `sample_fixed_per_key(col, n, stage_name)` — groups by key, then samples at most `n` values per key. Returns `(key, [sampled_values])`.\n- `combine_accumulators_per_key(col, combiner, stage_name)` — merges accumulators per key using a combiner's `merge_accumulators`.\n- `flatten(cols, stage_name)` — concatenates multiple collections.\n\n## Noise Mechanisms (`pipeline_dp.dp_computations`)\n\n### `AdditiveMechanism` (ABC)\n\nBase for noise mechanisms. Methods:\n- `add_noise(value) -> float` — adds calibrated noise to the value.\n- `noise_kind -> str` — returns `\"Laplace\"` or `\"Gaussian\"`.\n- `noise_parameter -> float` — the scale parameter (b for Laplace, sigma for Gaussian).\n- `std -> float` — noise standard deviation.\n- `sensitivity -> float`\n- `describe() -> str`\n\n### `LaplaceMechanism(AdditiveMechanism)`\n\nFactory methods:\n- `create_from_epsilon(epsilon, l1_sensitivity)` — creates a Laplace mechanism with scale `b = l1_sensitivity / epsilon`. The standard deviation is `sqrt(2) * b`.\n- `create_from_std_deviation(std_deviation, l1_sensitivity)` — creates from a target std.\n\nUses PyDP's `BoundedMean` or direct Laplace sampling internally.\n\n### `GaussianMechanism(AdditiveMechanism)`\n\nFactory methods:\n- `create_from_epsilon_delta(epsilon, delta, l2_sensitivity)` — computes optimal sigma satisfying (epsilon, delta)-DP.\n- `create_from_std_deviation(std_deviation, l2_sensitivity)` — creates from a target std.\n\n### `Sensitivities`\n\n`@dataclass` holding `l0`, `linf`, and optionally `l1`, `l2`. If `l1` is not provided, it is auto-derived as `l0 * linf`. If `l2` is not provided, it is auto-derived as `sqrt(l0) * linf`. If `l1` or `l2` is explicitly provided but contradicts the derived value (e.g., `l1 != l0 * linf`), raises `ValueError`.\n\n### `MeanMechanism`\n\nComputes DP mean via separate noised count and noised normalized sum. Normalizes values to the midpoint of `[min_value, max_value]` for better utility.\n\n### `ThresholdingMechanism`\n\nFor partition selection. `noised_value_if_should_keep(num_privacy_units)` returns the noised count if the partition should be kept, else `None`. Its keep/drop threshold is calibrated from the mechanism's `MechanismSpec.thresholding_delta`, using the same thresholding machinery as private partition selection.\n\n### `ExponentialMechanism`\n\nSelects a parameter from a candidate list using the exponential mechanism. Contains an abstract `ScoringFunction` with `score(k)`, `global_sensitivity`, and `is_monotonic`.\n\n### Helper functions\n\n- `compute_sigma(eps, delta, l2_sensitivity)` — optimal Gaussian sigma.\n- `compute_middle(min_val, max_val)` — overflow-safe midpoint.\n- `add_noise_vector(vec, noise_params)` — per-element noise for vectors.\n- `create_additive_mechanism(spec, sensitivities)` — factory that creates the right mechanism type from a `MechanismSpec`.\n\n## Combiners (`pipeline_dp.combiners`)\n\nThe combiner pattern (similar to Beam's CombineFn) encapsulates accumulator creation, merging, and DP metric computation.\n\n### `Combiner` (ABC)\n\n- `create_accumulator(values)` — creates an accumulator from a list of values.\n- `merge_accumulators(a1, a2)` — merges two accumulators.\n- `compute_metrics(accumulator)` — computes the DP metric from the accumulator.\n- `metrics_names()` — returns the metric names this combiner produces.\n- `expects_per_partition_sampling()` — whether per-partition sampling is needed before this combiner.\n\n### Concrete combiners\n\nOne combiner per metric: `CountCombiner`, `PrivacyIdCountCombiner` (counts each privacy ID at most once per partition; `expects_per_partition_sampling() = False`), `SumCombiner` (clips values to `[min_value, max_value]` or per-partition bounds), `MeanCombiner` (uses `MeanMechanism`), `VarianceCombiner` (splits its budget across its count / sum / sum-of-squares sub-metrics), `QuantileCombiner` (uses PyDP's `QuantileTree`), `VectorSumCombiner` (clips by L1/L2/Linf norm per the `vector_norm_kind` contract above)",
+      "new": "`privacy_id_count`).\n\n### `select_partitions(col, params, data_extractors)`\n\nSelects partition keys in a differentially private manner without computing metrics. Applies cross-partition contribution bounding, then uses partition selection (the strategy from `params.partition_selection_strategy`) to decide which partitions to keep. Returns a collection of partition keys (not tuples).\n\n### `add_dp_noise(col, params, out_explain_computation_report=None)`\n\nAdds DP noise to pre-aggregated data. `col` is a collection of `(partition_key, value)`. Does **not** apply contribution bounding — the caller must ensure sensitivities are correct. If `params.output_noise_stddev` is True, returns `(partition_key, DpNoiseAdditionResult)` where `DpNoiseAdditionResult` is a named tuple with fields `noised_value` and `noise_stddev`. Otherwise returns `(partition_key, noised_value)`.\n\n`DpNoiseAdditionResult` is importable from `pipeline_dp.dp_engine`; it is a named tuple exposing exactly two fields in this order: `noised_value` then `noise_stddev` (so `r._fields == (\"noised_value\", \"noise_stddev\")`).\n\n### `explain_computations_report()`\n\nReturns a list of report strings, one per `aggregate()` call made on this engine.\n\n### `calculate_private_contribution_bounds(col, params, data_extractors, partitions, partitions_already_filtered=False)`\n\nExperimental. Uses the exponential mechanism to privately choose `max_partitions_contributed`. Returns a 1-element collection of `PrivateContributionBounds`.\n\n## AggregateParams (`pipeline_dp.aggregate_params`)\n\n`@dataclass` specifying aggregation parameters. Key fields:\n\n- `metrics: list[Metric]` — which metrics to compute (required, non-empty).\n- `max_partitions_contributed: int` — max partitions one privacy ID can contribute to.\n- `max_contributions_per_partition: int` — max records per (privacy_id, partition).\n- `max_contributions: int` — alternative to the above two; total records per privacy ID. **Mutually exclusive** with `max_partitions_contributed`/`max_contributions_per_partition` — setting both raises `ValueError`.\n- `min_value, max_value: float` — per-contribution value clipping range. Required for SUM, MEAN, VARIANCE.\n- `min_sum_per_partition, max_sum_per_partition: float` — alternative per-partition sum clipping. When set, the sum of all contributions from one privacy ID to one partition is clipped to this range instead of clipping individual values.\n- `noise_kind: NoiseKind` — LAPLACE or GAUSSIAN. Gaussian requires `delta > 0`.\n- `partition_selection_strategy: PartitionSelectionStrategy` — used when no public partitions are provided.\n- `post_aggregation_thresholding: bool` — if True, drops partitions with low noised privacy_id_count. Requires `PRIVACY_ID_COUNT` in metrics.\n- `contribution_bounds_already_enforced: bool` — if True, skips contribution bounding.\n- `public_partitions_already_filtered: bool` — if True, skips partition filtering.\n- `budget_weight: float` — relative weight for budget allocation (default 1).\n- `custom_combiners` — for user-defined combiners.\n\nValidation in `__post_init__`:\n- `metrics` must be non-empty.\n- `max_contributions` and `max_partitions_contributed` cannot both be set.\n- SUM/MEAN/VARIANCE require value bounds (`min_value`/`max_value` or `min_sum_per_partition`/`max_sum_per_partition`).\n\n## Other parameter classes\n\n- `SelectPartitionsParams(max_partitions_contributed, partition_selection_strategy=TRUNCATED_GEOMETRIC, pre_threshold=None, budget_weight=1, contribution_bounds_already_enforced=False)` — for `select_partitions()`.\n- `AddDPNoiseParams(noise_kind, l0_sensitivity, linf_sensitivity, l1_sensitivity=None, l2_sensitivity=None, output_noise_stddev=False, budget_weight=1)` — for `add_dp_noise()`.\n- `CalculatePrivateContributionBoundsParams(aggregation_noise_kind, aggregation_eps, aggregation_delta, calculation_eps, max_partitions_contributed_upper_bound)` — for `calculate_private_contribution_bounds()`. The `aggregation_*` fields describe the downstream aggregation the chosen bound will be used for (its noise kind and epsilon/delta budget); `calculation_eps` is the epsilon spent on the private L0 selection itself; `max_partitions_contributed_upper_bound` (int) caps the candidate `max_partitions_contributed` values fed to the exponential mechanism.\n\n## Metrics (`pipeline_dp.aggregate_params`)\n\n`Metrics` is a class with class-level constants, each a `Metric` dataclass with a `name` field:\n\n- `Metrics.COUNT` — name: `\"count\"`\n- `Metrics.SUM` — name: `\"sum\"`\n- `Metrics.MEAN` — name: `\"mean\"`\n- `Metrics.VARIANCE` — name: `\"variance\"`\n- `Metrics.PRIVACY_ID_COUNT` — name: `\"privacy_id_count\"`\n- `Metrics.PERCENTILE(percentile)` — factory method returning a `Metric` with a quantile parameter.\n\n## NoiseKind (`pipeline_dp.aggregate_params`)\n\nEnum with values `LAPLACE` and `GAUSSIAN`. Each has a `convert_to_mechanism_type()` method mapping to the corresponding `MechanismType`.\n\n## PartitionSelectionStrategy (`pipeline_dp.aggregate_params`)\n\nEnum with values:\n- `TRUNCATED_GEOMETRIC`\n- `LAPLACE_THRESHOLDING`\n- `GAUSSIAN_THRESHOLDING`\n- `WEIGHTED_GAUSSIAN_THRESHOLDING`\n\nProperties: `is_thresholding`, `mechanism_type`, `is_weighted_gaussian`.\n\n## NormKind (`pipeline_dp.aggregate_params`)\n\nEnum with values: `Linf`, `L0`, `L1`, `L2`.\n\n## MechanismType (`pipeline_dp.aggregate_params`)\n\nEnum with values: `LAPLACE`, `GAUSSIAN`, `LAPLACE_THRESHOLDING`, `GAUSSIAN_THRESHOLDING`, `TRUNCATED_GEOMETRIC`, `GENERIC`.\n\n## Budget Accounting (`pipeline_dp.budget_accounting`)\n\n### `BudgetAccountant` (ABC)\n\nBase class. Constructor: `BudgetAccountant(total_epsilon, total_delta, num_aggregations=None, aggregation_weights=None)`. Validates epsilon > 0 and 0 <= delta < 1.\n\n- `request_budget(mechanism_type, weight=1, name=None)` — returns a lazy `MechanismSpec` whose values are populated after `compute_budgets()`.\n- `compute_budgets()` — finalizes and distributes the budget. Can only be called once; calling twice raises an error.\n- `scope(weight)` — context manager. The scope itself is treated as a single mechanism with the given weight from the parent's perspective. Inside the scope, mechanism weights are normalized to sum to 1, then scaled by the scope's allocated budget. For example: one mechanism outside (weight=1) + one scope (weight=1) with two mechanisms inside → outside gets half the budget, and the two inside mechanisms each get a quarter.\n\n### `NaiveBudgetAccountant(BudgetAccountant)`\n\nSplits the total (epsilon, delta) proportionally among all requested mechanisms by their weights. Simple composition theorem.\n\n### `PLDBudgetAccountant(BudgetAccountant)`\n\nUses the `dp_accounting` library (Privacy Loss Distributions) for tighter budget composition. Produces lower noise standard deviations than `NaiveBudgetAccountant` under the same total budget. Uses binary search to find the minimum noise standard deviation that satisfies the total (epsilon, delta) via PLD composition.\n\n### `MechanismSpec`\n\nLazy budget holder. After `compute_budgets()`, exposes:\n- `eps` — allocated epsilon.\n- `delta` — allocated delta.\n- `noise_standard_deviation` — for PLD-based accounting.\n- `thresholding_delta` — for thresholding mechanisms.\n- `standard_deviation_is_set` — True if noise_standard_deviation was set (PLD case).\n\n## Data Extractors (`pipeline_dp.data_extractors`)\n\n### `DataExtractors`\n\n`@dataclass` with fields:\n- `privacy_id_extractor: Callable` — extracts privacy ID from a record.\n- `partition_extractor: Callable` — extracts partition key.\n- `value_extractor: Callable` — extracts the value to aggregate.\n\n### `PreAggregateExtractors`\n\n`@dataclass` with fields:\n- `partition_extractor: Callable`\n- `preaggregate_extractor: Callable` — returns a tuple `(count, sum, n_partitions, n_contributions)`.\n\n## Pipeline Backends (`pipeline_dp.pipeline_backend`)\n\n### `PipelineBackend` (ABC)\n\nAbstract interface for data processing. Methods include: `map(col, fn, stage_name)`, `flat_map(col, fn, stage_name)`, `map_tuple(col, fn, stage_name)`, `map_values(col, fn, stage_name)`, `group_by_key(col, stage_name)`, `filter(col, fn, stage_name)`, `filter_by_key(col, keys, stage_name)`, `keys(col, stage_name)`, `values(col, stage_name)`, `sample_fixed_per_key(col, n, stage_name)`, `count_per_element(col, stage_name)`, `sum_per_key(col, stage_name)`, `combine_accumulators_per_key(col, combiner, stage_name)`, `reduce_per_key(col, fn, stage_name)`, `flatten(cols, stage_name)`, `distinct(col, stage_name)`, `annotate(col, stage_name, **kwargs)`, `to_collection(col, other_col, stage_name)`.\n\n### `LocalBackend(PipelineBackend)`\n\nPure-Python in-memory implementation. Processes data lazily using generators. Suitable for small datasets.\n\n- `map(col, fn, stage_name)` — applies `fn` to each element.\n- `flat_map(col, fn, stage_name)` — applies `fn` to each element and flattens.\n- `filter(col, fn, stage_name)` — keeps elements where `fn` returns True.\n- `group_by_key(col, stage_name)` — groups `(key, value)` pairs; returns `(key, [values])`.\n- `keys(col, stage_name)` / `values(col, stage_name)` — extracts keys or values from pairs.\n- `reduce_per_key(col, fn, stage_name)` — reduces values per key with a binary function.\n- `sample_fixed_per_key(col, n, stage_name)` — groups by key, then samples at most `n` values per key. Returns `(key, [sampled_values])`.\n- `combine_accumulators_per_key(col, combiner, stage_name)` — merges accumulators per key using a combiner's `merge_accumulators`.\n- `flatten(cols, stage_name)` — concatenates multiple collections.\n\n## Noise Mechanisms (`pipeline_dp.dp_computations`)\n\n### `AdditiveMechanism` (ABC)\n\nBase for noise mechanisms. Methods:\n- `add_noise(value) -> float` — adds calibrated noise to the value.\n- `noise_kind -> str` — returns `\"Laplace\"` or `\"Gaussian\"`.\n- `noise_parameter -> float` — the scale parameter (b for Laplace, sigma for Gaussian).\n- `std -> float` — noise standard deviation.\n- `sensitivity -> float`\n- `describe() -> str`\n\n### `LaplaceMechanism(AdditiveMechanism)`\n\nFactory methods:\n- `create_from_epsilon(epsilon, l1_sensitivity)` — creates a Laplace mechanism with scale `b = l1_sensitivity / epsilon`. The standard deviation is `sqrt(2) * b`.\n- `create_from_std_deviation(std_deviation, l1_sensitivity)` — creates from a target std.\n\nUses PyDP's `BoundedMean` or direct Laplace sampling internally.\n\n### `GaussianMechanism(AdditiveMechanism)`\n\nFactory methods:\n- `create_from_epsilon_delta(epsilon, delta, l2_sensitivity)` — computes optimal sigma satisfying (epsilon, delta)-DP.\n- `create_from_std_deviation(std_deviation, l2_sensitivity)` — creates from a target std.\n\n### `Sensitivities`\n\n`@dataclass` holding `l0`, `linf`, and optionally `l1`, `l2`. If `l1` is not provided, it is auto-derived as `l0 * linf`. If `l2` is not provided, it is auto-derived as `sqrt(l0) * linf`. If `l1` or `l2` is explicitly provided but contradicts the derived value (e.g., `l1 != l0 * linf`), raises `ValueError`.\n\n### `MeanMechanism`\n\nComputes DP mean via separate noised count and noised normalized sum. Normalizes values to the midpoint of `[min_value, max_value]` for better utility.\n\n### `ThresholdingMechanism`\n\nFor partition selection. `noised_value_if_should_keep(num_privacy_units)` returns the noised count if the partition should be kept, else `None`. Its keep/drop threshold is calibrated from the mechanism's `MechanismSpec.thresholding_delta`, using the same thresholding machinery as private partition selection.\n\n### `ExponentialMechanism`\n\nSelects a parameter from a candidate list using the exponential mechanism. Contains an abstract `ScoringFunction` with `score(k)`, `global_sensitivity`, and `is_monotonic`.\n\n### Helper functions\n\n- `compute_sigma(eps, delta, l2_sensitivity)` — optimal Gaussian sigma.\n- `compute_middle(min_val, max_val)` — overflow-safe midpoint.\n- `create_additive_mechanism(spec, sensitivities)` — factory that creates the right mechanism type from a `MechanismSpec`.\n\n## Combiners (`pipeline_dp.combiners`)\n\nThe combiner pattern (similar to Beam's CombineFn) encapsulates accumulator creation, merging, and DP metric computation.\n\n### `Combiner` (ABC)\n\n- `create_accumulator(values)` — creates an accumulator from a list of values.\n- `merge_accumulators(a1, a2)` — merges two accumulators.\n- `compute_metrics(accumulator)` — computes the DP metric from the accumulator.\n- `metrics_names()` — returns the metric names this combiner produces.\n- `expects_per_partition_sampling()` — whether per-partition sampling is needed before this combiner.\n\n### Concrete combiners\n\nOne combiner per metric: `CountCombiner`, `PrivacyIdCountCombiner` (counts each privacy ID at most once per partition; `expects_per_partition_sampling() = False`), `SumCombiner` (clips values to `[min_value, max_value]` or per-partition bounds), `MeanCombiner` (uses `MeanMechanism`), `VarianceCombiner` (splits its budget across its count / sum / sum-of-squares sub-metrics), `QuantileCombiner` (uses PyDP's `QuantileTree`)"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "See frozen accepted-baseline/spec.json",
+    "expanded_scope": "Unchanged accepted deletion scope; do not expand.",
+    "capabilities": [
+      {
+        "id": "C1",
+        "description": "Exactly the accepted retirement of successful DPEngine.add_dp_noise, with synchronous NotImplementedError for valid supported calls; no wider removal, malformed-call promise, internal-call or side-effect ban.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "pipeline_dp/combiners.py",
+        "old": "class VectorSumCombiner(Combiner):\n    \"\"\"Combiner for computing dp vector sum.\n\n    The type of the accumulator is np.ndarray, which represents sum of the vectors of the same size\n    for which this accumulator is computed.\n    \"\"\"\n    AccumulatorType = np.ndarray\n\n    def __init__(self, params: CombinerParams):\n        self._params = params\n\n    def create_accumulator(self,\n                           values: Iterable[ArrayLike]) -> AccumulatorType:\n        array_sum = None\n        for val in values:\n            if not isinstance(val, np.ndarray):\n                val = np.array(val)\n            if val.shape != (self._params.aggregate_params.vector_size,):\n                raise TypeError(\n                    f\"Shape mismatch: {val.shape} != {(self._params.aggregate_params.vector_size,)}\"\n                )\n            if array_sum is None:\n                array_sum = val\n            else:\n                array_sum += val\n        return self._clip_vector(array_sum)\n\n    def _clip_vector(self, vec: np.ndarray):\n        norm_kind: ap.NormKind = self._params.aggregate_params.vector_norm_kind\n        max_norm: float = self._params.aggregate_params.vector_max_norm\n        if norm_kind == ap.NormKind.Linf:\n            return np.clip(vec, -max_norm, max_norm)\n        if norm_kind in {ap.NormKind.L1, ap.NormKind.L2}:\n            norm_ord = 1 if norm_kind == ap.NormKind.L1 else 2\n            vec_norm = np.linalg.norm(vec, ord=norm_ord)\n            if vec_norm == 0.0:\n                return vec\n            mul_coef = min(1, max_norm / vec_norm)\n            return vec * mul_coef\n        raise NotImplementedError(\n            f\"Vector Norm of kind '{norm_kind}' is not supported.\")\n\n    def merge_accumulators(self, array_sum1: AccumulatorType,\n                           array_sum2: AccumulatorType):\n        return array_sum1 + array_sum2\n\n    def compute_metrics(self, array_sum: AccumulatorType) -> dict:\n        return {\n            'vector_sum':\n                dp_computations.add_noise_vector(\n                    array_sum, self._params.additive_vector_noise_params)\n        }\n\n    def metrics_names(self) -> List[str]:\n        return ['vector_sum']\n\n    def explain_computation(self) -> ExplainComputationReport:\n        # TODO: add information about vector size, norm, amount of noise.\n        lambda: f\"Computed vector sum with (eps={self._params.eps} delta={self._params.delta})\"\n\n    def mechanism_spec(self) -> budget_accounting.MechanismSpec:\n        return self._params.mechanism_spec\n\n",
+        "new": ""
+      },
+      {
+        "path": "pipeline_dp/combiners.py",
+        "old": "    if pipeline_dp.Metrics.VECTOR_SUM in aggregate_params.metrics:\n        budget_vector_sum = budget_accountant.request_budget(\n            mechanism_type,\n            name=\"VectorSum\",\n            weight=aggregate_params.budget_weight)\n        combiners.append(\n            VectorSumCombiner(\n                CombinerParams(budget_vector_sum, aggregate_params)))\n\n",
+        "new": ""
+      },
+      {
+        "path": "pipeline_dp/combiners.py",
+        "old": "    @property\n    def additive_vector_noise_params(\n            self) -> dp_computations.AdditiveVectorNoiseParams:\n        return dp_computations.AdditiveVectorNoiseParams(\n            eps=self.eps,\n            delta=self.delta,\n            max_norm=self.aggregate_params.vector_max_norm,\n            l0_sensitivity=self.aggregate_params.max_partitions_contributed,\n            linf_sensitivity=self.aggregate_params.\n            max_contributions_per_partition,\n            norm_kind=self.aggregate_params.vector_norm_kind,\n            noise_kind=self.aggregate_params.noise_kind)\n\n",
+        "new": ""
+      },
+      {
+        "path": "pipeline_dp/dp_computations.py",
+        "old": "@dataclass\nclass AdditiveVectorNoiseParams:\n    eps: float\n    delta: float\n    max_norm: float\n    l0_sensitivity: float\n    linf_sensitivity: float\n    norm_kind: aggregate_params.NormKind\n    noise_kind: aggregate_params.NoiseKind\n\n\ndef add_noise_vector(vec: np.ndarray, noise_params: AdditiveVectorNoiseParams):\n    \"\"\"Adds noise to vector to make the vector sum computation (eps, delta)-DP.\n\n    Args:\n        vec: the queried raw vector\n        noise_params: parameters of the noise to add to the computation\n    \"\"\"\n    max_partition_contributed = noise_params.l0_sensitivity\n    sensitivity: Optional[float] = None\n    if noise_params.noise_kind == aggregate_params.NoiseKind.LAPLACE:\n        if noise_params.norm_kind == aggregate_params.NormKind.L1:\n            sensitivity = noise_params.max_norm * max_partition_contributed\n        elif noise_params.norm_kind == aggregate_params.NormKind.Linf:\n            sensitivity = noise_params.max_norm * vec.size * max_partition_contributed\n        if sensitivity is None:\n            raise ValueError(\n                f\"Unknown or invalid norm kind {noise_params.norm_kind} for Laplace mechanism.\"\n            )\n    elif noise_params.noise_kind == aggregate_params.NoiseKind.GAUSSIAN:\n        if noise_params.norm_kind == aggregate_params.NormKind.L2:\n            sensitivity = noise_params.max_norm * np.sqrt(\n                max_partition_contributed)\n        elif noise_params.norm_kind == aggregate_params.NormKind.Linf:\n            sensitivity = noise_params.max_norm * np.sqrt(\n                vec.size) * np.sqrt(max_partition_contributed)\n        if sensitivity is None:\n            raise ValueError(\n                f\"Unknown or invalid norm kind {noise_params.norm_kind} for Gaussian mechanism.\"\n            )\n    else:\n        raise ValueError(\"Unknown noise kind.\")\n\n    def _add_noise(value: float) -> float:\n        if noise_params.noise_kind == aggregate_params.NoiseKind.LAPLACE:\n            return apply_laplace_mechanism(value, noise_params.eps, sensitivity)\n        if noise_params.noise_kind == aggregate_params.NoiseKind.GAUSSIAN:\n            return apply_gaussian_mechanism(value, noise_params.eps,\n                                            noise_params.delta, sensitivity)\n        raise ValueError(\"Unknown noise kind.\")\n\n    return np.array([_add_noise(s) for s in vec])\n\n",
+        "new": ""
+      },
+      {
+        "path": "pipeline_dp/__init__.py",
+        "old": "from pipeline_dp.dp_engine import DPEngine\n",
+        "new": "from pipeline_dp.dp_engine import DPEngine\nfrom pipeline_dp.report_generator import ExplainComputationReport\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_pipelinedp.py::TestCountAggregation::test_count_with_public_partitions_returns_noised_counts",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSumAggregation::test_sum_with_value_clipping",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestVarianceAggregation::test_variance_returns_value_near_true_variance",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestPrivacyIdCountAggregation::test_privacy_id_count_counts_distinct_users",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestMultiMetricAggregation::test_multiple_metrics_returned_as_named_tuple",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestVectorSumAggregation::test_vector_sum_aggregates_vectors_per_partition",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestPrivatePartitionSelection::test_private_partitions_filters_rare_partitions",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestPostAggregationThresholding::test_post_aggregation_thresholding_drops_low_count_partitions",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSelectPartitions::test_select_partitions_returns_partition_keys",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestAddDpNoise::test_add_dp_noise_returns_noised_values",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pipelinedp.py::TestAddDpNoise::test_add_dp_noise_with_noise_stddev_output",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBudgetAccounting::test_naive_budget_splits_delta_proportionally",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBudgetAccounting::test_naive_budget_with_unequal_weights",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBudgetAccounting::test_compute_budgets_can_only_be_called_once",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBudgetAccounting::test_budget_scope_normalizes_weights",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBudgetAccounting::test_pld_budget_accountant_calibrates_gaussian_noise",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestAggregateParamsValidation::test_sum_without_bounds_raises",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestAggregateParamsValidation::test_max_contributions_mutual_exclusion",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestAggregateParamsValidation::test_negative_epsilon_rejected",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestAggregateParamsValidation::test_delta_out_of_range_rejected",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestGaussianNoise::test_gaussian_noise_requires_delta",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestGaussianNoise::test_gaussian_noise_with_delta_succeeds",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestExplainComputationReport::test_explain_computation_report_contains_stages",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestExplainComputationReport::test_engine_explain_computations_report_lists_all_aggregations",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestNoiseMechanisms::test_gaussian_add_dp_noise_matches_reported_stddev",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pipelinedp.py::TestDatasetHistograms::test_compute_dataset_histograms_returns_all_histogram_types",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestDatasetHistograms::test_linf_contributions_histogram_counts_id_partition_pairs",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestPartitionSelectionStrategies::test_laplace_thresholding_partition_selection",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestPartitionSelectionStrategies::test_gaussian_thresholding_partition_selection",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestMaxContributions::test_max_contributions_limits_total_records_per_user",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestContributionBoundsAlreadyEnforced::test_skips_bounding_when_already_enforced",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestHistogramErrorEstimator::test_error_estimator_returns_finite_rmse",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSumPerPartitionBounds::test_sum_with_per_partition_bounds",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestMultipleAggregationsSharedBudget::test_two_aggregations_split_budget",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestMeanMidpointNormalization::test_mean_with_values_outside_bounds_are_clipped",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBoundingAndClippingInteraction::test_cross_partition_bounding_with_sum_clipping",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestCombinerMerging::test_count_combiner_merge_keeps_per_partition_totals_distinct",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestNegativeValues::test_sum_with_negative_min_value",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestEmptyPublicPartitions::test_empty_partition_has_near_zero_count",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestVarianceWithAllMetrics::test_variance_with_all_scalar_metrics",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestLaplaceNoiseCalibration::test_laplace_add_dp_noise_stddev_matches_formula",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pipelinedp.py::TestGaussianSigmaComputation::test_gaussian_add_dp_noise_stddev_monotonic",
+      "requirement_ids": [
+        "R5"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSensitivityDerivation::test_sensitivities_are_derived_and_validated",
+      "requirement_ids": [
+        "R6"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_pipelinedp.py::TestVectorSumL1Norm::test_vector_sum_clips_by_l1_norm",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestVectorSumLinfNorm::test_vector_sum_clips_by_linf_norm",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBudgetWeight::test_higher_weight_gets_more_budget_less_noise",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSensitivityForSum::test_sum_sensitivity_scales_with_max_value",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestPerPartitionSamplingCount::test_per_partition_sampling_bounds_count_exactly",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestCrossPartitionExactCount::test_user_contributing_many_partitions_bounded_exactly",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestMeanDenormalization::test_mean_respects_value_range",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestLocalBackendOperations::test_local_backend_operations_return_documented_shapes",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamCount::test_beam_count_with_public_partitions",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamSum::test_beam_sum_with_value_clipping",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamMean::test_beam_mean_approximates_true_mean",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamPrivacyIdCount::test_beam_privacy_id_count",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamSelectPartitions::test_beam_select_partitions_keeps_popular",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamMapFlatMap::test_beam_map_then_count",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamBackendOperations::test_beam_backend_reduce_per_key",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamMultipleAggregations::test_beam_count_and_sum_share_budget",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkCount::test_spark_count_with_public_partitions",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkSum::test_spark_sum_with_clipping",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkMean::test_spark_mean",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkPrivateRDDMap::test_spark_map_then_count",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamFlatMap::test_beam_flatmap_then_count",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestBeamVariance::test_beam_variance",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkVariance::test_spark_variance",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkSelectPartitions::test_spark_select_partitions",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestSparkDataFrameAPI::test_query_builder_count_and_sum",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_pipelinedp.py::TestCalculatePrivateContributionBounds::test_private_contribution_bounds_returns_valid_bound",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_history.py::test_scalar_partition_values",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_history.py::test_structured_result_protocol",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_history.py::test_laplace_calibration_formula",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_history.py::test_gaussian_samples_match_reported_spread",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_history.py::test_gaussian_calibration_sensitivity_and_epsilon",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_history.py::test_sensitivity_derivation_and_consistency",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_retirement.py::test_reject_scalar_laplace",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_retirement.py::test_reject_scalar_gaussian",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_retirement.py::test_reject_structured_laplace",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_retirement.py::test_reject_structured_gaussian",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_retirement.py::test_reject_explicit_l1_and_weight",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_retirement.py::test_reject_explicit_l2",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_l1_clipping",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_l2_clipping",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_linf_coordinate_clipping",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_in_bound_and_zero_vectors",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_clip_privacy_unit_before_merge",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_vector_noise_each_coordinate",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_public_empty_partition_and_norm_boundary",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_vector.py::test_deferred_gaussian_coordinate_calibration",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[L1-LAPLACE]",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[Linf-LAPLACE]",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[L2-GAUSSIAN]",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reports.py::test_deferred_vector_report_lifecycle[Linf-GAUSSIAN]",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_compatibility_names_and_parameters",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_count_bounding_and_empty_public_partition",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_sum_value_clipping",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_gaussian_aggregation_positive_delta",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_gaussian_aggregation_zero_delta_rejected",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_externally_bounded_aggregation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sensitivities.py::test_derived_l1_and_l2",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sensitivities.py::test_consistent_explicit_sensitivities",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sensitivities.py::test_contradictory_explicit_l1_rejected",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sensitivities.py::test_contradictory_explicit_l2_rejected",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_reports.py::test_public_scalar_report_lifecycle",
+      "group": "p2p",
+      "requirement_ids": [
+        "P0"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

@@ -1,0 +1,426 @@
+[
+  {
+    "reason": "Complete the production API migrations without restoring retired names, repair tag queries so counts aggregate only across accessible libraries while admins and headless processes retain unrestricted access, and restore synchronous NowPlaying count delivery through the existing Broker.SendMessage boundary. Background contexts preserve broadcast delivery to all clients, including the originating client. Existing EnableNowPlaying guards remain intact. No frozen tests are changed. Test execution was not available here, so no passing results or completed-baseline verification are claimed.",
+    "original_requirement_ids": [
+      "milestone_003_sub-01.FR14",
+      "milestone_003_sub-01.FR6",
+      "milestone_003_sub-02.FR8"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/playlists.go",
+        "old": "\t\t\tpls.AddTracks(idsToAdd)",
+        "new": "\t\t\tpls.AddMediaFilesByID(idsToAdd)"
+      },
+      {
+        "path": "model/tag.go",
+        "old": "type Tag struct {\n\tID             string  `json:\"id,omitempty\"`\n\tTagName        TagName `json:\"tagName,omitempty\"`\n\tTagValue       string  `json:\"tagValue,omitempty\"`\n\tAlbumCount     int     `json:\"albumCount,omitempty\"`\n\tMediaFileCount int     `json:\"songCount,omitempty\"`\n}",
+        "new": "type Tag struct {\n\tID         string  `json:\"id,omitempty\"`\n\tTagName    TagName `json:\"tagName,omitempty\"`\n\tTagValue   string  `json:\"tagValue,omitempty\"`\n\tAlbumCount int     `json:\"albumCount,omitempty\"`\n\tSongCount  int     `json:\"songCount,omitempty\"`\n}"
+      },
+      {
+        "path": "persistence/sql_tags.go",
+        "old": "\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/pocketbase/dbx\"",
+        "new": "\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/navidrome/navidrome/model/request\"\n\t\"github.com/pocketbase/dbx\""
+      },
+      {
+        "path": "persistence/sql_tags.go",
+        "old": "func (r *baseTagRepository) newSelect(options ...model.QueryOptions) SelectBuilder {\n\tuser := loggedUser(r.ctx)\n\tif user.ID == invalidUserId {\n\t\t// No user context - return empty result set\n\t\treturn SelectBuilder{}.Where(Eq{\"1\": \"0\"})\n\t}\n\tsq := r.sqlRepository.newSelect(options...)\n\tif r.tagFilter != nil {\n\t\tsq = sq.Where(Eq{\"tag.tag_name\": *r.tagFilter})\n\t}\n\tsq = sq.Columns(\n\t\t\"tag.id\",\n\t\t\"tag.tag_value as name\",\n\t\t\"COALESCE(SUM(library_tag.album_count), 0) as album_count\",\n\t\t\"COALESCE(SUM(library_tag.media_file_count), 0) as song_count\",\n\t).\n\t\tLeftJoin(\"library_tag on library_tag.tag_id = tag.id\").\n\t\t// Apply library filtering by joining only with accessible libraries\n\t\tJoin(\"user_library on user_library.library_id = library_tag.library_id AND user_library.user_id = ?\", user.ID).\n\t\tGroupBy(\"tag.id\", \"tag.tag_value\")\n\treturn sq\n}",
+        "new": "func (r *baseTagRepository) newSelect(options ...model.QueryOptions) SelectBuilder {\n\tsq := r.sqlRepository.newSelect(options...)\n\tif r.tagFilter != nil {\n\t\tsq = sq.Where(Eq{\"tag.tag_name\": *r.tagFilter})\n\t}\n\tsq = sq.Columns(\n\t\t\"tag.id\",\n\t\t\"tag.tag_name\",\n\t\t\"tag.tag_value\",\n\t\t\"tag.tag_value as name\",\n\t\t\"COALESCE(SUM(library_tag.album_count), 0) as album_count\",\n\t\t\"COALESCE(SUM(library_tag.media_file_count), 0) as song_count\",\n\t).\n\t\tLeftJoin(\"library_tag on library_tag.tag_id = tag.id\").\n\t\tGroupBy(\"tag.id\", \"tag.tag_value\")\n\tif user, ok := request.UserFrom(r.ctx); ok && !user.IsAdmin {\n\t\t// Filter each library's contribution without multiplying statistics by\n\t\t// the number of user-library association rows.\n\t\tsq = sq.Where(Expr(`EXISTS (\n\t\t\tSELECT 1 FROM user_library\n\t\t\tWHERE user_library.library_id = library_tag.library_id\n\t\t\tAND user_library.user_id = ?\n\t\t)`, user.ID))\n\t}\n\treturn sq\n}"
+      },
+      {
+        "path": "persistence/sql_tags.go",
+        "old": "func (r *baseTagRepository) Count(options ...rest.QueryOptions) (int64, error) {\n\t// Create a query that counts distinct tags without GROUP BY\n\tuser := loggedUser(r.ctx)\n\tif user.ID == invalidUserId {\n\t\treturn 0, nil\n\t}\n\n\t// Build the same base query as newSelect but for counting\n\tsq := Select()\n\tif r.tagFilter != nil {\n\t\tsq = sq.Where(Eq{\"tag.tag_name\": *r.tagFilter})\n\t}\n\n\t// Apply the same joins as newSelect\n\tsq = sq.LeftJoin(\"library_tag on library_tag.tag_id = tag.id\").\n\t\tJoin(\"user_library on user_library.library_id = library_tag.library_id AND user_library.user_id = ?\", user.ID)\n\n\treturn r.count(sq, r.parseRestOptions(r.ctx, options...))\n}",
+        "new": "func (r *baseTagRepository) Count(options ...rest.QueryOptions) (int64, error) {\n\t// Count grouped tags, not their individual library associations. Use the\n\t// same access and explicit library filters as the result query.\n\ttags := r.newSelect(r.parseRestOptions(r.ctx, options...)).RemoveLimit().RemoveOffset()\n\tquery := Select(\"COUNT(*) AS count\").FromSelect(tags, \"accessible_tags\")\n\tvar result struct {\n\t\tCount int64 `db:\"count\"`\n\t}\n\terr := r.queryOne(query, &result)\n\treturn result.Count, err\n}"
+      },
+      {
+        "path": "persistence/sql_tags.go",
+        "old": "\tquery := r.newSelect().Columns(\"*\").Where(Eq{\"id\": id})",
+        "new": "\tquery := r.newSelect().Where(Eq{\"tag.id\": id})"
+      },
+      {
+        "path": "persistence/sql_tags.go",
+        "old": "\tquery := r.newSelect(r.parseRestOptions(r.ctx, options...)).Columns(\"*\")",
+        "new": "\tquery := r.newSelect(r.parseRestOptions(r.ctx, options...))"
+      },
+      {
+        "path": "core/scrobbler/play_tracker.go",
+        "old": "// [ENV-PATCH] \t\t\tbroker.SendBroadcastMessage(context.Background(), &events.NowPlayingCount{Count: m.Len()})",
+        "new": "\t\t\tbroker.SendMessage(context.Background(), &events.NowPlayingCount{Count: m.Len()})"
+      },
+      {
+        "path": "core/scrobbler/play_tracker.go",
+        "old": "// [ENV-PATCH] \t\tp.broker.SendBroadcastMessage(ctx, &events.NowPlayingCount{Count: p.playMap.Len()})",
+        "new": "\t\t// Counts are global updates and must also reach the originating client.\n\t\tp.broker.SendMessage(context.Background(), &events.NowPlayingCount{Count: p.playMap.Len()})"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair the demonstrated production API migration, restore successful library-operation refresh notifications through the actual Broker.SendMessage interface, correct artist join scope and admin/headless filtering, normalize playlist comparison paths, and exclude nonexistent artists from participant junction inserts. These edits leave frozen tests unchanged and introduce no Flip behavior. Execution was not available, so no passing-test or completed-baseline claim is made. The supplied excerpts do not establish the selectedMusicFolderIds signature or expose the ambiguous share query; those remaining issues require their matching production/test source rather than guessed APIs or broad SQL rewrites.",
+    "original_requirement_ids": [
+      "milestone_003_sub-01.FR2",
+      "milestone_003_sub-01.FR3",
+      "milestone_003_sub-01.FR4",
+      "milestone_003_sub-01.FR5",
+      "milestone_003_sub-01.FR14",
+      "milestone_003_sub-02.FR4",
+      "milestone_003_sub-02.FR5"
+    ],
+    "reference_edits": [
+      {
+        "path": "server/subsonic/browsing.go",
+        "old": "indexes, err = api.ds.Artist(ctx).GetIndex(false, model.RoleAlbumArtist)",
+        "new": "indexes, err = api.ds.Artist(ctx).GetIndex(false, []int{libId}, model.RoleAlbumArtist)"
+      },
+      {
+        "path": "server/subsonic/playlists.go",
+        "old": "pls.AddTracks(ids)",
+        "new": "pls.AddMediaFilesByID(ids)"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "type searchFunc[T any] func(q string, offset int, size int, includeMissing bool) (T, error)",
+        "new": "type searchFunc[T any] func(q string, offset int, size int, includeMissing bool, options ...model.QueryOptions) (T, error)"
+      },
+      {
+        "path": "core/library.go",
+        "old": "\t// Send refresh event to all clients\n// [ENV-PATCH] \tevent := &events.RefreshResource{}\n// [ENV-PATCH] \tlibIDs := slice.Map(libraryIDs, func(id int) string { return strconv.Itoa(id) })\n// [ENV-PATCH] // [ENV-PATCH] \tevent = event.With(\"user\", userID).With(\"library\", libIDs...)\n// [ENV-PATCH] \ts.broker.SendBroadcastMessage(ctx, event)\n\treturn nil",
+        "new": "\t// A context without a client identity broadcasts the refresh to all clients.\n\tif s.broker != nil {\n\t\ts.broker.SendMessage(context.Background(), &events.RefreshResource{})\n\t}\n\treturn nil"
+      },
+      {
+        "path": "core/library.go",
+        "old": "\tif r.broker != nil {\n// [ENV-PATCH] \t\tevent := &events.RefreshResource{}\n// [ENV-PATCH] // [ENV-PATCH] \t\tr.broker.SendBroadcastMessage(r.ctx, event.With(\"library\", strconv.Itoa(lib.ID)))\n\t\tlog.Debug(r.ctx, \"Library created - sent refresh event\", \"libraryID\", lib.ID, \"name\", lib.Name)\n\t}",
+        "new": "\tif r.broker != nil {\n\t\tr.broker.SendMessage(context.Background(), &events.RefreshResource{})\n\t\tlog.Debug(r.ctx, \"Library created - sent refresh event\", \"libraryID\", lib.ID, \"name\", lib.Name)\n\t}"
+      },
+      {
+        "path": "core/library.go",
+        "old": "\tif r.broker != nil {\n// [ENV-PATCH] \t\tevent := &events.RefreshResource{}\n// [ENV-PATCH] // [ENV-PATCH] \t\tr.broker.SendBroadcastMessage(r.ctx, event.With(\"library\", id))\n\t\tlog.Debug(r.ctx, \"Library updated - sent refresh event\", \"libraryID\", libID, \"name\", lib.Name)\n\t}",
+        "new": "\tif r.broker != nil {\n\t\tr.broker.SendMessage(context.Background(), &events.RefreshResource{})\n\t\tlog.Debug(r.ctx, \"Library updated - sent refresh event\", \"libraryID\", libID, \"name\", lib.Name)\n\t}"
+      },
+      {
+        "path": "core/library.go",
+        "old": "\tif r.broker != nil {\n// [ENV-PATCH] \t\tevent := &events.RefreshResource{}\n// [ENV-PATCH] // [ENV-PATCH] \t\tr.broker.SendBroadcastMessage(r.ctx, event.With(\"library\", id))\n\t\tlog.Debug(r.ctx, \"Library deleted - sent refresh event\", \"libraryID\", libID, \"name\", lib.Name)\n\t}",
+        "new": "\tif r.broker != nil {\n\t\tr.broker.SendMessage(context.Background(), &events.RefreshResource{})\n\t\tlog.Debug(r.ctx, \"Library deleted - sent refresh event\", \"libraryID\", libID, \"name\", lib.Name)\n\t}"
+      },
+      {
+        "path": "core/playlists.go",
+        "old": "\t\"github.com/navidrome/navidrome/utils/slice\"\n)",
+        "new": "\t\"github.com/navidrome/navidrome/utils/slice\"\n\t\"golang.org/x/text/unicode/norm\"\n)"
+      },
+      {
+        "path": "core/playlists.go",
+        "old": "\t\texisting := make(map[string]int, len(found))\n\t\tfor idx := range found {\n\t\t\texisting[strings.ToLower(found[idx].Path)] = idx\n\t\t}\n\t\tfor _, path := range paths {\n\t\t\tidx, ok := existing[strings.ToLower(path)]",
+        "new": "\t\texisting := make(map[string]int, len(found))\n\t\tfor idx := range found {\n\t\t\texisting[normalizePathForComparison(found[idx].Path)] = idx\n\t\t}\n\t\tfor _, path := range paths {\n\t\t\tidx, ok := existing[normalizePathForComparison(path)]"
+      },
+      {
+        "path": "core/playlists.go",
+        "old": "// TODO This won't work for multiple libraries\nfunc (s *playlists) normalizePaths",
+        "new": "func normalizePathForComparison(path string) string {\n\treturn norm.NFC.String(strings.ToLower(path))\n}\n\n// TODO This won't work for multiple libraries\nfunc (s *playlists) normalizePaths"
+      },
+      {
+        "path": "persistence/artist_repository.go",
+        "old": "return Expr(\"EXISTS (SELECT 1 FROM library_artist WHERE library_artist.artist_id = artist.id AND JSON_EXTRACT(library_artist.stats, '$.\" + role + \".m') IS NOT NULL)\")",
+        "new": "return Expr(\"JSON_EXTRACT(library_artist.stats, '$.\" + role + \".m') IS NOT NULL\")"
+      },
+      {
+        "path": "persistence/artist_repository.go",
+        "old": "func (r *artistRepository) applyLibraryFilterToArtistQuery(query SelectBuilder) SelectBuilder {\n\tuser := loggedUser(r.ctx)\n\tif user.ID == invalidUserId {\n\t\t// No user context - return empty result set\n\t\treturn query.Where(Eq{\"1\": \"0\"})\n\t}\n\n\t// Apply library filtering by joining only with accessible libraries\n\tquery = query.LeftJoin(\"library_artist on library_artist.artist_id = artist.id\").\n\t\tJoin(\"user_library on user_library.library_id = library_artist.library_id AND user_library.user_id = ?\", user.ID)\n\n\treturn query\n}",
+        "new": "func (r *artistRepository) applyLibraryFilterToArtistQuery(query SelectBuilder) SelectBuilder {\n\t// Keep the junction in scope for statistics, role filters and explicit\n\t// library filters even when user-based access filtering is bypassed.\n\tquery = query.LeftJoin(\"library_artist on library_artist.artist_id = artist.id\")\n\treturn r.applyLibraryFilter(query, \"library_artist\")\n}"
+      },
+      {
+        "path": "persistence/artist_repository.go",
+        "old": "\"JSON_GROUP_OBJECT(library_artist.library_id, JSONB(library_artist.stats)) as library_stats_json\"",
+        "new": "\"JSON_GROUP_OBJECT(library_artist.library_id, JSONB(COALESCE(library_artist.stats, '{}'))) FILTER (WHERE library_artist.library_id IS NOT NULL) as library_stats_json\""
+      },
+      {
+        "path": "persistence/sql_base_repository.go",
+        "old": "\tif userID == invalidUserId {\n\t\t// No user context - return empty result set\n\t\treturn sq.Where(Eq{\"1\": \"0\"})\n\t}",
+        "new": "\tif userID == invalidUserId {\n\t\t// Headless scanner and maintenance operations see all libraries.\n\t\treturn sq\n\t}"
+      },
+      {
+        "path": "persistence/sql_participations.go",
+        "old": "func (r sqlRepository) updateParticipants(itemID string, participants model.Participants) error {\n\tids := participants.AllIDs()\n\tsqd := Delete(r.tableName + \"_artists\").Where(And{Eq{r.tableName + \"_id\": itemID}, NotEq{\"artist_id\": ids}})\n\t_, err := r.executeSQL(sqd)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif len(participants) == 0 {\n\t\treturn nil\n\t}\n\tsqi := Insert(r.tableName+\"_artists\").\n\t\tColumns(r.tableName+\"_id\", \"artist_id\", \"role\", \"sub_role\").\n\t\tSuffix(fmt.Sprintf(\"on conflict (artist_id, %s_id, role, sub_role) do nothing\", r.tableName))\n\tfor role, artists := range participants {\n\t\tfor _, artist := range artists {\n\t\t\tsqi = sqi.Values(itemID, artist.ID, role.String(), artist.SubRole)\n\t\t}\n\t}\n\t_, err = r.executeSQL(sqi)\n\treturn err\n}",
+        "new": "func (r sqlRepository) updateParticipants(itemID string, participants model.Participants) error {\n\t// Serialized participant metadata can reference artists that no longer\n\t// exist. Only existing artists may be inserted into the junction table.\n\tvar ids []string\n\tif requested := participants.AllIDs(); len(requested) > 0 {\n\t\tquery := Select(\"artist.id\").From(\"artist\").Where(Eq{\"artist.id\": requested})\n\t\tif err := r.queryAllSlice(query, &ids); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tvalid := make(map[string]struct{}, len(ids))\n\tfor _, id := range ids {\n\t\tvalid[id] = struct{}{}\n\t}\n\n\tsqd := Delete(r.tableName + \"_artists\").Where(And{Eq{r.tableName + \"_id\": itemID}, NotEq{\"artist_id\": ids}})\n\tif _, err := r.executeSQL(sqd); err != nil {\n\t\treturn err\n\t}\n\tif len(ids) == 0 {\n\t\treturn nil\n\t}\n\n\tsqi := Insert(r.tableName+\"_artists\").\n\t\tColumns(r.tableName+\"_id\", \"artist_id\", \"role\", \"sub_role\").\n\t\tSuffix(fmt.Sprintf(\"on conflict (artist_id, %s_id, role, sub_role) do nothing\", r.tableName))\n\tfor role, artists := range participants {\n\t\tfor _, artist := range artists {\n\t\t\tif _, ok := valid[artist.ID]; ok {\n\t\t\t\tsqi = sqi.Values(itemID, artist.ID, role.String(), artist.SubRole)\n\t\t\t}\n\t\t}\n\t}\n\t_, err := r.executeSQL(sqi)\n\treturn err\n}"
+      },
+      {
+        "path": "persistence/sql_participations.go",
+        "old": "artists, err := ar.GetAll(model.QueryOptions{Filters: Eq{\"id\": ids}})",
+        "new": "artists, err := ar.GetAll(model.QueryOptions{Filters: Eq{\"artist.id\": ids}})"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 3,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Fix the two defects whose repairs are fully supported by the supplied source: rename the private playlist path-normalization helper and both callers to avoid the frozen-test declaration collision without changing behavior, and qualify the album-share ID filter while preserving library joins and access filtering. The Subsonic repair remains blocked: the supplied material does not include helpers_test.go:193–269 or the matching original selectedMusicFolderIds implementation, so its signature and behavior cannot be recovered without guessing. Supply that original test section and matching source snapshot to complete the repair. No tests were executed here; complete baseline success and independent success of the three validation groups are not established.",
+    "original_requirement_ids": [
+      "milestone_003_sub-01.FR2",
+      "milestone_003_sub-01.FR14"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/playlists.go",
+        "old": "\t\t\texisting[normalizePathForComparison(found[idx].Path)] = idx",
+        "new": "\t\t\texisting[normalizePlaylistPathForComparison(found[idx].Path)] = idx"
+      },
+      {
+        "path": "core/playlists.go",
+        "old": "\t\t\tidx, ok := existing[normalizePathForComparison(path)]",
+        "new": "\t\t\tidx, ok := existing[normalizePlaylistPathForComparison(path)]"
+      },
+      {
+        "path": "core/playlists.go",
+        "old": "func normalizePathForComparison(path string) string {\n\treturn norm.NFC.String(strings.ToLower(path))\n}",
+        "new": "func normalizePlaylistPathForComparison(path string) string {\n\treturn norm.NFC.String(strings.ToLower(path))\n}"
+      },
+      {
+        "path": "persistence/share_repository.go",
+        "old": "\t\tshare.Albums, err = albumRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{\"id\": ids})})",
+        "new": "\t\tshare.Albums, err = albumRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{\"album.id\": ids})})"
+      }
+    ],
+    "reference_create_files": [],
+    "revision": 4,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Restore selectedMusicFolderIds using the signature and selection/access rules established by the unchanged helper tests: ignore non-integer values, validate explicit IDs in order, fall back to the user's libraries, and report missing required selection. Further integration requires the original browsing/searching assertions and request-parameter implementation. The Core evidence reveals a separate scope blocker: core/playlists_test.go itself defines normalizePathForComparison as an identity function, whereas production normalizePlaylistPathForComparison already lowercases and normalizes to NFC. Production changes cannot correct calls to that test-local function; adding the same symbol to production would cause a redeclaration error. That frozen-test/provenance conflict must be reconciled without weakening assertions or bypassing tests. No tests are edited here, no Flip is added, and no successful validation is claimed.",
+    "original_requirement_ids": [
+      "milestone_003_sub-01.FR2",
+      "milestone_003_sub-01.FR3",
+      "milestone_003_sub-01.FR4",
+      "milestone_003_sub-01.FR12"
+    ],
+    "reference_edits": [
+      {
+        "path": "server/subsonic/helpers.go",
+        "old": "\t\"sort\"\n\t\"strings\"\n",
+        "new": "\t\"sort\"\n\t\"strconv\"\n\t\"strings\"\n"
+      },
+      {
+        "path": "server/subsonic/helpers.go",
+        "old": "\t\"github.com/navidrome/navidrome/utils/number\"\n\t\"github.com/navidrome/navidrome/utils/slice\"\n",
+        "new": "\t\"github.com/navidrome/navidrome/utils/number\"\n\t\"github.com/navidrome/navidrome/utils/req\"\n\t\"github.com/navidrome/navidrome/utils/slice\"\n"
+      },
+      {
+        "path": "server/subsonic/helpers.go",
+        "old": "func sortName(sortName, orderName string) string {",
+        "new": "// selectedMusicFolderIds resolves the requested libraries and checks access before querying content.\nfunc selectedMusicFolderIds(r *http.Request, required bool) ([]int, error) {\n\tif err := r.ParseForm(); err != nil {\n\t\treturn nil, err\n\t}\n\tuser := getUser(r.Context())\n\tids := make([]int, 0)\n\tfor _, value := range r.Form[\"musicFolderId\"] {\n\t\tid, err := strconv.Atoi(value)\n\t\tif err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif !user.HasLibraryAccess(id) {\n\t\t\treturn nil, newError(responses.ErrorDataNotFound, \"Library %d not found or not accessible\", id)\n\t\t}\n\t\tids = append(ids, id)\n\t}\n\tif len(ids) > 0 {\n\t\treturn ids, nil\n\t}\n\tif required {\n\t\treturn nil, req.ErrMissingParam\n\t}\n\tfor _, library := range user.Libraries {\n\t\tids = append(ids, library.ID)\n\t}\n\treturn ids, nil\n}\n\nfunc sortName(sortName, orderName string) string {"
+      }
+    ],
+    "reference_create_files": [],
+    "needs_source_paths": [
+      "utils/req/req.go",
+      "server/subsonic/browsing_test.go",
+      "server/subsonic/searching_test.go",
+      "server/subsonic/album_lists.go",
+      "server/subsonic/album_lists_test.go",
+      "server/subsonic/filter/filters.go",
+      "model/user.go"
+    ],
+    "search_terms": [
+      "func normalizePathForComparison(path string) string",
+      "func newGetRequest",
+      "func Params",
+      "library_id"
+    ],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "Repair the demonstrated production defects without changing frozen tests or repository-level access filtering: preserve literal local paths when constructing file URLs, consistently apply validated musicFolderId selections to Subsonic list/search queries, and use the request user's libraries for browsing defaults. The complete Search tests show that their nil-filter panics follow production searches that never pass QueryOptions; passing the required filters addresses that cause rather than editing the assertions. Additional source is requested before changing TagLib lyric normalization or fixture handling. These proposed edits have not been executed, and do not establish a verified completed baseline.",
+    "original_requirement_ids": [
+      "milestone_003_sub-01.FR2",
+      "milestone_003_sub-01.FR3",
+      "milestone_003_sub-01.FR4",
+      "milestone_003_sub-01.FR7",
+      "milestone_003_sub-01.FR12",
+      "milestone_003_sub-02.FR2"
+    ],
+    "reference_edits": [
+      {
+        "path": "core/storage/storage.go",
+        "old": "\tif len(parts) < 2 {\n\t\turi, _ = filepath.Abs(uri)\n\t\turi = filepath.ToSlash(uri)\n\t\turi = LocalSchemaID + \"://\" + uri\n\t}",
+        "new": "\tif len(parts) < 2 {\n\t\tpath, err := filepath.Abs(uri)\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\t// A filesystem path is not a URL: escape literal query, fragment,\n\t\t// and percent characters before passing it through URL parsing.\n\t\turi = (&url.URL{Scheme: LocalSchemaID, Path: filepath.ToSlash(path)}).String()\n\t}"
+      },
+      {
+        "path": "server/subsonic/helpers.go",
+        "old": "\t\"github.com/navidrome/navidrome/conf\"",
+        "new": "\t\"github.com/Masterminds/squirrel\"\n\t\"github.com/navidrome/navidrome/conf\""
+      },
+      {
+        "path": "server/subsonic/helpers.go",
+        "old": "func sortName(sortName, orderName string) string {",
+        "new": "// musicFolderFilter combines an endpoint's existing conditions with the\n// validated library selection. Keep headless queries and unrestricted admin\n// queries unrestricted when no explicit selection is present.\nfunc musicFolderFilter(r *http.Request, existing squirrel.Sqlizer) (squirrel.Sqlizer, error) {\n\tids, err := selectedMusicFolderIds(r, false)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tuser, found := request.UserFrom(r.Context())\n\tif len(ids) == 0 && (!found || user.IsAdmin) {\n\t\treturn existing, nil\n\t}\n\tlibraryFilter := squirrel.Eq{\"library_id\": ids}\n\tif existing == nil {\n\t\treturn libraryFilter, nil\n\t}\n\treturn squirrel.And{existing, libraryFilter}, nil\n}\n\n// Index endpoints select one library and default to the first accessible one,\n// rather than assuming every user can access the default library.\nfunc selectedMusicFolderId(r *http.Request) (int, error) {\n\tids, err := selectedMusicFolderIds(r, false)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tif len(ids) > 0 {\n\t\treturn ids[0], nil\n\t}\n\tuser, found := request.UserFrom(r.Context())\n\tif !found || user.IsAdmin {\n\t\treturn model.DefaultLibraryID, nil\n\t}\n\treturn 0, newError(responses.ErrorDataNotFound, \"No accessible libraries\")\n}\n\nfunc sortName(sortName, orderName string) string {"
+      },
+      {
+        "path": "server/subsonic/browsing.go",
+        "old": "\t\"github.com/navidrome/navidrome/model\"\n",
+        "new": "\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/navidrome/navidrome/model/request\"\n"
+      },
+      {
+        "path": "server/subsonic/browsing.go",
+        "old": "func (api *Router) GetMusicFolders(r *http.Request) (*responses.Subsonic, error) {\n\tlibraries, _ := api.ds.Library(r.Context()).GetAll()\n\tfolders := make([]responses.MusicFolder, len(libraries))",
+        "new": "func (api *Router) GetMusicFolders(r *http.Request) (*responses.Subsonic, error) {\n\tuser, found := request.UserFrom(r.Context())\n\tlibraries := model.Libraries(user.Libraries)\n\tif !found || user.IsAdmin {\n\t\tvar err error\n\t\tlibraries, err = api.ds.Library(r.Context()).GetAll()\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}\n\tfolders := make([]responses.MusicFolder, len(libraries))"
+      },
+      {
+        "path": "server/subsonic/browsing.go",
+        "old": "func (api *Router) GetIndexes(r *http.Request) (*responses.Subsonic, error) {\n\tp := req.Params(r)\n\tmusicFolderId := p.IntOr(\"musicFolderId\", 1)\n\tifModifiedSince := p.TimeOr(\"ifModifiedSince\", time.Time{})",
+        "new": "func (api *Router) GetIndexes(r *http.Request) (*responses.Subsonic, error) {\n\tmusicFolderId, err := selectedMusicFolderId(r)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tp := req.Params(r)\n\tifModifiedSince := p.TimeOr(\"ifModifiedSince\", time.Time{})"
+      },
+      {
+        "path": "server/subsonic/browsing.go",
+        "old": "func (api *Router) GetArtists(r *http.Request) (*responses.Subsonic, error) {\n\tp := req.Params(r)\n\tmusicFolderId := p.IntOr(\"musicFolderId\", 1)\n\tres, err := api.getArtistIndexID3(r, musicFolderId, time.Time{})",
+        "new": "func (api *Router) GetArtists(r *http.Request) (*responses.Subsonic, error) {\n\tmusicFolderId, err := selectedMusicFolderId(r)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tres, err := api.getArtistIndexID3(r, musicFolderId, time.Time{})"
+      },
+      {
+        "path": "server/subsonic/album_lists.go",
+        "old": "\topts.Offset = p.IntOr(\"offset\", 0)\n\topts.Max = min(p.IntOr(\"size\", 10), 500)\n\talbums, err := api.ds.Album(r.Context()).GetAll(opts)",
+        "new": "\topts.Offset = p.IntOr(\"offset\", 0)\n\topts.Max = min(p.IntOr(\"size\", 10), 500)\n\topts.Filters, err = musicFolderFilter(r, opts.Filters)\n\tif err != nil {\n\t\treturn nil, 0, err\n\t}\n\talbums, err := api.ds.Album(r.Context()).GetAll(opts)"
+      },
+      {
+        "path": "server/subsonic/album_lists.go",
+        "old": "func (api *Router) GetStarred(r *http.Request) (*responses.Subsonic, error) {\n\tctx := r.Context()\n\tartists, err := api.ds.Artist(ctx).GetAll(filter.ArtistsByStarred())\n\tif err != nil {\n\t\tlog.Error(r, \"Error retrieving starred artists\", err)\n\t\treturn nil, err\n\t}\n\toptions := filter.ByStarred()\n\talbums, err := api.ds.Album(ctx).GetAll(options)",
+        "new": "func (api *Router) GetStarred(r *http.Request) (*responses.Subsonic, error) {\n\tctx := r.Context()\n\tartistOptions := filter.ArtistsByStarred()\n\tvar err error\n\tartistOptions.Filters, err = musicFolderFilter(r, artistOptions.Filters)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tartists, err := api.ds.Artist(ctx).GetAll(artistOptions)\n\tif err != nil {\n\t\tlog.Error(r, \"Error retrieving starred artists\", err)\n\t\treturn nil, err\n\t}\n\toptions := filter.ByStarred()\n\toptions.Filters, err = musicFolderFilter(r, options.Filters)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\talbums, err := api.ds.Album(ctx).GetAll(options)"
+      },
+      {
+        "path": "server/subsonic/album_lists.go",
+        "old": "func (api *Router) GetStarred2(r *http.Request) (*responses.Subsonic, error) {\n\tctx := r.Context()\n\tartists, err := api.ds.Artist(ctx).GetAll(filter.ArtistsByStarred())\n\tif err != nil {\n\t\tlog.Error(r, \"Error retrieving starred artists\", err)\n\t\treturn nil, err\n\t}\n\toptions := filter.ByStarred()\n\talbums, err := api.ds.Album(ctx).GetAll(options)",
+        "new": "func (api *Router) GetStarred2(r *http.Request) (*responses.Subsonic, error) {\n\tctx := r.Context()\n\tartistOptions := filter.ArtistsByStarred()\n\tvar err error\n\tartistOptions.Filters, err = musicFolderFilter(r, artistOptions.Filters)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tartists, err := api.ds.Artist(ctx).GetAll(artistOptions)\n\tif err != nil {\n\t\tlog.Error(r, \"Error retrieving starred artists\", err)\n\t\treturn nil, err\n\t}\n\toptions := filter.ByStarred()\n\toptions.Filters, err = musicFolderFilter(r, options.Filters)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\talbums, err := api.ds.Album(ctx).GetAll(options)"
+      },
+      {
+        "path": "server/subsonic/album_lists.go",
+        "old": "\tsongs, err := api.getSongs(r.Context(), 0, size, filter.SongsByRandom(genre, fromYear, toYear))",
+        "new": "\topts := filter.SongsByRandom(genre, fromYear, toYear)\n\tvar err error\n\topts.Filters, err = musicFolderFilter(r, opts.Filters)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tsongs, err := api.getSongs(r.Context(), 0, size, opts)"
+      },
+      {
+        "path": "server/subsonic/album_lists.go",
+        "old": "\tctx := r.Context()\n\tsongs, err := api.getSongs(ctx, offset, count, filter.ByGenre(genre))",
+        "new": "\tctx := r.Context()\n\topts := filter.ByGenre(genre)\n\tvar err error\n\topts.Filters, err = musicFolderFilter(r, opts.Filters)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tsongs, err := api.getSongs(ctx, offset, count, opts)"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "\t\"github.com/navidrome/navidrome/model\"\n",
+        "new": "\t\"github.com/navidrome/navidrome/model\"\n\t\"github.com/navidrome/navidrome/model/request\"\n"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "\tsongCount    int\n\tsongOffset   int\n}",
+        "new": "\tsongCount    int\n\tsongOffset   int\n\toptions      []model.QueryOptions\n\tskipSearch   bool\n}"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "\tsp.songCount = p.IntOr(\"songCount\", 20)\n\tsp.songOffset = p.IntOr(\"songOffset\", 0)\n\treturn sp, nil",
+        "new": "\tsp.songCount = p.IntOr(\"songCount\", 20)\n\tsp.songOffset = p.IntOr(\"songOffset\", 0)\n\tlibraryFilter, err := musicFolderFilter(r, nil)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tuser, found := request.UserFrom(r.Context())\n\tsp.skipSearch = found && !user.IsAdmin && len(user.Libraries) == 0\n\tif libraryFilter != nil {\n\t\tsp.options = []model.QueryOptions{{Filters: libraryFilter}}\n\t}\n\treturn sp, nil"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "func callSearch[T any](ctx context.Context, s searchFunc[T], q string, offset, size int, result *T) func() error {",
+        "new": "func callSearch[T any](ctx context.Context, s searchFunc[T], q string, offset, size int, result *T, options ...model.QueryOptions) func() error {"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "\t\t*result, err = s(q, offset, size, false)",
+        "new": "\t\t*result, err = s(q, offset, size, false, options...)"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "func (api *Router) searchAll(ctx context.Context, sp *searchParams) (mediaFiles model.MediaFiles, albums model.Albums, artists model.Artists) {\n\tstart := time.Now()",
+        "new": "func (api *Router) searchAll(ctx context.Context, sp *searchParams) (mediaFiles model.MediaFiles, albums model.Albums, artists model.Artists) {\n\tif sp.skipSearch {\n\t\treturn nil, nil, nil\n\t}\n\tstart := time.Now()"
+      },
+      {
+        "path": "server/subsonic/searching.go",
+        "old": "\tg.Go(callSearch(ctx, api.ds.MediaFile(ctx).Search, q, sp.songOffset, sp.songCount, &mediaFiles))\n\tg.Go(callSearch(ctx, api.ds.Album(ctx).Search, q, sp.albumOffset, sp.albumCount, &albums))\n\tg.Go(callSearch(ctx, api.ds.Artist(ctx).Search, q, sp.artistOffset, sp.artistCount, &artists))",
+        "new": "\tg.Go(callSearch(ctx, api.ds.MediaFile(ctx).Search, q, sp.songOffset, sp.songCount, &mediaFiles, sp.options...))\n\tg.Go(callSearch(ctx, api.ds.Album(ctx).Search, q, sp.albumOffset, sp.albumCount, &albums, sp.options...))\n\tg.Go(callSearch(ctx, api.ds.Artist(ctx).Search, q, sp.artistOffset, sp.artistCount, &artists, sp.options...))"
+      }
+    ],
+    "reference_create_files": [],
+    "needs_source_paths": [
+      "server/subsonic/filter",
+      "model/metadata/map_mediafile.go",
+      "model/metadata/metadata.go",
+      "model/metadata/map_participants.go",
+      "model/tag_mappings.go",
+      "model/lyrics.go",
+      "model/lyrics_test.go",
+      "adapters/taglib/tests/fixtures/mixed-lyrics.flac",
+      "adapters/taglib/tests/fixtures/test.m4a",
+      "adapters/taglib/tests/fixtures/test.wma"
+    ],
+    "search_terms": [
+      "type Options",
+      "lyrics:xxx",
+      "wm/lyrics",
+      "©lyr",
+      "StructuredLyrics",
+      "TAGLIB_VERSION",
+      "mixed-lyrics.flac"
+    ],
+    "revision": 1,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The WMA extraction defect is identifiable from production source: the ASF fallback copies only item.second.front(), discarding additional values for lyrics, director, and other multi-valued attributes. Preserve the complete attribute list in its native order. This repair is supported by the unchanged WMA assertions and does not introduce fixture-specific behavior. Further evidence is needed for the M4A/WMA lyric-language mapping and the mixed-FLAC parse failure; do not synthesize missing metadata or make unreadable files appear successfully parsed. The reported MISSING ArtistRepository and scanner identities require frozen-manifest/report reconciliation, not reversal of the required multi-library APIs. No tests are edited, no Flip is introduced, and no successful validation is claimed.",
+    "original_requirement_ids": [],
+    "reference_edits": [
+      {
+        "path": "adapters/taglib/taglib_wrapper.cpp",
+        "old": "    const auto itemListMap = asfTags->attributeListMap();\n    for (const auto item : itemListMap) {\n      tags.insert(item.first, item.second.front().toString());\n    }",
+        "new": "    const auto itemListMap = asfTags->attributeListMap();\n    for (const auto &item : itemListMap) {\n      TagLib::StringList values;\n      for (const auto &attribute : item.second) {\n        values.append(attribute.toString());\n      }\n      if (!values.isEmpty()) {\n        tags.insert(item.first, values);\n      }\n    }"
+      }
+    ],
+    "reference_create_files": [],
+    "needs_source_paths": [
+      "resources/mappings.yaml",
+      "model/tag_mappings.go",
+      "model/metadata/map_mediafile.go",
+      "model/metadata/map_mediafile_test.go",
+      "adapters/taglib/get_filename.go",
+      "adapters/taglib/get_filename_win.go",
+      ".github/actions/download-taglib/action.yml",
+      ".github/workflows/pipeline.yml",
+      "E:\\sweflip\\runs\\milestone-subdag-min5-20261122\\milestone-subdag-navidrome-caa1d4dc6662\\baseline.json"
+    ],
+    "search_terms": [
+      "mixed-lyrics.flac",
+      "original_test_manifest_sha256",
+      "cannot parse file media file",
+      "can't get audio properties from file",
+      "recovered from panic when reading tags",
+      "func (md Metadata) mapLyrics",
+      "lyrics:",
+      "wm/lyrics",
+      "©lyr"
+    ],
+    "revision": 2,
+    "recipe_version": "source-and-versioned-tests-v2"
+  },
+  {
+    "reason": "The supplied mapping code explains the m4a/wma failures: parseLyrics normalizes only \"lyrics\", leaving format-specific aliases such as \"©lyr\" and \"wm/lyrics\" intact. processPairMapping prefers those remaining aliases over language-qualified keys and produces pairs with an empty language. Normalize the supported unspecified-language aliases at the TagLib extraction boundary, preserving existing language-qualified lyrics and avoiding duplicate values exposed through multiple aliases. This leaves the general metadata pair parser and ToLyrics empty-language behavior unchanged. The mixed-FLAC failure still requires the original fixture contents and filesystem status: Parse omits it after Read fails, before any lyrics assertions execute. Do not fabricate metadata or substitute another fixture. The missing historical artist/scanner test IDs are not demonstrated production failures; the supplied current scanner test explicitly requires producing unmatched tracks for subsequent cross-library processing. All frozen tests remain unchanged. No tests have been executed here.",
+    "original_requirement_ids": [
+      "Extractor > lyrics > format-specific lyrics > m4a",
+      "Extractor > lyrics > format-specific lyrics > wma"
+    ],
+    "reference_edits": [
+      {
+        "path": "adapters/taglib/taglib.go",
+        "old": "// parseLyrics make sure lyrics tags have language\nfunc parseLyrics(tags map[string][]string) {\n\tlyrics := tags[\"lyrics\"]\n\tif len(lyrics) > 0 {\n\t\ttags[\"lyrics:xxx\"] = lyrics\n\t\tdelete(tags, \"lyrics\")\n\t}\n}",
+        "new": "// parseLyrics gives unspecified-language lyrics a language-qualified key.\n// Remove format-specific aliases too, so metadata pair mapping does not\n// prefer an unqualified alias over the language-qualified lyrics.\nfunc parseLyrics(tags map[string][]string) {\n\tseen := make(map[string]struct{})\n\tfor _, value := range tags[\"lyrics:xxx\"] {\n\t\tseen[value] = struct{}{}\n\t}\n\tfor _, key := range []string{\"lyrics\", \"©lyr\", \"wm/lyrics\", \"unsyncedlyrics\", \"uslt:description\"} {\n\t\tfor _, value := range tags[key] {\n\t\t\tif _, exists := seen[value]; !exists {\n\t\t\t\ttags[\"lyrics:xxx\"] = append(tags[\"lyrics:xxx\"], value)\n\t\t\t\tseen[value] = struct{}{}\n\t\t\t}\n\t\t}\n\t\tdelete(tags, key)\n\t}\n}"
+      }
+    ],
+    "reference_create_files": [],
+    "needs_source_paths": [
+      "adapters/taglib/tests/fixtures/mixed-lyrics.flac"
+    ],
+    "search_terms": [
+      "mixed-lyrics.flac",
+      "extractor: Error reading metadata from file. Skipping",
+      "should not call put if there are no matches for any missing tracks"
+    ],
+    "revision": 3,
+    "recipe_version": "source-and-versioned-tests-v2"
+  }
+]

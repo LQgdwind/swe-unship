@@ -1,0 +1,216 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "crates/core/flags/sweflip_support.rs": "use std::{io::{self, Write}, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicU64, Ordering}};\nuse grep::printer::{HyperlinkEnvironment, HyperlinkFormat, StandardBuilder};\nuse termcolor::{Ansi, ColorSpec, HyperlinkSpec, WriteColor};\n\nstatic NEXT: AtomicU64 = AtomicU64::new(0);\npub(super) struct Fixture { pub path: PathBuf, root: PathBuf }\nimpl Fixture {\n    pub fn new() -> Self {\n        let root = std::env::temp_dir().join(format!(\"sweflip-{}-{}\", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));\n        std::fs::create_dir(&root).unwrap();\n        let path = root.join(\"match file.txt\");\n        std::fs::write(&path, b\"other\\n  needle\\n\").unwrap();\n        Self { path, root }\n    }\n    pub fn encoded(&self) -> String {\n        self.path.canonicalize().unwrap().to_str().unwrap().replace(' ', \"%20\")\n    }\n}\nimpl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); } }\n\npub(super) fn cli(args: &[&str]) -> Output {\n    let exe = std::env::current_exe().unwrap();\n    let binary = exe.parent().unwrap().parent().unwrap().join(if cfg!(windows) { \"rg.exe\" } else { \"rg\" });\n    Command::new(binary).env_remove(\"RIPGREP_CONFIG_PATH\").env_remove(\"NO_COLOR\").env(\"TERM\", \"xterm-256color\").args([\"--no-config\"]).args(args).output().unwrap()\n}\npub(super) fn search(alias: &str, f: &Fixture) -> Output {\n    cli(&[\"--color=always\", \"--line-number\", \"--with-filename\", \"--no-heading\", \"--hyperlink-format\", alias, \"needle\", f.path.to_str().unwrap()])\n}\npub(super) fn text(bytes: &[u8]) -> String { String::from_utf8(bytes.to_vec()).unwrap() }\npub(super) fn recommendation() -> Vec<String> {\n    let message = \"file://heythere\".parse::<HyperlinkFormat>().unwrap_err().to_string();\n    message.split(\"valid alias:\").nth(1).expect(\"alias recommendations\").split(',').map(|s| s.trim().to_owned()).collect()\n}\npub(super) fn help() -> String {\n    let out = cli(&[\"--help\"]);\n    assert!(out.status.success(), \"{}\", text(&out.stderr));\n    let all = text(&out.stdout);\n    let lines: Vec<_> = all.lines().collect();\n    let start = lines.iter().position(|l| l.trim_start().starts_with(\"--hyperlink-format\")).expect(\"hyperlink flag heading\");\n    let tail = &lines[start + 1..];\n    let end = tail.iter().position(|l| { let s = l.trim_start(); s.starts_with(\"--\") || (s.starts_with('-') && s.contains(\", --\")) }).unwrap_or(tail.len());\n    tail[..end].join(\"\\n\")\n}\npub(super) fn help_aliases() -> Vec<String> {\n    let section = help();\n    let paragraphs: Vec<String> = section.split(\"\\n\\n\").map(|p| p.split_whitespace().collect::<Vec<_>>().join(\" \")).collect();\n    let lists: Vec<_> = paragraphs.iter().filter(|p| p.contains(\"default, none,\")).collect();\n    assert_eq!(lists.len(), 1, \"unique comma-separated alias list in hyperlink help: {}\", section);\n    let paragraph = lists[0];\n    let start = paragraph.find(\"default, none,\").unwrap();\n    // The list ends at a sentence boundary, not at the paragraph boundary.\n    // A dot inside a legal alias is retained: only dot followed by space\n    // terminates the rendered list.\n    let suffix = &paragraph[start..];\n    let list = match suffix.find(\". \") {\n        Some(end) => &suffix[..end],\n        None => suffix.trim_end_matches('.'),\n    };\n    let names: Vec<String> = list.split(',').map(|s| s.trim().trim_matches('`').to_owned()).collect();\n    assert!(names.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')), \"alias-list extraction: {:?}\", names);\n    let mut unique = names.clone();\n    unique.sort();\n    unique.dedup();\n    assert_eq!(unique.len(), names.len(), \"duplicate documented aliases\");\n    names\n}\npub(super) fn zsh() -> String {\n    let out = cli(&[\"--generate=complete-zsh\"]);\n    assert!(out.status.success(), \"{}\", text(&out.stderr));\n    text(&out.stdout)\n}\npub(super) fn alias_section(script: &str) -> &str {\n    let sections: Vec<_> = script.split(\"\\n}\").filter(|s| { let ks: Vec<_> = entries(s).into_iter().map(|(n, _)| n).collect(); ks.iter().any(|k| k == \"kitty\") && ks.iter().any(|k| k == \"vscode\") && ks.iter().any(|k| k == \"textmate\") }).collect();\n    assert_eq!(sections.len(), 1, \"unique hyperlink alias section\");\n    sections[0]\n}\npub(super) fn variable_section(script: &str) -> &str {\n    let sections: Vec<_> = script.split(\"\\n}\").filter(|s| { let ks: Vec<_> = entries(s).into_iter().map(|(n, _)| n).collect(); ks.iter().any(|k| k == \"wslprefix\") && ks.iter().any(|k| k == \"column\") && ks.iter().any(|k| k == \"line\") }).collect();\n    assert_eq!(sections.len(), 1, \"unique hyperlink variable section\");\n    sections[0]\n}\npub(super) fn entries(section: &str) -> Vec<(String, String)> {\n    section.lines().filter_map(|line| {\n        let line = line.trim().trim_start_matches('\\'').trim_start_matches('\"');\n        let (name, rest) = line.split_once(':')?;\n        let name = name.trim_end_matches('\\\\');\n        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') { return None; }\n        Some((name.to_owned(), rest.trim().trim_matches('\"').trim_matches('\\'').replace(\"\\\\:\", \":\")))\n    }).collect()\n}\npub(super) fn descriptions(section: &str, name: &str) -> Vec<String> {\n    entries(section).into_iter().filter(|(n, _)| n == name).map(|(_, d)| d).collect()\n}\npub(super) fn target(bytes: &[u8], expected: &str) {\n    let open = format!(\"\\x1b]8;;{}\\x1b\\\\\", expected);\n    assert!(bytes.windows(open.len()).any(|w| w == open.as_bytes()), \"missing target {:?} in {:?}\", expected, text(bytes));\n}\n\nstruct Writer { ansi: Ansi<Vec<u8>>, color: bool, links: bool, calls: usize }\nimpl Write for Writer {\n    fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.ansi.write(b) }\n    fn flush(&mut self) -> io::Result<()> { self.ansi.flush() }\n}\nimpl WriteColor for Writer {\n    fn supports_color(&self) -> bool { self.color }\n    fn supports_hyperlinks(&self) -> bool { self.links }\n    fn set_color(&mut self, spec: &ColorSpec) -> io::Result<()> { self.ansi.set_color(spec) }\n    fn reset(&mut self) -> io::Result<()> { self.ansi.reset() }\n    fn set_hyperlink(&mut self, spec: &HyperlinkSpec) -> io::Result<()> { self.calls += 1; self.ansi.set_hyperlink(spec) }\n}\npub(super) fn print(format: &str, path: &Path, color: bool, links: bool) -> (Vec<u8>, usize) {\n    let parsed = format.parse::<HyperlinkFormat>();\n    assert!(parsed.is_ok(), \"format acceptance: {:?}\", parsed);\n    let mut env = HyperlinkEnvironment::new();\n    env.host(Some(\"sweflip-host\".to_owned()));\n    let mut writer = Writer { ansi: Ansi::new(Vec::new()), color, links, calls: 0 };\n    {\n        let mut builder = StandardBuilder::new();\n        builder.hyperlink(parsed.unwrap().into_config(env)).column(true);\n        let mut printer = builder.build(&mut writer);\n        let matcher = grep::regex::RegexMatcher::new(\"needle\").unwrap();\n        grep::searcher::SearcherBuilder::new().line_number(true).build().search_slice(&matcher, b\"other\\n  needle\\n\", printer.sink_with_path(&matcher, path)).unwrap();\n    }\n    (writer.ansi.into_inner(), writer.calls)\n}\n",
+    "crates/core/flags/sweflip_legacy.rs": "use super::sweflip_support::*;\nuse grep::printer::{hyperlink_aliases, HyperlinkFormat};\n\n#[test]\nfn sweflip_h1_public_expansion() {\n    let result = \"grep+\".parse::<HyperlinkFormat>();\n    assert!(result.is_ok(), \"{:?}\", result);\n    assert_eq!(result.unwrap().to_string(), \"grep+://{path}:{line}\");\n}\n#[test]\nfn sweflip_h2_catalog_metadata() {\n    let aliases = hyperlink_aliases();\n    let found: Vec<_> = aliases.iter().filter(|a| a.name() == \"grep+\").collect();\n    assert_eq!(found.len(), 1);\n    assert_eq!(found[0].description(), \"grep+ scheme (grep+://)\");\n}\n#[test]\nfn sweflip_h3_recommendation() { assert!(recommendation().iter().any(|a| a == \"grep+\")); }\n#[test]\nfn sweflip_h4_cli_emission() {\n    let f = Fixture::new();\n    let out = search(\"grep+\", &f);\n    assert!(out.status.success(), \"{}\", text(&out.stderr));\n    target(&out.stdout, &format!(\"grep+://{}:2\", f.encoded()));\n}\n#[test]\nfn sweflip_h5_rendered_help() { assert!(help_aliases().iter().any(|a| a == \"grep+\")); }\n#[test]\nfn sweflip_h6_zsh_suggestion() {\n    let script = zsh();\n    assert_eq!(descriptions(alias_section(&script), \"grep+\"), vec![\"grep+ scheme (grep+://)\"]);\n}\n",
+    "crates/core/flags/sweflip_new.rs": "use super::sweflip_support::*;\nuse grep::printer::{hyperlink_aliases, HyperlinkFormat};\n\n#[test]\nfn sweflip_n1_parser_rejection() {\n    let result = \"grep+\".parse::<HyperlinkFormat>();\n    assert!(result.is_err());\n    assert!(result.unwrap_err().to_string().contains(\"valid alias:\"));\n}\n#[test]\nfn sweflip_n2_catalog_removal() { assert!(!hyperlink_aliases().iter().any(|a| a.name() == \"grep+\")); }\n#[test]\nfn sweflip_n3_recommendations() {\n    let names = recommendation();\n    assert!(!names.iter().any(|s| s == \"grep+\"));\n    assert!(names.iter().any(|s| s == \"file-local\"));\n}\n#[test]\nfn sweflip_n4_cli_rejection() {\n    let f = Fixture::new();\n    let out = search(\"grep+\", &f);\n    assert_eq!(out.status.code(), Some(2));\n    let stderr = text(&out.stderr);\n    let expected = \"file://heythere\".parse::<HyperlinkFormat>().unwrap_err().to_string();\n    assert!(stderr.contains(&expected), \"expected invalid-format diagnostic {:?}, got {:?}\", expected, stderr);\n    assert!(!out.stdout.windows(3).any(|w| w == b\"\\x1b]8\"));\n}\n#[test]\nfn sweflip_n5_help_catalog_change() {\n    let names = help_aliases();\n    assert!(!names.iter().any(|a| a == \"grep+\"));\n    assert!(names.iter().any(|a| a == \"file-local\"));\n}\n#[test]\nfn sweflip_n6_zsh_catalog_change() {\n    let script = zsh();\n    let section = alias_section(&script);\n    assert!(descriptions(section, \"grep+\").is_empty());\n    let aliases = hyperlink_aliases();\n    let local = aliases.iter().find(|a| a.name() == \"file-local\");\n    assert!(local.is_some());\n    assert_eq!(descriptions(section, \"file-local\"), vec![local.unwrap().description()]);\n}\n#[test]\nfn sweflip_n7_local_parser_metadata() {\n    let parsed = \"file-local\".parse::<HyperlinkFormat>();\n    assert!(parsed.is_ok(), \"{:?}\", parsed);\n    assert_eq!(parsed.unwrap().to_string(), \"file://{path}\");\n    let aliases = hyperlink_aliases();\n    let local: Vec<_> = aliases.iter().filter(|a| a.name() == \"file-local\").collect();\n    assert_eq!(local.len(), 1);\n    assert_eq!(local[0].display_priority(), None);\n    let description = local[0].description().to_lowercase();\n    assert!(description.contains(\"file://\") && description.contains(\"host\"));\n    assert!(description.contains(\"without\") || description.contains(\"no host\") || description.contains(\"hostless\"));\n    assert!(aliases.windows(2).all(|w| w[0].name() < w[1].name()));\n    assert_eq!(aliases.iter().map(|a| (a.name(), a.description())).collect::<Vec<_>>(), hyperlink_aliases().iter().map(|a| (a.name(), a.description())).collect::<Vec<_>>());\n}\n#[test]\nfn sweflip_n8_public_printer_hostless() {\n    let f = Fixture::new();\n    let (old, _) = print(\"file://{path}\", &f.path, true, true);\n    let (new, _) = print(\"file-local\", &f.path, true, true);\n    assert_eq!(new, old);\n    target(&new, &format!(\"file://{}\", f.encoded()));\n    assert!(!text(&new).contains(\"sweflip-host\"));\n    assert!(text(&new).contains(\"needle\"));\n}\n#[test]\nfn sweflip_n9_cli_hostless() {\n    let f = Fixture::new();\n    let out = search(\"file-local\", &f);\n    assert!(out.status.success(), \"{}\", text(&out.stderr));\n    target(&out.stdout, &format!(\"file://{}\", f.encoded()));\n    assert!(text(&out.stdout).contains(\"needle\"));\n}\n",
+    "crates/core/flags/sweflip_preserve.rs": "use super::sweflip_support::*;\nuse grep::printer::{hyperlink_aliases, HyperlinkFormat};\n\n#[test]\nfn sweflip_p1_retained_aliases() {\n    let default = if cfg!(windows) { \"file://{path}\" } else { \"file://{host}{path}\" };\n    let table = [\n        (\"default\", default, \"RFC 8089 scheme (file://) (platform-aware)\"),\n        (\"none\", \"\", \"disable hyperlinks\"),\n        (\"file\", \"file://{host}{path}\", \"RFC 8089 scheme (file://) with host\"),\n        (\"kitty\", \"file://{host}{path}#{line}\", \"kitty-style RFC 8089 scheme (file://) with line number\"),\n        (\"macvim\", \"mvim://open?url=file://{path}&line={line}&column={column}\", \"MacVim scheme (mvim://)\"),\n        (\"textmate\", \"txmt://open?url=file://{path}&line={line}&column={column}\", \"TextMate scheme (txmt://)\"),\n        (\"vscode\", \"vscode://file{path}:{line}:{column}\", \"VS Code scheme (vscode://)\"),\n        (\"vscode-insiders\", \"vscode-insiders://file{path}:{line}:{column}\", \"VS Code Insiders scheme (vscode-insiders://)\"),\n        (\"vscodium\", \"vscodium://file{path}:{line}:{column}\", \"VSCodium scheme (vscodium://)\")\n    ];\n    let mut aliases = hyperlink_aliases();\n    assert!(aliases.windows(2).all(|w| w[0].name() < w[1].name()));\n    for (name, format, description) in table {\n        assert_eq!(name.parse::<HyperlinkFormat>().unwrap().to_string(), format);\n        let a = aliases.iter().find(|a| a.name() == name).unwrap();\n        assert!(!a.description().trim().is_empty(), \"empty description for {}\", name); let _ = description;\n        if name != \"default\" && name != \"none\" { assert_eq!(a.display_priority(), None); }\n    }\n    let ordinary: Vec<_> = aliases.iter().filter(|a| a.display_priority().is_none()).map(|a| a.name().to_owned()).collect();\n    aliases.sort_by_key(|a| (a.display_priority().is_none(), a.display_priority()));\n    assert_eq!(aliases[0].name(), \"default\");\n    assert_eq!(aliases[1].name(), \"none\");\n    assert_eq!(aliases[2..].iter().map(|a| a.name().to_owned()).collect::<Vec<_>>(), ordinary);\n}\n#[test]\nfn sweflip_p2_explicit_template() {\n    for s in [\"grep+://{path}:{line}\", \"file://{path}\"] { assert_eq!(s.parse::<HyperlinkFormat>().unwrap().to_string(), s); }\n}\n#[test]\nfn sweflip_p3_interpolation_encoding() {\n    let f = Fixture::new();\n    let (out, calls) = print(\"file://{host}{path}:{line}:{column}\", &f.path, true, true);\n    assert!(calls > 0);\n    target(&out, &format!(\"file://sweflip-host{}:2:3\", f.encoded()));\n    assert!(text(&out).contains(\"needle\"));\n}\n#[test]\nfn sweflip_p4_disabled_output() {\n    let f = Fixture::new();\n    let (out, calls) = print(\"none\", &f.path, true, true);\n    assert_eq!(calls, 0);\n    assert!(!out.windows(3).any(|w| w == b\"\\x1b]8\"));\n    assert!(text(&out).contains(\"needle\"));\n}\n#[test]\nfn sweflip_p5_writer_capabilities() {\n    let f = Fixture::new();\n    for (color, links) in [(true, false), (false, true)] {\n        let (out, calls) = print(\"file://{path}\", &f.path, color, links);\n        assert_eq!(calls, 0);\n        assert!(text(&out).contains(\"needle\"));\n    }\n}\n#[test]\nfn sweflip_p6_cli_template() {\n    let args = super::parse_low_raw([\"--hyperlink-format=file://{host}{path}#{line}\"]).unwrap();\n    assert_eq!(args.hyperlink_format.to_string(), \"file://{host}{path}#{line}\");\n}\n#[test]\nfn sweflip_p7_cli_invalid() { assert!(super::parse_low_raw([\"--hyperlink-format=file://heythere\"]).is_err()); }\n#[test]\nfn sweflip_p8_generated_catalog_and_variables() {\n    let mut documented = help_aliases();\n    let script = zsh();\n    let section = alias_section(&script);\n    let mut suggested = entries(section);\n    let aliases = hyperlink_aliases();\n    let mut expected_names: Vec<_> = aliases.iter().map(|a| a.name().to_owned()).collect();\n    let mut expected_entries: Vec<_> = aliases.iter().map(|a| (a.name().to_owned(), a.description().to_owned())).collect();\n    documented.sort();\n    suggested.sort();\n    expected_names.sort();\n    expected_entries.sort();\n    assert_eq!(documented, expected_names, \"help must contain exactly the catalog aliases, without duplicates\");\n    assert_eq!(suggested, expected_entries, \"zsh must contain exactly the described catalog aliases, without duplicates\");\n    let variables = variable_section(&script);\n    let desc = |name| {\n        let found = descriptions(variables, name);\n        assert_eq!(found.len(), 1, \"unique variable {}\", name);\n        found[0].to_lowercase()\n    };\n    assert!(desc(\"path\").contains(\"required\"));\n    assert!(desc(\"host\").contains(\"host\"));\n    assert!(desc(\"line\").contains(\"line\"));\n    let column = desc(\"column\");\n    assert!(column.contains(\"column\") && column.contains(\"{line}\"));\n    let wsl = desc(\"wslprefix\");\n    assert!(wsl.contains(\"wsl\") && (wsl.contains(\"prefix\") || wsl.contains(\"distro\")));\n}\n"
+  },
+  "test_edits": [
+    {
+      "path": "crates/core/flags/defs.rs",
+      "old": "use std::{path::PathBuf, sync::LazyLock};",
+      "new": "#[cfg(test)]\n#[path = \"sweflip_support.rs\"]\nmod sweflip_support;\n#[cfg(test)]\n#[path = \"sweflip_legacy.rs\"]\nmod sweflip_legacy;\n#[cfg(test)]\n#[path = \"sweflip_new.rs\"]\nmod sweflip_new;\n#[cfg(test)]\n#[path = \"sweflip_preserve.rs\"]\nmod sweflip_preserve;\n\nuse std::{path::PathBuf, sync::LazyLock};"
+    }
+  ],
+  "upstream_reclassifications": [
+    {
+      "test_id": "flags::defs::test_hyperlink_format",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed retirement-dependent reclassification: the unchanged original test directly requires successful resolution of the bare grep+ shorthand, which R1 expressly retires. The supplied comparison identifies this test as the sole measured original PASSED-to-FAILED regression. This proposal awaits explicit independent critical approval and does not waive the test's retained-alias, explicit-template, or invalid-format requirements.",
+      "assertion_evidence": "In crates/core/flags/defs.rs:6270–6276, the original test calls parse_low_raw([\"--hyperlink-format\", \"file\", \"--hyperlink-format=grep+\"]).unwrap() and then asserts that args.hyperlink_format equals the parsed explicit template \"grep+://{path}:{line}\". Thus the success assertion requires bare-alias acceptance, not merely support for the retained explicit template. Native final-state output names flags::defs::test_hyperlink_format as FAILED and reports its panic at defs.rs:6275:6: Result::unwrap() received an error parsing --hyperlink-format, caused by invalid hyperlink format and the variable-free valid-alias diagnostic. This is a behavioral rejection of the retired shorthand, not a build, collection, or fixture failure. The supplied round1-to-round2 regression comparison establishes its baseline pass and final failure. Both upstream records bind defs.rs to the same SHA-256, ab4fbbe87bb1b1a53d6b401f868edfd18c5579cb94a3a414d71e9c5711078e88, supporting unchanged assertions. Lines 6278–6287 separately require acceptance of file://{host}{path}#{line} and rejection of file://heythere; those remain mandatory and are not included in the retirement."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "ripgrep::sweflip_legacy"
+      ],
+      "tests": [
+        {
+          "id": "flags::defs::sweflip_legacy::sweflip_h1_public_expansion",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Historical public shorthand expansion."
+        },
+        {
+          "id": "flags::defs::sweflip_legacy::sweflip_h2_catalog_metadata",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Historical public catalog membership and description."
+        },
+        {
+          "id": "flags::defs::sweflip_legacy::sweflip_h3_recommendation",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Historical diagnostic recommendation."
+        },
+        {
+          "id": "flags::defs::sweflip_legacy::sweflip_h4_cli_emission",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Historical real-search acceptance and OSC target with explicit line-number collection."
+        },
+        {
+          "id": "flags::defs::sweflip_legacy::sweflip_h5_rendered_help",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Historical membership in the rendered hyperlink alias list, stopping extraction at its sentence terminator."
+        },
+        {
+          "id": "flags::defs::sweflip_legacy::sweflip_h6_zsh_suggestion",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Historical described suggestion in the hyperlink-alias section."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "ripgrep::sweflip_new"
+      ],
+      "tests": [
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n1_parser_rejection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Reject the retired shorthand through public format parsing."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n2_catalog_removal",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Remove retired public catalog membership."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n3_recommendations",
+          "requirement_ids": [
+            "R3",
+            "R7"
+          ],
+          "description": "Substitute the recommended alias."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n4_cli_rejection",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Establish real CLI invalid-format rejection, status 2, and absence of search hyperlinks."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n5_help_catalog_change",
+          "requirement_ids": [
+            "R5",
+            "R7"
+          ],
+          "description": "Update rendered alias-list membership."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n6_zsh_catalog_change",
+          "requirement_ids": [
+            "R6",
+            "R7"
+          ],
+          "description": "Update scoped described zsh suggestions."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n7_local_parser_metadata",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Add hostless alias parsing and consistent ordinary-priority metadata."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n8_public_printer_hostless",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Emit the hostless alias through the public printer, equivalent to the retained explicit template."
+        },
+        {
+          "id": "flags::defs::sweflip_new::sweflip_n9_cli_hostless",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "Execute a matching search with the new hostless alias."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "ripgrep::sweflip_preserve"
+      ],
+      "tests": [
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p1_retained_aliases",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Retained expansions, descriptions, lexical ordering, and priority semantics."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p2_explicit_template",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Explicit retired-scheme and hostless templates remain valid."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p3_interpolation_encoding",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Public-printer hostname, encoded path, nondefault coordinates, and matching text."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p4_disabled_output",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "The none alias suppresses hyperlink operations."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p5_writer_capabilities",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Independent hyperlink-disabled and color-disabled writer boundaries."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p6_cli_template",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Actual CLI argument parsing stores the retained explicit template."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p7_cli_invalid",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Actual CLI argument parsing retains variable-free format rejection."
+        },
+        {
+          "id": "flags::defs::sweflip_preserve::sweflip_p8_generated_catalog_and_variables",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Exact catalog correspondence without extra or duplicate help/zsh aliases, plus scoped meaningful hyperlink-variable descriptions."
+        }
+      ]
+    }
+  }
+}

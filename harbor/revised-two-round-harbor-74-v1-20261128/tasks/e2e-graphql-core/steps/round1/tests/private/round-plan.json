@@ -1,0 +1,907 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# graphql-core\n\nPython reference implementation of the GraphQL specification. Pure Python, zero runtime dependencies. Importable as `graphql`. Package name `graphql-core`.\n\n## Dependencies\n\n- This package has **no runtime dependencies** — it is pure Python and uses only the standard library.\n- The environment is **offline**: everything needed (the Python toolchain and the project's build backend) is already installed. Do **not** attempt to install anything — there is no network.\n- The project is installed/built by a `setup.sh` that runs **offline**. Provide a `pyproject.toml` (or `setup.cfg`/`setup.py`) that declares the package as `graphql-core` with the import name `graphql`, installable via `pip install -e . --no-build-isolation` against the pre-installed build backend.\n\nThe package exposes version information: `graphql.version` (string like \"3.3.0a12\"), `graphql.version_info` (a VersionInfo named tuple with major, minor, micro, releaselevel, serial).\n\n## Package Structure\n\nTop-level `graphql` package with sub-packages: `language`, `type`, `validation`, `execution`, `error`, `utilities`, `pyutils`. All public names are re-exported from `graphql.__init__`.\n\n## 1. Error (`graphql.error`)\n\n`GraphQLError(message, nodes=None, source=None, positions=None, path=None, original_error=None, extensions=None)` -- subclass of Exception. Uses `__slots__`. Attributes: `message` (str), `locations` (list of SourceLocation or None), `path` (list of str|int or None), `nodes` (list of Node or None), `source` (Source or None), `positions` (collection of int or None), `original_error` (Exception or None), `extensions` (dict or empty dict).\n\nHas `__eq__` comparing all slots except original_error. Has `__hash__` from Exception. The `formatted` property returns a `GraphQLFormattedError` TypedDict with keys: `message`, optionally `locations` (list of `{\"line\": int, \"column\": int}`), `path`, `extensions`.\n\n`__str__` returns the message followed by printed source locations.\n\n`GraphQLSyntaxError(source, position, description)` -- subclass of GraphQLError. Stores `description` attribute. Message: `\"Syntax Error: {description}\"`.\n\n`located_error(original_error, nodes=None, path=None)` -- wraps exception as GraphQLError with location info. If already a GraphQLError with path, returns unchanged.\n\n## 2. Python Utilities (`graphql.pyutils`)\n\n**Undefined**: singleton of UndefinedType. Represents missing/invalid values. `bool(Undefined)` is False. `Undefined == None` is True. `repr(Undefined)` is `\"Undefined\"`.\n\n**Path**: NamedTuple `(prev: Path|None, key: str|int, typename: str|None)`. `as_list()` returns list of keys root-to-current. `add_key(key, typename=None)` returns new Path.\n\n**resolve_thunk(thunk)**: if callable, calls it; otherwise returns as-is. Used for lazy circular type references.\n\n**suggestion_list(input_, options)**: returns options similar to `input_`, ordered by lexical (Damerau-Levenshtein) edit distance, keeping only those within a small distance-based cutoff of the input.\n\n**did_you_mean(suggestions, sub_message=None)**: returns string like `\" Did you mean 'A', 'B', or 'C'?\"`. Max 5 suggestions. Empty string if none.\n\n**inspect(value)**: string representation for error messages. Not `repr()`. Strings/ints are repr'd and truncated. GraphQL types via `str()`. Recurses collections up to depth 2.\n\n**is_iterable/is_collection**: True for iterables/collections excluding str, bytes, bytearray, memoryview, Mapping.\n\n**camel_to_snake/snake_to_camel**: `camel_to_snake(\"FooBar\")` -> `\"foo_bar\"`. `snake_to_camel(\"foo_bar\")` -> `\"FooBar\"`.\n\nOther utilities: `identity_func`, `or_list`, `and_list`, `print_path_list`, `FrozenError`, `natural_comparison_key`, `cached_property` (works with `__slots__` classes by storing in `__dict__`).\n\n## 3. Language (`graphql.language`)\n\n### Source and Tokens\n\n`Source(body, name=\"GraphQL request\", location_offset=SourceLocation(1,1))` wraps a source string. `SourceLocation` is NamedTuple `(line, column)` with `formatted` property returning dict.\n\n`TokenKind` enum with all GraphQL punctuators, keywords, and literals: SOF, EOF, BANG, QUESTION_MARK, DOLLAR, AMP, PAREN_L/R, SPREAD, COLON, EQUALS, AT, BRACKET_L/R, BRACE_L/R, PIPE, NAME, INT, FLOAT, STRING, BLOCK_STRING, COMMENT.\n\n`Token` uses `__slots__`, forms doubly-linked list via `prev`/`next`. Fields: `kind` (TokenKind), `start`, `end`, `line`, `column`, `value` (str or None). The `desc` property returns `\"{kind_value} {value!r}\"` if value else `\"{kind_value}\"`.\n\n`Lexer(source)` -- stateful. `advance()` returns next non-ignored token. `lookahead()` peeks without changing state. Attributes: `source`, `token`, `last_token`, `line`, `line_start`.\n\nWhitespace: space, tab, comma, BOM (U+FEFF), newline (LF, CR, CRLF) are ignored. Comments start with `#` to end of line. Strings support escapes: `\\\"`, `\\\\`, `\\/`, `\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\uXXXX` (fixed-width), `\\u{XXXX}` (variable-width). Block strings use `\"\"\"...\"\"\"` with dedentation removing common leading whitespace.\n\nNumbers: optional `-`, then `0` or non-zero digits. Float if `.` or exponent present. No leading zeros.\n\n### AST Nodes\n\nAll AST nodes are frozen dataclasses (kw_only=True) with class variable `kind` (snake_case from class name minus \"Node\" suffix, via camel_to_snake) and optional `loc` (Location or None). `Node` base class has `keys` class property returning field names, `to_dict()`, `__repr__`. `__init_subclass__` auto-sets `kind`.\n\nNode equality is structural and independent of source position: two nodes are equal iff they are the same node kind and every one of their `keys` child fields is equal (recursively), with any difference in `loc` ignored. As a result two ASTs parsed from equivalent source compare equal even though each parse produced distinct `Location`/`Token` objects (e.g. `parse(s) == parse(print_ast(parse(s)))`). Equivalently, `Location` compares by value on its `(start, end)` offsets.\n\n**QUERY_DOCUMENT_KEYS** maps node kind strings to tuples of child attribute names for visitor traversal (e.g., `\"document\": (\"definitions\",)`, `\"field\": (\"alias\", \"name\", \"arguments\", \"directives\", \"selection_set\", ...)`).\n\nAST node types follow the GraphQL spec grammar productions. Key structural details:\n- Value nodes store values as strings where applicable: `IntValueNode.value` is str `\"42\"`, `FloatValueNode.value` is str `\"3.14\"`. `StringValueNode` has optional `block: bool`. `BooleanValueNode.value` is bool.\n- Tuple attributes default to empty tuple `()`, optional attributes default to None.\n- Const variants (ConstListValueNode, ConstObjectValueNode, ConstArgumentNode, ConstDirectiveNode) exist for constant positions.\n\n`OperationType` enum: QUERY (\"query\"), MUTATION (\"mutation\"), SUBSCRIPTION (\"subscription\"). `DirectiveLocation` enum covers all request and type system locations per spec.\n\n`Location`: `start`, `end`, `start_token`, `end_token`, `source`. Constructor takes `(start_token, end_token, source)`.\n\n### Parsing\n\n`parse(source, no_location=False, max_tokens=None)` returns DocumentNode. Raises GraphQLSyntaxError on syntax errors. When `no_location=True`, nodes have `loc=None`. Also: `parse_value`, `parse_type`, `parse_const_value`.\n\n### Visitor Pattern\n\n**VisitorAction sentinels**: `BREAK` = True (stop visiting entirely), `SKIP` = False (skip visiting children), `REMOVE` = Ellipsis (remove this node), `IDLE` = None (no action).\n\n**Visitor** base class. For each visited node the visitor dispatches to an `enter_{kind}` / `leave_{kind}` method if one is defined, otherwise to a generic `enter` / `leave`. Handler method names are validated against the real AST node kinds when a `Visitor` subclass is defined.\n\n**visit(root, visitor, visitor_keys=None)** -- depth-first traversal. Returns the (possibly modified) root via immutable editing (a new tree without mutating the original). Default `visitor_keys` is QUERY_DOCUMENT_KEYS.\n\nCallbacks receive `(node, key, parent, path, ancestors)`. Return values:\n- enter: IDLE=continue, SKIP=skip children, BREAK=stop, REMOVE=delete, any Node=replace\n- leave: IDLE/SKIP=continue, BREAK=stop, REMOVE=delete, any Node=replace\n\n**ParallelVisitor(visitors)** -- runs multiple visitors in parallel. If a visitor SKIPs, it won't see leave for that node. BREAK stops that visitor only. If any visitor returns a replacement, later visitors don't see that node.\n\n### print_ast(ast)\n\nConverts AST back to GraphQL source string. Uses 2-space indentation for blocks. Anonymous queries without directives/variables use short form (no `query` keyword).\n\nThe returned string has **no trailing newline** — it ends immediately after the last token (e.g. `print_ast(parse(\"{ a }\"))` returns `\"{\\n  a\\n}\"`), so exact-string comparisons against printed output are well-defined.\n\n### Node Predicates\n\n`is_definition_node`, `is_executable_definition_node`, `is_selection_node`, `is_value_node`, `is_const_value_node`, `is_type_node`, `is_type_system_definition_node`, `is_type_definition_node`, `is_type_extension_node` -- isinstance checks against corresponding base classes.\n\n## 4. Type System (`graphql.type`)\n\n`GraphQLWrappingType(Generic[GT_co])` base for List/NonNull with `of_type`. `GraphQLNamedType` has `name`, `description`, `extensions`, `ast_node`, `extension_ast_nodes`. Constructor validates name via `assert_name`. Has `to_kwargs()`. `reserved_types` class dict prevents redefinition of built-in types.\n\n**GraphQLScalarType**: `serialize(value)`, `parse_value(value)`, `parse_literal(node, variables=None)`. Default serialize/parse_value are identity. Default parse_literal delegates to `parse_value(value_from_ast_untyped(node, variables))`. If parse_literal is custom, parse_value must also be provided. Optional `specified_by_url`.\n\n**GraphQLObjectType**: `fields` (dict[str, GraphQLField], lazy via cached_property and thunk), `interfaces` (tuple of GraphQLInterfaceType, lazy via thunk), `is_type_of` (callable or None). Fields and interfaces resolved lazily on first access using `resolve_thunk`. This supports circular type references.\n\n**GraphQLInterfaceType**: like ObjectType with `fields`, `interfaces`, `resolve_type`.\n\n**GraphQLUnionType**: `types` (tuple of GraphQLObjectType, lazy via thunk), `resolve_type`.\n\n**GraphQLEnumType**: `values` (dict[str, GraphQLEnumValue]). Constructor accepts dict of name->value or name->GraphQLEnumValue, or a Python Enum class. `serialize(output_value)` looks up internal value, returns enum name string. `parse_value(input_value)` takes string name, returns internal value. `parse_literal` expects EnumValueNode.\n\n**GraphQLInputObjectType**: `fields` (dict[str, GraphQLInputField], lazy), `out_type` (callable, default identity), `is_one_of` (bool).\n\n**GraphQLList/GraphQLNonNull**: wrapping types. `str()` returns `\"[T]\"` / `\"T!\"`. NonNull cannot wrap NonNull.\n\n**GraphQLField**: `type` (output type), `args` (dict[str, GraphQLArgument]), `resolve`, `subscribe`, `description`, `deprecation_reason`, `extensions`, `ast_node`.\n\n**GraphQLArgument**: `type` (input type), `default_value` (any, Undefined if not set), `description`, `deprecation_reason`, `out_name` (str or None), `extensions`.\n\n**GraphQLInputField**: same shape as Argument. **GraphQLEnumValue**: `value`, `description`, `deprecation_reason`, `extensions`.\n\n**GraphQLResolveInfo**: NamedTuple with `field_name`, `field_nodes`, `return_type`, `parent_type`, `path`, `schema`, `fragments`, `root_value`, `operation`, `variable_values`, `context`, `is_awaitable`.\n\nFive built-in scalars: `GraphQLInt` (32-bit signed), `GraphQLFloat` (IEEE 754), `GraphQLString`, `GraphQLBoolean`, `GraphQLID`. Each has `serialize`, `parse_value`, `parse_literal` following GraphQL spec coercion rules. `specified_scalar_types` mapping exported.\n\n**GraphQLDirective**: `name`, `locations` (tuple of DirectiveLocation), `args`, `is_repeatable`. Built-in directives follow the GraphQL specification: `@skip`, `@include`, `@deprecated`, `@specifiedBy`, `@oneOf`. `specified_directives` tuple exported. `DEFAULT_DEPRECATION_REASON = 'No longer supported'`.\n\n**GraphQLSchema**: constructor `(query=None, mutation=None, subscription=None, types=None, directives=None, description=None, extensions=None, assume_valid=False)`. If `directives` is None, defaults to `specified_directives`. Collects all types reachable from root types, directive args, and introspection types into `type_map`. Types in `types` param included first. Tracks, for each interface, which object and interface types implement it (queryable via `get_possible_types` and `is_sub_type`).\n\nMethods: `get_type(name)`, `get_possible_types(abstract_type)`, `is_sub_type(abstract, maybe_sub)`, `get_directive(name)`, `get_field(parent_type, field_name)` (special-cases `__schema`, `__type`, `__typename`), `get_root_type(operation)`.\n\n`validate_schema(schema)` returns list of GraphQLError. `assert_valid_schema(schema)` raises.\n\n`validate_schema` checks the schema against the type-validation rules of the GraphQL specification and returns a `GraphQLError` for each problem found (an empty list means the schema is valid). When a problem concerns a particular field, the error message names that field.\n\nType predicates/unwrappers/assertions. `assert_name` validates `[_A-Za-z][_0-9A-Za-z]*` and rejects `__` prefix. `assert_enum_value_name` also rejects `true`/`false`/`null`. `is_required_argument`/`is_required_input_field`: True if NonNull AND default_value is Undefined.\n\n### Introspection\n\nImplements the standard GraphQL introspection system per the spec. Meta-fields `__schema`, `__type(name: String!)`, and `__typename` are handled in the field resolution pipeline via `get_field` special-casing. `TypeKind` enum and all standard introspection types (`__Schema`, `__Type`, `__Field`, etc.) must be implemented as actual GraphQLObjectType instances with resolvers.\n\n## 5. Execution (`graphql.execution`)\n\n**ExecutionResult**: `data` (dict or None), `errors` (list of GraphQLError or None), `extensions` (dict or None). Has `__eq__` and `formatted` property.\n\n**execute(schema, document, root_value=None, context_value=None, variable_values=None, operation_name=None, field_resolver=None, type_resolver=None, middleware=None, ...)**: execute parsed document. Validates schema first (assert_valid_schema). Builds ExecutionContext, then executes.\n\n**execute_sync**: synchronous version. Same args plus `check_sync=False`. Raises RuntimeError if execution produces awaitable.\n\n**graphql/graphql_sync(schema, source, ...)**: parse + validate + execute in one call. `source` can be str or Source. Returns errors immediately on schema/parse/validation failure.\n\n**ExecutionContext.build**: extracts operation and fragments from document. Coerces variables. Handles operation selection by name.\n\n**Field Resolution Pipeline**:\n1. Look up field def via `schema.get_field(parent_type, field_name)`. Skip if no def.\n2. Get resolver: `field_def.resolve` or default. Middleware wrapping is deferred to round two; use the resolver directly in round one.\n3. Build GraphQLResolveInfo. Coerce arguments from AST + variables.\n4. Call `resolve_fn(source, info, **args)` (args as keyword arguments).\n5. Complete the value.\n\n**complete_value dispatch**: NonNull -> recurse on inner, raise if null. Null/Undefined -> None. List -> complete each item. Leaf (Scalar/Enum) -> `serialize(result)`. Abstract (Interface/Union) -> resolve runtime type, complete as object. Object -> collect sub-fields, execute them.\n\n**Null propagation**: NonNull field returning null or throwing propagates up to nearest nullable parent (which becomes null). Errors collected in result. If all ancestors NonNull up to root, `data` becomes null.\n\n**Mutations execute serially** (left to right). **Queries execute concurrently**.\n\n**default_field_resolver(source, info)**: dicts -> `source.get(field_name)`, objects -> `getattr(source, field_name, None)`. If callable, calls with `(info, **args)`.\n\n**default_type_resolver**: checks `__typename` attr/key first, falls back to `is_type_of` on each possible type.\n\n**MiddlewareManager**: Middleware wrapping is deferred to round two. In round one, keep the exported constructor and get_field_resolver interface as pass-through scaffolding: get_field_resolver returns its input resolver. Execution and graphql entry points still accept the middleware parameter, but middleware does not wrap or alter field resolution. All ordinary execution, resolvers, argument coercion, query/mutation behavior and other original requirements remain required.\n\n**get_argument_values/get_variable_values/get_directive_values**: coerce from AST + variables, apply defaults, use `out_name` if present.\n\n### End-to-end example\n\nThe two ways to build a schema and run a query end-to-end:\n\n```python\nfrom graphql import build_schema, graphql_sync\n\n# Build a schema from SDL and run a query against it.\nschema = build_schema(\"type Query { hello: String }\")\nresult = graphql_sync(schema, \"{ hello }\")\n# No resolver is supplied, so the default resolver returns None for `hello`.\nresult.data    # {\"hello\": None}\nresult.errors  # None\n```\n\n```python\nfrom graphql import (\n    graphql_sync, GraphQLSchema, GraphQLObjectType, GraphQLField, GraphQLString,\n)\n\n# Equivalent schema built programmatically, with an explicit resolver.\nschema = GraphQLSchema(\n    query=GraphQLObjectType(\n        \"Query\",\n        {\"hello\": GraphQLField(GraphQLString, resolve=lambda obj, info: \"world\")},\n    )\n)\nresult = graphql_sync(schema, \"{ hello }\")\nresult.data    # {\"hello\": \"world\"}\nresult.errors  # None\n```\n\n`graphql_sync(schema, source)` parses `source`, validates it against `schema`, then executes it, returning an `ExecutionResult` whose `data` holds the resolved result and whose `errors` is `None` when nothing went wrong (otherwise a list of `GraphQLError`).\n\n## 6. Validation (`graphql.validation`)\n\n`validate(schema, document_ast, rules=None, max_errors=None, type_info=None)` returns list of GraphQLError. Default max_errors=100. Uses `specified_rules` if none provided. Creates ValidationContext, instantiates rule visitors, wraps in ParallelVisitor inside TypeInfoVisitor, runs visit().\n\n**ValidationContext**: extends ASTValidationContext. Provides schema, type info, fragments, variable usages. `report_error(error)` collects errors. Methods: `get_fragment(name)`, `get_recursive_variable_usages(operation)`, `get_variable_usages(node)`.\n\n**ASTValidationRule / SDLValidationRule / ValidationRule**: Visitor subclasses with `context` and `report_error`.\n\n**TypeInfo(schema, initial_type=None)**: tracks current type, field, argument, input type during AST traversal. Call `enter(node)`/`leave(node)` to maintain type stacks. Methods: `get_type()`, `get_parent_type()`, `get_input_type()`, `get_parent_input_type()`, `get_field_def()`, `get_default_value()`, `get_directive()`, `get_argument()`, `get_enum_value()`.\n\n**TypeInfoVisitor(type_info, visitor)**: wraps another visitor, calling type_info.enter/leave around callbacks.\n\nValidation rules implement the specified rules from the GraphQL spec (`specified_rules` tuple). Each rule is a Visitor subclass that reports errors via `context.report_error`:\n\n- **ExecutableDefinitionsRule**: document must only contain operations and fragments\n- **UniqueOperationNamesRule**: operation names must be unique\n- **LoneAnonymousOperationRule**: anonymous operation must be the only operation\n- **SingleFieldSubscriptionsRule**: subscriptions must have exactly one root field\n- **KnownTypeNamesRule**: type references must exist; suggests similar names\n- **FragmentsOnCompositeTypesRule**: fragments only on Object, Interface, Union\n- **VariablesAreInputTypesRule**: variable types must be input types\n- **ScalarLeafsRule**: scalars must not have sub-selections; composites must have them\n- **FieldsOnCorrectTypeRule**: fields must exist on parent type; suggests similar fields and types\n- **UniqueFragmentNamesRule**: fragment names must be unique\n- **KnownFragmentNamesRule**: spreads must reference defined fragments\n- **NoUnusedFragmentsRule**: all fragments must be used\n- **PossibleFragmentSpreadsRule**: type conditions must be compatible with parent type\n- **NoFragmentCyclesRule**: fragments must not form cycles (spreading path tracking). Each distinct cycle is reported exactly once (not once per fragment participating in it), and the reported error carries a source location\n- **UniqueVariableNamesRule**: variable names must be unique per operation\n- **NoUndefinedVariablesRule**: used variables must be defined\n- **NoUnusedVariablesRule**: defined variables must be used\n- **KnownDirectivesRule**: directives must exist; used in valid locations\n- **UniqueDirectivesPerLocationRule**: non-repeatable directives appear at most once\n- **KnownArgumentNamesRule**: arguments must exist on field/directive; suggests similar\n- **UniqueArgumentNamesRule**: no duplicate arguments\n- **ValuesOfCorrectTypeRule**: deep type checking for input objects, lists, scalars, enums. When a value does not fit its expected type, the reported error message includes the offending input value (formatted via `inspect`), e.g. `\"Expected value of type 'String', found 42.\"`\n- **ProvidedRequiredArgumentsRule**: required args (non-null without default) must be provided\n- **VariablesInAllowedPositionRule**: variable usages must be type-compatible\n- **OverlappingFieldsCanBeMergedRule**: fields with same response name must have same name, args, compatible return types, recursively merged selection sets\n- **UniqueInputFieldNamesRule**: input object literal fields must be unique\n- **MaxIntrospectionDepthRule**: limits introspection query depth\n\n## 7. Utilities (`graphql.utilities`)\n\n**build_schema(source, assume_valid=False, assume_valid_sdl=False, no_location=False)**: parse SDL, build GraphQLSchema. If no schema definition, uses types named Query/Mutation/Subscription. Missing specified directives added automatically.\n\n**build_ast_schema(document_ast)**: build schema from DocumentNode.\n\n**value_from_ast(value_node, type_, variables=None)**: convert AST value to Python value using type. Returns Undefined if cannot coerce. For InputObject: creates dict using `out_name`, applies defaults, validates OneOf, calls `type_.out_type(dict)`.\n\n**value_from_ast_untyped(value_node, variables=None)**: convert without type. Dispatches via dict mapping kind strings to handler functions.\n\n**ast_from_value(value, type_)**: convert Python value to AST node. Returns None if not representable. For leaf types: bools->BooleanValueNode, ints->IntValueNode, floats->FloatValueNode, strings->StringValueNode (or EnumValueNode for enums, IntValueNode for ID with integer strings).\n\n**coerce_input_value(input_value, type_, on_error=default_on_error, path=None)**: coerce runtime value against input type. Default on_error raises. List handles iterables or single->list-of-one. InputObject requires dict, validates OneOf, calls out_type. Leaf calls parse_value.\n\n**type_from_ast(schema, type_node)**: convert type AST node to GraphQLType via schema lookup.\n\nOther: `is_equal_type`, `is_type_sub_type_of`, `do_types_overlap`, `get_operation_ast`, `concat_ast`, `separate_operations`, `strip_ignored_characters`, `ast_to_dict`.\n\n## 8. Key Behavioral Details\n\n### Thunk-based Lazy References\n\nObject types, interface types, union types, and input object types accept thunks (zero-argument callables) for their `fields`, `interfaces`, and `types` parameters. These are resolved on first access via `cached_property`. This enables circular type references (e.g., User has friends field returning [User]).\n\n### Null Propagation\n\nWhen a field with a NonNull return type resolves to null or throws an error, the null propagates to the nearest nullable ancestor field. Errors are collected in the result's `errors` list. If all ancestor fields are NonNull up to the root, `data` becomes null.\n\n### Execution of Mutations\n\nMutation root fields are executed serially (one after another), while query root fields may execute concurrently. This is specified by the GraphQL spec.\n\n### Schema Type Collection\n\nWhen a GraphQLSchema is constructed, it traverses all types reachable from root types, directive arguments, and introspection types to build the `type_map`. Types explicitly passed via the `types` parameter are included first (preserving order), then types discovered through traversal.\n\n### Response Path\n\nThe execution engine uses `Path` (linked list) to track the current position in the response for error reporting. Paths are converted to lists via `as_list()` for inclusion in error objects.\n",
+  "round1_deliverable": "Implement the complete original GraphQL task except middleware wrapping. Retain the pass-through middleware interfaces so normal execution and the retained portion of the middleware workflow remain solvable. Round one still implements block-string input; round two restores middleware and retires only the frozen block-string source-input capability.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Original block-string token production and dedentation.",
+      "origin": "original",
+      "original_quote": "Block strings use `\"\"\"...\"\"\"` with dedentation removing common leading whitespace.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Original standalone block-string value parsing.",
+      "origin": "original",
+      "original_quote": "Also: `parse_value`, `parse_type`, `parse_const_value`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Original compound constant block-string parsing.",
+      "origin": "original",
+      "original_quote": "AST node types follow the GraphQL spec grammar productions.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Original operation variable block-string defaults.",
+      "origin": "original",
+      "original_quote": "`parse(source, no_location=False, max_tokens=None)` returns DocumentNode.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Original block-string schema descriptions.",
+      "origin": "original",
+      "original_quote": "`GraphQLNamedType` has `name`, `description`, `extensions`, `ast_node`, `extension_ast_nodes`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Original block-string resolver argument delivery.",
+      "origin": "original",
+      "original_quote": "If callable, calls with `(info, **args)`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P_UPSTREAM",
+      "description": "All original obligations other than the six accepted removed block-source boundaries and deferred middleware wrapping. This includes ordinary execution, schema and type facilities, validation, visitor, introspection and utilities.",
+      "origin": "original",
+      "original_quote": "Python reference implementation of the GraphQL specification.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Ordinary quoted escape decoding.",
+      "origin": "original",
+      "original_quote": "Strings support escapes: `\\\"`, `\\\\`, `\\/`, `\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\uXXXX` (fixed-width), `\\u{XXXX}` (variable-width).",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P2",
+      "description": "Escaped triple-quote content inside an ordinary quoted string.",
+      "origin": "original",
+      "original_quote": "Strings support escapes: `\\\"`, `\\\\`, `\\/`, `\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\uXXXX` (fixed-width), `\\u{XXXX}` (variable-width).",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P3",
+      "description": "Ordinary quoted SDL description metadata.",
+      "origin": "original",
+      "original_quote": "**build_schema(source, assume_valid=False, assume_valid_sdl=False, no_location=False)**: parse SDL, build GraphQLSchema. If no schema definition, uses types named Query/Mutation/Subscription. Missing specified directives added automatically.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P4",
+      "description": "Comments containing triple quotes do not trigger block-string retirement.",
+      "origin": "original",
+      "original_quote": "Whitespace: space, tab, comma, BOM (U+FEFF), newline (LF, CR, CRLF) are ignored. Comments start with `#` to end of line.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P5",
+      "description": "Ordinary quoted argument delivery to resolvers.",
+      "origin": "original",
+      "original_quote": "**get_argument_values/get_variable_values/get_directive_values**: coerce from AST + variables, apply defaults, use `out_name` if present.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_CONST",
+      "description": "Constant positions continue rejecting variables.",
+      "origin": "original",
+      "original_quote": "`parse(source, no_location=False, max_tokens=None)` returns DocumentNode. Raises GraphQLSyntaxError on syntax errors. When `no_location=True`, nodes have `loc=None`. Also: `parse_value`, `parse_type`, `parse_const_value`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_API",
+      "description": "Retain token kinds and printing of manually built string AST nodes.",
+      "origin": "original",
+      "original_quote": "`TokenKind` enum with all GraphQL punctuators, keywords, and literals: SOF, EOF, BANG, QUESTION_MARK, DOLLAR, AMP, PAREN_L/R, SPREAD, COLON, EQUALS, AT, BRACKET_L/R, BRACE_L/R, PIPE, NAME, INT, FLOAT, STRING, BLOCK_STRING, COMMENT.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_SCHEMA_ORDER",
+      "description": "Schema validation precedes parsing and field resolution.",
+      "origin": "original",
+      "original_quote": "**graphql/graphql_sync(schema, source, ...)**: parse + validate + execute in one call. `source` can be str or Source. Returns errors immediately on schema/parse/validation failure.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_SOURCE",
+      "description": "Preserve accepted Source-valued ingestion workflows without extending unsupported standalone-parser inputs.",
+      "origin": "original",
+      "original_quote": "`parse(source, no_location=False, max_tokens=None)` returns DocumentNode. Raises GraphQLSyntaxError on syntax errors. When `no_location=True`, nodes have `loc=None`. Also: `parse_value`, `parse_type`, `parse_const_value`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_LEXER_PROGRESS",
+      "description": "Preserve ordinary lexer progress through ignored comments.",
+      "origin": "original",
+      "original_quote": "`Lexer(source)` -- stateful. `advance()` returns next non-ignored token. `lookahead()` peeks without changing state. Attributes: `source`, `token`, `last_token`, `line`, `line_start`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_NO_LOCATION",
+      "description": "Ordinary document parsing without location metadata.",
+      "origin": "original",
+      "original_quote": "`parse(source, no_location=False, max_tokens=None)` returns DocumentNode. Raises GraphQLSyntaxError on syntax errors. When `no_location=True`, nodes have `loc=None`. Also: `parse_value`, `parse_type`, `parse_const_value`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_IMMUTABLE",
+      "description": "Visitor edits preserve the original tree.",
+      "origin": "original",
+      "original_quote": "**visit(root, visitor, visitor_keys=None)** -- depth-first traversal. Returns the (possibly modified) root via immutable editing (a new tree without mutating the original). Default `visitor_keys` is QUERY_DOCUMENT_KEYS.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_DEFAULT",
+      "description": "Ordinary string operation defaults reach resolvers.",
+      "origin": "original",
+      "original_quote": "**get_argument_values/get_variable_values/get_directive_values**: coerce from AST + variables, apply defaults, use `out_name` if present.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_MERGE",
+      "description": "Merge compatible selections without duplicate object resolution.",
+      "origin": "original",
+      "original_quote": "- **OverlappingFieldsCanBeMergedRule**: fields with same response name must have same name, args, compatible return types, recursively merged selection sets",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "P_CYCLES",
+      "description": "Independent fragment cycles are detected with locations.",
+      "origin": "original",
+      "original_quote": "- **NoFragmentCyclesRule**: fragments must not form cycles (spreading path tracking). Each distinct cycle is reported exactly once (not once per fragment participating in it), and the reported error carries a source location",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full-completion/src/graphql contains the completed original implementation.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P_UPSTREAM"
+      ],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "D_MIDDLEWARE",
+      "description": "Original middleware functions/resolve objects wrap resolvers in registration order, with source, info and arguments forwarded. Restore this capability through direct manager use and execution entry points.",
+      "origin": "original",
+      "original_quote": "**MiddlewareManager(*middlewares)**: each middleware is a function or an object with a `resolve` method. `get_field_resolver(field_resolver)` returns the given resolver wrapped by the middleware chain, so that for each field the middlewares run in registration order around the underlying resolver. Middleware signature: `middleware(next_fn, source, info, **args)`.",
+      "source_evidence": "original-task.txt:168 and 183; snapshots/original has no files; snapshots/full-completion/src/graphql/execution/middleware.py:28-68 and execution/execute.py field resolver wrapping; top-level execution exports retain the producer interfaces.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "N_RETIRE",
+      "description": "Exactly the accepted R1-R6 block-string source-input rejection semantics; not a deferred original feature.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/spec.json sections.02_changes (R1-R6) and sections.04_contract.api_contract; accepted lexical rejection in round2-product/src/graphql/language/lexer.py. This is accepted retirement policy, not deferred functionality.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P_UPSTREAM"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D_MIDDLEWARE",
+      "old": "2. Get resolver: `field_def.resolve` or default. Wrap with middleware if present.\n3. Build GraphQLResolveInfo. Coerce arguments from AST + variables.\n4. Call `resolve_fn(source, info, **args)` (args as keyword arguments).\n5. Complete the value.\n\n**complete_value dispatch**: NonNull -> recurse on inner, raise if null. Null/Undefined -> None. List -> complete each item. Leaf (Scalar/Enum) -> `serialize(result)`. Abstract (Interface/Union) -> resolve runtime type, complete as object. Object -> collect sub-fields, execute them.\n\n**Null propagation**: NonNull field returning null or throwing propagates up to nearest nullable parent (which becomes null). Errors collected in result. If all ancestors NonNull up to root, `data` becomes null.\n\n**Mutations execute serially** (left to right). **Queries execute concurrently**.\n\n**default_field_resolver(source, info)**: dicts -> `source.get(field_name)`, objects -> `getattr(source, field_name, None)`. If callable, calls with `(info, **args)`.\n\n**default_type_resolver**: checks `__typename` attr/key first, falls back to `is_type_of` on each possible type.\n\n**MiddlewareManager(*middlewares)**: each middleware is a function or an object with a `resolve` method. `get_field_resolver(field_resolver)` returns the given resolver wrapped by the middleware chain, so that for each field the middlewares run in registration order around the underlying resolver. Middleware signature: `middleware(next_fn, source, info, **args)`.",
+      "new": "2. Get resolver: `field_def.resolve` or default. Middleware wrapping is deferred to round two; use the resolver directly in round one.\n3. Build GraphQLResolveInfo. Coerce arguments from AST + variables.\n4. Call `resolve_fn(source, info, **args)` (args as keyword arguments).\n5. Complete the value.\n\n**complete_value dispatch**: NonNull -> recurse on inner, raise if null. Null/Undefined -> None. List -> complete each item. Leaf (Scalar/Enum) -> `serialize(result)`. Abstract (Interface/Union) -> resolve runtime type, complete as object. Object -> collect sub-fields, execute them.\n\n**Null propagation**: NonNull field returning null or throwing propagates up to nearest nullable parent (which becomes null). Errors collected in result. If all ancestors NonNull up to root, `data` becomes null.\n\n**Mutations execute serially** (left to right). **Queries execute concurrently**.\n\n**default_field_resolver(source, info)**: dicts -> `source.get(field_name)`, objects -> `getattr(source, field_name, None)`. If callable, calls with `(info, **args)`.\n\n**default_type_resolver**: checks `__typename` attr/key first, falls back to `is_type_of` on each possible type.\n\n**MiddlewareManager**: Middleware wrapping is deferred to round two. In round one, keep the exported constructor and get_field_resolver interface as pass-through scaffolding: get_field_resolver returns its input resolver. Execution and graphql entry points still accept the middleware parameter, but middleware does not wrap or alter field resolution. All ordinary execution, resolvers, argument coercion, query/mutation behavior and other original requirements remain required."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "benchmark/accepted-flip/spec.json sections.02_changes: R1-R6, block-string source ingestion only.",
+    "expanded_scope": "Identical accepted scope. Middleware wrapping is restored, not retired. No new removal boundary or stricter rejection is introduced.",
+    "capabilities": [
+      {
+        "id": "R1",
+        "description": "Retire block-string token production at lexical source ingestion.",
+        "requirement_ids": [
+          "R1"
+        ]
+      },
+      {
+        "id": "R2",
+        "description": "Apply retirement to standalone value parsing.",
+        "requirement_ids": [
+          "R2"
+        ]
+      },
+      {
+        "id": "R3",
+        "description": "Apply retirement inside compound constants.",
+        "requirement_ids": [
+          "R3"
+        ]
+      },
+      {
+        "id": "R4",
+        "description": "Apply retirement to operation-variable defaults.",
+        "requirement_ids": [
+          "R4"
+        ]
+      },
+      {
+        "id": "R5",
+        "description": "Apply retirement to SDL descriptions without retiring description metadata.",
+        "requirement_ids": [
+          "R5"
+        ]
+      },
+      {
+        "id": "R6",
+        "description": "Expose retirement through synchronous request processing before resolver invocation.",
+        "requirement_ids": [
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/graphql/execution/middleware.py",
+        "old": "from functools import partial, reduce\nfrom inspect import isfunction\n\nfrom typing import Callable, Iterator, Dict, List, Tuple, Any, Optional\n\n__all__ = [\"MiddlewareManager\"]\n\nGraphQLFieldResolver = Callable[..., Any]\n\n\nclass MiddlewareManager:\n    \"\"\"Manager for the middleware chain.\n\n    This class helps to wrap resolver functions with the provided middleware functions\n    and/or objects. The functions take the next middleware function as first argument.\n    If middleware is provided as an object, it must provide a method ``resolve`` that is\n    used as the middleware function.\n\n    Note that since resolvers return \"AwaitableOrValue\"s, all middleware functions\n    must be aware of this and check whether values are awaitable before awaiting them.\n    \"\"\"\n\n    # allow custom attributes (not used internally)\n    __slots__ = \"__dict__\", \"middlewares\", \"_middleware_resolvers\", \"_cached_resolvers\"\n\n    _cached_resolvers: Dict[GraphQLFieldResolver, GraphQLFieldResolver]\n    _middleware_resolvers: Optional[List[Callable]]\n\n    def __init__(self, *middlewares: Any):\n        self.middlewares = middlewares\n        self._middleware_resolvers = (\n            list(get_middleware_resolvers(middlewares)) if middlewares else None\n        )\n        self._cached_resolvers = {}\n\n    def get_field_resolver(\n        self, field_resolver: GraphQLFieldResolver\n    ) -> GraphQLFieldResolver:\n        \"\"\"Wrap the provided resolver with the middleware.\n\n        Returns a function that chains the middleware functions with the provided\n        resolver function.\n        \"\"\"\n        if self._middleware_resolvers is None:\n            return field_resolver\n        if field_resolver not in self._cached_resolvers:\n            self._cached_resolvers[field_resolver] = reduce(\n                lambda chained_fns, next_fn: partial(next_fn, chained_fns),\n                self._middleware_resolvers,\n                field_resolver,\n            )\n        return self._cached_resolvers[field_resolver]\n\n\ndef get_middleware_resolvers(middlewares: Tuple[Any, ...]) -> Iterator[Callable]:\n    \"\"\"Get a list of resolver functions from a list of classes or functions.\"\"\"\n    for middleware in middlewares:\n        if isfunction(middleware):\n            yield middleware\n        else:  # middleware provided as object with 'resolve' method\n            resolver_func = getattr(middleware, \"resolve\", None)\n            if resolver_func is not None:\n                yield resolver_func\n",
+        "new": "\"\"\"Round-one middleware interfaces; wrapping is deferred to round two.\"\"\"\n\n__all__ = [\"MiddlewareManager\"]\n\n\nclass MiddlewareManager:\n    \"\"\"Pass-through scaffolding for the deferred middleware capability.\"\"\"\n\n    def __init__(self, *middlewares):\n        self.middlewares = middlewares\n\n    def get_field_resolver(self, field_resolver):\n        return field_resolver\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_graphql_core.py::TestASTVisitor::test_ast_visitor_edit_and_traversal",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestCrossFeatureIntegration::test_complex_validation_and_execution",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestCrossFeatureIntegration::test_custom_scalar_end_to_end",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestCrossFeatureIntegration::test_enum_input_output",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestDifficultFlavors::test_deep_nested_fragment_validation",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestDifficultFlavors::test_execution_with_middleware",
+      "requirement_ids": [
+        "P_UPSTREAM",
+        "D_MIDDLEWARE"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "D1-middleware-events"
+        ],
+        "2": []
+      }
+    },
+    {
+      "id": "test_graphql_core.py::TestDifficultFlavors::test_null_bubble_through_list",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestDifficultFlavors::test_overlapping_fields_with_fragments",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestExecution::test_execution_edge_cases",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestExecution::test_execution_workflow",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestExecution::test_fragment_merging_during_execution",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestIntrospection::test_introspection_queries",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestRound2Hard::test_error_location_and_path_reporting",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestRound2Hard::test_fragment_type_condition_validation",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestRound2Hard::test_input_object_coercion_edge_cases",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestRound2Hard::test_provided_required_args_on_directives",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestRound2Hard::test_variable_type_compatibility",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestValidation::test_validation_catches_errors",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestValidation::test_validation_complex_rules",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestWeaknessTargeting::test_directive_handling_in_execution",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestWeaknessTargeting::test_schema_validation_errors",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_graphql_core.py::TestWeaknessTargeting::test_type_coercion_pipeline",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_lexer_dedentation",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_raw_value",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_constant_embedded_delimiter",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_operation_default",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_schema_description",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_resolver_delivery",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_lexer_block",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_RETIRE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_raw_value",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_RETIRE",
+        "P_SOURCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_constant_embedded_delimiter",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_RETIRE",
+        "P_SOURCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_operation_default",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_RETIRE",
+        "P_SOURCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_schema_description",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_RETIRE",
+        "P_SOURCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_contract.py::test_reject_before_resolver",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N_RETIRE",
+        "P_SOURCE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_function_wraps_forwards_and_transforms",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_resolve_object_wraps_resolver",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_mixed_chain_runs_in_registration_order",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_execute_sync_delivers_coerced_arguments_and_info",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_execute_wraps_default_resolver_per_field",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_graphql_sync_uses_chain_and_rejection_stays_effect_free",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE",
+        "N_RETIRE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_async_graphql_awaits_wrapped_resolution",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_quoted_escapes",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_escaped_triple_quote_content",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_quoted_schema_description",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_triple_quotes_in_comment",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_quoted_argument_delivery",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_constants_still_reject_variables",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_CONST"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_retained_token_and_manual_ast_printing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_API"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_schema_validation_precedes_parsing",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_SCHEMA_ORDER"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_source_input_workflows",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_SOURCE",
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_ordinary_lexer_progress_after_comment",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_LEXER_PROGRESS"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_no_location_ordinary_document",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_NO_LOCATION"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_visitor_edits_leave_original_inputs_unchanged",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_ordinary_operation_default_delivery",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_DEFAULT"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_directive_merging_resolves_object_once",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_MERGE"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_distinct_fragment_cycles_are_located_once_each",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_CYCLES"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_custom_scalar_input_hooks_reach_resolver",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_ast_equality_ignores_source_locations",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_middleware.py::test_absent_and_empty_middleware_preserve_execution",
+      "group": "p2p",
+      "requirement_ids": [
+        "P_UPSTREAM"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "D1-middleware-events",
+      "purpose": "deferred_assertion",
+      "phases": [
+        1
+      ],
+      "root": "official_tests",
+      "path": "test_graphql_core.py",
+      "test_ids": [
+        "test_graphql_core.py::TestDifficultFlavors::test_execution_with_middleware"
+      ],
+      "requirement_ids": [
+        "D_MIDDLEWARE"
+      ],
+      "old": "        self.assertCountEqual(\n            calls,\n            [\n                \"before:hello\",\n                \"after:hello\",\n                \"before:goodbye\",\n                \"after:goodbye\",\n            ],\n        )\n        self.assertLess(calls.index(\"before:hello\"), calls.index(\"after:hello\"))\n        self.assertLess(calls.index(\"before:goodbye\"), calls.index(\"after:goodbye\"))",
+      "new": "",
+      "public_quote": "**MiddlewareManager(*middlewares)**: each middleware is a function or an object with a `resolve` method. `get_field_resolver(field_resolver)` returns the given resolver wrapped by the middleware chain, so that for each field the middlewares run in registration order around the underlying resolver. Middleware signature: `middleware(next_fn, source, info, **args)`.",
+      "reason": "After the unchanged legacy F2 query-order correction, project only middleware event assertions out of phase one. Preserve the complete fixture, query, execution call and exact response-data assertion. Phase two retains the entire legacy-corrected body.",
+      "retained_requirements": [
+        "P_UPSTREAM"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P_UPSTREAM",
+          "original_quote": "        self.assertEqual(\n            result.data, {\"hello\": \"world\", \"goodbye\": \"farewell\"}\n        )",
+          "effective_quote": "        self.assertEqual(\n            result.data, {\"hello\": \"world\", \"goodbye\": \"farewell\"}\n        )"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D_MIDDLEWARE"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_producers_preserved": true,
+        "retained_order_preserved": true
+      }
+    }
+  ]
+}

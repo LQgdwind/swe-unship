@@ -1,0 +1,612 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# YaFF — a zero-copy flat serialization runtime (C++)\n\nImplement the runtime library of **YaFF** (\"Yet another Flat Format\"): a high-performance,\nzero-copy binary serialization format in the spirit of FlatBuffers. A message is written once\ninto a contiguous byte buffer and then read back **without any parsing step** — readers are thin\nviews that compute field locations directly from the bytes. The same wire bytes can be produced\nand consumed across three physical layouts (*fixed*, *flat*, *sparse*) plus arrays and strings,\nall sharing one relative-offset addressing scheme.\n\nYou are implementing the header-only runtime only. There is no `.proto` compiler, no protobuf\ndependency, and no code generation in scope — the schema of each message is supplied at compile\ntime as a small **meta-trait** struct (described below), exactly as generated code would supply it.\n\n## Environment & deliverable\n\n- **Language:** C++20. The project is **header-only**.\n- **Layout (required — the grader compiles tests against these paths):**\n  - Put the project at the **root of your working directory** — do not nest it in a sub-folder.\n    Public headers go under `include/yaff/` (i.e. `./include/yaff/…`), namespace `yaff`.\n  - The umbrella header `include/yaff/yaff.h` must be includable, and each of the headers below\n    must be includable directly by its own path (e.g. `#include <yaff/serializer.h>`), where the\n    compiler is given `./include` as an include directory.\n- `include/yaff/base.h` may `#include <yaff/version.h>`; **the build provides `yaff/version.h`**, so\n  you do not need to create it.\n- The environment is **offline**: do not fetch anything; the project builds from your sources alone.\n- Recommended header set (you may split further, but keep these include paths working):\n  `base.h`, `buffer.h`, `array.h`, `message.h`, `serializer.h`, `util.h`, `yaff.h`.\n\n## Core addressing model\n\n- All cross-object references are stored as **32-bit relative offsets** (`using Offset = uint32_t`),\n  i.e. the byte distance between the referencing location and the target. This makes a buffer\n  position-independent (memcpy/mmap friendly). An `Offset` of `0` denotes *null / absent*.\n- Reads and writes are **unaligned** (use `memcpy`-style access); do not assume natural alignment.\n- The buffer is built with a **dual-ended buffer**: one cursor grows up from the start (scratch /\n  bookkeeping), the other grows down from the end (the message payload). **The finished message is\n  the right/down segment**, and `Serializer::Data()` points at its start.\n- `Serializer::Finish(root_offset)` writes a leading 4-byte start `Offset` so the buffer begins with\n  a pointer to the root object. `yaff::ReadMessage<T>(buf)` reads that start offset and returns a\n  reference to the root `T` (and returns `T::Default()` when `buf == nullptr`).\n\n## `base.h` — wire primitives (namespace `yaff`)\n\nProvide at least:\n\n- Types: `Offset` (`uint32_t`), `SignedOffset` (`int32_t`), `FieldId` (`uint16_t`),\n  `FieldOffset` (`uint16_t`), and the byte aliases used by the buffer.\n- `template<class T> T ReadValue(const void* p)` — unaligned load of a `T`.\n- `template<class T> T ReadValue(const void* p, const void** next)` — same, and sets `*next` to\n  `p + sizeof(T)`.\n- `template<class T> void WriteValue(void* p, T v)` — unaligned store.\n- `template<class T> T XorDef(T v, T d)` — returns `v ^ d`, with float/double specializations that\n  xor the bit patterns (so `XorDef` is its own inverse for every supported `T`). This is the\n  **default encoding**: a scalar is stored as `value XOR default`, so a value equal to its default\n  stores as all-zero bits.\n- `template<class T> bool IsEqual(T a, T b)` — equality, with float/double specializations using an\n  epsilon tolerance.\n- `Offset ToCheckedOffset(uint64_t v)` — narrow to `Offset`, throwing `std::runtime_error` if `v`\n  does not fit in a non-negative 31-bit value (`v > 2^31 - 1`).\n- `SignedOffset ToCheckedSignedOffset(int64_t v)` — narrow to `SignedOffset`, throwing\n  `std::runtime_error` if `v` is outside `int32_t` range.\n- `template<class T> const T* ResolveOffset(const void* obj, Offset off)` — `obj + off` as `const T*`.\n- `template<class T> const T* ResolveNullableOffset(const void* obj, Offset off, const T* def)` —\n  as above, but returns `def` when `off == 0`.\n- `template<class T> const T& ReadMessage(const void* buf)` — resolve the root object (see above).\n- Offset wrapper templates used to type references while building:\n  - `template<class T=void> struct InternalOffset { Offset O; InternalOffset(); InternalOffset(Offset);\n    bool IsNull() const; };` — an offset still relative to the buffer's right cursor (used while\n    building / as `AddField`/`Finish` arguments and as array element storage).\n  - `template<class T=void> struct InlineOffset { Offset O; ... };` — an offset to an *inline* object\n    (used for arrays of fixed messages); `InternalOffset` is convertible to `InlineOffset`.\n  - Both expose `.O` and `.IsNull()`; a default-constructed / zero offset is null.\n\n## `buffer.h` — `DualBuffer` (namespace `yaff`)\n\nA growable dual-ended byte buffer. Required surface (used directly by tests):\n\n- `explicit DualBuffer(size_t initialSize = 0)`; move-only.\n- Left side (grows up from offset 0): `LeftAllocate`, `template<class T> void LeftPushSmall(const T&)`,\n  `void LeftFill(size_t)` (zero-fills), `void LeftPop(size_t)`, `size_t LeftSize() const`,\n  `std::byte* LeftData() const`, `std::byte* LeftDataAt(size_t) const`,\n  `size_t LeftOffsetAt(const std::byte*) const`, `LeftClear`.\n- Right side (grows down from the end): `RightAllocate`, `template<class T> void RightPushSmall(const T&)`,\n  `RightFill`, `RightPop`, `size_t RightSize() const`, `std::byte* RightData() const`,\n  `std::byte* RightDataAt(size_t) const`, `RightClear`.\n- Reallocation must **preserve both sides' contents and their relative positions**.\n- `DetachedSegment RightDetach()` / `LeftDetach()` — hand the underlying allocation to an owning\n  `DetachedSegment { const std::byte* Data() const; size_t Size() const; }` and reset the buffer.\n  For the right side, `Data()` points at the start of the right region and is readable forward for\n  `Size()` bytes.\n\n## Message layouts (`message.h`) and their meta-traits\n\nEvery message reader is a zero-size view (`reinterpret_cast<const Reader*>(bytes)`). All readers\nshare this interface (templated on the C++ field type `T`):\n\n- `T ReadValue<T>(FieldId id, T defaultVal) const` — value of field `id`, or `defaultVal` if absent.\n- `const T* ReadLayout<T>(FieldId id, const T* defaultPtr = nullptr) const` — pointer to a referenced\n  sub-object (nested message / array / string), or `defaultPtr` if absent.\n- `bool ReadPresence<T>(FieldId id) const` — whether field `id` is explicitly present.\n- `static const Reader& Default()` — a shared all-defaults instance.\n\nField ids are 1-based. In the **fixed** and **flat** layouts a scalar is stored XOR-encoded against\nthe field default (so reading applies `XorDef` again). The **sparse** layout instead stores scalars\nraw (see its section below). A referenced sub-object field stores a relative `Offset` (0 ⇒ absent).\n\n### Schema meta-traits — exact interface (the tests supply these)\n\nEach message type is parameterized by a schema struct `M` passed as the template argument. The\ntests construct these structs and pass them in, so **your readers and serializer must consume\nexactly the members below and must not require any additional member** (e.g. there is no separate\nfield-count member — derive counts from the array sizes). All members are `static constexpr`, field\nids are 1-based, and the arrays are `std::array` (access with `operator[]` / `.data()`, *not* as raw\npointers):\n\n```cpp\n// For FixedMessage<M>: N fields, inline record of LIMIT bytes.\nstruct M {\n    static constexpr size_t LIMIT;                                  // inline byte size\n    static constexpr std::array<yaff::FieldOffset, N + 1> FLAT_OFFSETS; // [id-1]=offset; [N]=LIMIT (sentinel)\n};\n\n// For FlatMessage<M> / DynamicMessage<M>: N fields.\nstruct M {\n    static constexpr std::array<yaff::FieldOffset, N + 1> FLAT_OFFSETS; // [id-1]=inline offset; [N]=inline size\n    static constexpr std::array<yaff::FieldId,    D>      DELETED_IDS;  // sorted; ids removed by a later schema (may be empty)\n    static constexpr std::array<bool,             N>      STATIC_FLAGS; // [id-1]=true if this field's offset never shifts\n};\n\n// SparseMessage takes no meta-trait (it is self-describing on the wire).\n```\n\nEach message reader must also publish `using MetaType = M;`. Do not assume any other meta members,\ntypes, or naming — code that references, say, an `M::FIELD_COUNT` or treats `FLAT_OFFSETS` as a\n`const FieldOffset*` will fail to compile against the supplied traits.\n\n### Fixed layout — `FixedMessage<M>`\nA flat, fixed-size inline record of exactly `M::LIMIT` bytes. `M::FLAT_OFFSETS[id-1]` is the byte\noffset of field `id` within the record; there is one trailing sentinel entry equal to `M::LIMIT`.\nEvery field always occupies its slot (implicit presence): a scalar's presence is \"stored bits are\nnon-zero\"; an embedded-message field's presence is \"stored offset is non-zero\". No per-message\nmetadata is written.\n\n### Flat layout — `FlatMessage<M>` and `DynamicMessage<M>`\nA compact record preceded by a small metadata header, sized to the highest set field. `M` provides:\n`FLAT_OFFSETS` (inline byte offset per field, plus trailing sentinel = inline size),\n`STATIC_FLAGS[id-1]` (`true` ⇒ the field's offset never shifts under schema evolution), and\n`DELETED_IDS` (sorted ids removed by a later schema version). Behaviors to honor:\n\n- **Presence modes:** *explicit* (default) records which fields were written, so a field set to its\n  default value is still present; *implicit* drops any field whose value equals its default.\n- **Sized metadata** records each field's inline width so a reader using an evolved schema can skip\n  over fields it no longer knows (deleted-id **offset correction**).\n- **Tail/skip optimization:** trailing default fields are not stored; the stored region only spans up\n  to the highest present field.\n- A reader with an **evolved** meta (`DELETED_IDS` non-empty, some `STATIC_FLAGS` false) must still\n  read fields that existed in the writer's schema by applying the size-correction for deleted ids,\n  and must report added (never-written) fields as absent.\n- `DynamicMessage<M>` reads a buffer regardless of whether it was written *flat* or *sparse* (it\n  inspects the on-wire tag and dispatches), returning defaults for fields not present.\n\n### Sparse layout — `SparseMessage`\nA self-describing record for sparse field sets: it stores only the fields actually written plus a\ncompact id→offset metadata table, and needs **no meta-trait to read**. Honor:\n\n- Field ids below a small threshold (32) use a 1-byte offset slot; larger ids use a 2-byte slot.\n- Scalars are stored **raw**, not XOR-encoded: with no meta-trait the reader has no per-field default\n  to un-XOR, so a present scalar reads back as exactly the value written — **independent of the\n  `defaultVal` passed to `ReadValue`** (that default is only returned when the field is absent).\n- *implicit* construction drops a field whose written value equals its `def` (compared at\n  serialization time); *explicit* keeps every written field.\n- Identical metadata tables produced within one buffer are **deduplicated** (shared on the wire).\n\n## Serializer (`serializer.h`) — `yaff::Serializer`\n\nBuilds a buffer. Move-disabled; `explicit Serializer(size_t initialSize = 0)`. Sub-objects are\nserialized **innermost-first** (a nested object is finished before the field that references it is\nadded). Field-adding calls must occur between a `Start…`/`Finish…` pair, and **fields are added in\nstrictly descending id order**. Required surface:\n\n- Fixed: `template<class M> void StartFixedMessage()`, `Offset FinishFixedMessage()`.\n- Flat: `template<class M> void StartFlatMessage(bool implicit = false, bool sized = false)`,\n  `Offset FinishFlatMessage()`.\n- Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.\n- Fields:\n  - `template<class T> void AddField(FieldId id, T value, T def)` — scalar (XOR-encoded against\n    `def` in the fixed/flat layouts, stored raw in sparse; in implicit / sparse-implicit mode a value\n    equal to `def` may be dropped).\n  - `template<class T> void AddField(FieldId id, InternalOffset<T> offset)` — reference field\n    (a null offset is a no-op / absent).\n  - Adding `id == 0`, or adding ids out of descending order, must throw `std::runtime_error`.\n- Arrays (each returns `InternalOffset<Array<…>>`; an empty input yields the **null** offset):\n  - `template<class T> InternalOffset<Array<T>> SerializeArray(const std::vector<T>&)` — scalar array,\n    elements stored in input order.\n  - `InternalOffset<Array<bool>> SerializeArray(const std::vector<bool>&)`.\n  - `template<class T> InternalOffset<Array<InternalOffset<T>>> SerializeArray(const std::vector<InternalOffset<T>>&)`\n    — array of references (e.g. messages / strings), in input order.\n  - `template<class T, class F> InternalOffset<Array<T>> SerializeArray(size_t len, F gen)` — generator\n    `gen(i) -> T`, elements in index order.\n- Strings: `template<class S> InternalOffset<String> SerializeString(const S&)` (anything convertible\n  to `std::string_view`); an explicitly serialized empty string is still present (non-null offset).\n- **Deduplication:** identical serialized arrays/strings within one buffer return the **same offset**\n  (compared bytewise). Do **not** dedup reference arrays where it would break relative offsets.\n- `template<class T> void Finish(InternalOffset<T> root)` — finalize with the root object; `root`\n  must be non-null. `const std::byte* Data() const`, `size_t Size() const` (valid after `Finish`),\n  `DetachedSegment Release()` (detach the finished buffer; the serializer can be reused afterwards).\n- `Serializer` may not call `SerializeArray`/`SerializeString` while a message is open.\n\nYou must restrict layout sizes so produced buffers are minimal/canonical. `Serializer::Size()`\nreturns the finished buffer's byte length, but the exact byte-level encoding of the metadata\nheaders (flat/sparse on-wire tag, presence bitmap, sized-width table, array element-count prefix)\nis an implementation detail this spec does not pin down — so no exact `Size()` value is fixed by\nthe contract. The size *relations* the rules above imply do hold, though: a message that leaves a\nfield out of the stored region must produce a strictly smaller buffer than the otherwise-identical\nmessage that stores it.\n\n## Arrays & strings (`array.h`)\n\nThe `Array` specializations below document only how each one *differs* from the base `Array`\nsurface; every member not mentioned carries over unchanged.\n\n- `template<class T> class Array` (scalar elements): `size_type Size() const` / `size()`,\n  `bool Empty()`/`empty()`, `T Get(size_type) const`, `T operator[](size_type) const`,\n  `const T* Data() const`, random-access `begin()`/`end()` iterators, and (for sorted arrays)\n  `find(key)`, `contains(key)`, `count(key)`, `equal_range(key)`, where `key` may be of any type\n  the array's elements are comparable to. `static const Array& Default()` is an empty array. The\n  element count is stored with the data so a view knows its `Size()`.\n- `template<class T> class Array<InternalOffset<T>>` — element `Get(i)` resolves the stored relative\n  offset and returns `const T&`; iterator is a struct iterator with `operator->`.\n- `template<class T> class Array<InlineOffset<T>>` — elements are fixed-size inline objects laid out\n  back-to-back (`Get(i)` resolves at `T::MetaType::LIMIT * i`).\n- `class String : Array`-like: `Size()`, `Empty()`, `char Get(i)`/`operator[]`, `const char* Data()`,\n  `std::string_view AsStringView()` and implicit conversion to `std::string_view`, `operator==` and\n  `operator<=>` against anything convertible to `std::string_view`, range iteration, `Default()`.\n\n## What is out of scope\n\nDo **not** implement: the `.proto`/protoc plugin or any code generation, protobuf interop\n(`ParseTo`/`ParseMessage`), reflection / visitors / `AnyMessage` / `AnyArray`, or the experimental\nserializer. Only the runtime described above is required.\n",
+  "round1_deliverable": "Implement the complete original header-only runtime except callback-controlled inline-array production. Keep all its dependencies and inline readers. Successful sparse writing is still required in this phase. Preserve the original descending-field-ID obligation in both phases: apply the shared dispatch check and per-message reset in round one, independently of D1. The producer stub alone is the deliberate functionality omission.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Original successful sparse construction (explicit and implicit), retired at the accepted writer boundary in round two.",
+      "origin": "original",
+      "original_quote": "Sparse: `void StartSparseMessage(bool implicit = false)`, `Offset FinishSparseMessage()`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Original sparse writer composition with previously serialized subobjects; round two replaces sparse success with only the accepted rejection/recovery workflows.",
+      "origin": "original",
+      "original_quote": "serialized **innermost-first** (a nested object is finished before the field that references it is\nadded).",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Retain fixed-child serialization and readback through a flat parent, including the established zero-default scalar presence behavior. This preservation boundary is exercised without requesting sparse construction. original_requirement_quote: \"Every field always occupies its slot (implicit presence)\"; \"a scalar's presence is \\\"stored bits are non-zero\\\"\".",
+      "origin": "original",
+      "original_quote": "Fixed: `template<class M> void StartFixedMessage()`, `Offset FinishFixedMessage()`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Retain the supplied explicit, sized flat schema-evolution behavior: surviving fields remain readable after deleted-field correction, a written default-valued field retains explicit presence, and the added field remains absent with supplied-default fallback. This is the concrete RecordV1-to-RecordV2 boundary, not an extension to every reader API or schema shape. original_requirement_quote: \"by applying the size-correction for deleted ids\".",
+      "origin": "original",
+      "original_quote": "Flat: `template<class M> void StartFlatMessage(bool implicit = false, bool sized = false)`,\n  `Offset FinishFlatMessage()`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Retain length, input order, indexed values, and content for scalar arrays and arrays of string references constructed through the required serializer APIs and boxed in flat messages. Do not add deferred-overload or reference-array deduplication guarantees. original_requirement_quote: \"elements stored in input order\"; \"array of references (e.g. messages / strings), in input order.\".",
+      "origin": "original",
+      "original_quote": "elements stored in input order.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "Retain null-root Finish rejection and the concrete supplied upstream preservation set, subject only to the five proposed sparse-construction reclassifications below. No idle-FinishSparseMessage exception promise is added. original_requirement_quote: \"`root` must be non-null\". Includes original descending-field-ID validation before default/null elision in ordinary retained writers, required in both phases. The focused P5 assertion also exercises the reported ascending fixed-field sequence without using the delayed producer.",
+      "origin": "original",
+      "original_quote": "`Serializer` may not call `SerializeArray`/`SerializeString` while a message is open.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P0",
+      "description": "Every other original duty remains active in both rounds: header-only C++20 surface, primitives, buffer, offset wrappers, all readers (including inline and sparse), fixed and flat producers, array vector/generator/reference variants, strings and deduplication, validation and lifecycle. Only the exact producer bullet is omitted in round one and only the accepted sparse writer capability is retired in round two.",
+      "origin": "original",
+      "original_quote": "Implement the runtime library of **YaFF**",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Restore callback-controlled inline fixed-message array construction: each callback contributes, including the terminal false call; no calls after false; correct count, reverse production order, compatibility with retained readers, flat parents, growth, message-open restriction and Release reuse. The original deduplication rule applies on the restored path: byte-identical scalar-only inline arrays in one buffer return the same offset; relative-reference elements must remain readable without unsafe deduplication. This adds no reference-array deduplication guarantee. The restored path retains the original descending AddField requirement: increasing or repeated field IDs throw std::runtime_error, for both scalar and reference additions, including default-valued scalars and null references. The same original rule applies to adjacent fixed and flat writes; no new sparse retirement boundary is introduced.",
+      "origin": "original",
+      "original_quote": "  - `template<class E, class F> InternalOffset<Array<E>> SerializeArray(F produce)` — producer\n    `produce(i) -> std::pair<E,bool>`, where the bool answers \"call `produce` again?\": every call\n    contributes its element to the array, including the final call — the one returning `false`,\n    after which `produce` is not invoked again. Used to build arrays of inline fixed\n    messages where each element is serialized on demand. (Producer/deferred arrays are stored in the\n    reverse of production order — see the array readers.)\n",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "P0"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Accepted retirement contract R1: sparse start throws runtime_error on idle unfinalized serializers for explicit, implicit and default calls, without substituting layouts; signatures and reader interfaces remain.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N2",
+      "description": "Accepted retirement contract R2: preserve the four existing observable rejection/recovery workflows, with no additional state, idle-finish, active-message or exact-layout guarantees.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is empty; full implementation in snapshots/full-completion/include/yaff/.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "N1",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "  - `template<class E, class F> InternalOffset<Array<E>> SerializeArray(F produce)` — producer\n    `produce(i) -> std::pair<E,bool>`, where the bool answers \"call `produce` again?\": every call\n    contributes its element to the array, including the final call — the one returning `false`,\n    after which `produce` is not invoked again. Used to build arrays of inline fixed\n    messages where each element is serialized on demand. (Producer/deferred arrays are stored in the\n    reverse of production order — see the array readers.)\n",
+      "new": ""
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen accepted-flip R1 and R2: successful sparse writer construction, replaced only by the accepted rejection/recovery contract.",
+    "expanded_scope": "Identical to accepted-flip. No additional deletion, internal-call, idle-finish or unrelated transition guarantees.",
+    "capabilities": [
+      {
+        "id": "accepted-sparse-writer",
+        "description": "Retire successful Serializer sparse construction only; public signatures and sparse/dynamic readers remain.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "include/yaff/serializer.h",
+        "old": "    template <typename T, typename F>\n        requires CElementProducer<T, F>\n    InternalOffset<Array<T>> SerializeArray(F&& produce) {\n        // N.B.: This function cannot produce empty vectors, so the length must be checked on caller side.\n        CheckNotFinished();\n        CheckNotNested();\n        bool next = true;\n        size_t len = 0;\n        size_t elementSize = 0;\n        const size_t start = StartArray();\n        while (next) {\n            size_t before = Buf_.RightSize();\n            std::tie(std::ignore, next) = produce(len++);\n            size_t after = Buf_.RightSize();\n\n            YAFF_REQUIRE(after >= before);\n            const size_t delta = after - before;\n            if (len == 1) {\n                // N.B.: Since there is no way to check for emptiness in this function,\n                // produce must generate at least one element.\n                YAFF_REQUIRE(delta > 0);\n                elementSize = delta;\n                continue;\n            }\n            YAFF_REQUIRE(elementSize == delta);\n            YAFF_REQUIRE(len <= std::numeric_limits<uint32_t>::max());\n        }\n        Buf_.RightPushSmall<uint32_t>(len);\n        // TODO: support better interface to enable deduplication where it possible.\n        return InternalOffset<Array<T>>(FinishArray(start, /* noDedup */ true));\n    }\n\n",
+        "new": "    // Callback-controlled inline-array construction is deferred to round two.\n    // Keep the overload callable, but provide no successful producer implementation.\n    template <typename T, typename F>\n        requires CElementProducer<T, F>\n    InternalOffset<Array<T>> SerializeArray(F&&) {\n        throw std::runtime_error(\"producer arrays are not implemented in this phase\");\n    }\n\n"
+      },
+      {
+        "path": "include/yaff/serializer.h",
+        "old": "        CheckNested();\n        std::visit([&](auto& b) { b.template AddField<T>(fieldId, std::forward<Ps>(params)...); }, MessageSerializer_);",
+        "new": "        CheckNested();\n        // Check before layout-specific elision of defaults and null references.\n        // All writer layouts share the original descending-field contract.\n        YAFF_REQUIRE(fieldId > 0 && fieldId < PreviousFieldId_);\n        std::visit([&](auto& b) { b.template AddField<T>(fieldId, std::forward<Ps>(params)...); }, MessageSerializer_);\n        PreviousFieldId_ = fieldId;"
+      },
+      {
+        "path": "include/yaff/serializer.h",
+        "old": "        MessageSerializer_.emplace<T>(std::forward<Ps>(params)...);",
+        "new": "        MessageSerializer_.emplace<T>(std::forward<Ps>(params)...);\n        PreviousFieldId_ = uint32_t(std::numeric_limits<FieldId>::max()) + 1;"
+      },
+      {
+        "path": "include/yaff/serializer.h",
+        "old": "    size_t Depth_;",
+        "new": "    size_t Depth_;\n    uint32_t PreviousFieldId_ = 0;"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"array - scalar uint64 vector order iteration random access and find\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array - bool and double vectors round-trip element-wise\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array - of nested flat messages preserve order support iteration and lower_bound\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array - sorted scalar vector supports find / contains / equal_range\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array - empty vector produces a null offset and reads as the empty Default array\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array - identical arrays are deduplicated to the same offset\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array - generator overload builds elements in index order\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wire primitives - a hand-built record reads back through base.h accessors\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wire primitives - checked offsets enforce 31-bit and signed 32-bit bounds\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dual buffer - interleaved left/right lifecycle survives reallocation\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"dual buffer - RightDetach hands off the serialized right segment\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fixed message - scalars presence defaults and nesting in a flat box\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fixed message - array of inline fixed messages preserves order and values\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"fixed message - Default() is an all-zero instance\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - full record round-trips every field with presence (explicit+sized)\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - default skipped and tail-trimmed fields read back as defaults\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - empty message reads all defaults and has no present fields\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - schema evolution: V1 wire read through V2 meta with deleted ids\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - implicit presence with sized correction across schema evolution\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - fields added out of order are rejected\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"flat message - default reader instance returns defaults\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"serializer - Finish rejects a null root offset\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"serializer - early-terminating producer builds a shorter array of inline fixed messages\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"serializer - identical strings are deduplicated but distinct content is not\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"serializer - Release detaches the buffer and Reset enables reuse\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"sparse message - scalar fields across tiny and wide id ranges round-trip\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"sparse message - implicit mode drops default-valued fields\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"sparse message - nested fixed message resolves through an offset field\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"sparse message - same wire is also readable through DynamicMessage\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"sparse message - rejects id 0 and ascending fill order\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"string - content view equality ordering indexing and iteration\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string - empty string round-trips as a zero-length String\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string - array of strings preserves order and content per element\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"string - sorted string array supports find and contains\"]",
+      "requirement_ids": [
+        "P0"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_sparse_legacy.py::test_h1_raw_scalars",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_legacy.py::test_h2_explicit_default",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_legacy.py::test_h3_implicit_elision",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_legacy.py::test_h4_nested_fixed",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_legacy.py::test_h5_dynamic_dispatch",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_legacy.py::test_h6_empty_root",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n1_reject_explicit",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n2_reject_implicit",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n3_reject_default",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n4_keep_fixed_child",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n5_keep_reference_array",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n6_flat_after_rejection",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n7_release_reuse",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1",
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n8_producer_scalar_array_deduplication",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n9_producer_relative_references_survive",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_new.py::test_n10_producer_original_field_order",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_preservation.py::test_p1_fixed_in_flat",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_preservation.py::test_p2_flat_evolution",
+      "group": "p2p",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_preservation.py::test_p3_array_order",
+      "group": "p2p",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_preservation.py::test_p4_null_root",
+      "group": "p2p",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_sparse_preservation.py::test_p5_writer_field_order",
+      "group": "p2p",
+      "requirement_ids": [
+        "R6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

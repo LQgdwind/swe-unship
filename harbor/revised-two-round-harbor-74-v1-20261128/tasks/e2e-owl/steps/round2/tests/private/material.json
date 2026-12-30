@@ -1,0 +1,503 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_deferred.py": "\"\"\"Functional probes of the deferred original generated reference-identity API.\"\"\"\nimport subprocess\n\nfrom test_sweflip_preservation import generate, driver\n\nGRAMMAR = \"#using owl.v4\\nlist = item (',' item)*\\nitem = identifier\\n\"\n\n\ndef equality_probe(tmp_path, expression, expected, prefix='owl', cross_tree=False):\n    extra = () if prefix == 'owl' else ('-p', prefix)\n    header = generate(tmp_path, GRAMMAR, extra=extra)\n    # Ask the C compiler/linker whether the public call is available; generated\n    # declarations need not use any particular whitespace or source spelling.\n    # This executable is only linked, not run: identity semantics are tested below\n    # using valid references from live trees, not the zero-initialized probe ref.\n    availability = f'''#define {prefix.upper()}_PARSER_IMPLEMENTATION\n#include \"{header.name}\"\nint main(void) {{\n    struct {prefix}_ref ref = {{0}};\n    return {prefix}_refs_equal(ref, ref) ? 0 : 1;\n}}\n'''\n    check = subprocess.run(\n        ['gcc', '-std=c11', '-Werror=implicit-function-declaration',\n         '-I', str(tmp_path), '-x', 'c', '-', '-o', str(tmp_path / 'equality-api-check')],\n        input=availability, text=True, capture_output=True, timeout=60,\n    )\n    assert check.returncode == 0, (\n        f'generated equality API {prefix}_refs_equal must be available and linkable: '\n        f'{check.stderr}'\n    )\n    body = r'''\nint main(void) {\n    struct owl_tree *t = owl_tree_create_from_string(\"alpha,beta,gamma\");\n    if (owl_tree_get_error(t, NULL) != ERROR_NONE) return 2;\n    struct owl_ref root = owl_tree_root_ref(t);\n    struct parsed_list list = owl_tree_get_parsed_list(t);\n    struct owl_ref first = list.item;\n    struct owl_ref second = owl_next(first);\n    if (first.empty || second.empty) return 3;\n    SECOND_TREE_SETUP\n    int equal = EXPRESSION;\n    printf(\"%d\\n\", equal ? 1 : 0);\n    SECOND_TREE_CLEANUP\n    owl_tree_destroy(t);\n    return 0;\n}\n'''.replace('EXPRESSION', expression)\n    # Both trees must remain live during comparison. Parse identical input so\n    # corresponding roots/children have the same shape but distinct identities.\n    setup = r'''\n    struct owl_tree *other = owl_tree_create_from_string(\"alpha,beta,gamma\");\n    if (!other || owl_tree_get_error(other, NULL) != ERROR_NONE) return 4;\n    struct owl_ref other_root = owl_tree_root_ref(other);\n    struct owl_ref other_first = owl_tree_get_parsed_list(other).item;\n    if (other_root.empty || other_first.empty) return 5;\n''' if cross_tree else ''\n    body = body.replace('SECOND_TREE_SETUP', setup).replace(\n        'SECOND_TREE_CLEANUP', 'owl_tree_destroy(other);' if cross_tree else '')\n    if prefix != 'owl':\n        body = body.replace('owl_', prefix + '_').replace('parsed_', prefix + '_')\n    out = driver(tmp_path, header, body, prefix=prefix.upper())\n    assert out.strip() == str(expected)\n\n\ndef test_deferred_root_identity(tmp_path):\n    equality_probe(tmp_path, 'owl_refs_equal(root, root)', 1)\n\n\ndef test_deferred_prefixed_child_identity(tmp_path):\n    equality_probe(tmp_path, 'owl_refs_equal(first, first)', 1, prefix='sample')\n\n\ndef test_deferred_distinct_siblings(tmp_path):\n    equality_probe(tmp_path, 'owl_refs_equal(first, second)', 0)\n\n\ndef test_deferred_root_vs_child(tmp_path):\n    equality_probe(tmp_path, 'owl_refs_equal(root, first)', 0, prefix='custom')\n\n\ndef test_deferred_repeated_getter(tmp_path):\n    equality_probe(tmp_path, 'owl_refs_equal(first, owl_tree_get_parsed_list(t).item)', 1)\n\n\ndef test_deferred_repeated_traversal(tmp_path):\n    equality_probe(tmp_path, 'owl_refs_equal(second, owl_next(owl_tree_get_parsed_list(t).item))', 1,\n                   prefix='walk')\n\n\ndef test_deferred_cross_tree_roots(tmp_path):\n    equality_probe(tmp_path,\n                   'owl_refs_equal(root, other_root) || owl_refs_equal(other_root, root)',\n                   0, prefix='owl', cross_tree=True)\n\n\ndef test_deferred_prefixed_cross_tree_roots(tmp_path):\n    equality_probe(tmp_path,\n                   'owl_refs_equal(root, other_root) || owl_refs_equal(other_root, root)',\n                   0, prefix='forest', cross_tree=True)\n\n\ndef test_deferred_cross_tree_children(tmp_path):\n    equality_probe(tmp_path,\n                   'owl_refs_equal(first, other_first) || owl_refs_equal(other_first, first)',\n                   0, prefix='owl', cross_tree=True)\n\n\ndef test_deferred_prefixed_cross_tree_children(tmp_path):\n    equality_probe(tmp_path,\n                   'owl_refs_equal(first, other_first) || owl_refs_equal(other_first, first)',\n                   0, prefix='forest', cross_tree=True)\n",
+    "tests/test_sweflip_legacy.py": "import os\nimport subprocess\n\n\ndef owl(*args, stdin=None):\n    return subprocess.run([os.path.abspath(os.environ.get('OWL_BIN', './owl')), *map(str, args)], input=stdin, text=True, capture_output=True, timeout=30)\n\n\ndef grammar(family):\n    if family == 'left':\n        return \"#using owl.v4\\nexpr =\\n number : lit\\n .operators infix left\\n '*' : mul\\n .operators infix left\\n '+' : add\\n\"\n    choices = {'prefix': ('identifier', 'var', 'prefix', \"'-' : neg\"), 'postfix': ('identifier', 'var', 'postfix', \"'++' : inc\"), 'right': ('integer', 'lit', 'infix right', \"'^' : pow\"), 'flat': ('number', 'lit', 'infix flat', \"'+' : sum\"), 'nonassoc': ('identifier', 'var', 'infix nonassoc', \"'==' : eq\")}\n    token, choice, fixity, op = choices[family]\n    return f'#using owl.v4\\nexpr =\\n {token} : {choice}\\n .operators {fixity}\\n {op}\\n'\n\n\ndef interpret(text, data):\n    return owl('-g', text, stdin=data)\n\n\ndef normalized(r):\n    assert r.returncode == 0, r.stderr\n    return ' '.join(r.stdout.split())\n\n\ndef generate(tmp_path, text):\n    g = tmp_path / 'grammar.owl'\n    g.write_text(text)\n    h = tmp_path / 'parser.h'\n    r = owl('-c', g, '-o', h)\n    assert r.returncode == 0, (r.stdout, r.stderr)\n    assert h.exists()\n    return h\n\n\ndef driver(tmp_path, header, body, inputs):\n    src = tmp_path / 'driver.c'\n    src.write_text('#define OWL_PARSER_IMPLEMENTATION\\n#include \"parser.h\"\\n#include <stdio.h>\\n' + body)\n    exe = tmp_path / 'driver'\n    c = subprocess.run(['gcc', '-std=c11', '-I', str(tmp_path), str(src), '-o', str(exe)], text=True, capture_output=True, timeout=60)\n    assert c.returncode == 0, c.stderr\n    r = subprocess.run([str(exe), *inputs], text=True, capture_output=True, timeout=15)\n    assert r.returncode == 0, (r.stdout, r.stderr)\n    return r.stdout\n\n\ndef test_old_prefix():\n    out = normalized(interpret(grammar('prefix'), '-a\\n'))\n    assert 'expr:neg' in out and 'expr:var' in out\n\n\ndef test_old_postfix():\n    out = normalized(interpret(grammar('postfix'), 'x ++\\n'))\n    assert 'expr:inc' in out and 'expr:var' in out\n\n\ndef test_old_precedence(tmp_path):\n    h = generate(tmp_path, grammar('left'))\n    body = '''static double eval(struct owl_ref r) {\n struct parsed_expr e = parsed_expr_get(r);\n switch(e.type) {\n case PARSED_LIT: return parsed_number_get(e.number).number;\n case PARSED_ADD: return eval(e.left)+eval(e.right);\n case PARSED_MUL: return eval(e.left)*eval(e.right);\n default: return 0;\n }\n}\nint main(int argc, char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n printf(\"%.6g\",eval(owl_tree_root_ref(t)));\n owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['1 + 2 * 3']).strip() == '7'\n    assert driver(tmp_path, h, body, ['2 * 3 + 4']).strip() == '10'\n\n\ndef test_old_right_grouping(tmp_path):\n    h = generate(tmp_path, grammar('right'))\n    body = '''static long eval(struct owl_ref r) {\n struct parsed_expr e=parsed_expr_get(r);\n if(e.type==PARSED_LIT) return (long)parsed_integer_get(e.integer).integer;\n if(e.type==PARSED_POW) {\n  long base=eval(e.left), exp=eval(e.right), acc=1;\n  for(long i=0;i<exp;i++) acc*=base;\n  return acc;\n }\n return -1;\n}\nint main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n printf(\"%ld\",eval(owl_tree_root_ref(t)));\n owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['2 ^ 3 ^ 2']).strip() == '512'\n\n\ndef test_old_flat_aggregation():\n    out = normalized(interpret(grammar('flat'), '1 + 2 + 3 + 4\\n'))\n    assert out.count('expr:sum') == 1\n    assert out.count('expr:lit') == 4\n\n\ndef test_old_nonassoc_cardinality():\n    out = normalized(interpret(grammar('nonassoc'), 'a == b\\n'))\n    assert 'expr:eq' in out\n    assert interpret(grammar('nonassoc'), 'a == b == c\\n').returncode != 0\n",
+    "tests/test_sweflip_new_contract.py": "import os\nimport subprocess\n\n\ndef owl(*args, stdin=None):\n    return subprocess.run([os.path.abspath(os.environ.get('OWL_BIN', './owl')), *map(str, args)], input=stdin, text=True, capture_output=True, timeout=30)\n\n\ndef grammar(family):\n    if family == 'left':\n        return \"#using owl.v4\\nexpr =\\n number : lit\\n .operators infix left\\n '*' : mul\\n .operators infix left\\n '+' : add\\n\"\n    choices = {'prefix': ('identifier', 'var', 'prefix', \"'-' : neg\"), 'postfix': ('identifier', 'var', 'postfix', \"'++' : inc\"), 'right': ('integer', 'lit', 'infix right', \"'^' : pow\"), 'flat': ('number', 'lit', 'infix flat', \"'+' : sum\"), 'nonassoc': ('identifier', 'var', 'infix nonassoc', \"'==' : eq\")}\n    token, choice, fixity, op = choices[family]\n    return f'#using owl.v4\\nexpr =\\n {token} : {choice}\\n .operators {fixity}\\n {op}\\n'\n\n\ndef reject(family, data, tmp_path=None):\n    if tmp_path is None:\n        r = owl('-g', grammar(family), stdin=data)\n    else:\n        g = tmp_path / 'grammar.owl'\n        g.write_text(grammar(family))\n        r = owl('-c', g, '-o', tmp_path / 'parser.h')\n    assert r.returncode != 0, (r.stdout, r.stderr)\n    assert r.stderr.strip()\n    assert not r.stdout, \"rejection emitted successful output\"\n    if tmp_path is not None:\n        assert not (tmp_path / 'parser.h').exists(), \"rejection created output\"\n\n\ndef test_reject_prefix_interpret():\n    reject('prefix', '-a\\n')\n\n\ndef test_reject_prefix_compile(tmp_path):\n    reject('prefix', '-a\\n', tmp_path)\n\n\ndef test_reject_postfix_interpret():\n    reject('postfix', 'x ++\\n')\n\n\ndef test_reject_postfix_compile(tmp_path):\n    reject('postfix', 'x ++\\n', tmp_path)\n\n\ndef test_reject_left_interpret():\n    reject('left', '1 + 2 * 3\\n')\n\n\ndef test_reject_left_compile(tmp_path):\n    reject('left', '1 + 2 * 3\\n', tmp_path)\n\n\ndef test_reject_right_interpret():\n    reject('right', '2 ^ 3 ^ 2\\n')\n\n\ndef test_reject_right_compile(tmp_path):\n    reject('right', '2 ^ 3 ^ 2\\n', tmp_path)\n\n\ndef test_reject_flat_interpret():\n    reject('flat', '1 + 2 + 3 + 4\\n')\n\n\ndef test_reject_flat_compile(tmp_path):\n    reject('flat', '1 + 2 + 3 + 4\\n', tmp_path)\n\n\ndef test_reject_nonassoc_interpret():\n    reject('nonassoc', 'a == b\\n')\n\n\ndef test_reject_nonassoc_compile(tmp_path):\n    reject('nonassoc', 'a == b\\n', tmp_path)\n\ndef rejection_boundary(tmp_path, inline, mode, output_state=None):\n    \"\"\"Exercise effects at the public retirement boundary, not internal calls.\"\"\"\n    text = grammar('left')\n    if inline:\n        args = ['-g', text]\n    else:\n        path = tmp_path / 'grammar.owl'\n        path.write_text(text)\n        args = [path]\n    output = tmp_path / 'parser.h'\n    sentinel = b'caller-owned output\\x00\\xff\\n'\n    if mode == 'compile':\n        args += ['-c']\n        if output_state is not None:\n            args += ['-o', output]\n            if output_state == 'existing':\n                output.write_bytes(sentinel)\n    elif mode == 'interpret':\n        # Opening this pipe would block: there is deliberately no writer.\n        # Timeout is a test failure, not a skip or expected failure.\n        pipe = tmp_path / 'input.pipe'\n        os.mkfifo(pipe)\n        args += ['-i', pipe]\n    command = [os.path.abspath(os.environ.get('OWL_BIN', './owl')), *map(str, args)]\n    if mode == 'stdin':\n        # Keep stdin open without supplying bytes: any attempt to consume it blocks.\n        process = subprocess.Popen(command, stdin=subprocess.PIPE,\n                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n        try:\n            process.wait(timeout=5)\n            out, err = process.communicate()\n            r = subprocess.CompletedProcess(command, process.returncode, out, err)\n        except subprocess.TimeoutExpired:\n            assert False, 'retired grammar blocked waiting for interpreter stdin'\n        finally:\n            if process.poll() is None:\n                process.kill()\n                process.communicate()\n    else:\n        try:\n            r = subprocess.run(command, text=True, capture_output=True, timeout=5)\n        except subprocess.TimeoutExpired:\n            assert False, 'retired grammar blocked opening interpreter input'\n    assert r.returncode != 0\n    assert r.stderr.strip()\n    assert not r.stdout, 'rejection emitted a header or parse tree'\n    if output_state == 'existing':\n        assert output.read_bytes() == sentinel, 'rejection modified caller output'\n    elif output_state == 'absent':\n        assert not output.exists(), 'rejection created output'\n\n\ndef test_reject_file_compile_preserves_output(tmp_path):\n    rejection_boundary(tmp_path, False, 'compile', 'existing')\n\n\ndef test_reject_inline_compile_preserves_output(tmp_path):\n    rejection_boundary(tmp_path, True, 'compile', 'existing')\n\n\ndef test_reject_file_compile_leaves_output_absent(tmp_path):\n    rejection_boundary(tmp_path, False, 'compile', 'absent')\n\n\ndef test_reject_inline_compile_leaves_output_absent(tmp_path):\n    rejection_boundary(tmp_path, True, 'compile', 'absent')\n\n\ndef test_reject_file_compile_stdout_empty(tmp_path):\n    rejection_boundary(tmp_path, False, 'compile')\n\n\ndef test_reject_inline_compile_stdout_empty(tmp_path):\n    rejection_boundary(tmp_path, True, 'compile')\n\n\ndef test_reject_file_interpret_before_input_open(tmp_path):\n    rejection_boundary(tmp_path, False, 'interpret')\n\n\ndef test_reject_inline_interpret_before_input_open(tmp_path):\n    rejection_boundary(tmp_path, True, 'interpret')\n\n\ndef test_reject_file_interpret_before_stdin_read(tmp_path):\n    rejection_boundary(tmp_path, False, 'stdin')\n\n\ndef test_reject_inline_interpret_before_stdin_read(tmp_path):\n    rejection_boundary(tmp_path, True, 'stdin')\n",
+    "tests/test_sweflip_preservation.py": "import os\nimport subprocess\n\n\ndef owl(*args, stdin=None):\n    binary = os.path.abspath(os.environ.get('OWL_BIN', './owl'))\n    return subprocess.run([binary, *map(str, args)], input=stdin, text=True, capture_output=True, timeout=30)\n\n\ndef interpret(text, data):\n    return owl('-g', text, stdin=data)\n\n\ndef generate(tmp_path, text, name='parser.h', extra=()):\n    g = tmp_path / 'grammar.owl'\n    g.write_text(text)\n    h = tmp_path / name\n    r = owl('-c', g, '-o', h, *extra)\n    assert r.returncode == 0, (r.stdout, r.stderr)\n    assert h.exists()\n    return h\n\n\ndef driver(tmp_path, header, body, inputs=(), prefix='OWL'):\n    src = tmp_path / 'driver.c'\n    src.write_text(f'#define {prefix}_PARSER_IMPLEMENTATION\\n#include \"{header.name}\"\\n#include <stdio.h>\\n#include <string.h>\\n' + body)\n    exe = tmp_path / 'driver'\n    c = subprocess.run(['gcc', '-std=c11', '-I', str(tmp_path), str(src), '-o', str(exe)], text=True, capture_output=True, timeout=60)\n    assert c.returncode == 0, c.stderr\n    r = subprocess.run([str(exe), *inputs], text=True, capture_output=True, timeout=15)\n    assert r.returncode == 0, (r.stdout, r.stderr)\n    return r.stdout\n\n\ndef normalized(r):\n    assert r.returncode == 0, r.stderr\n    return ' '.join(r.stdout.split())\n\n\nCHOICES = '#using owl.v4\\nitem =\\n identifier : ident\\n integer : num\\n'\nLIST = \"#using owl.v4\\nlist = item (',' item)*\\nitem = identifier\\n\"\n\n\ndef test_keep_choice_labels():\n    assert 'item:num' in normalized(interpret(CHOICES, '42\\n'))\n\n\ndef test_keep_typed_choices(tmp_path):\n    h = generate(tmp_path, CHOICES)\n    body = '''int main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n if(PARSED_IDENT<=0 || PARSED_NUM<=0 || PARSED_IDENT==PARSED_NUM) return 3;\n struct parsed_item it=owl_tree_get_parsed_item(t);\n puts(it.type==PARSED_IDENT ? \"IDENT\" : it.type==PARSED_NUM ? \"NUM\" : \"OTHER\");\n owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['foo']).strip() == 'IDENT'\n    assert driver(tmp_path, h, body, ['42']).strip() == 'NUM'\n\n\ndef test_keep_recursion_labels():\n    g = \"#using owl.v4\\nvalue =\\n [ '{' 'k' value '}' ] : obj\\n number : num\\n\"\n    out = normalized(interpret(g, '{k {k {k 5}}}\\n'))\n    assert out.count('value:obj') == 3\n    assert out.count('value:num') == 1\n\n\ndef test_keep_typed_recursion(tmp_path):\n    h = generate(tmp_path, \"#using owl.v4\\nvalue =\\n [ '{' 'k' value '}' ] : obj\\n integer : num\\n\")\n    body = '''static int depth(struct owl_ref r) {\n struct parsed_value v=parsed_value_get(r);\n if(v.type==PARSED_NUM) return (int)parsed_integer_get(v.integer).integer;\n return 1+depth(v.value);\n}\nint main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n printf(\"%d\",depth(owl_tree_root_ref(t)));\n owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['{k {k {k 7}}}']).strip() == '10'\n\n\ndef test_keep_ordered_list(tmp_path):\n    h = generate(tmp_path, LIST)\n    body = '''int main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n struct parsed_list lst=owl_tree_get_parsed_list(t);\n int n=0;\n for(struct owl_ref r=lst.item; !r.empty; r=owl_next(r)) {\n  if(n>=10) return 3;\n  struct parsed_item it=parsed_item_get(r);\n  struct parsed_identifier id=parsed_identifier_get(it.identifier);\n  printf(\"[%d] %.*s\\\\n\",n,(int)id.length,id.identifier); n++;\n }\n printf(\"count=%d\\\\n\",n); owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['foo,bar,baz,qux']).splitlines() == ['[0] foo', '[1] bar', '[2] baz', '[3] qux', 'count=4']\n\n\ndef test_keep_exact_repetition():\n    g = \"#using owl.v4\\ntop = 'x'{3}\\n\"\n    assert interpret(g, 'x x x\\n').returncode == 0\n    assert interpret(g, 'x x\\n').returncode != 0\n    assert interpret(g, 'x x x x\\n').returncode != 0\n\n\ndef test_keep_range_repetition():\n    g = \"#using owl.v4\\nlines = ('.' 'x'{3,5} '.')+\\n\"\n    assert interpret(g, '. x x x .\\n').returncode == 0\n    assert interpret(g, '. x x x x .\\n').returncode == 0\n    assert interpret(g, '. x x x x x .\\n').returncode == 0\n    assert interpret(g, '. x x .\\n').returncode != 0\n    assert interpret(g, '. x x x x x x .\\n').returncode != 0\n\n\ndef test_keep_delimiter_repetition():\n    g = \"#using owl.v4\\nlist = identifier{','}\\n\"\n    out = normalized(interpret(g, 'alpha,beta,gamma,delta\\n'))\n    import re\n    assert re.search(r'\\blist\\b', out)\n    assert interpret(g, 'gamma\\n').returncode == 0\n    assert interpret(g, 'alpha beta\\n').returncode != 0\n\n\ndef test_keep_choice_exclusion():\n    g = '#using owl.v4\\ncontainer = item\\\\:num\\nitem =\\n identifier : ident\\n integer : num\\n'\n    assert 'item:ident' in normalized(interpret(g, 'foo\\n'))\n    assert interpret(g, '42\\n').returncode != 0\n\n\ndef test_keep_renamed_fields(tmp_path):\n    h = generate(tmp_path, \"#using owl.v4\\nsetidx = expr@array '[' expr@index ']' '=' expr@value\\nexpr =\\n identifier : var\\n\")\n    body = '''static void print_var(struct owl_ref r,const char *label) {\n struct parsed_expr e=parsed_expr_get(r);\n struct parsed_identifier id=parsed_identifier_get(e.identifier);\n printf(\"%s=%.*s\\\\n\",label,(int)id.length,id.identifier);\n}\nint main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n struct parsed_setidx s=owl_tree_get_parsed_setidx(t);\n print_var(s.array,\"array\"); print_var(s.index,\"index\"); print_var(s.value,\"value\");\n owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['foo[bar]=baz']).splitlines() == ['array=foo', 'index=bar', 'value=baz']\n\n\ndef test_keep_file_construction(tmp_path):\n    h = generate(tmp_path, '#using owl.v4\\ntop = identifier+\\n')\n    body = '''int main(int argc,char **argv) {\n FILE *fp=tmpfile(); if(!fp) return 3;\n fwrite(argv[1],1,strlen(argv[1]),fp); rewind(fp);\n struct owl_tree *t=owl_tree_create_from_file(fp);\n if(!t || owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n struct parsed_top top=owl_tree_get_parsed_top(t); int n=0;\n for(struct owl_ref r=top.identifier; !r.empty; r=owl_next(r)) { if(n>=10) return 4; n++; }\n printf(\"count=%d\",n); owl_tree_destroy(t); fclose(fp); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['foo bar baz qux']).strip() == 'count=4'\n\n\ndef test_keep_invalid_options(tmp_path):\n    h = generate(tmp_path, '#using owl.v4\\ntop = identifier+\\n')\n    body = '''int main(void) {\n struct owl_tree_options opts={.string=NULL,.file=NULL};\n struct owl_tree *t=owl_tree_create_with_options(opts); if(!t) return 2;\n int ok=owl_tree_get_error(t,NULL)==ERROR_INVALID_OPTIONS;\n owl_tree_destroy(t); puts(ok ? \"OK\" : \"BAD\"); return 0;\n}'''\n    assert driver(tmp_path, h, body).strip() == 'OK'\n\n\ndef test_keep_invalid_token_range(tmp_path):\n    h = generate(tmp_path, '#using owl.v4\\na = identifier+\\n')\n    body = '''int main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]); if(!t) return 2;\n struct source_range r={0,0}; enum owl_error err=owl_tree_get_error(t,&r);\n int ok=err!=ERROR_NONE && r.end>r.start && r.start>=4 && r.end-r.start<=3 && r.start<7;\n owl_tree_destroy(t); puts(ok ? \"OK\" : \"BAD\"); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['foo @@@ bar']).strip() == 'OK'\n\n\ndef test_keep_incomplete_input(tmp_path):\n    h = generate(tmp_path, \"#using owl.v4\\ntop = 'begin' identifier 'end'\\n\")\n    body = '''int main(int argc,char **argv) {\n struct owl_tree *t=owl_tree_create_from_string(argv[1]); if(!t) return 2;\n int ok=owl_tree_get_error(t,NULL)==ERROR_MORE_INPUT_NEEDED;\n owl_tree_destroy(t); puts(ok ? \"OK\" : \"BAD\"); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['begin foo']).strip() == 'OK'\n\n\ndef test_keep_token_callback(tmp_path):\n    h = generate(tmp_path, \"#using owl.v4\\n.token digit '3' '7'\\ntop = digit+\\n\")\n    body = '''static struct owl_token tok(const char *s,void *info) {\n (void)info;\n if(s[0]>='0' && s[0]<='9') {\n  struct owl_token t={0}; t.type=OWL_TOKEN_DIGIT; t.length=1;\n  t.data.integer=(uint64_t)(s[0]-'0'); return t;\n }\n return owl_token_no_match;\n}\nint main(int argc,char **argv) {\n struct owl_tree_options opts={.string=argv[1],.file=NULL,.tokenize=tok,.tokenize_info=NULL};\n struct owl_tree *t=owl_tree_create_with_options(opts);\n if(owl_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n struct parsed_top top=owl_tree_get_parsed_top(t); int n=0,sum=0;\n for(struct owl_ref r=top.digit; !r.empty; r=owl_next(r)) {\n  if(n>=20) return 3;\n  struct parsed_digit d=parsed_digit_get(r); sum+=(int)d.data.integer; n++;\n }\n printf(\"n=%d sum=%d\",n,sum); owl_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['12345']).strip() == 'n=5 sum=15'\n    assert driver(tmp_path, h, body, ['9   9 9  9']).strip() == 'n=4 sum=36'\n\n\ndef test_keep_generated_prefix(tmp_path):\n    h = generate(tmp_path, '#using owl.v4\\ntop = identifier+\\n', extra=('-p', 'asdf'))\n    body = '''int main(int argc,char **argv) {\n struct asdf_tree *t=asdf_tree_create_from_string(argv[1]);\n if(asdf_tree_get_error(t,NULL)!=ERROR_NONE) return 2;\n struct asdf_top top=asdf_tree_get_asdf_top(t); int n=0;\n for(struct asdf_ref r=top.identifier; !r.empty; r=asdf_next(r)) {\n  if(n>=10) return 3;\n  struct asdf_identifier id=asdf_identifier_get(r);\n  printf(\"[%d] %.*s\\\\n\",n,(int)id.length,id.identifier); n++;\n }\n printf(\"count=%d\\\\n\",n); asdf_tree_destroy(t); return 0;\n}'''\n    assert driver(tmp_path, h, body, ['alpha beta gamma'], prefix='ASDF').splitlines() == ['[0] alpha', '[1] beta', '[2] gamma', 'count=3']\n\n\ndef test_keep_interpreter_determinism(tmp_path):\n    g = tmp_path / 'grammar.owl'\n    g.write_text(LIST)\n    binary = os.path.abspath(os.environ.get('OWL_BIN', './owl'))\n    a = subprocess.run([binary, str(g)], input=b'foo,bar,baz,qux\\n', capture_output=True, timeout=30)\n    b = subprocess.run([binary, str(g)], input=b'foo,bar,baz,qux\\n', capture_output=True, timeout=30)\n    assert a.returncode == b.returncode == 0\n    assert a.stdout == b.stdout\n    assert a.stderr == b.stderr\n\n\ndef test_keep_compiler_determinism(tmp_path):\n    h = generate(tmp_path, LIST)\n    first = h.read_bytes()\n    h.unlink()\n    h = generate(tmp_path, LIST)\n    assert h.exists()\n    assert first == h.read_bytes()\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_owl.py::test_interpret_postfix_operator",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed reclassification: the unchanged assertion requires successful interpretation and tree labels for a postfix operator group, directly within R2's frozen removal scope. Supplied execution records measure PASSED before removal and FAILED afterward.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:275-287 supplies `.operators postfix`, defines `'++' : inc`, and interprets `x ++`. It asserts returncode == 0 and both expr:inc and expr:var labels. Native evidence reports failure at the success assertion with exit 255 and the operator-group rejection diagnostic."
+    },
+    {
+      "test_id": "test_owl.py::test_interpret_infix_flat",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Proposed reclassification: successful flat-infix recognition and aggregation are expressly retired by R5. This is a measured PASSED-to-FAILED assertion outcome, not a missing or infrastructure result.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:142-156 defines `.operators infix flat` with `'+' : add`, interprets `a + b + c`, and requires success, exactly one expr:add label, and three expr:var labels. The supplied native failure is returncode 255 at the success assertion, with stderr identifying the rejected flat operator group."
+    },
+    {
+      "test_id": "test_owl.py::test_interpret_operator_precedence",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification: the concrete fixture requires acceptance of two infix-left groups and the resulting operator matches, which directly depends on the capability retired by R3.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:87-114 defines infix-left groups for '*' and '+', interprets `1 + 2 * 3`, and asserts success plus exactly one expr:add, one expr:mul, and three expr:lit labels. Native execution fails at line 107 because Owl returns 255 with the operator-group rejection diagnostic. Both supplied status maps establish PASSED before and FAILED after."
+    },
+    {
+      "test_id": "test_owl.py::test_interpret_reproducibility",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification limited to this operator-dependent fixture: its explicit success assertions require interpreting an infix-left grammar retired by R3. Determinism for retained grammars remains binding; this mapping does not retire reproducibility.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:971-1009 embeds `.operators infix left` for '+' and '-', runs the grammar twice on `x = 1 + 2\\nprint x\\n`, and requires both invocations to succeed before comparing stdout and stderr. Native evidence fails at line 1000 on the first success assertion, with exit 255 and the operator-group rejection diagnostic, not unequal outputs. Supplied statuses are PASSED then FAILED. Generated preservation tests separately exercise successful repeated interpretation of an ordinary list grammar."
+    },
+    {
+      "test_id": "test_owl.py::test_generated_operator_precedence_via_typed_tree",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification: generating and evaluating the automatic precedence tree for infix-left groups directly requires R3's retired capability. The observed failure is an assertion rejecting Owl's intentional grammar rejection, not a C build or collection failure.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:586-616 compiles CALC_GRAMMAR, whose '*' and '+' groups are infix-left, then evaluates generated .left/.right trees and requires results 7 and 10. The native traceback reaches compile_grammar at line 588 and fails the success assertion in benchmark/tests/conftest.py:92: `owl -c` exits 255 with the operator-group rejection diagnostic. Supplied statuses measure PASSED before and FAILED after."
+    },
+    {
+      "test_id": "test_owl.py::test_interpret_infix_nonassoc_rejects_chain",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Proposed reclassification: despite its rejection-oriented name, this unchanged test first requires successful recognition of a single nonassociative operator, expressly retired by R6. The measured failure is that acceptance assertion, not an unrelated rejection guarantee.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:290-305 defines `.operators infix nonassoc` with `'==' : eq`, requires `a == b` to succeed and emit expr:eq, and only afterward checks rejection of `a == b == c`. Native execution fails at line 300 on single-operation acceptance with exit 255 and the operator-group rejection diagnostic. Supplied statuses are PASSED before and FAILED after."
+    },
+    {
+      "test_id": "test_owl.py::test_generated_infix_right_associative",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Proposed reclassification: the test requires compilation and automatic right-associative tree construction for an infix-right group, directly within R4's frozen removal scope.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:619-660 compiles `.operators infix right` with `'^' : pow` and evaluates the generated tree for `2 ^ 3 ^ 2`, requiring 512 rather than 64. Native evidence fails during the call at line 627: compile_grammar's success assertion at conftest.py:92 receives exit 255 and the operator-group rejection diagnostic. This is a measured PASSED-to-FAILED test assertion, before any driver build."
+    },
+    {
+      "test_id": "test_owl.py::test_compile_reproducibility",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed reclassification limited to this operator-dependent fixture: successful compilation of its infix-left grammar directly requires the retired R3 capability. Byte-for-byte deterministic generation for retained grammars remains required.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:1012-1051 defines infix-left '+' and '-' groups, explicitly requires two successful compilations, then checks both headers exist and are byte-identical. Native execution fails at line 1040 on the first compilation's success assertion with exit 255 and the operator-group rejection diagnostic; it does not establish nondeterministic headers. Supplied statuses measure PASSED before and FAILED after. Generated preservation tests separately compare repeated generated headers for an ordinary list grammar."
+    },
+    {
+      "test_id": "test_owl.py::test_interpret_prefix_operator",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed reclassification: the unchanged test directly requires successful prefix operator recognition and its operator/operand labels, expressly retired by R1.",
+      "assertion_evidence": "benchmark/tests/test_owl.py:117-139 defines `.operators prefix` with `'-' : neg`, interprets `-a`, and requires returncode == 0 with exactly one expr:neg and one expr:var label. Supplied native evidence fails at the success assertion with exit 255 and stderr identifying the rejected prefix group. The supplied before/after statuses are PASSED and FAILED."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_prefix",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen prefix acceptance and operator/operand labels."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_postfix",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen postfix acceptance and operator/operand labels."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_precedence",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen binary precedence through generated typed-tree evaluations; generation success is checked before compilation."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_right_grouping",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen right-associative exponentiation evaluation through generated typed getters."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_flat_aggregation",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen flat aggregation into one sum label and four operand labels."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_nonassoc_cardinality",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen single equality acceptance and chained equality rejection."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_new_contract.py",
+        "tests/test_sweflip_deferred.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_prefix_interpret",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject prefix grammar with matching interpreter input and a stderr diagnostic."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_prefix_compile",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject prefix grammar at the compiler invocation."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_postfix_interpret",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject postfix grammar with matching interpreter input and a diagnostic."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_postfix_compile",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject postfix grammar at the compiler invocation."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_left_interpret",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the two-group infix-left grammar during interpretation."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_left_compile",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject the two-group infix-left grammar during generation."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_right_interpret",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject infix-right grammar with its historically matching expression."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_right_compile",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject infix-right grammar during generation."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_flat_interpret",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject flat grammar rather than accept or silently change its associativity."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_flat_compile",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject flat grammar during generation."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_nonassoc_interpret",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject nonassociative grammar using its formerly valid single-operator input."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_nonassoc_compile",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject nonassociative grammar during generation."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_root_identity",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Default-name root reflexivity."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_prefixed_child_identity",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Custom-prefix equality on a valid child reference."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_distinct_siblings",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Sibling traversal returns distinct matches."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_root_vs_child",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Root and contained child are distinct matches."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_repeated_getter",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Repeated public typed getters identify the same match."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_repeated_traversal",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Independent public traversals identify the same later sibling."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_cross_tree_roots",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Corresponding roots from distinct live trees are unequal in both argument orders (default names)."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_prefixed_cross_tree_roots",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Corresponding roots from distinct live trees are unequal in both argument orders (custom names)."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_cross_tree_children",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Corresponding child matches from distinct live trees are unequal in both argument orders (default names)."
+        },
+        {
+          "id": "tests/test_sweflip_deferred.py::test_deferred_prefixed_cross_tree_children",
+          "requirement_ids": [
+            "D1"
+          ],
+          "description": "Corresponding child matches from distinct live trees are unequal in both argument orders (custom names)."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_file_compile_preserves_output",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: file compile preserves output."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_inline_compile_preserves_output",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: inline compile preserves output."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_file_compile_leaves_output_absent",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: file compile leaves output absent."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_inline_compile_leaves_output_absent",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: inline compile leaves output absent."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_file_compile_stdout_empty",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: file compile stdout empty."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_inline_compile_stdout_empty",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: inline compile stdout empty."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_file_interpret_before_input_open",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: file interpret before input open."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_inline_interpret_before_input_open",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Observe existing retirement I/O boundary: inline interpret before input open."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_file_interpret_before_stdin_read",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject before consuming an open, unsupplied stdin stream."
+        },
+        {
+          "id": "tests/test_sweflip_new_contract.py::test_reject_inline_interpret_before_stdin_read",
+          "requirement_ids": [
+            "N1"
+          ],
+          "description": "Reject before consuming an open, unsupplied stdin stream."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_choice_labels",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Ordinary integer named-choice interpretation retains its label."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_typed_choices",
+          "requirement_ids": [
+            "P1"
+          ],
+          "description": "Ordinary typed discriminators remain distinct, positive, and correctly selected."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_recursion_labels",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Guard recursion retains three object matches and one numeric leaf."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_typed_recursion",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Generated recursive typed traversal retains depth-plus-inner result 10."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_ordered_list",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Ordinary-list traversal retains ordered contents and empty-ref termination."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_exact_repetition",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Exact repetition retains acceptance and both adjacent rejecting counts."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_range_repetition",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Inclusive bounded repetition retains accepted counts and adjacent rejected bounds."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_delimiter_repetition",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Delimiter lists retain multi-element and singleton acceptance and reject missing delimiters."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_choice_exclusion",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Ordinary-choice exclusion allows identifiers and rejects integers."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_renamed_fields",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Three renamed generated references resolve independently."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_file_construction",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "FILE-backed construction retains four identifier matches."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_invalid_options",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Empty options return a non-NULL error tree reporting ERROR_INVALID_OPTIONS."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_invalid_token_range",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Invalid-token error trees retain the supplied bounded range assertions."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_incomplete_input",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Truncated ordinary input retains ERROR_MORE_INPUT_NEEDED."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_token_callback",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Explicitly configured callbacks retain digit payloads and whitespace-separated counts."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_generated_prefix",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "The unrelated asdf naming prefix remains usable through compiled public APIs."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_interpreter_determinism",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Repeated successful ordinary-list interpretations retain byte-identical stdout and stderr."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_keep_compiler_determinism",
+          "requirement_ids": [
+            "P7"
+          ],
+          "description": "Two successful identical compiler invocations independently emit identical headers: the first artifact is unlinked before the second invocation, which must recreate it."
+        }
+      ]
+    }
+  }
+}

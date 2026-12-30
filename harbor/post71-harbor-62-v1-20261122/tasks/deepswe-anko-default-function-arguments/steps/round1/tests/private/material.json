@@ -1,0 +1,363 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_coalescing.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport tempfile\n\n\nGO_PROBE = r'''package main\n\nimport (\n    \"encoding/json\"\n    \"fmt\"\n    \"os\"\n    \"reflect\"\n    \"github.com/mattn/anko/ast\"\n    \"github.com/mattn/anko/core\"\n    \"github.com/mattn/anko/env\"\n    \"github.com/mattn/anko/parser\"\n    \"github.com/mattn/anko/vm\"\n)\n\ntype request struct {\n    Source string\n    Mode string\n}\n\ntype response struct {\n    ParseError bool `json:\"parse_error\"`\n    RuntimeError bool `json:\"runtime_error\"`\n    Value interface{} `json:\"value\"`\n    ValueTypes interface{} `json:\"value_types\"`\n    Calls int `json:\"calls\"`\n    Order []int64 `json:\"order\"`\n    CoalescingCount int `json:\"coalescing_count\"`\n    ValidOperandCount int `json:\"valid_operand_count\"`\n    ParenthesizedCount int `json:\"parenthesized_count\"`\n    TopLevelShape bool `json:\"top_level_shape\"`\n    Lookups []string `json:\"lookups\"`\n}\n\n// A real external resolver observes operand lookup work at the public Env API.\n// Unknown values remain unknown; the observer does not make rejection succeed.\ntype operandLookup struct {\n    Names []string\n}\n\nfunc (lookup *operandLookup) Get(name string) (reflect.Value, error) {\n    lookup.Names = append(lookup.Names, name)\n    return reflect.Value{}, fmt.Errorf(\"undefined symbol '%s'\", name)\n}\n\nfunc (lookup *operandLookup) Type(name string) (reflect.Type, error) {\n    lookup.Names = append(lookup.Names, \"type:\" + name)\n    return nil, fmt.Errorf(\"undefined type '%s'\", name)\n}\n\n// Observe native leaf types before JSON erases numeric distinctions.\n// Sequence traversal does not require a particular concrete result container.\nfunc valueTypes(value interface{}) interface{} {\n    if value == nil { return \"nil\" }\n    v := reflect.ValueOf(value)\n    switch v.Kind() {\n    case reflect.Slice, reflect.Array:\n        types := make([]interface{}, v.Len())\n        for i := 0; i < v.Len(); i++ {\n            types[i] = valueTypes(v.Index(i).Interface())\n        }\n        return types\n    default:\n        return v.Type().String()\n    }\n}\n\n// Observe only the promised public statement/expression path.\n// Ancillary fields and aliases elsewhere in the returned AST are unrestricted.\nfunc inspect(stmt ast.Stmt, parenthesized bool, out *response) {\n    block, ok := stmt.(*ast.StmtsStmt)\n    if !ok || block == nil || len(block.Stmts) != 1 { return }\n    expression, ok := block.Stmts[0].(*ast.ExprStmt)\n    if !ok || expression == nil { return }\n    value := expression.Expr\n    if parenthesized {\n        paren, ok := value.(*ast.ParenExpr)\n        if !ok || paren == nil { return }\n        out.ParenthesizedCount = 1\n        value = paren.SubExpr\n    }\n    node, ok := value.(*ast.NilCoalescingOpExpr)\n    if !ok || node == nil { return }\n    out.CoalescingCount = 1\n    left, leftOK := node.LHS.(*ast.LiteralExpr)\n    right, rightOK := node.RHS.(*ast.LiteralExpr)\n    if leftOK && rightOK && left != nil && right != nil && left.Literal.IsValid() && right.Literal.IsValid() {\n        if left.Literal.Interface() == nil && reflect.DeepEqual(right.Literal.Interface(), int64(9)) {\n            out.ValidOperandCount = 1\n        }\n    }\n}\n\nfunc topLevelShape(stmt ast.Stmt, parenthesized bool) bool {\n    block, ok := stmt.(*ast.StmtsStmt)\n    if !ok || len(block.Stmts) != 1 { return false }\n    expression, ok := block.Stmts[0].(*ast.ExprStmt)\n    if !ok { return false }\n    value := expression.Expr\n    if parenthesized {\n        paren, ok := value.(*ast.ParenExpr)\n        if !ok { return false }\n        value = paren.SubExpr\n    }\n    _, ok = value.(*ast.NilCoalescingOpExpr)\n    return ok\n}\n\nfunc main() {\n    var q request\n    if err := json.NewDecoder(os.Stdin).Decode(&q); err != nil { panic(err) }\n    e := env.NewEnv()\n    core.Import(e)\n    lookup := &operandLookup{Names: []string{}}\n    if q.Mode == \"lookup\" {\n        e.SetExternalLookup(lookup)\n    }\n    calls := 0\n    order := []int64{}\n    if err := e.Define(\"tick\", func() int64 { calls++; return 5 }); err != nil { panic(err) }\n    if err := e.Define(\"mark\", func(value int64) int64 {\n        order = append(order, value)\n        return value\n    }); err != nil { panic(err) }\n    var stmt ast.Stmt\n    var err error\n    switch q.Mode {\n    case \"direct\":\n        stmt = &ast.ExprStmt{Expr: &ast.NilCoalescingOpExpr{\n            LHS: &ast.LiteralExpr{Literal: reflect.ValueOf(int64(1))},\n            RHS: &ast.LiteralExpr{Literal: reflect.ValueOf(int64(9))},\n        }}\n    case \"direct_effect\":\n        stmt = &ast.ExprStmt{Expr: &ast.NilCoalescingOpExpr{\n            LHS: &ast.LiteralExpr{Literal: reflect.Zero(reflect.TypeOf((*interface{})(nil)).Elem())},\n            RHS: &ast.CallExpr{Name: \"tick\"},\n        }}\n    case \"scanner\", \"ast_scanner\":\n        s := new(parser.Scanner)\n        s.Init(q.Source)\n        stmt, err = parser.Parse(s)\n    default:\n        stmt, err = parser.ParseSrc(q.Source)\n    }\n    out := response{ParseError: err != nil}\n    if err == nil {\n        switch q.Mode {\n        case \"ast\", \"ast_scanner\":\n            inspect(stmt, q.Source == \"(nil ?? 9)\", &out)\n            if q.Source == \"nil ?? 9\" { out.TopLevelShape = topLevelShape(stmt, false) }\n            if q.Source == \"(nil ?? 9)\" { out.TopLevelShape = topLevelShape(stmt, true) }\n        case \"parse\", \"scanner\":\n        default:\n            out.Value, err = vm.Run(e, nil, stmt)\n            out.RuntimeError = err != nil\n            if err != nil {\n                out.Value = nil\n            } else {\n                out.ValueTypes = valueTypes(out.Value)\n            }\n        }\n    }\n    out.Calls = calls\n    out.Order = order\n    out.Lookups = lookup.Names\n    if err := json.NewEncoder(os.Stdout).Encode(out); err != nil { panic(err) }\n}\n'''\n\n\nclass ProbeInfrastructureError(RuntimeError):\n    def __init__(self, stage, detail):\n        super().__init__(stage + ': ' + detail)\n        # Supported capture-plugin mechanism: this is ERROR, not behavioral FAILED.\n        self.sweflip_infrastructure_error = 'nested_runner_go_probe_' + stage\n\n\ndef _probe_process(command, root, environment, stage, payload=None):\n    try:\n        result = subprocess.run(\n            command, cwd=str(root), env=environment, input=payload,\n            text=True, capture_output=True, timeout=120,\n        )\n    except (OSError, subprocess.TimeoutExpired) as error:\n        raise ProbeInfrastructureError(stage, str(error)) from error\n    if result.returncode != 0:\n        raise ProbeInfrastructureError(\n            stage, 'exit ' + str(result.returncode) + '\\n' + result.stderr,\n        )\n    return result\n\n\ndef probe(source='', mode='run', *, build_source=None):\n    root = Path.cwd()\n    environment = os.environ.copy()\n    environment['GOPROXY'] = 'off'\n    environment['GOSUMDB'] = 'off'\n    try:\n        with tempfile.TemporaryDirectory(prefix='sweflip-coalescing-') as directory:\n            program = Path(directory) / 'main.go'\n            executable = Path(directory) / ('probe.exe' if os.name == 'nt' else 'probe')\n            program.write_text(GO_PROBE if build_source is None else build_source, encoding='utf-8')\n            # Compilation is a prerequisite, never a behavioral observation.\n            _probe_process(\n                ['go', 'build', '-o', str(executable), str(program)],\n                root, environment, 'build',\n            )\n            result = _probe_process(\n                [str(executable)], root, environment, 'execution',\n                json.dumps({'Source': source, 'Mode': mode}),\n            )\n    except OSError as error:\n        raise ProbeInfrastructureError('setup', str(error)) from error\n    try:\n        out = json.loads(result.stdout)\n    except (ValueError, UnicodeError) as error:\n        raise ProbeInfrastructureError('serialization', str(error)) from error\n    assert not out['parse_error'], 'Valid fixture failed to parse'\n    return out\n\n\ndef diagnostic_force_build_failure():\n    # Unscored diagnostic entry point for an independent pytest control wrapper.\n    # Deliberately propagate the supported infrastructure exception: no skip,\n    # passing fallback, or behavioral assertion is substituted for execution.\n    probe(build_source='package main\\nfunc main() { this is not valid Go }\\n')\n\n\ndef expected_value_types(expected):\n    if type(expected) is bool:\n        return 'bool'\n    if type(expected) is int:\n        return 'int64'\n    if type(expected) is list:\n        return [expected_value_types(item) for item in expected]\n    if expected is None:\n        return 'nil'\n    raise AssertionError('Declare the native type for this fixture expectation')\n\n\ndef successful(source, expected):\n    out = probe(source)\n    assert not out['runtime_error']\n    assert out['value_types'] == expected_value_types(expected), 'Native successful-value type mismatch'\n    assert out['value'] == expected\n    return out\n\n\ndef test_legacy_non_nil_selection():\n    successful('0 ?? 9', 0)\n\n\ndef test_legacy_nil_fallback():\n    successful('nil ?? 9', 9)\n\n\ndef test_legacy_left_lookup_recovery():\n    successful('missing ?? 9', 9)\n\n\ndef test_legacy_lazy_right_lookup():\n    successful('3 ?? missing', 3)\n\n\ndef test_legacy_effectful_left():\n    out = successful('tick() ?? 9', 5)\n    assert out['calls'] == 1\n\n\ndef test_legacy_omitted_default():\n    successful('func f(a = nil ?? 9) { return a }; f()', 9)\n\n\ndef test_preserve_parse_src_fixtures():\n    sources = [\n        '0 ?? 9',\n        'nil ?? 9',\n        'missing ?? 9',\n        '3 ?? missing',\n        'tick() ?? 9',\n        'func f(a = nil ?? 9) { return a }; f()',\n    ]\n    for source in sources:\n        out = probe(source, mode='parse')\n        assert not out['parse_error']\n\n\ndef test_preserve_scanner_parse():\n    out = probe('nil ?? 9', mode='scanner')\n    assert not out['parse_error']\n\n\ndef test_preserve_unselected_coalescing():\n    successful('false ? (nil ?? 9) : 4', 4)\n\n\ndef test_preserve_ordinary_ternary_laziness():\n    successful('true ? 4 : missing', 4)\n\n\ndef test_preserve_explicit_default_override():\n    successful('func f(a = nil ?? 9) { return a }; f(4)', 4)\n\n\ndef test_preserve_dependent_defaults():\n    successful('func a(b, c = b + 1) { return [b, c] }; a(4)', [4, 5])\n    # Observe default-plus-variadic values, not a concrete Go slice type.\n    successful('func a(b = 1, c...) { return [b, len(c), c] }; a()', [1, 0, []])\n    successful('func a(b = 1, c...) { return [b, len(c), c] }; a(2, 3, 4)', [2, 2, [3, 4]])\n\n\ndef test_preserve_call_time_defaults():\n    successful('seed = 3; func a(b = seed + 2) { return b }; seed = 10; a()', 12)\n\n\ndef test_preserve_parser_coalescing_representation():\n    fixtures = [\n        ('nil ?? 9', 0, True),\n        ('(nil ?? 9)', 1, True),\n    ]\n    for source, parentheses, top_level in fixtures:\n        for mode in ('ast', 'ast_scanner'):\n            out = probe(source, mode=mode)\n            assert out['coalescing_count'] == 1\n            assert out['valid_operand_count'] == 1, 'Retain nil LHS and int64(9) RHS'\n            assert out['parenthesized_count'] == parentheses\n            if top_level:\n                assert out['top_level_shape'], 'Retain public expression and parenthesis nesting'\n    # Defaults may use private storage or lowering. Only their public syntax,\n    # not reflection reachability, node count or internal parentheses, is retained.\n    for source in ('func f(a = nil ?? 9) { return a }', 'func f(a = (nil ?? 9)) { return a }'):\n        for mode in ('parse', 'scanner'):\n            assert not probe(source, mode=mode)['parse_error']\n\n\ndef test_preserve_ordinary_call_defaults():\n    out = successful('func f(a = tick()) { return a }; f(); f()', 5)\n    assert out['calls'] == 2\n    out = successful('func f(a = tick()) { return a }; f(4)', 4)\n    assert out['calls'] == 0\n\n\ndef test_preserve_ordered_omitted_defaults():\n    out = successful('func f(a = mark(1), b = mark(2)) { return [a, b] }; f()', [1, 2])\n    assert out['order'] == [1, 2], 'Evaluate omitted effectful defaults left to right'\n    out = successful('func f(a = mark(1), b = mark(a + 1)) { return [a, b] }; f()', [1, 2])\n    assert out['order'] == [1, 2], 'Later omitted defaults can read earlier defaulted bindings'\n\n\ndef test_preserve_ordinary_exception_handling():\n    successful('caught = false; try { throw \"failure\" } catch { caught = true }; caught', True)\n    successful('caught = false; try { missing } catch { caught = true }; caught', True)\n",
+    "tests/test_sweflip_coalescing_new.py": "import json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport tempfile\n\n\nGO_PROBE = r'''package main\n\nimport (\n    \"encoding/json\"\n    \"fmt\"\n    \"os\"\n    \"reflect\"\n    \"github.com/mattn/anko/ast\"\n    \"github.com/mattn/anko/core\"\n    \"github.com/mattn/anko/env\"\n    \"github.com/mattn/anko/parser\"\n    \"github.com/mattn/anko/vm\"\n)\n\ntype request struct {\n    Source string\n    Mode string\n}\n\ntype response struct {\n    ParseError bool `json:\"parse_error\"`\n    RuntimeError bool `json:\"runtime_error\"`\n    Value interface{} `json:\"value\"`\n    ValueTypes interface{} `json:\"value_types\"`\n    Calls int `json:\"calls\"`\n    Order []int64 `json:\"order\"`\n    CoalescingCount int `json:\"coalescing_count\"`\n    ValidOperandCount int `json:\"valid_operand_count\"`\n    ParenthesizedCount int `json:\"parenthesized_count\"`\n    TopLevelShape bool `json:\"top_level_shape\"`\n    Lookups []string `json:\"lookups\"`\n}\n\n// A real external resolver observes operand lookup work at the public Env API.\n// Unknown values remain unknown. One named type resolves successfully so the\n// type-bearing operand has an independently observable ordinary evaluation.\ntype operandLookup struct {\n    Names []string\n}\n\nfunc (lookup *operandLookup) Get(name string) (reflect.Value, error) {\n    lookup.Names = append(lookup.Names, name)\n    return reflect.Value{}, fmt.Errorf(\"undefined symbol '%s'\", name)\n}\n\nfunc (lookup *operandLookup) Type(name string) (reflect.Type, error) {\n    lookup.Names = append(lookup.Names, \"type:\" + name)\n    if name == \"operand_type\" {\n        return reflect.TypeOf(int64(0)), nil\n    }\n    return nil, fmt.Errorf(\"undefined type '%s'\", name)\n}\n\n// Observe native leaf types before JSON erases numeric distinctions.\n// Sequence traversal does not require a particular concrete result container.\nfunc valueTypes(value interface{}) interface{} {\n    if value == nil { return \"nil\" }\n    v := reflect.ValueOf(value)\n    switch v.Kind() {\n    case reflect.Slice, reflect.Array:\n        types := make([]interface{}, v.Len())\n        for i := 0; i < v.Len(); i++ {\n            types[i] = valueTypes(v.Index(i).Interface())\n        }\n        return types\n    default:\n        return v.Type().String()\n    }\n}\n\n// Observe only the promised public statement/expression path.\n// Ancillary fields and aliases elsewhere in the returned AST are unrestricted.\nfunc inspect(stmt ast.Stmt, parenthesized bool, out *response) {\n    block, ok := stmt.(*ast.StmtsStmt)\n    if !ok || block == nil || len(block.Stmts) != 1 { return }\n    expression, ok := block.Stmts[0].(*ast.ExprStmt)\n    if !ok || expression == nil { return }\n    value := expression.Expr\n    if parenthesized {\n        paren, ok := value.(*ast.ParenExpr)\n        if !ok || paren == nil { return }\n        out.ParenthesizedCount = 1\n        value = paren.SubExpr\n    }\n    node, ok := value.(*ast.NilCoalescingOpExpr)\n    if !ok || node == nil { return }\n    out.CoalescingCount = 1\n    left, leftOK := node.LHS.(*ast.LiteralExpr)\n    right, rightOK := node.RHS.(*ast.LiteralExpr)\n    if leftOK && rightOK && left != nil && right != nil && left.Literal.IsValid() && right.Literal.IsValid() {\n        if left.Literal.Interface() == nil && reflect.DeepEqual(right.Literal.Interface(), int64(9)) {\n            out.ValidOperandCount = 1\n        }\n    }\n}\n\nfunc topLevelShape(stmt ast.Stmt, parenthesized bool) bool {\n    block, ok := stmt.(*ast.StmtsStmt)\n    if !ok || len(block.Stmts) != 1 { return false }\n    expression, ok := block.Stmts[0].(*ast.ExprStmt)\n    if !ok { return false }\n    value := expression.Expr\n    if parenthesized {\n        paren, ok := value.(*ast.ParenExpr)\n        if !ok { return false }\n        value = paren.SubExpr\n    }\n    _, ok = value.(*ast.NilCoalescingOpExpr)\n    return ok\n}\n\nfunc main() {\n    var q request\n    if err := json.NewDecoder(os.Stdin).Decode(&q); err != nil { panic(err) }\n    e := env.NewEnv()\n    core.Import(e)\n    lookup := &operandLookup{Names: []string{}}\n    if q.Mode == \"lookup\" {\n        e.SetExternalLookup(lookup)\n    }\n    calls := 0\n    order := []int64{}\n    if err := e.Define(\"tick\", func() int64 { calls++; return 5 }); err != nil { panic(err) }\n    if err := e.Define(\"mark\", func(value int64) int64 {\n        order = append(order, value)\n        return value\n    }); err != nil { panic(err) }\n    var stmt ast.Stmt\n    var err error\n    switch q.Mode {\n    case \"direct\":\n        stmt = &ast.ExprStmt{Expr: &ast.NilCoalescingOpExpr{\n            LHS: &ast.LiteralExpr{Literal: reflect.ValueOf(int64(1))},\n            RHS: &ast.LiteralExpr{Literal: reflect.ValueOf(int64(9))},\n        }}\n    case \"direct_effect\":\n        stmt = &ast.ExprStmt{Expr: &ast.NilCoalescingOpExpr{\n            LHS: &ast.LiteralExpr{Literal: reflect.Zero(reflect.TypeOf((*interface{})(nil)).Elem())},\n            RHS: &ast.CallExpr{Name: \"tick\"},\n        }}\n    case \"scanner\", \"ast_scanner\":\n        s := new(parser.Scanner)\n        s.Init(q.Source)\n        stmt, err = parser.Parse(s)\n    default:\n        stmt, err = parser.ParseSrc(q.Source)\n    }\n    out := response{ParseError: err != nil}\n    if err == nil {\n        switch q.Mode {\n        case \"ast\", \"ast_scanner\":\n            inspect(stmt, q.Source == \"(nil ?? 9)\", &out)\n            if q.Source == \"nil ?? 9\" { out.TopLevelShape = topLevelShape(stmt, false) }\n            if q.Source == \"(nil ?? 9)\" { out.TopLevelShape = topLevelShape(stmt, true) }\n        case \"parse\", \"scanner\":\n        default:\n            out.Value, err = vm.Run(e, nil, stmt)\n            out.RuntimeError = err != nil\n            if err != nil {\n                out.Value = nil\n            } else {\n                out.ValueTypes = valueTypes(out.Value)\n            }\n        }\n    }\n    out.Calls = calls\n    out.Order = order\n    out.Lookups = lookup.Names\n    if err := json.NewEncoder(os.Stdout).Encode(out); err != nil { panic(err) }\n}\n'''\n\n\nclass ProbeInfrastructureError(RuntimeError):\n    def __init__(self, stage, detail):\n        super().__init__(stage + ': ' + detail)\n        # Supported capture-plugin mechanism: this is ERROR, not behavioral FAILED.\n        self.sweflip_infrastructure_error = 'nested_runner_go_probe_' + stage\n\n\ndef _probe_process(command, root, environment, stage, payload=None):\n    try:\n        result = subprocess.run(\n            command, cwd=str(root), env=environment, input=payload,\n            text=True, capture_output=True, timeout=120,\n        )\n    except (OSError, subprocess.TimeoutExpired) as error:\n        raise ProbeInfrastructureError(stage, str(error)) from error\n    if result.returncode != 0:\n        raise ProbeInfrastructureError(\n            stage, 'exit ' + str(result.returncode) + '\\n' + result.stderr,\n        )\n    return result\n\n\ndef probe(source='', mode='run', *, build_source=None):\n    root = Path.cwd()\n    environment = os.environ.copy()\n    environment['GOPROXY'] = 'off'\n    environment['GOSUMDB'] = 'off'\n    try:\n        with tempfile.TemporaryDirectory(prefix='sweflip-coalescing-') as directory:\n            program = Path(directory) / 'main.go'\n            executable = Path(directory) / ('probe.exe' if os.name == 'nt' else 'probe')\n            program.write_text(GO_PROBE if build_source is None else build_source, encoding='utf-8')\n            # Compilation is a prerequisite, never a behavioral observation.\n            _probe_process(\n                ['go', 'build', '-o', str(executable), str(program)],\n                root, environment, 'build',\n            )\n            result = _probe_process(\n                [str(executable)], root, environment, 'execution',\n                json.dumps({'Source': source, 'Mode': mode}),\n            )\n    except OSError as error:\n        raise ProbeInfrastructureError('setup', str(error)) from error\n    try:\n        out = json.loads(result.stdout)\n    except (ValueError, UnicodeError) as error:\n        raise ProbeInfrastructureError('serialization', str(error)) from error\n    assert not out['parse_error'], 'Valid fixture failed to parse'\n    return out\n\n\ndef diagnostic_force_build_failure():\n    # Unscored diagnostic entry point for an independent pytest control wrapper.\n    # Deliberately propagate the supported infrastructure exception: no skip,\n    # passing fallback, or behavioral assertion is substituted for execution.\n    probe(build_source='package main\\nfunc main() { this is not valid Go }\\n')\n\n\ndef rejected(source):\n    out = probe(source, mode='lookup')\n    assert out['runtime_error'], 'Uncaught coalescing rejection must escape vm.Run'\n    assert out['lookups'] == [], 'Reject before operand identifier or type lookup work'\n    return out\n\n\ndef test_new_reject_non_nil_selection():\n    rejected('0 ?? 9')\n\n\ndef test_new_reject_nil_fallback():\n    rejected('nil ?? 9')\n\n\ndef test_new_reject_left_lookup_recovery():\n    rejected('missing ?? 9')\n    rejected('lookup_left ?? lookup_right')\n    # Public parser/Env/VM APIs establish that this operand really resolves a\n    # type when evaluated alone, without prescribing coalescing diagnostics.\n    operand = probe('make(operand_type)', mode='lookup')\n    assert not operand['runtime_error']\n    assert 'type:operand_type' in operand['lookups']\n    rejected('make(operand_type) ?? 9')\n\n\ndef test_new_reject_lazy_right_lookup():\n    rejected('3 ?? missing')\n    rejected('nil ?? lookup_right')\n    rejected('nil ?? make(operand_type)')\n\n\ndef test_new_reject_before_left_effect():\n    out = rejected('tick() ?? 9')\n    assert out['calls'] == 0\n\n\ndef test_new_reject_omitted_default():\n    # Declaration and invocation setup are outside the operand-work boundary.\n    # These literal operands require no external identifier/type observation.\n    out = probe('func f(a = nil ?? 9) { return a }; f()')\n    assert out['runtime_error'], 'An evaluated omitted default must reject'\n\n\ndef test_new_reject_before_right_effect():\n    out = rejected('3 ?? tick()')\n    assert out['calls'] == 0\n\n\ndef test_new_reject_before_nil_fallback_effect():\n    out = rejected('nil ?? tick()')\n    assert out['calls'] == 0\n\n\ndef test_new_reject_direct_ast():\n    out = probe(mode='direct')\n    assert out['runtime_error']\n\n\ndef test_new_reject_direct_ast_before_fallback_effect():\n    out = probe(mode='direct_effect')\n    assert out['runtime_error']\n    assert out['calls'] == 0\n\n\ndef test_new_rejection_is_catchable():\n    out = probe('caught = false; try { tick() ?? tick() } catch { caught = true }; caught')\n    assert not out['runtime_error'], 'A surrounding catch handles the expression-level rejection'\n    assert out['value'] is True\n    assert out['calls'] == 0, 'Reject before either operand executes'\n    out = probe('caught = false; try { lookup_left ?? lookup_right } catch { caught = true }; caught', mode='lookup')\n    assert not out['runtime_error'], 'Identifier operands do not prevent catchable rejection'\n    assert out['value'] is True\n    assert out['value_types'] == 'bool'\n    assert out['calls'] == 0\n    assert out['lookups'] == [], 'Handled rejection also precedes both operand lookups'\n"
+  },
+  "test_edits": [],
+  "assertion_repairs": [
+    {
+      "id": "F1-default-test-parser-import",
+      "root": "app",
+      "path": "vm/default_arguments_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "import (\n\t\"strings\"\n\t\"testing\"\n)",
+      "new": "import (\n\t\"strings\"\n\t\"testing\"\n\n\t\"github.com/mattn/anko/parser\"\n)",
+      "public_quote": "These invalid declarations should be rejected with the parse error `invalid default argument declaration`.",
+      "reason": "Support public-parser checks for exactly the two invalid declarations. Preserve original imports and diagnostic callbacks. No assertion is removed by the import."
+    },
+    {
+      "id": "F1-invalid-defaults-parse-only",
+      "root": "app",
+      "path": "vm/default_arguments_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\trunTests(t, tests, nil, &Options{Debug: true})\n}",
+      "new": "\tfor _, test := range tests {\n\t\tswitch test.Script {\n\t\tcase `func a(b = 1, c) { return c }`, `func a(b = 1, c... = 2) { return c }`:\n\t\t\t_, err := parser.ParseSrc(test.Script)\n\t\t\t(*test.ParseErrorFunc)(t, err)\n\t\tcase `func a(b, c = 2) { return c }; a()`, `func a(b = 1) { return b }; a(1, 2)`:\n\t\t\ttest.RunOutputUnspecified = true\n\t\t\trunTest(t, test, nil, &Options{Debug: true})\n\t\tdefault:\n\t\t\trunTest(t, test, nil, &Options{Debug: true})\n\t\t}\n\t}\n}",
+      "public_quote": "These invalid declarations should be rejected with the parse error `invalid default argument declaration`.",
+      "reason": "Exactly two rejected declarations invoke ParseSrc and their unchanged non-nil/error-substring callbacks without executing a partial AST. No presentation-format, concrete-error-type, or Unwrap requirement is added. Preserve all fourteen fixtures, order, callbacks, successful results, and environment assertions. Exactly two arity-error fixtures retain normal helper/options execution and mandatory non-nil runtime errors while leaving the accompanying result unspecified."
+    },
+    {
+      "id": "F2-unspecified-error-result-field",
+      "root": "app",
+      "path": "vm/main_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tRunOutput      interface{}\n\tOutput         map[string]interface{}\n}\n\n// TestOptions is utility struct to pass options to the test.\ntype TestOptions struct {\n\tEnvSetupFunc *func(*testing.T, *env.Env)\n\tTimeout      time.Duration\n}\n\n// runTests runs VM tests\nfunc runTests(t *testing.T, tests []Test, testOptions *TestOptions, options *Options) {\n\tfor _, test := range tests {\n\t\trunTest(t, test, testOptions, options)\n\t}\n}\n\n// runTest runs VM test\nfunc runTest(t *testing.T, test Test, testOptions *TestOptions, options *Options) {\n\ttimeout := 60 * time.Second\n\n\t// parser.EnableErrorVerbose()\n\t// parser.EnableDebug(8)\n\n\tstmt, err := parser.ParseSrc(test.Script)\n\tif test.ParseErrorFunc != nil {\n\t\t(*test.ParseErrorFunc)(t, err)\n\t} else if err != nil && test.ParseError != nil {\n\t\tif err.Error() != test.ParseError.Error() {\n\t\t\tt.Errorf(\"ParseSrc error - received: %v - expected: %v - script: %v\", err, test.ParseError, test.Script)\n\t\t\treturn\n\t\t}\n\t} else if err != test.ParseError {\n\t\tt.Errorf(\"ParseSrc error - received: %v - expected: %v - script: %v\", err, test.ParseError, test.Script)\n\t\treturn\n\t}\n\t// Note: Still want to run the code even after a parse error to see what happens\n\n\tenvTest := env.NewEnv()\n\tif testOptions != nil {\n\t\tif testOptions.EnvSetupFunc != nil {\n\t\t\t(*testOptions.EnvSetupFunc)(t, envTest)\n\t\t}\n\t\tif testOptions.Timeout != 0 {\n\t\t\ttimeout = testOptions.Timeout\n\t\t}\n\t}\n\tif test.EnvSetupFunc != nil {\n\t\t(*test.EnvSetupFunc)(t, envTest)\n\t}\n\n\tfor typeName, typeValue := range test.Types {\n\t\terr = envTest.DefineType(typeName, typeValue)\n\t\tif err != nil {\n\t\t\tt.Errorf(\"DefineType error: %v - typeName: %v - script: %v\", err, typeName, test.Script)\n\t\t\treturn\n\t\t}\n\t}\n\n\tfor inputName, inputValue := range test.Input {\n\t\terr = envTest.Define(inputName, inputValue)\n\t\tif err != nil {\n\t\t\tt.Errorf(\"Define error: %v - inputName: %v - script: %v\", err, inputName, test.Script)\n\t\t\treturn\n\t\t}\n\t}\n\n\tvar value interface{}\n\tctx, cancel := context.WithTimeout(context.Background(), timeout)\n\tvalue, err = RunContext(ctx, envTest, options, stmt)\n\tcancel()\n\tif test.RunErrorFunc != nil {\n\t\t(*test.RunErrorFunc)(t, err)\n\t} else if err != nil && test.RunError != nil {\n\t\tif err.Error() != test.RunError.Error() {\n\t\t\tt.Errorf(\"Run error - received: %v - expected: %v - script: %v\", err, test.RunError, test.Script)\n\t\t\treturn\n\t\t}\n\t} else if err != test.RunError {\n\t\tt.Errorf(\"Run error - received: %v - expected: %v - script: %v\", err, test.RunError, test.Script)\n\t\treturn\n\t}\n\n\tif !valueEqual(value, test.RunOutput) {\n\t\tt.Errorf(\"Run output - received: %#v - expected: %#v - script: %v\", value, test.RunOutput, test.Script)\n\t\tt.Errorf(\"received type: %T - expected: %T\", value, test.RunOutput)\n\t\treturn\n\t}\n",
+      "new": "\tRunOutput      interface{}\n\tOutput         map[string]interface{}\n\tRunOutputUnspecified bool\n}\n\n// TestOptions is utility struct to pass options to the test.\ntype TestOptions struct {\n\tEnvSetupFunc *func(*testing.T, *env.Env)\n\tTimeout      time.Duration\n}\n\n// runTests runs VM tests\nfunc runTests(t *testing.T, tests []Test, testOptions *TestOptions, options *Options) {\n\tfor _, test := range tests {\n\t\trunTest(t, test, testOptions, options)\n\t}\n}\n\n// runTest runs VM test\nfunc runTest(t *testing.T, test Test, testOptions *TestOptions, options *Options) {\n\ttimeout := 60 * time.Second\n\n\t// parser.EnableErrorVerbose()\n\t// parser.EnableDebug(8)\n\n\tstmt, err := parser.ParseSrc(test.Script)\n\tif test.ParseErrorFunc != nil {\n\t\t(*test.ParseErrorFunc)(t, err)\n\t} else if err != nil && test.ParseError != nil {\n\t\tif err.Error() != test.ParseError.Error() {\n\t\t\tt.Errorf(\"ParseSrc error - received: %v - expected: %v - script: %v\", err, test.ParseError, test.Script)\n\t\t\treturn\n\t\t}\n\t} else if err != test.ParseError {\n\t\tt.Errorf(\"ParseSrc error - received: %v - expected: %v - script: %v\", err, test.ParseError, test.Script)\n\t\treturn\n\t}\n\t// Note: Still want to run the code even after a parse error to see what happens\n\n\tenvTest := env.NewEnv()\n\tif testOptions != nil {\n\t\tif testOptions.EnvSetupFunc != nil {\n\t\t\t(*testOptions.EnvSetupFunc)(t, envTest)\n\t\t}\n\t\tif testOptions.Timeout != 0 {\n\t\t\ttimeout = testOptions.Timeout\n\t\t}\n\t}\n\tif test.EnvSetupFunc != nil {\n\t\t(*test.EnvSetupFunc)(t, envTest)\n\t}\n\n\tfor typeName, typeValue := range test.Types {\n\t\terr = envTest.DefineType(typeName, typeValue)\n\t\tif err != nil {\n\t\t\tt.Errorf(\"DefineType error: %v - typeName: %v - script: %v\", err, typeName, test.Script)\n\t\t\treturn\n\t\t}\n\t}\n\n\tfor inputName, inputValue := range test.Input {\n\t\terr = envTest.Define(inputName, inputValue)\n\t\tif err != nil {\n\t\t\tt.Errorf(\"Define error: %v - inputName: %v - script: %v\", err, inputName, test.Script)\n\t\t\treturn\n\t\t}\n\t}\n\n\tvar value interface{}\n\tctx, cancel := context.WithTimeout(context.Background(), timeout)\n\tvalue, err = RunContext(ctx, envTest, options, stmt)\n\tcancel()\n\tif test.RunErrorFunc != nil {\n\t\t(*test.RunErrorFunc)(t, err)\n\t} else if err != nil && test.RunError != nil {\n\t\tif err.Error() != test.RunError.Error() {\n\t\t\tt.Errorf(\"Run error - received: %v - expected: %v - script: %v\", err, test.RunError, test.Script)\n\t\t\treturn\n\t\t}\n\t} else if err != test.RunError {\n\t\tt.Errorf(\"Run error - received: %v - expected: %v - script: %v\", err, test.RunError, test.Script)\n\t\treturn\n\t}\n\n\tif !test.RunOutputUnspecified && !valueEqual(value, test.RunOutput) {\n\t\tt.Errorf(\"Run output - received: %#v - expected: %#v - script: %v\", value, test.RunOutput, test.Script)\n\t\tt.Errorf(\"received type: %T - expected: %T\", value, test.RunOutput)\n\t\treturn\n\t}\n",
+      "public_quote": "No particular error string or concrete error type is required for this rejection, and no particular result value is specified alongside that error.",
+      "reason": "Install the existing default-false support field and existing explicit-opt-in result comparison together in both phases. The expanded exact match is grounded in the supplied canonical vm/main_test.go. Its phase-1 output is unchanged from the previous repair composition: only the two default-argument arity fixtures opt in there. Mandatory parsing, error, setup, execution-context, and environment checks remain. The following phase-2-only repair additionally handles the recorded original TestFunctions and TestVariadicFunctions arity-result disclaimer."
+    },
+    {
+      "id": "F2-retain-error-and-environment-checks-without-result-exactness",
+      "root": "app",
+      "path": "vm/main_test.go",
+      "phases": [
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\tif !test.RunOutputUnspecified && !valueEqual(value, test.RunOutput) {\n\t\tt.Errorf(\"Run output - received: %#v - expected: %#v - script: %v\", value, test.RunOutput, test.Script)\n\t\tt.Errorf(\"received type: %T - expected: %T\", value, test.RunOutput)\n\t\treturn\n\t}\n",
+      "new": "\t// Phase-2-only evaluation-copy correction for the recorded original\n\t// arity-error fixtures. Match declared count errors, never observed errors.\n\tarityResultUnspecified := false\n\tif (t.Name() == \"TestFunctions\" || t.Name() == \"TestVariadicFunctions\") && test.RunError != nil {\n\t\tmessage := test.RunError.Error()\n\t\tconst prefix = \"function wants \"\n\t\tconst middle = \" arguments but received \"\n\t\tif len(message) > len(prefix) && message[:len(prefix)] == prefix {\n\t\t\ti := len(prefix)\n\t\t\tfor i < len(message) && message[i] >= '0' && message[i] <= '9' {\n\t\t\t\ti++\n\t\t\t}\n\t\t\tif i > len(prefix) && len(message) > i+len(middle) && message[i:i+len(middle)] == middle {\n\t\t\t\ti += len(middle)\n\t\t\t\tfor i < len(message) && message[i] >= '0' && message[i] <= '9' {\n\t\t\t\t\ti++\n\t\t\t\t}\n\t\t\t\tarityResultUnspecified = i == len(message)\n\t\t\t}\n\t\t}\n\t}\n\tif !test.RunOutputUnspecified && !arityResultUnspecified && !valueEqual(value, test.RunOutput) {\n\t\tt.Errorf(\"Run output - received: %#v - expected: %#v - script: %v\", value, test.RunOutput, test.Script)\n\t\tt.Errorf(\"received type: %T - expected: %T\", value, test.RunOutput)\n\t\treturn\n\t}\n",
+      "public_quote": "No particular error string or concrete error type is required for this rejection, and no particular result value is specified alongside that error.",
+      "reason": "Phase 2 only: additionally suppress accompanying-result equality for the declared argument-count runtime-error fixtures in the two recorded original parents TestFunctions and TestVariadicFunctions. Classification uses the fixture's mandatory expected error, not the actual error or a caught assertion failure. The numeric count-message pattern excludes argument-type errors. Earlier error checks remain unchanged and must still succeed; parsing, setup, inputs, callbacks, options, timeout, RunContext, cancellation, and subsequent environment assertions remain active. Successful fixtures, including spread-call successes, retain exact results. Phase 1 retains the previous effective assertions. These proposed bytes require new approval and applicable validation."
+    },
+    {
+      "id": "F2-coalescing-runtime-expectations-only",
+      "root": "app",
+      "path": "vm/vmOperators_test.go",
+      "phases": [
+        2
+      ],
+      "kind": "retired_assertion",
+      "old": "func TestNilCoalescingOperator(t *testing.T) {\n\tt.Parallel()\n\n\ttests := []Test{\n\t\t{Script: `nil ?? nil`, RunOutput: nil},\n\t\t{Script: `false ?? nil`, RunOutput: false},\n\t\t{Script: `true ?? nil`, RunOutput: true},\n\t\t{Script: `nil ?? false`, RunOutput: false},\n\t\t{Script: `nil ?? true`, RunOutput: true},\n\t\t{Script: `1 ?? nil`, RunOutput: int64(1)},\n\t\t{Script: `1 ?? 2`, RunOutput: int64(1)},\n\t\t{Script: `nil ?? 1`, RunOutput: int64(1)},\n\n\t\t{Script: `a ?? 1`, RunOutput: int64(1)},\n\t\t{Script: `a ?? b`, RunError: fmt.Errorf(\"undefined symbol 'b'\")},\n\n\t\t{Script: `a ?? 2`, Input: map[string]interface{}{\"a\": int64(1)}, RunOutput: int64(1), Output: map[string]interface{}{\"a\": int64(1)}},\n\t\t{Script: `a ?? b`, Input: map[string]interface{}{\"a\": int64(1)}, RunOutput: int64(1), Output: map[string]interface{}{\"a\": int64(1)}},\n\t\t{Script: `a ?? b`, Input: map[string]interface{}{\"a\": int64(1), \"b\": int64(2)}, RunOutput: int64(1), Output: map[string]interface{}{\"a\": int64(1), \"b\": int64(2)}},\n\t\t{Script: `a ?? b`, Input: map[string]interface{}{\"a\": nil, \"b\": int64(2)}, RunOutput: int64(2), Output: map[string]interface{}{\"a\": nil, \"b\": int64(2)}},\n\n\t\t{Script: `[] ?? 1`, RunOutput: []interface{}{}},\n\t\t{Script: `{} ?? 1`, RunOutput: map[interface{}]interface{}{}},\n\n\t\t// test nil array and map\n\t\t{Script: `a ?? 5`, Input: map[string]interface{}{\"a\": testSliceEmpty}, RunOutput: int64(5), Output: map[string]interface{}{\"a\": testSliceEmpty}},\n\t\t{Script: `a ?? 6`, Input: map[string]interface{}{\"a\": testMapEmpty}, RunOutput: int64(6), Output: map[string]interface{}{\"a\": testMapEmpty}},\n\t}\n\trunTests(t, tests, nil, &Options{Debug: true})\n}",
+      "new": "func TestNilCoalescingOperator(t *testing.T) {\n\tt.Parallel()\n\n\trejectedCoalescing := func(t *testing.T, err error) {\n\t\tif err == nil {\n\t\t\tt.Errorf(\"Run error - received: %v - expected non-nil error for retired coalescing\", err)\n\t\t}\n\t}\n\n\ttests := []Test{\n\t\t{Script: `nil ?? nil`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `false ?? nil`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `true ?? nil`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `nil ?? false`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `nil ?? true`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `1 ?? nil`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `1 ?? 2`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `nil ?? 1`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\n\t\t{Script: `a ?? 1`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `a ?? b`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\n\t\t{Script: `a ?? 2`, Input: map[string]interface{}{\"a\": int64(1)}, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true, Output: map[string]interface{}{\"a\": int64(1)}},\n\t\t{Script: `a ?? b`, Input: map[string]interface{}{\"a\": int64(1)}, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true, Output: map[string]interface{}{\"a\": int64(1)}},\n\t\t{Script: `a ?? b`, Input: map[string]interface{}{\"a\": int64(1), \"b\": int64(2)}, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true, Output: map[string]interface{}{\"a\": int64(1), \"b\": int64(2)}},\n\t\t{Script: `a ?? b`, Input: map[string]interface{}{\"a\": nil, \"b\": int64(2)}, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true, Output: map[string]interface{}{\"a\": nil, \"b\": int64(2)}},\n\n\t\t{Script: `[] ?? 1`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\t\t{Script: `{} ?? 1`, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true},\n\n\t\t// test nil array and map\n\t\t{Script: `a ?? 5`, Input: map[string]interface{}{\"a\": testSliceEmpty}, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true, Output: map[string]interface{}{\"a\": testSliceEmpty}},\n\t\t{Script: `a ?? 6`, Input: map[string]interface{}{\"a\": testMapEmpty}, RunErrorFunc: &rejectedCoalescing, RunOutputUnspecified: true, Output: map[string]interface{}{\"a\": testMapEmpty}},\n\t}\n\trunTests(t, tests, nil, &Options{Debug: true})\n}",
+      "public_quote": "When execution reaches an `ast.NilCoalescingOpExpr`, reject the operation with a non-nil runtime error before evaluating either operand.",
+      "reason": "Keep the original parent scored. Phase 1 retains the complete canonical operator file. Phase 2 replaces only retired runtime expectations and leaves their accompanying results unspecified. Preserve all eighteen scripts and parsing checks, fixture order, Input maps, six Output maps, typed-nil fixtures, parallel prefix, shared helper, timeout, Debug:true, and RunContext. Preserve all surrounding operator/comparison assertions and nine Input-based decrement fixtures. Canonical app/vm/vmOperators_test.go remains bound to c0b6dc6779d88fda0059705aac8461d2625d4d6df6cf56765e0f1e24051b0b97; phase-2 effective source remains 34a6acfae7f51ba67a1c103221d9d761c15e375d36bbde213ba0a79915994b56. Both supplied upstream runs pass their required parent under verified phase-effective assertions."
+    },
+    {
+      "id": "F5-interactive-observed-readiness-and-bounded-responses",
+      "root": "app",
+      "path": "anko_test.go",
+      "phases": [
+        1,
+        2
+      ],
+      "kind": "unsupported_assumption",
+      "old": "\t// setup reader\n\treaderErr := bufio.NewReaderSize(readFromErr, 256)\n\treaderOut := bufio.NewReaderSize(readFromOut, 256)\n\tchanQuit := make(chan struct{}, 1)\n\tchanErr := make(chan string, 3)\n\tchanOut := make(chan string, 3)\n\treadTimeout := 10 * time.Millisecond\n\tvar dataErr string\n\tvar dataOut string\n\n\tgo readerToChan(t, chanQuit, readerErr, chanErr)\n\tgo readerToChan(t, chanQuit, readerOut, chanOut)\n\n\tgo runInteractive()\n\n\ttime.Sleep(readTimeout)\n\n\t// basic read and write to make sure things are working\n\t_, err = writeToIn.WriteString(\"1\\n\")\n\tif err != nil {\n\t\tt.Fatal(\"Stdin WriteString error:\", err)\n\t}\n\tselect {\n\tcase dataOut = <-chanOut:\n\t\tif len(dataOut) > 0 && dataOut[0] == '>' {\n\t\t\tdataOut = dataOut[1:]\n\t\t\tdataOut = strings.TrimSpace(dataOut)\n\t\t}\n\t\tif dataOut != \"1\" {\n\t\t\tt.Fatalf(\"Stdout - received: %v - expected: %v - basic test\", dataOut, \"1\")\n\t\t}\n\tcase dataErr = <-chanErr:\n\t\tdataErr = strings.TrimSpace(dataErr)\n\t\tif dataErr != \"\" {\n\t\t\tt.Fatalf(\"Stderr - received: %v - expected: %v - basic test\", dataErr, \"\")\n\t\t}\n\tcase <-time.After(readTimeout):\n\t\tt.Fatal(\"read timeout for basic test\")\n\t}\n\n\t// run tests\n\tlogger.Print(\"running tests start\")\n\tfor _, test := range tests {\n\n\t\tfor i, runLine := range test.runLines {\n\n\t\t\t_, err = writeToIn.WriteString(runLine + \"\\n\")\n\t\t\tif err != nil {\n\t\t\t\tt.Fatal(\"Stdin WriteString error:\", err)\n\t\t\t}\n\n\t\t\tselect {\n\t\t\tcase <-time.After(readTimeout):\n\t\t\t\tif test.runOutputs[i] != \"\" {\n\t\t\t\t\tt.Fatalf(\"read timeout for i: %v - runLines: %v\", i, test.runLines)\n\t\t\t\t}\n\t\t\tcase dataOut = <-chanOut:\n\t\t\t\tfor len(dataOut) > 0 && dataOut[0] == '>' {\n\t\t\t\t\tdataOut = dataOut[1:]\n\t\t\t\t\tdataOut = strings.TrimSpace(dataOut)\n\t\t\t\t}\n\t\t\t\tif dataOut != test.runOutputs[i] {\n\t\t\t\t\tt.Fatalf(\"Stdout - received: %v - expected: %v - i: %v - runLines: %v\", dataOut, test.runOutputs[i], i, test.runLines)\n\t\t\t\t}\n\t\t\tcase dataErr = <-chanErr:\n\t\t\t\tdataErr = strings.TrimSpace(dataErr)\n\t\t\t\tif dataErr != test.runError {\n\t\t\t\t\tt.Fatalf(\"Stderr - received: %v - expected: %v - i: %v - runLines: %v\", dataErr, test.runError, i, test.runLines)\n\t\t\t\t}\n\n\t\t\t\t// to clean output from error\n\t\t\t\t_, err = writeToIn.WriteString(\"1\\n\")\n\t\t\t\tif err != nil {\n\t\t\t\t\tt.Fatal(\"Stdin WriteString error:\", err)\n\t\t\t\t}\n\n\t\t\t\tselect {\n\t\t\t\tcase dataOut = <-chanOut:\n\t\t\t\t\tfor len(dataOut) > 0 && dataOut[0] == '>' {\n\t\t\t\t\t\tdataOut = dataOut[1:]\n\t\t\t\t\t\tdataOut = strings.TrimSpace(dataOut)\n\t\t\t\t\t}\n\t\t\t\t\tif dataOut != \"1\" {\n\t\t\t\t\t\tt.Fatalf(\"Stdout - received: %v - expected: %v - i: %v - runLines: %v\", dataOut, test.runOutputs[i], i, test.runLines)\n\t\t\t\t\t}\n\t\t\t\tcase <-time.After(readTimeout):\n\t\t\t\t\tt.Fatalf(\"read timeout for i: %v - runLines: %v\", i, test.runLines)\n\t\t\t\t}\n\n\t\t\t}\n\n\t\t}\n\n\t}\n\tlogger.Print(\"running tests end\")\n\n\t// quit\n\t_, err = writeToIn.WriteString(\"quit()\\n\")\n\tif err != nil {\n\t\tt.Fatal(\"Stdin WriteString error:\", err)\n\t}\n\tlogger.Print(\"quit() sent\")\n\n\tclose(chanQuit)\n\tlogger.Print(\"chanQuit closed\")\n\n\twriteToErr.Close()\n\twriteToOut.Close()\n\tlogger.Print(\"pipes closed\")\n}\n\nfunc readerToChan(t *testing.T, chanQuit chan struct{}, reader *bufio.Reader, chanOut chan string) {\n\tlogger.Print(\"readerToChan start\")\n\tfor {\n\t\tdata, err := reader.ReadString('\\n')\n\t\tif err != nil && err != io.EOF {\n\t\t\tt.Error(\"readerToChan ReadString error:\", err)\n\t\t\treturn\n\t\t}\n\t\tselect {\n\t\tcase <-chanQuit:\n\t\t\tlogger.Print(\"readerToChan end\")\n\t\t\treturn\n\t\tdefault:\n\t\t}\n\t\tchanOut <- data\n\t}\n}\n",
+      "new": "\t// Observe response lines and the next interactive prompt separately.\n\t// In particular, an empty expected result requires a prompt, not a timeout.\n\treaderErr := bufio.NewReaderSize(readFromErr, 256)\n\treaderOut := bufio.NewReaderSize(readFromOut, 256)\n\tchanQuit := make(chan struct{})\n\tchanErr := make(chan string, 3)\n\tchanOut := make(chan string, 3)\n\treadTimeout := 30 * time.Second\n\tinteractiveDone := make(chan struct{})\n\treadersDone := make(chan struct{}, 2)\n\tgo func() {\n\t\tdefer func() { readersDone <- struct{}{} }()\n\t\treaderToChan(t, chanQuit, readerErr, chanErr)\n\t}()\n\tgo func() {\n\t\tdefer func() { readersDone <- struct{}{} }()\n\t\treaderToChan(t, chanQuit, readerOut, chanOut, true)\n\t}()\n\tgo func() {\n\t\tdefer close(interactiveDone)\n\t\trunInteractive()\n\t}()\n\tdefer func() {\n\t\t// EOF also lets the interactive loop stop after an assertion failure.\n\t\twriteToIn.Close()\n\t\tselect {\n\t\tcase <-interactiveDone:\n\t\tcase <-time.After(readTimeout):\n\t\t\tt.Error(\"timeout waiting for interactive shutdown\")\n\t\t}\n\t\tclose(chanQuit)\n\t\treadFromIn.Close()\n\t\twriteToErr.Close()\n\t\twriteToOut.Close()\n\t\treadFromErr.Close()\n\t\treadFromOut.Close()\n\t\tfor i := 0; i < 2; i++ {\n\t\t\tselect {\n\t\t\tcase <-readersDone:\n\t\t\tcase <-time.After(readTimeout):\n\t\t\t\tt.Error(\"timeout waiting for interactive reader shutdown\")\n\t\t\t}\n\t\t}\n\t}()\n\n\twriteLine := func(line string) {\n\t\tt.Helper()\n\t\tif _, err := writeToIn.WriteString(line + \"\\n\"); err != nil {\n\t\t\tt.Fatal(\"Stdin WriteString error:\", err)\n\t\t}\n\t}\n\treadResponse := func(expectedOutput, expectedError, context string) {\n\t\tt.Helper()\n\t\ttimer := time.NewTimer(readTimeout)\n\t\tdefer timer.Stop()\n\t\tpromptSeen := false\n\t\tstderrBarrierSeen := false\n\t\tconst stderrBarrier = \"\\x00sweflip-stderr-barrier\\n\"\n\t\toutputSeen := expectedOutput == \"\"\n\t\terrorSeen := expectedError == \"\"\n\t\toutputLines := 0\n\t\terrorLines := 0\n\t\tfor !promptSeen || !outputSeen || !errorSeen || !stderrBarrierSeen {\n\t\t\tselect {\n\t\t\tcase dataOut, ok := <-chanOut:\n\t\t\t\tif !ok {\n\t\t\t\t\tt.Fatalf(\"Stdout closed before complete response - %s\", context)\n\t\t\t\t}\n\t\t\t\tif dataOut == \"\\x00prompt\" {\n\t\t\t\t\tif promptSeen {\n\t\t\t\t\t\tt.Fatalf(\"duplicate prompt before complete response - %s\", context)\n\t\t\t\t\t}\n\t\t\t\t\tpromptSeen = true\n\t\t\t\t\tif !outputSeen {\n\t\t\t\t\t\tt.Fatalf(\"Stdout - received no result - expected: %v - %s\", expectedOutput, context)\n\t\t\t\t\t}\n\t\t\t\t\t// A stdout prompt does not drain the independent stderr reader.\n\t\t\t\t\t// Fence that pipe and consume through the fence before returning.\n\t\t\t\t\tif _, err := writeToErr.WriteString(stderrBarrier); err != nil {\n\t\t\t\t\t\tt.Fatal(\"Stderr barrier WriteString error:\", err)\n\t\t\t\t\t}\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tdataOut = strings.TrimSpace(dataOut)\n\t\t\t\tfor len(dataOut) > 0 && dataOut[0] == '>' {\n\t\t\t\t\tdataOut = strings.TrimSpace(dataOut[1:])\n\t\t\t\t}\n\t\t\t\toutputLines++\n\t\t\t\tif outputLines > 1 || dataOut != expectedOutput {\n\t\t\t\t\tt.Fatalf(\"Stdout - received: %v - expected: %v - %s\", dataOut, expectedOutput, context)\n\t\t\t\t}\n\t\t\t\toutputSeen = true\n\t\t\tcase dataErr, ok := <-chanErr:\n\t\t\t\tif !ok {\n\t\t\t\t\tt.Fatalf(\"Stderr closed before complete response - %s\", context)\n\t\t\t\t}\n\t\t\t\tif dataErr == stderrBarrier {\n\t\t\t\t\tif !promptSeen || stderrBarrierSeen {\n\t\t\t\t\t\tt.Fatalf(\"unexpected stderr barrier - %s\", context)\n\t\t\t\t\t}\n\t\t\t\t\tstderrBarrierSeen = true\n\t\t\t\t\tif !errorSeen {\n\t\t\t\t\t\tt.Fatalf(\"Stderr - received no diagnostic - expected: %v - %s\", expectedError, context)\n\t\t\t\t\t}\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tdataErr = strings.TrimSpace(dataErr)\n\t\t\t\terrorLines++\n\t\t\t\tif errorLines > 1 || dataErr != expectedError {\n\t\t\t\t\tt.Fatalf(\"Stderr - received: %v - expected: %v - %s\", dataErr, expectedError, context)\n\t\t\t\t}\n\t\t\t\terrorSeen = true\n\t\t\tcase <-timer.C:\n\t\t\t\tt.Fatalf(\"read timeout waiting for response/prompt - %s\", context)\n\t\t\t}\n\t\t}\n\t}\n\n\t// Read actual readiness; there is no startup sleep or scheduling assumption.\n\treadResponse(\"\", \"\", \"initial readiness\")\n\twriteLine(\"1\")\n\treadResponse(\"1\", \"\", \"basic test\")\n\n\tlogger.Print(\"running tests start\")\n\tfor _, test := range tests {\n\t\tif test.runError == \"\" && len(test.runOutputs) != len(test.runLines) {\n\t\t\tt.Fatalf(\"invalid output fixture - runLines: %v - runOutputs: %v\", test.runLines, test.runOutputs)\n\t\t}\n\t\tfor i, runLine := range test.runLines {\n\t\t\twriteLine(runLine)\n\t\t\tif test.runError != \"\" {\n\t\t\t\t// Error-only fixtures have no runOutputs entry to index.\n\t\t\t\treadResponse(\"\", test.runError, \"error for input: \"+runLine)\n\t\t\t\t// Preserve the original post-error recovery assertion.\n\t\t\t\tconst expected1 = \"1\"\n\t\t\t\twriteLine(expected1)\n\t\t\t\treadResponse(expected1, \"\", \"stdout cleanup after error for input: \"+runLine)\n\t\t\t} else {\n\t\t\t\treadResponse(test.runOutputs[i], \"\", \"input: \"+runLine)\n\t\t\t}\n\t\t}\n\t}\n\tlogger.Print(\"running tests end\")\n\n\twriteLine(\"quit()\")\n\tlogger.Print(\"quit() sent\")\n\tselect {\n\tcase <-interactiveDone:\n\tcase <-time.After(readTimeout):\n\t\tt.Fatal(\"timeout waiting for quit() completion\")\n\t}\n\t// Once the interpreter has stopped, fence stderr once more. This also\n\t// observes any final diagnostic queued after the last response fence.\n\tconst finalStderrBarrier = \"\\x00sweflip-final-stderr-barrier\\n\"\n\tif _, err := writeToErr.WriteString(finalStderrBarrier); err != nil {\n\t\tt.Fatal(\"final Stderr barrier WriteString error:\", err)\n\t}\n\tfinalTimer := time.NewTimer(readTimeout)\n\tdefer finalTimer.Stop()\n\tselect {\n\tcase dataErr, ok := <-chanErr:\n\t\tif !ok {\n\t\t\tt.Fatal(\"Stderr closed before final barrier\")\n\t\t}\n\t\tif dataErr != finalStderrBarrier {\n\t\t\tt.Fatalf(\"unexpected final Stderr: %q\", strings.TrimSpace(dataErr))\n\t\t}\n\tcase <-finalTimer.C:\n\t\tt.Fatal(\"timeout waiting for final Stderr barrier\")\n\t}\n}\n\nfunc readerToChan(t *testing.T, chanQuit chan struct{}, reader *bufio.Reader, chanOut chan string, prompts ...bool) {\n\tlogger.Print(\"readerToChan start\")\n\tdefer close(chanOut)\n\tsend := func(data string) bool {\n\t\tselect {\n\t\tcase <-chanQuit:\n\t\t\treturn false\n\t\tcase chanOut <- data:\n\t\t\treturn true\n\t\t}\n\t}\n\tdata := \"\"\n\tfor {\n\t\tb, err := reader.ReadByte()\n\t\tif err != nil {\n\t\t\tselect {\n\t\t\tcase <-chanQuit:\n\t\t\t\treturn\n\t\t\tdefault:\n\t\t\t}\n\t\t\tif data != \"\" && !send(data) {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tif err != io.EOF {\n\t\t\t\tt.Error(\"readerToChan ReadByte error:\", err)\n\t\t\t}\n\t\t\treturn\n\t\t}\n\t\tdata += string(b)\n\t\tif b == '\\n' {\n\t\t\tif !send(data) {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tdata = \"\"\n\t\t\tcontinue\n\t\t}\n\t\t// The existing harness strips leading '>' prompts. Recognize those\n\t\t// observable prompts without waiting for a newline they do not emit.\n\t\tif len(prompts) > 0 && prompts[0] && b == ' ' {\n\t\t\tprefix := strings.TrimSpace(data)\n\t\t\tif data == \"  \" || (prefix != \"\" && strings.Trim(prefix, \">\") == \"\") {\n\t\t\t\tif !send(\"\\x00prompt\") {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tdata = \"\"\n\t\t\t}\n\t\t}\n\t}\n}\n",
+      "public_quote": "Preserve each interactive input/output/error assertion. Replace 10ms scheduling with generous bounded wait, observe ready/response rather than blind startup sleep, never index runOutputs for error-only fixtures, and don't turn timeout into a passing language result.",
+      "reason": "Retain these current executable bytes unchanged. Both-phase evaluation-copy correction replaces unsupported scheduling assumptions with observed responses and bounded failing waits. The recognizer already includes data == \"  \", matching the supplied actual completed runInteractive source and observed two-space continuation. It also recognizes ordinary readiness. Preserve every original input, result, diagnostic, multiline assertion, initial and post-error result-1 check, real pipe/interpreter setup, stream restoration, and quit. Per-response stderr fencing prevents independent reader scheduling from hiding queued diagnostics; post-shutdown fencing checks final stderr before cleanup. Timeout never substitutes for a successful empty response. Both supplied upstream executions pass TestRunInteractive with effective app/anko_test.go identity 77d133f2a5353b865652ec86dd3dc29f1b3e55b1a8bdd7653dc3c228ec608c16. Supplemental task-specific controls demonstrate ordinary/delayed-reader success and named failures for missing or incorrect responses, wrong streams, missing or incorrect diagnostics, missing continuation, and unexpected final stderr. Historical all-'>'-only timeout narratives do not describe this current body. No production prompt change or new interactive executable edit is proposed."
+    }
+  ],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_coalescing.py::test_legacy_non_nil_selection",
+        "tests/test_sweflip_coalescing.py::test_legacy_nil_fallback",
+        "tests/test_sweflip_coalescing.py::test_legacy_left_lookup_recovery",
+        "tests/test_sweflip_coalescing.py::test_legacy_lazy_right_lookup",
+        "tests/test_sweflip_coalescing.py::test_legacy_effectful_left",
+        "tests/test_sweflip_coalescing.py::test_legacy_omitted_default"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_legacy_non_nil_selection",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "Frozen historical success: non-nil zero selects native int64(0)."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_legacy_nil_fallback",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "Frozen historical success: nil left falls back to native int64(9)."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_legacy_left_lookup_recovery",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "Frozen historical success: a failed left lookup is suppressed."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_legacy_lazy_right_lookup",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "Frozen historical success: non-nil selection avoids a failed right lookup."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_legacy_effectful_left",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "Frozen historical success: real left function executes once and returns 5."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_legacy_omitted_default",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "Frozen historical success: omission reaches a coalescing default."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_non_nil_selection",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_nil_fallback",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_left_lookup_recovery",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_lazy_right_lookup",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_before_left_effect",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_omitted_default",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_before_right_effect",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_before_nil_fallback_effect",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_direct_ast",
+        "tests/test_sweflip_coalescing_new.py::test_new_reject_direct_ast_before_fallback_effect",
+        "tests/test_sweflip_coalescing_new.py::test_new_rejection_is_catchable"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_non_nil_selection",
+          "requirement_ids": [
+            "R1",
+            "C1",
+            "C2"
+          ],
+          "description": "Retain parsing; unhandled runtime rejection replaces non-nil selection."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_nil_fallback",
+          "requirement_ids": [
+            "R2",
+            "C1",
+            "C2"
+          ],
+          "description": "Retain parsing; unhandled runtime rejection replaces nil fallback."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_left_lookup_recovery",
+          "requirement_ids": [
+            "R3",
+            "C1",
+            "C2"
+          ],
+          "description": "Reject left-error recovery before real external identifier lookups. A public-parser make(operand_type) operand first demonstrates successful external Type resolution in isolation; reached coalescing must reject before that operand's Type request."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_lazy_right_lookup",
+          "requirement_ids": [
+            "R4",
+            "C1",
+            "C2"
+          ],
+          "description": "Reject successful lazy selection; zero operand-attributable external lookups for the isolated identifier fixtures and for nil ?? make(operand_type)."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_before_left_effect",
+          "requirement_ids": [
+            "R5",
+            "C2"
+          ],
+          "description": "Reject before a real left call; zero calls."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_omitted_default",
+          "requirement_ids": [
+            "R6",
+            "C2"
+          ],
+          "description": "The declaration parses; omission reaches runtime rejection."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_before_right_effect",
+          "requirement_ids": [
+            "C2"
+          ],
+          "description": "Non-nil-left rejection performs no right call."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_before_nil_fallback_effect",
+          "requirement_ids": [
+            "C2"
+          ],
+          "description": "Reject before formerly necessary nil-left fallback work."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_direct_ast",
+          "requirement_ids": [
+            "C1",
+            "C2"
+          ],
+          "description": "Direct public AST with nil VM options rejects."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_reject_direct_ast_before_fallback_effect",
+          "requirement_ids": [
+            "C1",
+            "C2"
+          ],
+          "description": "Direct nil-left AST rejects before its real named right call."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing_new.py::test_new_rejection_is_catchable",
+          "requirement_ids": [
+            "C2",
+            "P5"
+          ],
+          "description": "Existing surrounding catch handles rejection; successful true observation and zero real calls or external operand lookups."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_coalescing.py::test_preserve_parse_src_fixtures",
+        "tests/test_sweflip_coalescing.py::test_preserve_scanner_parse",
+        "tests/test_sweflip_coalescing.py::test_preserve_unselected_coalescing",
+        "tests/test_sweflip_coalescing.py::test_preserve_ordinary_ternary_laziness",
+        "tests/test_sweflip_coalescing.py::test_preserve_explicit_default_override",
+        "tests/test_sweflip_coalescing.py::test_preserve_dependent_defaults",
+        "tests/test_sweflip_coalescing.py::test_preserve_call_time_defaults",
+        "tests/test_sweflip_coalescing.py::test_preserve_parser_coalescing_representation",
+        "tests/test_sweflip_coalescing.py::test_preserve_ordinary_call_defaults",
+        "tests/test_sweflip_coalescing.py::test_preserve_ordered_omitted_defaults",
+        "tests/test_sweflip_coalescing.py::test_preserve_ordinary_exception_handling"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_parse_src_fixtures",
+          "requirement_ids": [
+            "P1",
+            "C1"
+          ],
+          "description": "ParseSrc accepts all six historical sources independently of runtime expectations."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_scanner_parse",
+          "requirement_ids": [
+            "P1",
+            "C1"
+          ],
+          "description": "Fresh public Scanner.Init/Parse acceptance without scanner-reuse promises."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_unselected_coalescing",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "Unselected coalescing remains harmless."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_ordinary_ternary_laziness",
+          "requirement_ids": [
+            "P2"
+          ],
+          "description": "An unselected failed lookup is not evaluated."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_explicit_default_override",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "An explicit argument bypasses an unused coalescing default."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_dependent_defaults",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Earlier supplied binding feeds an omitted default; empty/additional ordered variadic contents retain native leaf types without a concrete-container obligation."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_call_time_defaults",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Ordinary defaults read visible variables at call time."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_parser_coalescing_representation",
+          "requirement_ids": [
+            "P1",
+            "C1"
+          ],
+          "description": "Both entry points retain the specified public ordinary/parenthesized AST path and literal operands. Defaults require parse acceptance only, without internal storage constraints."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_ordinary_call_defaults",
+          "requirement_ids": [
+            "P3",
+            "P4"
+          ],
+          "description": "Repeated real default calls and zero-call explicit bypass."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_ordered_omitted_defaults",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Real omitted-default effects occur left to right; later omitted defaults read earlier defaulted bindings."
+        },
+        {
+          "id": "tests/test_sweflip_coalescing.py::test_preserve_ordinary_exception_handling",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Ordinary throw and failed lookup remain catchable. Original preservation remains separately mandatory; both supplied upstream records pass every required identity under verified phase-effective assertions."
+        }
+      ]
+    }
+  },
+  "validation_notes": [
+    "Current supplied execution evidence is complete for the recorded generated bodies: six P2F, eleven F2P, and eleven P2P cases have their required state-specific outcomes. Both upstream states pass all 119 original P2P and both completed default-argument identities. The current interactive two-space recognizer is approved and measured passing; no executable interactive defect remains in this proposal.",
+    "AUTHORING-STATUS PROVENANCE v1: The following literal authoring narrative was written before later controller stages. Its statements about execution/approval pending at author time describe that time, not the availability of the separately supplied current controller records. All embedded behavioral requirements remain binding. The attached authoring_status_execution_receipt records the actual completed six current-byte invocations and their real outcome counts; execution does not imply behavioral success, semantic coverage, assertion approval or release. Read the actual controller_assertion_approval receipt for approval, including absence/failure. Every independent quality/critical/scope/public/export gate remains mandatory. ORIGINAL AUTHORING TEXT (retained verbatim):\nOnly the F2P generated file changes executable bytes here: its sibling import is replaced by its own complete Go probe and Python helper. All eleven behavioral test bodies and selectors remain unchanged. The preservation/historical file, production retirement edit, and executable assertion-repair old/new bodies are retained. Prior generated receipts must not be reused as attestations for the proposed replacement. Repeat all six generated state/group runs and bind both proposed file identities.",
+    "Use controller_assertion_approval.receipt and its matching policy/canonical/phase-effective fields for current approval provenance. Rebind exact approval to this proposal before installation or execution. Corrected evaluation scores remain separate from frozen-original benchmark scores.",
+    "Historical account only: earlier authoring text reported absent generated/after-state runs and a continuation timeout from an all-'>'-only recognizer. Preserve that history without treating it as current status. Supplemental source/byte observations, task-specific controls, current approval, and both verified upstream runs resolve those earlier accounts. Independent critical/public/publication/export gates remain mandatory."
+  ]
+}

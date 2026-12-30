@@ -1,0 +1,853 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# sqlite_modern_cpp\n\nBuild `sqlite_modern_cpp`, a header-only modern C++17 wrapper around the C\nSQLite3 library (`libsqlite3`). The library exposes a fluent, stream-style\ninterface that lets the caller build, execute, and consume SQL statements as\nC++ expressions, with positional parameter binding, lambda-based result\nextraction, and strongly-typed marshalling between C++ values and SQLite\ncolumns. There is no C++ library to compile or link — every public symbol\nlives in headers — but every program using the library must still link the\nsystem `libsqlite3` shared library.\n\n## Dependencies\n\n- A C++17-capable compiler (`g++` is available).\n- `libsqlite3-dev` — the SQLite3 development headers and shared library.\n  The primary `sqlite_modern_cpp` header `#include`s `<sqlite3.h>`, so this\n  apt package must be present at both compile time and link time.\n\n## Build contract\n\nAfter your `/app/setup.sh` is run, a freshly written driver must build\nand run with:\n\n```\ng++ -std=c++17 driver.cpp -lsqlite3 -o driver\n./driver\n```\n\nThat requires:\n\n1. `libsqlite3-dev` installed (`apt-get install -y libsqlite3-dev`).\n2. The primary header installed at `/usr/local/include/sqlite_modern_cpp.h`.\n3. The sub-header directory installed at\n   `/usr/local/include/sqlite_modern_cpp/` so includes like\n   `#include \"sqlite_modern_cpp/errors.h\"` (transitively pulled in from the\n   primary header) resolve.\n4. No `sqlite_modern_cpp` library to link, no `ldconfig` step needed — it is\n   header-only on the C++ side. Only `-lsqlite3` is required.\n\n`setup.sh` may run `apt-get install` for any extra build tools.\n\n## Namespace\n\nAll public symbols live in `namespace sqlite`. The error classes live in\n`namespace sqlite::errors`, which is also aliased as `sqlite::exceptions`.\nTests will write `using namespace sqlite;` and access errors as\n`errors::<name>`.\n\n## Public API surface\n\n### `class database`\n\nRepresents an open SQLite database connection. Owns a `std::shared_ptr<sqlite3>`\nthat closes the underlying connection when the last reference is dropped.\n\n```cpp\n// Three constructors. The string overload accepts both file paths and\n// the special \":memory:\" path; the u16string overload accepts UTF-16\n// paths; the shared_ptr overload adopts an already-open connection.\ndatabase(const std::string& db_name, const sqlite_config& config = {});\ndatabase(const std::u16string& db_name, const sqlite_config& config = {});\ndatabase(std::shared_ptr<sqlite3> db);\n\n// Begin building a SQL statement. Returns a `database_binder` that can be\n// further parameter-bound (operator<<) or extracted from (operator>>). The\n// const char* / const char16_t* overloads forward to the string ones.\ndatabase_binder operator<<(const std::string& sql);\ndatabase_binder operator<<(const char* sql);\ndatabase_binder operator<<(const std::u16string& sql);\ndatabase_binder operator<<(const char16_t* sql);\n\n// Shared connection handle. Same sqlite3* the database owns; can be passed\n// to another `database` constructor to share the connection. The adopting\n// `database` has full parity with the original — reads, writes, UDF\n// registration, `last_insert_rowid()`, and transactions all act on the\n// same underlying sqlite3 connection.\nstd::shared_ptr<sqlite3> connection() const;\n\n// Last inserted rowid on the underlying sqlite3 connection.\nsqlite3_int64 last_insert_rowid() const;\n\n// Register a C++ callable as a SQLite scalar function. The function's\n// argument types and arity are deduced from the callable. The return\n// value of the callable becomes the SQL function's result column value.\n// The function is callable from SQL by its registered name. Argument\n// and return types may be any of the standard sqlite-marshallable C++\n// types — int / sqlite3_int64 / any std::is_integral<T> type,\n// float / double, std::string / std::u16string, std::vector<T,A> for\n// blobs — using the same conversions as the bind/extract overloads.\ntemplate <typename Function>\nvoid define(const std::string& name, Function&& func);\n\n// Aggregate UDF registration is deferred to round two.\n// Scalar UDF registration remains required.\n```\n\n### `class database_binder`\n\nReturned from `database::operator<<`. Holds a prepared SQLite statement plus\nits current bind index. Move-only (not copyable).\n\nThe free-function `operator<<` (bind) and `operator>>` (extract) overloads\nlisted below must be able to access `database_binder`'s internal statement\nhandle, current bind index, and executed/extracted state. Implementations\ntypically achieve this by declaring those operators as `friend` of\n`database_binder`, but a public-accessor design that exposes the same state\nis equally acceptable. Whichever pattern is chosen, the chain syntax\n`db << sql << v1 << v2 >> [&](...){...}` must compile and execute end-to-end.\n\n```cpp\n// Re-execute support.\nvoid reset();          // Clear bindings and reset execution state.\nvoid execute();        // Run the statement to completion without extraction.\nvoid used(bool state); // Set the executed-state flag.\nbool used() const;     // Query the executed-state flag.\n```\n\nWhen a `database_binder` is destroyed without ever having been extracted\nfrom and without an active exception, it is executed implicitly. This makes\n`db << \"delete from t;\";` a single-line statement. The implicit-execute\nrule also applies to chained temporaries with bound parameters:\n`db << \"insert into t values (?, ?);\" << x << y;` runs the statement when\nthe temporary chain is destroyed at end-of-full-expression. Because the\ndestructor runs synchronously at the semicolon, the next statement\nobserving `database::last_insert_rowid()` sees the inserted row's id\nwithout any explicit flush/sync — the implicit execute completes (and\nany error throws) before control reaches the following statement.\n\n#### Binding parameters\n\nThe bind-operator side of `database_binder::operator<<` takes any of these\ntypes as a positional parameter for the next `?` placeholder. The\noverloads must also accept rvalue `database_binder` arguments, since\n`database::operator<<(const std::string&)` returns a `database_binder`\nprvalue and the chain `db << \"...\" << x << y` invokes successive bind\noperators on the result of the previous link. Either provide rvalue-ref\noverloads (`database_binder&& operator<<(database_binder&&, T)`\nreturning `database_binder&&`) or use a by-value `database_binder`\nparameter; lvalue-only signatures will fail to compile the chain\nsyntax exercised throughout the test suite.\n\n```cpp\n// Integral types — int, short, long, long long, sqlite3_int64,\n// any std::is_integral<T>::value type. Forwarded to sqlite3_bind_int /\n// sqlite3_bind_int64 as appropriate.\ndatabase_binder& operator<<(database_binder& db, int);\ndatabase_binder& operator<<(database_binder& db, sqlite3_int64);\n// Floating-point.\ndatabase_binder& operator<<(database_binder& db, float);\ndatabase_binder& operator<<(database_binder& db, double);\n// Text — UTF-8 (std::string) or UTF-16 (std::u16string). C-string and\n// string-literal forms must also be accepted (overloads for\n// const char*, const char(&)[N], const char16_t*, const char16_t(&)[N]\n// forwarding to the std::string / std::u16string variants), so\n// `db << \"insert into t values (?);\" << \"Dune\";` compiles without an\n// explicit std::string cast.\ndatabase_binder& operator<<(database_binder& db, const std::string&);\ndatabase_binder& operator<<(database_binder& db, const std::u16string&);\ndatabase_binder& operator<<(database_binder& db, const char*);\ntemplate <std::size_t N>\ndatabase_binder& operator<<(database_binder& db, const char (&)[N]);\ndatabase_binder& operator<<(database_binder& db, const char16_t*);\ntemplate <std::size_t N>\ndatabase_binder& operator<<(database_binder& db, const char16_t (&)[N]);\n// Blob — std::vector<T> where T is integral or floating-point.\ntemplate <typename T, typename A>\ndatabase_binder& operator<<(database_binder& db, const std::vector<T, A>&);\n// NULL — bind literal nullptr.\ndatabase_binder& operator<<(database_binder& db, std::nullptr_t);\n// Nullable — std::unique_ptr<T> (binds value or NULL if empty) and\n// std::optional<T> (binds value or NULL if !has_value()).\ntemplate <typename T>\ndatabase_binder& operator<<(database_binder& db, const std::unique_ptr<T>&);\ntemplate <typename OptionalT>\ndatabase_binder& operator<<(database_binder& db, const std::optional<OptionalT>&);\n// std::variant — binds whichever alternative is currently active.\ntemplate <typename ...Args>\ndatabase_binder& operator<<(database_binder& db, const std::variant<Args...>&);\n```\n\n#### Extracting results\n\nThe extract-operator side of `database_binder::operator>>` runs the\nstatement and consumes its rows. Because it runs the statement, any\n`operator>>` extraction also sets the executed-state flag: `used()`\nreturns true after an extraction (in any of the three forms below), just\nas after `execute()`, and stays true until the next `reset()`. Three\nforms:\n\n```cpp\n// 1. Single-row extraction into a bare value of any sqlite-marshallable\n//    type. SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).\ntemplate <typename Result>\nvoid operator>>(Result& value);\n\n// 2. Single-row, multi-column extraction into a tuple of references\n//    (use std::tie(a, b, ...)).\ntemplate <typename ...Types>\nvoid operator>>(std::tuple<Types...>&& values);\n\n// Row-count contract for forms (1) and (2):\n//   sqlite::errors::no_rows   — the result set has zero rows.\n//   sqlite::errors::more_rows — the result set has more than one row.\n// Both apply to single-value extraction AND the std::tie tuple form,\n// since both consume exactly one row.\n\n// 3. Multi-row extraction via callback. The callable is invoked once\n//    per row in SELECT order, with the row's columns expanded into\n//    positional arguments to match the callable's parameter list. The\n//    library deduces the per-column C++ type from the callable's\n//    declared parameter types (typically via a function_traits helper\n//    on the callable's signature) and constructs each argument fresh\n//    per row from the corresponding SQLite column. Lambda parameters\n//    may be passed by value or by reference; the library moves\n//    extracted values into the parameters, so move-only types such as\n//    std::unique_ptr<T> and std::optional<T> are supported as by-value\n//    parameters.\ntemplate <typename Function>\nvoid operator>>(Function&& func);\n```\n\n#### Re-executing a statement\n\n```cpp\n// Post-increment: equivalent to `db.execute(); db.reset();` in one go.\n// Idiomatic for inserting many rows through one prepared statement\n// (`stmt << v1 << v2; stmt++;` per row).\ndatabase_binder& operator++(database_binder& db, int);\n```\n\nAfter `execute()` returns, the statement holds \"already executed\" state.\nCalling `execute()` again without an intervening `reset()` throws\n`sqlite::errors::reexecution`.\n\n### `enum class OpenFlags` and `struct sqlite_config`\n\n```cpp\nenum class OpenFlags {\n    READONLY,\n    READWRITE,\n    CREATE,\n    NOMUTEX,\n    FULLMUTEX,\n    SHAREDCACHE,\n    PRIVATECACH,\n    URI\n};\n\nOpenFlags operator|(const OpenFlags& a, const OpenFlags& b);\n\nenum class Encoding {\n    ANY,\n    UTF8,\n    UTF16\n};\n\nstruct sqlite_config {\n    OpenFlags  flags    = OpenFlags::READWRITE | OpenFlags::CREATE;\n    const char* zVfs    = nullptr;\n    Encoding   encoding = Encoding::ANY;\n};\n```\n\nThe flag values mirror the underlying `SQLITE_OPEN_*` constants. Pass a\n`sqlite_config` as the second `database` constructor argument to control how\nthe connection is opened.\n\n### Exception hierarchy — `<sqlite_modern_cpp.h>`\n\nThe library never returns SQLite error codes to the caller; instead it\nthrows. The base class lives in `namespace sqlite`; every derived class\nlives in `namespace sqlite::errors`.\n\n```cpp\nnamespace sqlite {\n    class sqlite_exception : public std::runtime_error {\n    public:\n        int          get_code() const;           // primary SQLite error code (lower 8 bits, e.g. SQLITE_CONSTRAINT = 19)\n        int          get_extended_code() const;  // full SQLite extended error code (e.g. SQLITE_CONSTRAINT_PRIMARYKEY = 1555)\n        std::string  get_sql() const;            // SQL text that produced the error\n    };\n    // get_code() and get_extended_code() must return distinct values\n    // when SQLite returns an extended code (the latter carries the full\n    // 32-bit extended value from sqlite3_extended_errcode; the former is\n    // that value masked to the lower 8 bits). Returning the masked\n    // primary code from both accessors is not acceptable.\n\n    namespace errors {\n        // REQUIRED — one class per SQLite primary error code, all derived\n        // from sqlite_exception. Names match the SQLite codes, lowercased\n        // and with the SQLITE_ prefix removed:\n        //   constraint, busy, locked, readonly, ioerr, corrupt, notfound,\n        //   full, cantopen, protocol, empty, schema, toobig, mismatch,\n        //   misuse, nolfs, auth, format, range, notadb, notice, warning,\n        //   perm, abort, nomem, interrupt, error, internal\n        //\n        // REQUIRED — extended-code subclasses (each derived from its\n        // primary class). The library must define and throw these for the\n        // matching SQLite extended codes; the tests catch several of them\n        // by name and a generic catch on the primary class is NOT\n        // sufficient:\n        //   constraint_check, constraint_commithook, constraint_foreignkey,\n        //   constraint_function, constraint_notnull, constraint_primarykey,\n        //   constraint_trigger, constraint_unique, constraint_vtab,\n        //   constraint_rowid\n        //   abort_rollback\n        //   busy_recovery, busy_snapshot\n        //   locked_sharedcache\n        //   ioerr_read, ioerr_write, ioerr_fsync (and the rest of the\n        //     SQLITE_IOERR_* family)\n        //   corrupt_vtab\n        //   cantopen_notempdir, cantopen_isdir (and the rest of the\n        //     SQLITE_CANTOPEN_* family)\n        //   notice_recover_wal, notice_recover_rollback\n        //   warning_autoindex\n        //   auth_user\n        //\n        // Dispatch rule: when an SQLite error fires, the library throws\n        // the most specific extended-code subclass listed above whose\n        // SQLite code matches; otherwise it throws the primary class;\n        // otherwise it throws sqlite_exception directly. Specifically, a\n        // PRIMARY KEY constraint violation must throw\n        // errors::constraint_primarykey (not the parent errors::constraint).\n\n        // Additional library-specific errors.\n        class more_rows       : public sqlite_exception {};  // single-value extraction got > 1 row\n        class no_rows         : public sqlite_exception {};  // single-value extraction got 0 rows\n        class reexecution     : public sqlite_exception {};  // execute() called twice without reset()\n        class more_statements : public sqlite_exception {};  // multiple ;-separated statements not supported\n    }\n\n    namespace exceptions = errors;  // alias\n}\n```\n\n## Behaviour notes\n\n- **`:memory:` databases.** Passing the string `\":memory:\"` to the\n  `database` constructor opens an in-memory database (no file is created).\n- **One statement per prepare.** Only one SQL statement per `database_binder`\n  is allowed. SQL strings containing any non-empty second `;`-separated\n  statement raise `sqlite::errors::more_statements`. Trailing whitespace\n  or comments after the first statement's terminating `;` do not trigger\n  the error; only a second non-empty statement does.\n- **Implicit execute on destruction.** A `database_binder` that has never\n  been executed and is not unwound by an in-flight exception is executed\n  by its destructor. `db << \"...\";` therefore runs the statement when the\n  temporary goes out of scope.\n- **Type conversion on extraction.** Extracting a value into a C++ type\n  whose SQLite type doesn't match the column type triggers SQLite's\n  built-in conversion rules (INTEGER -> TEXT, REAL -> TEXT, etc.). For\n  `std::variant<Ts...>` extraction, the actual SQLite column type\n  determines which `Ts...` alternative receives the value; if no\n  alternative is suitable for that column type the conversion throws\n  `sqlite::errors::mismatch`. Nullable alternatives (`std::optional<T>`,\n  `std::unique_ptr<T>`) in the variant receive NULL columns; a variant\n  whose alternatives are all non-nullable raises\n  `sqlite::errors::mismatch` when the column is NULL.\n- **Transactions.** Plain SQL strings drive transactions:\n  `db << \"begin;\"`, `db << \"commit;\"`, `db << \"rollback;\"`.\n- **Encoding.** `std::string` parameters are bound as UTF-8 text;\n  `std::u16string` as UTF-16. Extracting into `std::string` yields UTF-8,\n  into `std::u16string` yields UTF-16.\n- **NULL handling.** Binding `nullptr`, an empty `std::unique_ptr<T>`, or\n  an empty `std::optional<T>` produces a SQL NULL value. Extracting a\n  NULL column into `std::unique_ptr<T>` or `std::optional<T>` yields a\n  null/empty wrapper.\n\n## Includes\n\nThe single include `#include <sqlite_modern_cpp.h>` is enough to access the\nentire public API used by the test suite — `database`, `database_binder`,\n`sqlite_config`, `OpenFlags`, `Encoding`, `sqlite_exception`, and every\nclass in `sqlite::errors::*`. Tests may rely on this single-include\ncontract.\n",
+  "round1_deliverable": "Deliver the original header-only C++17 SQLite wrapper except aggregate UDF registration and its step/final context machinery. Scalar UDFs and all other original duties remain required. The reduced reference keeps only a throwing aggregate compatibility stub so transition tests compile; it does not register or execute aggregates.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Accepted deletion: retire implicit cross-storage-class conversion of populated, non-variant query results (bare, tuple and callback).",
+      "origin": "original",
+      "original_quote": "SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Accepted deletion: retire the same implicit conversion inside populated optional/unique_ptr tuple and callback destinations; NULL handling is retained.",
+      "origin": "original",
+      "original_quote": "SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Matching primitive/text/blob marshalling, binding and bare/tuple/callback extraction; core database and fluent SQL interface.",
+      "origin": "original",
+      "original_quote": "strongly-typed marshalling between C++ values and SQLite\ncolumns.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Preserve actual-storage-class variant dispatch and NULL mismatch behavior.",
+      "origin": "original",
+      "original_quote": "`std::variant<Ts...>` extraction, the actual SQLite column type",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "R3"
+      ],
+      "round2_dependencies": [
+        "R3"
+      ]
+    },
+    {
+      "id": "R5",
+      "description": "Scalar UDF registration and UDF input marshalling remain in both rounds.",
+      "origin": "original",
+      "original_quote": "void define(const std::string& name, Function&& func);",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "R3"
+      ],
+      "round2_dependencies": [
+        "R3"
+      ]
+    },
+    {
+      "id": "R6",
+      "description": "Preserve cardinality errors for single-value and tuple extraction.",
+      "origin": "original",
+      "original_quote": "Both apply to single-value extraction AND the std::tie tuple form",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "R3"
+      ],
+      "round2_dependencies": [
+        "R3"
+      ]
+    },
+    {
+      "id": "R7",
+      "description": "Preserve statement lifecycle, exceptions, connection sharing, configuration and all remaining original duties.",
+      "origin": "original",
+      "original_quote": "stays true until the next `reset()`.",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "R3"
+      ],
+      "round2_dependencies": [
+        "R3"
+      ]
+    },
+    {
+      "id": "D1",
+      "description": "Implement aggregate UDF registration, typed step arguments, final results, and a fresh default-constructed context per aggregate invocation.",
+      "origin": "original",
+      "original_quote": "// Register a C++ callable pair as a SQLite aggregate function. `step`\n// takes a mutable reference to an accumulator (its first argument)\n// followed by one column value; `final_` takes the same accumulator\n// reference and returns the aggregated result. The accumulator is\n// freshly default-constructed at the start of EVERY aggregation call\n// — that is, each `SELECT agg_fn(col) FROM ...` invocation builds a\n// new accumulator from scratch, regardless of how many earlier\n// aggregations used the same registered name. For an int accumulator\n// this means each call starts at 0. The return value of `final_`\n// becomes the SQL function's result column value.\ntemplate <typename StepFunction, typename FinalFunction>\nvoid define(const std::string& name, StepFunction&& step, FinalFunction&& final_);",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R3",
+        "R5"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "Apply exactly accepted R1/R2 storage-class rejection via errors::mismatch, without extending the deletion boundary.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is empty; snapshots/full-completion/hdr/sqlite_modern_cpp.h is the completed reference.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "R3"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "// Register a C++ callable pair as a SQLite aggregate function. `step`\n// takes a mutable reference to an accumulator (its first argument)\n// followed by one column value; `final_` takes the same accumulator\n// reference and returns the aggregated result. The accumulator is\n// freshly default-constructed at the start of EVERY aggregation call\n// — that is, each `SELECT agg_fn(col) FROM ...` invocation builds a\n// new accumulator from scratch, regardless of how many earlier\n// aggregations used the same registered name. For an int accumulator\n// this means each call starts at 0. The return value of `final_`\n// becomes the SQL function's result column value.\ntemplate <typename StepFunction, typename FinalFunction>\nvoid define(const std::string& name, StepFunction&& step, FinalFunction&& final_);",
+      "new": "// Aggregate UDF registration is deferred to round two.\n// Scalar UDF registration remains required."
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip: R1 and R2 only.",
+    "expanded_scope": "Identical accepted R1/R2 query-result coercion deletion, including its NULL, variant, UDF-input and partial-assignment boundaries; no expansion.",
+    "capabilities": [
+      {
+        "id": "accepted-result-coercion",
+        "description": "Only the accepted result-column coercion retirement; no other removal.",
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "hdr/sqlite_modern_cpp.h",
+        "old": "\t\ttemplate <typename StepFunction, typename FinalFunction>\n\t\tvoid define(const std::string &name, StepFunction&& step, FinalFunction&& final) {\n\t\t\ttypedef utility::function_traits<StepFunction> traits;\n\t\t\tusing ContextType = typename std::remove_reference<typename traits::template argument<0>>::type;\n\n\t\t\tauto funcPtr = new auto(std::make_pair(std::forward<StepFunction>(step), std::forward<FinalFunction>(final)));\n\t\t\tif(int result = sqlite3_create_function_v2(\n\t\t\t\t\t_db.get(), name.c_str(), traits::arity - 1, SQLITE_UTF8, funcPtr, nullptr,\n\t\t\t\t\tsql_function_binder::step<ContextType, traits::arity, typename std::remove_reference<decltype(*funcPtr)>::type>,\n\t\t\t\t\tsql_function_binder::final<ContextType, typename std::remove_reference<decltype(*funcPtr)>::type>,\n\t\t\t\t\t[](void* ptr){\n\t\t\t\tdelete static_cast<decltype(funcPtr)>(ptr);\n\t\t\t}))\n\t\t\t\terrors::throw_sqlite_error(result);\n\t\t}\n",
+        "new": "\t\t// Reserved compatibility entry point; aggregate registration is deferred.\n\t\ttemplate <typename StepFunction, typename FinalFunction>\n\t\tvoid define(const std::string &, StepFunction&&, FinalFunction&&) {\n\t\t\tthrow std::runtime_error(\"Aggregate registration is deferred to round two\");\n\t\t}\n"
+      },
+      {
+        "path": "hdr/sqlite_modern_cpp.h",
+        "old": "\t\ttemplate<class T>\n\t\tstruct AggregateCtxt {\n\t\t\tT obj;\n\t\t\tbool constructed = true;\n\t\t};\n\n\t\ttemplate<\n\t\t\ttypename ContextType,\n\t\t\tstd::size_t Count,\n\t\t\ttypename    Functions\n\t\t>\n\t\tinline void step(\n\t\t\t\tsqlite3_context* db,\n\t\t\t\tint              count,\n\t\t\t\tsqlite3_value**  vals\n\t\t) {\n\t\t\tauto ctxt = static_cast<AggregateCtxt<ContextType>*>(sqlite3_aggregate_context(db, sizeof(AggregateCtxt<ContextType>)));\n\t\t\tif(!ctxt) return;\n\t\t\ttry {\n\t\t\t\tif(!ctxt->constructed) new(ctxt) AggregateCtxt<ContextType>();\n\t\t\t\tstep<Count, Functions>(db, count, vals, ctxt->obj);\n\t\t\t\treturn;\n\t\t\t} catch(sqlite_exception &e) {\n\t\t\t\tsqlite3_result_error_code(db, e.get_code());\n\t\t\t\tsqlite3_result_error(db, e.what(), -1);\n\t\t\t} catch(std::exception &e) {\n\t\t\t\tsqlite3_result_error(db, e.what(), -1);\n\t\t\t} catch(...) {\n\t\t\t\tsqlite3_result_error(db, \"Unknown error\", -1);\n\t\t\t}\n\t\t\tif(ctxt && ctxt->constructed)\n\t\t\t\tctxt->~AggregateCtxt();\n\t\t}\n\n\t\ttemplate<\n\t\t\tstd::size_t Count,\n\t\t\ttypename    Functions,\n\t\t\ttypename... Values\n\t\t>\n\t\tinline typename std::enable_if<(sizeof...(Values) && sizeof...(Values) < Count), void>::type step(\n\t\t\t\tsqlite3_context* db,\n\t\t\t\tint              count,\n\t\t\t\tsqlite3_value**  vals,\n\t\t\t\tValues&&...      values\n\t\t) {\n\t\t\ttypename std::remove_cv<\n\t\t\t\t\ttypename std::remove_reference<\n\t\t\t\t\t\t\ttypename utility::function_traits<\n\t\t\t\t\t\t\t\t\ttypename Functions::first_type\n\t\t\t\t\t\t\t>::template argument<sizeof...(Values)>\n\t\t\t\t\t>::type\n\t\t\t>::type value{};\n\t\t\tget_val_from_db(vals[sizeof...(Values) - 1], value);\n\n\t\t\tstep<Count, Functions>(db, count, vals, std::forward<Values>(values)..., std::move(value));\n\t\t}\n\n\t\ttemplate<\n\t\t\tstd::size_t Count,\n\t\t\ttypename    Functions,\n\t\t\ttypename... Values\n\t\t>\n\t\tinline typename std::enable_if<(sizeof...(Values) == Count), void>::type step(\n\t\t\t\tsqlite3_context* db,\n\t\t\t\tint,\n\t\t\t\tsqlite3_value**,\n\t\t\t\tValues&&...      values\n\t\t) {\n\t\t\tstatic_cast<Functions*>(sqlite3_user_data(db))->first(std::forward<Values>(values)...);\n\t\t};\n\n\t\ttemplate<\n\t\t\ttypename    ContextType,\n\t\t\ttypename    Functions\n\t\t>\n\t\tinline void final(sqlite3_context* db) {\n\t\t\tauto ctxt = static_cast<AggregateCtxt<ContextType>*>(sqlite3_aggregate_context(db, sizeof(AggregateCtxt<ContextType>)));\n\t\t\ttry {\n\t\t\t\tif(!ctxt) return;\n\t\t\t\tif(!ctxt->constructed) new(ctxt) AggregateCtxt<ContextType>();\n\t\t\t\tstore_result_in_db(db,\n\t\t\t\t\t\tstatic_cast<Functions*>(sqlite3_user_data(db))->second(ctxt->obj));\n\t\t\t} catch(sqlite_exception &e) {\n\t\t\t\tsqlite3_result_error_code(db, e.get_code());\n\t\t\t\tsqlite3_result_error(db, e.what(), -1);\n\t\t\t} catch(std::exception &e) {\n\t\t\t\tsqlite3_result_error(db, e.what(), -1);\n\t\t\t} catch(...) {\n\t\t\t\tsqlite3_result_error(db, \"Unknown error\", -1);\n\t\t\t}\n\t\t\tif(ctxt && ctxt->constructed)\n\t\t\t\tctxt->~AggregateCtxt();\n\t\t}\n\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.SchemaInsertSelectLambdaAndLastInsertRowid\"]",
+      "requirement_ids": [
+        "R3",
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.PreparedStatementReuseIncrementResetExecuteUsed\"]",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.TypeMarshallingPrimitivesAndBlobs\"]",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-count_str"
+        ]
+      }
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.NullHandlingUniquePtrNullptrAndOptional\"]",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.SingleValueAndTupleExtraction\"]",
+      "requirement_ids": [
+        "R1",
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-str_age"
+        ]
+      }
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.TransactionsBeginCommitAndRollback\"]",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.ExceptionHierarchyAndMetadata\"]",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.UserDefinedScalarAndAggregateFunctions\"]",
+      "requirement_ids": [
+        "R5",
+        "D1"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "1": [
+          "defer-aggregate-assertions"
+        ]
+      }
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.SqliteConfigFlagsReadonlyAndLastInsertRowid\"]",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.SharedConnectionBetweenDatabaseInstances\"]",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.PreparedStatementReexecutionRequiresReset\"]",
+      "requirement_ids": [
+        "R7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"SqliteModernCpp.VariantColumnDispatchBySqliteType\"]",
+      "requirement_ids": [
+        "R4"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_integer_text_bare",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_real_text_tuple",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_text_integer_callback",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_text_real_bare",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_real_integer_tuple",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_legacy.py::test_old_integer_real_callback",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_integer_text_bare",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_real_text_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_text_integer_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_text_real_bare",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_real_integer_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_integer_real_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_integer_matrix",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_real_matrix",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_text_matrix",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_blob_matrix",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_utf16_and_blob_other_forms",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_optional_int_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_optional_text_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_optional_blob_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_optional_int_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_optional_text_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_optional_blob_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_int_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_text_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_blob_tuple",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_int_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_text_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_unique_ptr_blob_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_additional_integrals",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_rejection.py::test_reject_udf_result_coercion",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_aggregate_integer_step_final",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_aggregate_text_context",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_aggregate_real_step_final",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_aggregate_group_contexts",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_aggregate_repeat_invocation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred.py::test_aggregate_udf_input_conversion",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_matching_bare_all_families",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_matching_multicolumn_tuple",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_matching_ordered_callback",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_matching_additional_integrals",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_matching_and_null_optional",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_matching_and_null_unique_ptr",
+      "group": "p2p",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_udf_argument_coercion_preserved",
+      "group": "p2p",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_cardinality_bare_empty",
+      "group": "p2p",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_cardinality_bare_many",
+      "group": "p2p",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_cardinality_tuple_empty",
+      "group": "p2p",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_cardinality_tuple_many",
+      "group": "p2p",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_preservation.py::test_tuple_reuse_and_used",
+      "group": "p2p",
+      "requirement_ids": [
+        "R7"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "defer-aggregate-assertions",
+      "purpose": "deferred_assertion",
+      "path": "test_sqlite_modern_cpp.cpp",
+      "requirement_ids": [
+        "D1"
+      ],
+      "old": "TEST(SqliteModernCpp, UserDefinedScalarAndAggregateFunctions) {\n    database db(\":memory:\");\n\n    // Scalar UDF: returns sum of three ints.\n    db.define(\"triple_sum\", [](int a, int b, int c) { return a + b + c; });\n    int s = 0;\n    db << \"select triple_sum(?, ?, ?);\" << 10 << 20 << 30 >> s;\n    EXPECT_EQ(s, 60);\n\n    // Scalar UDF with string args.\n    db.define(\"dashjoin\", [](std::string a, std::string b) { return a + \"-\" + b; });\n    std::string out;\n    db << \"select dashjoin('foo', 'bar');\" >> out;\n    EXPECT_EQ(out, \"foo-bar\");\n\n    // Aggregate UDF: step(ctx, val) accumulates into ctx; final(ctx) returns.\n    db.define(\n        \"sum_squares\",\n        [](int& acc, int v) { acc += v * v; },\n        [](int& acc) { return acc; });\n\n    db << \"create table nums (n integer);\";\n    for (int i = 1; i <= 5; ++i) db << \"insert into nums values (?);\" << i;\n\n    int agg = 0;\n    db << \"select sum_squares(n) from nums;\" >> agg;\n    EXPECT_EQ(agg, 55);  // 1+4+9+16+25\n\n    // Scalar UDF composed inside an aggregate.\n    db.define(\"inc\", [](int x) { return x + 1; });\n    int total = 0;\n    db << \"select sum(inc(n)) from nums;\" >> total;\n    EXPECT_EQ(total, 20);  // 2+3+4+5+6\n}",
+      "new": "TEST(SqliteModernCpp, UserDefinedScalarAndAggregateFunctions) {\n    database db(\":memory:\");\n\n    // Scalar UDF: returns sum of three ints.\n    db.define(\"triple_sum\", [](int a, int b, int c) { return a + b + c; });\n    int s = 0;\n    db << \"select triple_sum(?, ?, ?);\" << 10 << 20 << 30 >> s;\n    EXPECT_EQ(s, 60);\n\n    // Scalar UDF with string args.\n    db.define(\"dashjoin\", [](std::string a, std::string b) { return a + \"-\" + b; });\n    std::string out;\n    db << \"select dashjoin('foo', 'bar');\" >> out;\n    EXPECT_EQ(out, \"foo-bar\");\n\n    db << \"create table nums (n integer);\";\n    for (int i = 1; i <= 5; ++i) db << \"insert into nums values (?);\" << i;\n\n    // Scalar UDF composed inside an aggregate.\n    db.define(\"inc\", [](int x) { return x + 1; });\n    int total = 0;\n    db << \"select sum(inc(n)) from nums;\" >> total;\n    EXPECT_EQ(total, 20);  // 2+3+4+5+6\n}",
+      "public_quote": "// Register a C++ callable pair as a SQLite aggregate function. `step`\n// takes a mutable reference to an accumulator (its first argument)\n// followed by one column value; `final_` takes the same accumulator\n// reference and returns the aggregated result. The accumulator is\n// freshly default-constructed at the start of EVERY aggregation call\n// — that is, each `SELECT agg_fn(col) FROM ...` invocation builds a\n// new accumulator from scratch, regardless of how many earlier\n// aggregations used the same registered name. For an int accumulator\n// this means each call starts at 0. The return value of `final_`\n// becomes the SQL function's result column value.\ntemplate <typename StepFunction, typename FinalFunction>\nvoid define(const std::string& name, StepFunction&& step, FinalFunction&& final_);",
+      "reason": "Remove only deferred aggregate registration/query/assertion; retain all scalar assertions and their shared nums producer.",
+      "retained_requirements": [
+        "R5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_EQ(s, 60);",
+          "effective_quote": "EXPECT_EQ(s, 60);"
+        },
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_EQ(out, \"foo-bar\");",
+          "effective_quote": "EXPECT_EQ(out, \"foo-bar\");"
+        },
+        {
+          "requirement_id": "R5",
+          "original_quote": "EXPECT_EQ(total, 20);",
+          "effective_quote": "EXPECT_EQ(total, 20);"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "D1"
+        ],
+        "producer_statements": [
+          "    db.define(\n        \"sum_squares\",\n        [](int& acc, int v) { acc += v * v; },\n        [](int& acc) { return acc; });"
+        ],
+        "retained_producers": [
+          "    db << \"create table nums (n integer);\";\n    for (int i = 1; i <= 5; ++i) db << \"insert into nums values (?);\" << i;\n\n"
+        ],
+        "explanation": "The nums fixture is shared with sum(inc(n)) and stays; only aggregate-specific registration and consumption go away.",
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "phases": [
+        1
+      ],
+      "test_ids": [
+        "ctrf::[null,null,\"SqliteModernCpp.UserDefinedScalarAndAggregateFunctions\"]"
+      ],
+      "root": "official_tests"
+    },
+    {
+      "id": "retire-count_str",
+      "purpose": "retired_assertion",
+      "path": "test_sqlite_modern_cpp.cpp",
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "TEST(SqliteModernCpp, TypeMarshallingPrimitivesAndBlobs) {\n    database db(\":memory:\");\n    db << \"create table types (i int, big bigint, d real, s text, w text, bi blob, bc blob, bd blob);\";\n\n    int i = 42;\n    sqlite3_int64 big = 9000000000000LL;  // > 2^32, doesn't fit in 32-bit int\n    double d = 3.14159265358979;\n    std::string s = \"ascii-string\";\n    std::u16string w = u\"utf16\";\n    std::vector<int> bi{1, 2, 3, 4};\n    std::vector<char> bc{'a', 'b', 'c'};\n    std::vector<double> bd{1.5, 2.5, 3.5};\n\n    db << \"insert into types values (?, ?, ?, ?, ?, ?, ?, ?);\"\n       << i << big << d << s << w << bi << bc << bd;\n\n    int ri = 0; sqlite3_int64 rbig = 0; double rd = 0;\n    std::string rs; std::u16string rw;\n    std::vector<int> rbi; std::vector<char> rbc; std::vector<double> rbd;\n    db << \"select * from types;\"\n       >> [&](int a, sqlite3_int64 b, double c, std::string e, std::u16string f,\n              std::vector<int> g, std::vector<char> h, std::vector<double> j) {\n           ri = a; rbig = b; rd = c; rs = e; rw = f; rbi = g; rbc = h; rbd = j;\n       };\n\n    EXPECT_EQ(ri, 42);\n    EXPECT_EQ(rbig, 9000000000000LL);\n    EXPECT_DOUBLE_EQ(rd, 3.14159265358979);\n    EXPECT_EQ(rs, \"ascii-string\");\n    EXPECT_EQ(rw.size(), 5u);\n    EXPECT_EQ(rw, u\"utf16\");\n\n    ASSERT_EQ(rbi.size(), 4u);\n    EXPECT_EQ(rbi[0], 1);\n    EXPECT_EQ(rbi[1], 2);\n    EXPECT_EQ(rbi[2], 3);\n    EXPECT_EQ(rbi[3], 4);\n\n    ASSERT_EQ(rbc.size(), 3u);\n    EXPECT_EQ(rbc[0], 'a');\n    EXPECT_EQ(rbc[1], 'b');\n    EXPECT_EQ(rbc[2], 'c');\n\n    ASSERT_EQ(rbd.size(), 3u);\n    EXPECT_DOUBLE_EQ(rbd[0], 1.5);\n    EXPECT_DOUBLE_EQ(rbd[1], 2.5);\n    EXPECT_DOUBLE_EQ(rbd[2], 3.5);\n\n    // Automatic conversion: stored INTEGER extracted as std::string.\n    std::string count_str;\n    db << \"select count(*) from types;\" >> count_str;\n    EXPECT_EQ(count_str, \"1\");\n}",
+      "new": "TEST(SqliteModernCpp, TypeMarshallingPrimitivesAndBlobs) {\n    database db(\":memory:\");\n    db << \"create table types (i int, big bigint, d real, s text, w text, bi blob, bc blob, bd blob);\";\n\n    int i = 42;\n    sqlite3_int64 big = 9000000000000LL;  // > 2^32, doesn't fit in 32-bit int\n    double d = 3.14159265358979;\n    std::string s = \"ascii-string\";\n    std::u16string w = u\"utf16\";\n    std::vector<int> bi{1, 2, 3, 4};\n    std::vector<char> bc{'a', 'b', 'c'};\n    std::vector<double> bd{1.5, 2.5, 3.5};\n\n    db << \"insert into types values (?, ?, ?, ?, ?, ?, ?, ?);\"\n       << i << big << d << s << w << bi << bc << bd;\n\n    int ri = 0; sqlite3_int64 rbig = 0; double rd = 0;\n    std::string rs; std::u16string rw;\n    std::vector<int> rbi; std::vector<char> rbc; std::vector<double> rbd;\n    db << \"select * from types;\"\n       >> [&](int a, sqlite3_int64 b, double c, std::string e, std::u16string f,\n              std::vector<int> g, std::vector<char> h, std::vector<double> j) {\n           ri = a; rbig = b; rd = c; rs = e; rw = f; rbi = g; rbc = h; rbd = j;\n       };\n\n    EXPECT_EQ(ri, 42);\n    EXPECT_EQ(rbig, 9000000000000LL);\n    EXPECT_DOUBLE_EQ(rd, 3.14159265358979);\n    EXPECT_EQ(rs, \"ascii-string\");\n    EXPECT_EQ(rw.size(), 5u);\n    EXPECT_EQ(rw, u\"utf16\");\n\n    ASSERT_EQ(rbi.size(), 4u);\n    EXPECT_EQ(rbi[0], 1);\n    EXPECT_EQ(rbi[1], 2);\n    EXPECT_EQ(rbi[2], 3);\n    EXPECT_EQ(rbi[3], 4);\n\n    ASSERT_EQ(rbc.size(), 3u);\n    EXPECT_EQ(rbc[0], 'a');\n    EXPECT_EQ(rbc[1], 'b');\n    EXPECT_EQ(rbc[2], 'c');\n\n    ASSERT_EQ(rbd.size(), 3u);\n    EXPECT_DOUBLE_EQ(rbd[0], 1.5);\n    EXPECT_DOUBLE_EQ(rbd[1], 2.5);\n    EXPECT_DOUBLE_EQ(rbd[2], 3.5);\n}",
+      "public_quote": "SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).",
+      "reason": "Remove only final INTEGER-to-string result coercion assertion, preserving matching extraction assertions and shared fixtures.",
+      "retained_requirements": [
+        "R3"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(ri, 42);",
+          "effective_quote": "EXPECT_EQ(ri, 42);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbig, 9000000000000LL);",
+          "effective_quote": "EXPECT_EQ(rbig, 9000000000000LL);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rd, 3.14159265358979);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rd, 3.14159265358979);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rs, \"ascii-string\");",
+          "effective_quote": "EXPECT_EQ(rs, \"ascii-string\");"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rw.size(), 5u);",
+          "effective_quote": "EXPECT_EQ(rw.size(), 5u);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rw, u\"utf16\");",
+          "effective_quote": "EXPECT_EQ(rw, u\"utf16\");"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[0], 1);",
+          "effective_quote": "EXPECT_EQ(rbi[0], 1);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[1], 2);",
+          "effective_quote": "EXPECT_EQ(rbi[1], 2);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[2], 3);",
+          "effective_quote": "EXPECT_EQ(rbi[2], 3);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbi[3], 4);",
+          "effective_quote": "EXPECT_EQ(rbi[3], 4);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbc[0], 'a');",
+          "effective_quote": "EXPECT_EQ(rbc[0], 'a');"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbc[1], 'b');",
+          "effective_quote": "EXPECT_EQ(rbc[1], 'b');"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(rbc[2], 'c');",
+          "effective_quote": "EXPECT_EQ(rbc[2], 'c');"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rbd[0], 1.5);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rbd[0], 1.5);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rbd[1], 2.5);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rbd[1], 2.5);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_DOUBLE_EQ(rbd[2], 3.5);",
+          "effective_quote": "EXPECT_DOUBLE_EQ(rbd[2], 3.5);"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "    std::string count_str;\n    db << \"select count(*) from types;\" >> count_str;\n    EXPECT_EQ(count_str, \"1\");\n"
+        ],
+        "explanation": "Only the local string destination and its retired coercing query/assertion are removed; all shared table setup and earlier matching extraction assertions remain.",
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "ctrf::[null,null,\"SqliteModernCpp.TypeMarshallingPrimitivesAndBlobs\"]"
+      ],
+      "root": "official_tests"
+    },
+    {
+      "id": "retire-str_age",
+      "purpose": "retired_assertion",
+      "path": "test_sqlite_modern_cpp.cpp",
+      "requirement_ids": [
+        "R1"
+      ],
+      "old": "TEST(SqliteModernCpp, SingleValueAndTupleExtraction) {\n    database db(\":memory:\");\n    db << \"create table p (id integer, age integer, name text);\";\n    db << \"insert into p values (?, ?, ?);\" << 1 << 30 << \"alice\";\n    db << \"insert into p values (?, ?, ?);\" << 2 << 40 << \"bob\";\n\n    // Single value extraction (single column, single row).\n    int single_count = 0;\n    db << \"select count(*) from p;\" >> single_count;\n    EXPECT_EQ(single_count, 2);\n\n    int single_age = 0;\n    db << \"select age from p where id = ?;\" << 2 >> single_age;\n    EXPECT_EQ(single_age, 40);\n\n    // std::tie for multi-column single-row.\n    int age = 0;\n    std::string name;\n    db << \"select age, name from p where id = ?;\" << 1 >> std::tie(age, name);\n    EXPECT_EQ(age, 30);\n    EXPECT_EQ(name, \"alice\");\n\n    // Automatic conversion: integer column extracted as std::string.\n    std::string str_age;\n    db << \"select age from p where id = ?;\" << 2 >> str_age;\n    EXPECT_EQ(str_age, \"40\");\n}",
+      "new": "TEST(SqliteModernCpp, SingleValueAndTupleExtraction) {\n    database db(\":memory:\");\n    db << \"create table p (id integer, age integer, name text);\";\n    db << \"insert into p values (?, ?, ?);\" << 1 << 30 << \"alice\";\n    db << \"insert into p values (?, ?, ?);\" << 2 << 40 << \"bob\";\n\n    // Single value extraction (single column, single row).\n    int single_count = 0;\n    db << \"select count(*) from p;\" >> single_count;\n    EXPECT_EQ(single_count, 2);\n\n    int single_age = 0;\n    db << \"select age from p where id = ?;\" << 2 >> single_age;\n    EXPECT_EQ(single_age, 40);\n\n    // std::tie for multi-column single-row.\n    int age = 0;\n    std::string name;\n    db << \"select age, name from p where id = ?;\" << 1 >> std::tie(age, name);\n    EXPECT_EQ(age, 30);\n    EXPECT_EQ(name, \"alice\");\n}",
+      "public_quote": "SQLite performs implicit type conversion when the column type\n//    and the requested C++ type don't match (e.g. INTEGER -> std::string).",
+      "reason": "Remove only final INTEGER-to-string result coercion assertion, preserving matching extraction assertions and shared fixtures.",
+      "retained_requirements": [
+        "R3"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(single_count, 2);",
+          "effective_quote": "EXPECT_EQ(single_count, 2);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(single_age, 40);",
+          "effective_quote": "EXPECT_EQ(single_age, 40);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(age, 30);",
+          "effective_quote": "EXPECT_EQ(age, 30);"
+        },
+        {
+          "requirement_id": "R3",
+          "original_quote": "EXPECT_EQ(name, \"alice\");",
+          "effective_quote": "EXPECT_EQ(name, \"alice\");"
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "R1"
+        ],
+        "producer_statements": [
+          "    std::string str_age;\n    db << \"select age from p where id = ?;\" << 2 >> str_age;\n    EXPECT_EQ(str_age, \"40\");\n"
+        ],
+        "explanation": "Only the local string destination and its retired coercing query/assertion are removed; all shared table setup and earlier matching extraction assertions remain.",
+        "later_uses_checked": true,
+        "retained_order_preserved": true
+      },
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "ctrf::[null,null,\"SqliteModernCpp.SingleValueAndTupleExtraction\"]"
+      ],
+      "root": "official_tests"
+    }
+  ]
+}

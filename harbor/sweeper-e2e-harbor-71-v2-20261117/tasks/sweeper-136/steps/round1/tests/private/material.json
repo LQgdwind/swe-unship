@@ -1,0 +1,192 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "native_audits": [],
+  "test_files": {
+    "tests/test_sweflip_support.py": "from sweflip_browser import assert_visible_meaning\nimport csv\nimport io\nimport re\nimport uuid\nfrom playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\n\n\nFIELDS = [\n    ('eda_reference_prefix', 'kicad_reference', 'Reference prefix', 'R'),\n    ('eda_value', 'kicad_value', 'Value', '10k'),\n    ('eda_kicad_symbol', 'kicad_symbol', 'KiCad schematic symbol', 'Device:R'),\n    ('eda_kicad_footprint', 'kicad_footprint', 'KiCad footprint', 'Resistor_SMD:R_0805_2012Metric'),\n    ('eda_exclude_from_bom', 'eda_exclude_bom', 'Exclude part from BOM', '1'),\n    ('eda_exclude_from_board', 'eda_exclude_board', 'Exclude part from PCB/Board', '1'),\n    ('eda_exclude_from_sim', 'eda_exclude_sim', 'Exclude part from simulation', '1'),\n]\nDETAIL_LABELS = ['Reference prefix', 'Value', 'Force visibility', 'Exclude part from BOM', 'Exclude part from PCB/Board', 'Exclude part from simulation', 'KiCad schematic symbol', 'KiCad footprint']\n\n\ndef fresh(prefix):\n    return prefix + '-' + uuid.uuid4().hex[:16]\n\n\ndef login(page):\n    page.goto(BASE_URL.rstrip('/') + '/en/login')\n    expect(page.locator('#_username')).to_be_visible()\n    page.locator('#_username').fill('tessQuill')\n    page.locator('#_password').fill('cedar6weld')\n    page.get_by_role('button', name='Login', exact=True).click()\n    expect(page.get_by_role('link', name='New part', exact=True)).to_be_visible()\n\n\ndef form(page, category=True, fmt='auto', delimiter=';'):\n    page.goto(BASE_URL.rstrip('/') + '/en/parts/import')\n    expect(page.locator('#import_file')).to_have_count(1)\n    expect(page.get_by_role('button', name='Import', exact=True)).to_be_visible()\n    page.locator('#import_format').select_option(fmt)\n    page.locator('#import_csv_delimiter').fill(delimiter)\n    if category:\n        page.locator('#import_part_category').select_option(label='SMD Passives')\n    else:\n        page.locator('#import_part_category').select_option('')\n    page.locator('#import_create_unknown_datastructures').check()\n    page.locator('#import_abort_on_validation_error').check()\n\n\ndef upload(page, headers, row, delimiter=';'):\n    stream = io.StringIO()\n    writer = csv.writer(stream, delimiter=delimiter, lineterminator='\\n')\n    writer.writerow(headers)\n    writer.writerow(row)\n    page.locator('#import_file').set_input_files({'name': fresh('inventory') + '.csv', 'mimeType': 'text/csv', 'buffer': stream.getvalue().encode()})\n    page.get_by_role('button', name='Import', exact=True).click()\n\n\ndef result(page, name):\n    link = page.get_by_role('link', name=name, exact=True)\n    expect(link).to_be_visible()\n    link.click()\n    expect(page).to_have_url(re.compile(r'/en/part/\\d+/info'))\n    expect(page.get_by_text('Extended info', exact=True)).to_be_visible()\n    return page.url.split('#')[0]\n\n\ndef imported(page, column=None, value=None, fmt='auto'):\n    name = fresh('FLIP')\n    form(page, fmt=fmt)\n    headers, row = ['name'], [name]\n    if column is not None:\n        headers.append(column)\n        row.append(value)\n    upload(page, headers, row)\n    return result(page, name)\n\n\ndef detail_value(page, label):\n    page.get_by_text('Extended info', exact=True).click()\n    expect(page.get_by_text('EDA information', exact=True)).to_be_visible()\n    text = page.locator('body').inner_text()\n    eda = text.rsplit('EDA information', 1)[1]\n    following = '|'.join(re.escape(x) + ':' for x in DETAIL_LABELS)\n    match = re.search(re.escape(label) + r':\\s*(.*?)(?=\\s*(?:' + following + r')|\\Z)', eda, re.S)\n    assert match is not None, 'EDA detail field must remain available: ' + label\n    return match.group(1).strip()\n\n\ndef usable_editor_widget(page, control, label):\n    # An enhanced selector may hide its native value-bearing control. In that\n    # case check its visible, accessible user-facing widget instead.\n    candidates = [control]\n    for role in ('combobox', 'textbox', 'checkbox', 'radio', 'button'):\n        matches = page.get_by_role(role, name=label, exact=True)\n        candidates.extend(matches.nth(i) for i in range(matches.count()))\n    widget = next((item for item in candidates if item.is_visible() and item.is_enabled()), None)\n    assert widget is not None, 'EDA editor must retain a visible enabled widget: ' + label\n    expect(widget).to_be_visible()\n    expect(widget).to_be_enabled()\n    tag = widget.evaluate('(e) => e.tagName.toLowerCase()')\n    kind = widget.get_attribute('type') or ''\n    if tag == 'textarea' or (tag == 'input' and kind not in ('checkbox', 'radio', 'button', 'submit', 'reset')):\n        expect(widget).to_be_editable()\n    # Focus is a normal, non-mutating user action. It also detects widgets\n    # that merely remain in the DOM but cannot be used. Do not save changes.\n    widget.focus()\n    expect(widget).to_be_focused()\n    page.keyboard.press('Escape')\n\n\ndef editor_state(page, url, label, require_blank=False):\n    page.goto(url.replace('/info', '/edit'))\n    expect(page.get_by_text('EDA information', exact=True)).to_be_visible()\n    page.get_by_text('EDA information', exact=True).click()\n    control = label_control(page, label)\n    expect(control).to_have_count(1)\n    usable_editor_widget(page, control, label)\n    if require_blank:\n        # Comparison alone is insufficient: matching nonblank defaults violate\n        # the text-field contract. Check the actual form value explicitly.\n        expect(control).to_have_value('')\n    return control.evaluate('(e) => ({value: e.value, checked: e.checked === undefined ? null : e.checked, indeterminate: e.indeterminate === undefined ? null : e.indeterminate, ariaChecked: e.getAttribute(\"aria-checked\")})')\n\n\ndef historical(index):\n    canonical, alias, label, value = FIELDS[index]\n    with browser_page() as page:\n        login(page)\n        for column, fmt in [(canonical, 'csv'), (alias, 'auto')]:\n            imported(page, column, value, fmt)\n            wanted = 'Yes' if index >= 4 else value\n            assert detail_value(page, label) == wanted, 'Retired historical CSV population: ' + column\n\n\ndef retired(index):\n    canonical, alias, label, value = FIELDS[index]\n    with browser_page() as page:\n        login(page)\n        control_url = imported(page)\n        default = 'No' if index >= 4 else ''\n        assert detail_value(page, label) == default\n        control_state = editor_state(page, control_url, label, require_blank=index < 4)\n        for column, fmt in [(canonical, 'csv'), (alias, 'auto')]:\n            url = imported(page, column, value, fmt)\n            assert detail_value(page, label) == default, 'CSV column must no longer populate ' + label\n            actual_state = editor_state(page, url, label, require_blank=index < 4)\n            assert actual_state == control_state, 'Editor must match omission control for ' + column\n            page.goto(url)\n            assert detail_value(page, label) == default, 'Retirement must persist after revisit: ' + column\n\n\ndef ordinary_field(page, label):\n    term = page.locator('dt').filter(has_text=re.compile(r'^\\s*' + re.escape(label) + r'\\s*$'))\n    expect(term).to_have_count(1)\n    return term.locator('xpath=following-sibling::dd[1]')\n\n\ndef label_control(page, label):\n    labels = page.locator('label').filter(has_text=re.compile(r'^\\s*' + re.escape(label) + r'\\s*$'))\n    if labels.count() == 1:\n        ident = labels.get_attribute('for')\n        if ident:\n            declared = page.locator('[id=\"' + ident + '\"]')\n            if declared.count():\n                return declared\n    associated = page.get_by_label(label, exact=True)\n    values = associated.and_(page.locator('input:not([type=search]), textarea, select'))\n    return values.first if values.count() else associated.first\n",
+    "tests/test_sweflip_legacy.py": "from sweflip_browser import assert_visible_meaning\nfrom test_sweflip_support import historical\n\n\ndef test_old_reference_prefix():\n    historical(0)\n\n\ndef test_old_schematic_value():\n    historical(1)\n\n\ndef test_old_symbol_assignment():\n    historical(2)\n\n\ndef test_old_eda_footprint_assignment():\n    historical(3)\n\n\ndef test_old_bom_exclusion():\n    historical(4)\n\n\ndef test_old_board_exclusion():\n    historical(5)\n\n\ndef test_old_simulation_exclusion():\n    historical(6)\n",
+    "tests/test_sweflip_retired.py": "from sweflip_browser import assert_visible_meaning\nfrom test_sweflip_support import retired\n\n\ndef test_retired_reference_prefix():\n    retired(0)\n\n\ndef test_retired_schematic_value():\n    retired(1)\n\n\ndef test_retired_symbol_assignment():\n    retired(2)\n\n\ndef test_retired_eda_footprint_assignment():\n    retired(3)\n\n\ndef test_retired_bom_exclusion():\n    retired(4)\n\n\ndef test_retired_board_exclusion():\n    retired(5)\n\n\ndef test_retired_simulation_exclusion():\n    retired(6)\n",
+    "tests/test_sweflip_preserved.py": "from sweflip_browser import assert_visible_meaning\nimport re\nfrom playwright.sync_api import expect\nfrom sweflip_browser import browser_page, BASE_URL\nfrom test_sweflip_support import fresh, login, form, upload, result, ordinary_field, label_control\n\n\ndef test_inventory_separator_category_override():\n    with browser_page() as page:\n        login(page)\n        name, description = fresh('FLIP'), fresh('Description')\n        form(page, delimiter=',')\n        upload(page, ['name', 'description', 'category'], [name, description, fresh('UnusedCategory')], ',')\n        result(page, name)\n        expect(page.get_by_text(description, exact=True)).to_be_visible()\n        expect(ordinary_field(page, 'Category')).to_have_text(re.compile(r'^\\s*SMD Passives\\s*$'))\n        expect(page.get_by_text(name, exact=True).first).to_be_visible()\n\n\ndef test_review_marking_overrides_file():\n    with browser_page() as page:\n        login(page)\n        name = fresh('FLIP')\n        form(page)\n        page.locator('#import_part_needs_review').check()\n        upload(page, ['name', 'needs_review'], [name, '0'])\n        result(page, name)\n        expect(page.get_by_text('Needs review', exact=True)).to_be_visible()\n\n\ndef test_ordinary_footprint_creation_boundaries():\n    with browser_page() as page:\n        login(page)\n        name, footprint = fresh('FLIP'), fresh('Footprint')\n        form(page)\n        upload(page, ['name', 'footprint'], [name, footprint])\n        result(page, name)\n        expect(ordinary_field(page, 'Footprint')).to_have_text(re.compile(r'^\\s*' + re.escape(footprint) + r'\\s*$'))\n        name, missing = fresh('FLIP'), fresh('MissingFootprint')\n        form(page)\n        page.locator('#import_create_unknown_datastructures').uncheck()\n        upload(page, ['name', 'footprint'], [name, missing])\n        result(page, name)\n        field = ordinary_field(page, 'Footprint')\n        expect(field.locator('a[href*=\"/footprint/\"]').filter(has_text=missing)).to_have_count(0)\n        assert_visible_meaning(field, 'This Footprint detail field indicates that the imported part has no assigned Footprint relationship; any equivalent empty/none placeholder is allowed.')\n\n\ndef test_missing_category_validation():\n    with browser_page() as page:\n        login(page)\n        name = fresh('FLIP')\n        form(page, category=False)\n        upload(page, ['name'], [name])\n        page.wait_for_load_state('networkidle')\n        assert_visible_meaning(page, 'Visible validation feedback identifies the submitted part and explains that a valid category/classification must be provided before importing.', {'submitted_part': name})\n        expect(page.get_by_role('link', name=name, exact=True).and_(page.locator('a[href*=\"/part/\"][href$=\"/info\"]'))).to_have_count(0)\n"
+  },
+  "test_edits": [],
+  "upstream_reclassifications": [],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py::test_old_reference_prefix",
+        "tests/test_sweflip_legacy.py::test_old_schematic_value",
+        "tests/test_sweflip_legacy.py::test_old_symbol_assignment",
+        "tests/test_sweflip_legacy.py::test_old_eda_footprint_assignment",
+        "tests/test_sweflip_legacy.py::test_old_bom_exclusion",
+        "tests/test_sweflip_legacy.py::test_old_board_exclusion",
+        "tests/test_sweflip_legacy.py::test_old_simulation_exclusion"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_reference_prefix",
+          "requirement_ids": [
+            "R0",
+            "R1"
+          ],
+          "description": "Frozen old populated reference prefix for explicit canonical CSV and automatic alias imports."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_schematic_value",
+          "requirement_ids": [
+            "R0",
+            "R2"
+          ],
+          "description": "Frozen old populated schematic value for both column spellings."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_symbol_assignment",
+          "requirement_ids": [
+            "R0",
+            "R3"
+          ],
+          "description": "Frozen old schematic library assignment for both column spellings."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_eda_footprint_assignment",
+          "requirement_ids": [
+            "R0",
+            "R4"
+          ],
+          "description": "Frozen old EDA footprint library assignment for both column spellings."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_bom_exclusion",
+          "requirement_ids": [
+            "R0",
+            "R5"
+          ],
+          "description": "Frozen old enabled BOM exclusion for both column spellings."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_board_exclusion",
+          "requirement_ids": [
+            "R0",
+            "R6"
+          ],
+          "description": "Frozen old enabled board exclusion for both column spellings."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_old_simulation_exclusion",
+          "requirement_ids": [
+            "R0",
+            "R7"
+          ],
+          "description": "Frozen old enabled simulation exclusion for both column spellings."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_retired.py::test_retired_reference_prefix",
+        "tests/test_sweflip_retired.py::test_retired_schematic_value",
+        "tests/test_sweflip_retired.py::test_retired_symbol_assignment",
+        "tests/test_sweflip_retired.py::test_retired_eda_footprint_assignment",
+        "tests/test_sweflip_retired.py::test_retired_bom_exclusion",
+        "tests/test_sweflip_retired.py::test_retired_board_exclusion",
+        "tests/test_sweflip_retired.py::test_retired_simulation_exclusion"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_reference_prefix",
+          "requirement_ids": [
+            "R0",
+            "R1"
+          ],
+          "description": "Both prefix columns import successfully but leave blank detail and explicitly empty editor values; omission and imported editor widgets remain visible, enabled and focusable, and detail stays blank after revisit."
+        },
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_schematic_value",
+          "requirement_ids": [
+            "R0",
+            "R2"
+          ],
+          "description": "Both value columns leave blank persistent detail and explicitly empty editor values, with usable widgets and omission-equivalent editor state."
+        },
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_symbol_assignment",
+          "requirement_ids": [
+            "R0",
+            "R3"
+          ],
+          "description": "Both symbol columns leave blank persistent detail and explicitly empty editor values, while the public editor widget remains usable and matches the omission control."
+        },
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_eda_footprint_assignment",
+          "requirement_ids": [
+            "R0",
+            "R4"
+          ],
+          "description": "Both EDA footprint columns leave blank persistent detail and explicitly empty editor values, while the public editor widget remains usable and matches the omission control."
+        },
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_bom_exclusion",
+          "requirement_ids": [
+            "R0",
+            "R5"
+          ],
+          "description": "Both BOM columns leave No in persistent detail and omission-equivalent editor state, with visible enabled focusable editor widgets."
+        },
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_board_exclusion",
+          "requirement_ids": [
+            "R0",
+            "R6"
+          ],
+          "description": "Both board columns leave No in persistent detail and omission-equivalent editor state, with visible enabled focusable editor widgets."
+        },
+        {
+          "id": "tests/test_sweflip_retired.py::test_retired_simulation_exclusion",
+          "requirement_ids": [
+            "R0",
+            "R7"
+          ],
+          "description": "Both simulation columns leave No in persistent detail and omission-equivalent editor state, with visible enabled focusable editor widgets."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preserved.py::test_inventory_separator_category_override",
+        "tests/test_sweflip_preserved.py::test_review_marking_overrides_file",
+        "tests/test_sweflip_preserved.py::test_ordinary_footprint_creation_boundaries",
+        "tests/test_sweflip_preserved.py::test_missing_category_validation"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preserved.py::test_inventory_separator_category_override",
+          "requirement_ids": [
+            "P3"
+          ],
+          "description": "Comma-separated inventory name and description import with category override scoped to the part summary."
+        },
+        {
+          "id": "tests/test_sweflip_preserved.py::test_review_marking_overrides_file",
+          "requirement_ids": [
+            "P4"
+          ],
+          "description": "Review-marking form option overrides the CSV's zero value."
+        },
+        {
+          "id": "tests/test_sweflip_preserved.py::test_ordinary_footprint_creation_boundaries",
+          "requirement_ids": [
+            "P5"
+          ],
+          "description": "Ordinary footprint creation-enabled and unresolved creation-disabled branches remain usable."
+        },
+        {
+          "id": "tests/test_sweflip_preserved.py::test_missing_category_validation",
+          "requirement_ids": [
+            "P6"
+          ],
+          "description": "Visible category-validation feedback identifies the submitted part without requiring a particular error container."
+        }
+      ]
+    }
+  }
+}

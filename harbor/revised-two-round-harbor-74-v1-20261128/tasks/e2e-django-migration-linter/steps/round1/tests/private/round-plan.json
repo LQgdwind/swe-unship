@@ -1,0 +1,713 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# django_migration_linter\n\nImplement **django_migration_linter**, a Django application that detects\n*backward-incompatible* database migrations. In a continuously-deployed,\nhighly-available service the database is migrated **before** the new code is\nrolled out, so for a short window the old code runs against the new schema. Many\nschema changes (dropping a column, adding a `NOT NULL` column without a default,\nrenaming things, …) break the old code during that window. This linter renders\neach migration to SQL (via Django's `sqlmigrate`), runs a set of **checks** over\nthat SQL, and reports each migration as OK, an error, a warning, or ignored.\n\nThe package is installed as a Django app (added to `INSTALLED_APPS`). It provides\na `lintmigrations` management command, overrides `makemigrations` to optionally\nlint freshly-generated migrations, and exposes a programmatic API.\n\n## What it looks like in use\n\nRunning the command over a Django project prints one line per migration and a\nsummary, and exits non-zero if anything is backward-incompatible:\n\n```\n$ python manage.py lintmigrations\n(app_add_not_null, 0001_initial)... OK\n(app_add_not_null, 0002_add_field)... ERR\n        NOT NULL constraint on columns\n(app_drop_table, 0002_delete_b)... ERR\n        DROPPING table\n(app_rename_table, 0002_rename)... ERR\n        RENAMING tables (table: app_rename_table_a)\n(app_data_migration, 0002_data)... WARNING\n        'forwards': RunPython data migration is not reversible\n(app_ignore, 0002_ignored)... IGNORE\n\n*** Summary ***\nValid migrations: 7/12\nErroneous migrations: 3/12\nMigrations with warnings: 1/12\nIgnored migrations: 1/12\n```\n\nThe same detection is available programmatically. The low-level engine takes a\nlist of SQL statements (as `sqlmigrate` emits them) and returns the issues found:\n\n```python\nfrom django_migration_linter.sql_analyser import (\n    analyse_sql_statements, PostgresqlAnalyser,\n)\n\nerrors, ignored, warnings = analyse_sql_statements(\n    PostgresqlAnalyser,\n    ['ALTER TABLE \"shop_order\" ADD COLUMN \"code\" varchar(20) NOT NULL;'],\n)\n# errors[0].code     == \"NOT_NULL\"\n# errors[0].message  == \"NOT NULL constraint on columns\"\n```\n\n…and the high-level `MigrationLinter` drives the whole pipeline (load migrations\n→ render to SQL → analyse → categorise → count), the way the command does:\n\n```python\nfrom django_migration_linter import MigrationLinter\n\nlinter = MigrationLinter(\"/path/to/django/project\", no_cache=True)\nlinter.lint_all_migrations()      # walks every project migration\nlinter.print_summary()\nif linter.has_errors:             # True when nb_erroneous > 0\n    raise SystemExit(1)\n```\n\nThe sections below specify each piece precisely.\n\n## Environment & dependencies\n\n- The environment is **fully offline** — there is **no network access**. Every dependency you need\n  is **already installed** in the image, so you must **not** run `pip install` or fetch anything\n  over the network (it would fail); just import the packages listed below.\n- Target **Python 3.13** and **Django 6.0** (both pre-installed). The grading environment runs\n  against Django 6.0, so target that API (e.g. management-command internals you override must match\n  Django 6.0).\n- The runtime dependencies available to import are: **Django 6.0** (with its own `asgiref` and\n  `sqlparse`), **`appdirs`** (a platform cache-directory helper, used for the default cache\n  location), and **`toml`** (a TOML reader for `pyproject.toml` configuration; the stdlib `tomllib`\n  is also available). Import only from these and the Python standard library.\n- Provide a `setup.sh` at the repo root that installs **your** package offline, e.g.\n  `pip install -e . --no-build-isolation`. The build backend (`setuptools`/`wheel`) is pre-baked and\n  pip runs with `--no-index`, so `--no-build-isolation` is required and no network is used. Ship a\n  `pyproject.toml`/`setup.py` that declares the package so the editable install succeeds.\n\n## Public import surface\n\nImplement these modules and importable names exactly (an importer relies on each\npath):\n\n- `django_migration_linter` re-exports `MigrationLinter`, `MessageType`, and\n  `IgnoreMigration`.\n- `django_migration_linter.sql_analyser` exports `BaseAnalyser`,\n  `SqliteAnalyser`, `MySqlAnalyser`, `PostgresqlAnalyser`,\n  `analyse_sql_statements`, and `get_sql_analyser_class`.\n- `django_migration_linter.management.commands.lintmigrations` and\n  `django_migration_linter.management.commands.makemigrations` provide the\n  management `Command`s, discoverable via Django once the app is installed.\n\nYou are free to organize any other internal modules/helpers however you like.\n\n## 1. The SQL analysers (`django_migration_linter.sql_analyser`)\n\nThe detection engine consumes a **list of SQL statement strings** (one element\nper statement, as produced by `sqlmigrate`) and produces issues.\n\n### `analyse_sql_statements(analyser_class, sql_statements, exclude_migration_tests=None)`\n\nInstantiates `analyser_class`, runs every check, and returns a 3-tuple of lists\n**`(errors, ignored, warnings)`**. Each element is an **issue object** with\nattributes:\n\n- `code` — the check's short code (e.g. `\"DROP_TABLE\"`).\n- `message` — the human-readable description (see the table below).\n- `table` — the table the offending statement concerns, or `None`.\n- `column` — the column, or `None`.\n\nA check whose code appears in `exclude_migration_tests` still fires, but its\nissue is routed to the **ignored** list instead of errors/warnings.\n\nEach check is either an **error** or a **warning**, and runs in one of two modes:\n\n- **per-statement** — the check is applied to each statement string\n  individually. `table`/`column` are extracted from that statement.\n- **per-transaction** — the check is applied once to the whole statement list\n  (so it can reason across statements). For per-transaction issues, `table` and\n  `column` are `None`.\n\n`table` is the first `TABLE \"<name>\"` found in the statement (quote characters\nmay be `\"`, `` ` `` or `'`, case-insensitive); `column` is the first\n`COLUMN \"<name>\"`. (Individual analysers may broaden this — see below.)\n\n### Checks (codes, messages, type)\n\nThese checks apply to **every** analyser (they are the base set):\n\n| code | message | type | mode |\n|------|---------|------|------|\n| `RENAME_TABLE` | `RENAMING tables` | error | per-statement |\n| `NOT_NULL` | `NOT NULL constraint on columns` | error | per-transaction |\n| `DROP_COLUMN` | `DROPPING columns` | error | per-statement |\n| `DROP_TABLE` | `DROPPING table` | error | per-statement |\n| `RENAME_COLUMN` | `RENAMING columns` | error | per-statement |\n| `ALTER_COLUMN` | `ALTERING columns (Could be backward compatible. You may ignore this migration.)` | error | per-statement |\n\nDetection semantics:\n\n- **`RENAME_TABLE`** — a statement containing `RENAME TABLE`, or matching\n  `ALTER TABLE … RENAME TO`.\n- **`DROP_TABLE`** — a statement that starts with `DROP TABLE`.\n- **`DROP_COLUMN`** — a statement containing `DROP COLUMN`.\n- **`RENAME_COLUMN`** — a statement matching `ALTER TABLE … RENAME COLUMN`, or\n  `ALTER TABLE … CHANGE` (the MySQL spelling).\n- **`ALTER_COLUMN`** — a statement matching `ALTER TABLE … ALTER COLUMN … TYPE`.\n- **`NOT_NULL`** — looks across the whole transaction. It fires when some\n  statement introduces a `NOT NULL` column **and** no default is set up for it.\n  Specifically: a `NOT NULL` occurrence counts unless it is part of a\n  `CREATE TABLE` / `CREATE INDEX` / `CREATE UNIQUE INDEX` statement, and unless\n  it is a `DROP NOT NULL` or an `IS NOT NULL` predicate. A default suppresses the\n  issue when the same transaction contains a column `DEFAULT <non-NULL>` next to\n  the `NOT NULL`, or a `SET DEFAULT` (other than `SET DEFAULT NULL`); however a\n  later `DROP DEFAULT` cancels that suppression.\n\n### `SqliteAnalyser`\n\nSQLite cannot `ALTER TABLE` for most changes; Django instead **rebuilds** the\ntable — create `new__<t>` (or `<t>__old`), copy rows, drop the original, then\n`ALTER TABLE new__<t> RENAME TO <t>`. The analyser must not mistake this dance\nfor a destructive change, while still catching genuine ones. It **replaces** the\nbase `RENAME_TABLE`, `DROP_TABLE`, and `NOT_NULL` checks with SQLite-aware ones:\n\n- **`RENAME_TABLE`** — `ALTER TABLE … RENAME TO`, but **not** when the statement\n  mentions `__old` or `new__` (those are rebuild steps).\n- **`DROP_TABLE`** (per-transaction) — some statement starts with `DROP TABLE`\n  **and** no statement starts with `CREATE TABLE` (a drop accompanied by a create\n  is a rebuild, not a real drop).\n- **`NOT_NULL`** (per-transaction) — some statement has a `NOT NULL` that is not\n  `NOT NULL PRIMARY` and not `NOT NULL DEFAULT`, **and** the transaction is a\n  rebuild (some `ALTER TABLE … RENAME TO` mentioning `__old`/`new__`). A bare\n  `ALTER TABLE … ADD COLUMN … NOT NULL` (not a rebuild) is therefore *not* flagged\n  by the SQLite analyser.\n\n`SqliteAnalyser` also resolves `table` from an `ON \"<name>\"` clause when no\n`TABLE \"<name>\"` is present.\n\n### `PostgresqlAnalyser`\n\nInherits all base checks and **adds** these **warnings** (per-transaction except\nwhere noted):\n\n| code | message | mode |\n|------|---------|------|\n| `CREATE_INDEX` | `CREATE INDEX locks table` | per-transaction |\n| `CREATE_INDEX_EXCLUSIVE` | `CREATE INDEX prolongs transaction, delaying lock release` | per-transaction |\n| `DROP_INDEX` | `DROP INDEX locks table` | per-statement |\n| `REINDEX` | `REINDEX locks table` | per-statement |\n\n- **`CREATE_INDEX`** — a `CREATE [UNIQUE] INDEX … ON <t> (` exists, the index is\n  **not** `CONCURRENTLY`, and `<t>` was **not** created earlier in the same\n  statement list.\n- **`CREATE_INDEX_EXCLUSIVE`** — the statement list opens with `BEGIN` and some\n  later statement is an `ALTER TABLE` (which takes an exclusive lock); in that\n  case a non-concurrent index creation is reported (this one *also* triggers\n  `CREATE_INDEX` when the index target was not created in the transaction).\n- **`DROP_INDEX`** — `DROP INDEX` not marked `CONCURRENTLY`.\n- **`REINDEX`** — a statement starting with `REINDEX`.\n\n### `MySqlAnalyser`\n\nInherits all base checks and **adds** one **error**: `ALTER_COLUMN` (message as\nabove) for a MySQL `ALTER TABLE … MODIFY …` column type change. It also resolves\n`column` from a `MODIFY \"<name>\"` clause.\n\n### `get_sql_analyser_class(database_vendor, analyser_string=None)`\n\n- If `analyser_string` is given, map it directly: `\"sqlite\"`, `\"mysql\"`,\n  `\"postgresql\"` → the corresponding class; anything else → `ValueError`\n  (`Unknown SQL analyser '<s>'. Known values: 'sqlite','mysql','postgresql'`).\n- Otherwise pick by substring of the vendor/engine string: `\"mysql\"`,\n  `\"postgre\"`, or `\"sqlite\"`. An unrecognized vendor → `ValueError`\n  (`Unsupported database vendor '<v>'. Try specifying an SQL analyser.`).\n\n## 2. The linter (`django_migration_linter.MigrationLinter`)\n\n`MigrationLinter(path=None, **options)` loads all project migrations (through\nDjango's migration loader) and lints them. Relevant constructor options\n(all optional):\n\n- `database` — DB alias (default Django's default); selects the analyser via the\n  engine, unless `analyser_string` overrides it.\n- `no_cache` / `cache_path` — caching (see §5).\n- `no_output` — suppress all printing.\n- `include_apps` / `exclude_apps` — only / never lint these app labels.\n- `ignore_name_contains` / `include_name_contains` — substring name filters.\n- `ignore_name` / `include_name` — exact migration-name filters.\n- `exclude_migration_tests` — check codes whose issues are downgraded to\n  *ignored* (passed through to the analysers and the data-migration checks).\n- `all_warnings_as_errors` — treat every warning as an error.\n- `warnings_as_errors_tests` — list of codes whose warnings become errors.\n- `ignore_initial_migrations` — skip migrations marked `initial`.\n- `only_applied_migrations` / `only_unapplied_migrations` — restrict by applied\n  state.\n- `analyser_string` — force a specific analyser (`\"sqlite\"`/`\"mysql\"`/`\"postgresql\"`).\n\n### `lint_all_migrations(app_label=None, migration_name=None, git_commit_id=None, migrations_file_path=None)`\n\nGathers the project's migrations (excluding Django's own contrib apps) and lints\neach. **Targeting** narrows *which migrations are linted at all*: with both\n`app_label` and `migration_name`, only that one migration is linted; with just\n`app_label`, only that app's migrations. **Filtering** options (the `include_*` /\n`exclude_*` / `ignore_*` / `only_*` options above, and the `IgnoreMigration`\noperation) instead mark a migration as **ignored** *after* it has been counted.\n\nConcretely: a migration excluded by *targeting* is never counted; a migration\nremoved by *filtering* is counted in the total but recorded as ignored.\n\n### Per-migration outcome and counters\n\nFor each linted migration, decide an outcome and update counters\n(`nb_total`, `nb_valid`, `nb_erroneous`, `nb_warnings`, `nb_ignored`):\n\n1. Increment `nb_total`.\n2. If the migration should be ignored (any filtering option matches, or it\n   contains an `IgnoreMigration` operation) → outcome **IGNORE**, `nb_ignored`.\n3. Otherwise render it to SQL and run the analysers, *and* run the\n   data-migration checks (§3). Combine the resulting errors/ignored/warnings,\n   then apply `all_warnings_as_errors` / `warnings_as_errors_tests`. Then:\n   - any errors → **ERROR**, `nb_erroneous`;\n   - else any warnings → **WARNING**, `nb_warnings`;\n   - else → **OK**, `nb_valid` (this includes the case where the only findings\n     were downgraded to *ignored* by `exclude_migration_tests`).\n\n`has_errors` is a property: `True` iff `nb_erroneous > 0`.\n\nWhen printing (unless `no_output`), each migration emits a line\n`(<app_label>, <name>)... <STATUS>` where `<STATUS>` is `OK`, `ERR`, `WARNING`,\n`IGNORE` (or the cached variants in §5), followed by each issue message indented\nby a tab; an error message additionally appends ` (table: <t>)` or\n` (table: <t>, column: <c>)` when those are known. `print_summary()` writes:\n\n```\n*** Summary ***\nValid migrations: <nb_valid>/<nb_total>\nErroneous migrations: <nb_erroneous>/<nb_total>\nMigrations with warnings: <nb_warnings>/<nb_total>\nIgnored migrations: <nb_ignored>/<nb_total>\n```\n\n### `analyse_data_migration(migration) -> (errors, ignored, warnings)`\n\nInspects a migration's `RunPython` / `RunSQL` operations (see §3) and returns the\nsame kind of 3-tuple of issue objects as the SQL analyser.\n\n## 3. Data-migration checks\n\nBesides the schema SQL, `RunPython` and `RunSQL` operations are inspected for\nthese issues (this is what `analyse_data_migration` returns, and it is folded into\neach migration's outcome by the linter). As with the\nSQL checks, a code listed in `exclude_migration_tests` routes its issue to\n*ignored*.\n\n| code | type | when |\n|------|------|------|\n| `RUNPYTHON_REVERSIBLE` | warning | a `RunPython` has no reverse code |\n| `RUNPYTHON_ARGS_NAMING_CONVENTION` | warning | the function's arguments are not exactly `(apps, schema_editor)` |\n| `RUNPYTHON_MODEL_IMPORT` | error | the function uses `<Model>.objects` without a corresponding `…get_model(…)` call (i.e. a directly-imported model) |\n| `RUNPYTHON_MODEL_VARIABLE_NAME` | warning | a model obtained via `get_model` is bound to a variable whose name differs from the model class named in the call |\n| `RUNSQL_REVERSIBLE` | warning | a `RunSQL` has no reverse SQL |\n\nA `RunSQL`'s forward (and reverse, when present) SQL is additionally run through\nthe SQL analysers, so e.g. a `RunSQL(\"DROP TABLE …\")` yields a `DROP_TABLE` error.\n\nMessage formats (the function name is `RunPython.code.__name__`):\n\n- `RUNPYTHON_REVERSIBLE`: `'<fn>': RunPython data migration is not reversible`\n- `RUNPYTHON_ARGS_NAMING_CONVENTION`: `'<fn>': By convention, RunPython names the two arguments: apps, schema_editor`\n- `RUNPYTHON_MODEL_IMPORT`: `'<fn>': Could not find an 'apps.get_model(\"...\", \"<Model>\")' call. Importing the model directly is incorrect for data migrations.`\n- `RUNPYTHON_MODEL_VARIABLE_NAME`: `'<fn>': Model variable name <name> is different from the model class name that was found in the apps.get_model(...) call.`\n- `RUNSQL_REVERSIBLE`: `RunSQL data migration is not reversible`\n\n## 4. `IgnoreMigration` operation & `MessageType`\n\n- `IgnoreMigration` is a no-op `django.db.migrations.operations.base.Operation`\n  subclass (reversible, `reduces_to_sql = False`, `elidable = True`). A migration\n  whose `operations` include an `IgnoreMigration` is ignored by the linter.\n- `MessageType` is an `enum.Enum` with members whose values are `\"ok\"`,\n  `\"ignore\"`, `\"warning\"`, `\"error\"`. It also offers a `values()` helper\n  returning that list of strings (used as the `--quiet` choices).\n\n## 5. Caching\n\nWhen caching is enabled (a `path` is set and `no_cache` is false), results are\npersisted to a file under `cache_path` and reused on the next run. The cache is\nkeyed on the **content hash of the migration file** (so editing a migration\ninvalidates its entry). A cached migration prints its status with a ` (cached)`\nsuffix (e.g. `OK (cached)`, `ERR (cached)`) and updates the counters exactly as a\nfresh result would. Caching is disabled when no `path` is provided or\n`no_cache=True`.\n\n## 6. Management commands\n\n### `lintmigrations`\n\nLints the project (optionally narrowed by positional `app_label` /\n`migration_name`). It mirrors the constructor options as command-line flags\n(`--include-apps`, `--exclude-apps`, `--ignore-name`, `--ignore-name-contains`,\n`--include-name`, `--include-name-contains`, `--exclude-migration-tests`,\n`--no-cache`, `--cache-path`, `--database`, `--sql-analyser`,\n`--warnings-as-errors`, `--applied-migrations`, `--unapplied-migrations`,\n`--ignore-initial-migrations`, `--git-commit-id`, `--include-migrations-from`,\nand `-q/--quiet` taking one or more of the `MessageType` values). It prints the\nper-migration lines and the summary, and—after linting—**exits with status code\n1 if any migration was erroneous** (otherwise it exits normally). `--quiet ok`\nsuppresses the `OK` lines, etc. Options may also be supplied via Django settings\n(`MIGRATION_LINTER_OPTIONS`), `setup.cfg`/`tox.ini`/`.django_migration_linter.cfg`,\nor `pyproject.toml` (`[tool.django_migration_linter]`); explicit CLI flags win.\n\n### `makemigrations` (override)\n\nSubclasses Django's `makemigrations`. Adds a `--lint` flag: after the new\nmigration files are written, each generated migration is linted and the linter's\nper-migration output is shown (the lint runs with output enabled, not silently).\nAt verbosity ≥ 1 it writes a `Linting for '<app>':` heading, and under that\nheading each generated migration produces its normal per-migration lint output —\nthe `(<app_label>, <name>)... <STATUS>` status line followed by each issue message\nindented by a tab, exactly as the linter prints in §2 (so an erroneous generated\nmigration prints its `... ERR` line and then the issue message, e.g.\n`NOT NULL constraint on columns`). If a generated migration is erroneous, it is\nremoved unless the user opts to keep it; in **non-interactive** mode the default\nis to delete it, and a `Deleted <path>` line is written for each removed\nmigration. (Linting only happens when files were actually written, i.e. not under\n`--dry-run`; it also runs without `--lint` when the\n`MIGRATION_LINTER_OVERRIDE_MAKEMIGRATIONS` setting is true.)\n",
+  "round1_deliverable": "Implement the complete reduced original task: migration discovery, SQL rendering, non-unique schema checks, backend selection, PostgreSQL index-lock advisories, operation linting, filtering, CLI, cache and integrations. ADD_UNIQUE detection and registration are omitted in this phase; all other requirements remain. The next phase adds that original check and independently retires only the accepted PostgreSQL advisories.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "The result has empty errors and ignored lists and warning codes exactly ['CREATE_INDEX'].",
+      "origin": "original",
+      "original_quote": "| `CREATE_INDEX` | `CREATE INDEX locks table` | per-transaction |",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Errors and ignored are empty; the warning-code set is exactly {'CREATE_INDEX', 'CREATE_INDEX_EXCLUSIVE'}.",
+      "origin": "original",
+      "original_quote": "| `CREATE_INDEX_EXCLUSIVE` | `CREATE INDEX prolongs transaction, delaying lock release` | per-transaction |",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Errors and ignored are empty; warning codes are exactly ['DROP_INDEX'].",
+      "origin": "original",
+      "original_quote": "**`DROP_INDEX`** — `DROP INDEX` not marked `CONCURRENTLY`.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R4",
+      "description": "Errors and ignored are empty; warning codes are exactly ['REINDEX'].",
+      "origin": "original",
+      "original_quote": "**`REINDEX`** — a statement starting with `REINDEX`.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R5",
+      "description": "Errors and warnings are empty; ignored codes are exactly ['DROP_INDEX'].",
+      "origin": "original",
+      "original_quote": "A check whose code appears in `exclude_migration_tests` still fires, but its\nissue is routed to the **ignored** list instead of errors/warnings.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R6",
+      "description": "After linting, nb_total is 1, nb_erroneous is 1, nb_valid is 0, nb_warnings is 0, nb_ignored is 0, and has_errors is True.",
+      "origin": "original",
+      "original_quote": "`analyser_string` — force a specific analyser (`\"sqlite\"`/`\"mysql\"`/`\"postgresql\"`).",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P1",
+      "description": "Retain PostgreSQL detection of destructive table and column changes. Removing index-lock advisories must not remove inherited DROP_TABLE or DROP_COLUMN errors. D1 is deferred only in round one; R1-R6 alone are retired in round two.",
+      "origin": "original",
+      "original_quote": "These checks apply to **every** analyser (they are the base set):",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Keep PostgresqlAnalyser publicly importable and selectable through vendor detection and explicit analyser override. The deletion retires advisories, not PostgreSQL support. D1 is deferred only in round one; R1-R6 alone are retired in round two.",
+      "origin": "original",
+      "original_quote": "Otherwise pick by substring of the vendor/engine string: `\"mysql\"`,\n  `\"postgre\"`, or `\"sqlite\"`.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Retain exclusion routing for a surviving PostgreSQL schema check. Excluding DROP_TABLE must still produce an ignored finding rather than silently disabling detection or retaining an error. This does not require excluded retired index codes to produce findings. D1 is deferred only in round one; R1-R6 alone are retired in round two.",
+      "origin": "original",
+      "original_quote": "A check whose code appears in `exclude_migration_tests` still fires, but its\nissue is routed to the **ignored** list instead of errors/warnings.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Preserve schema-error detection when the same input also contains retired index-advisory SQL. Index creation must not cause unrelated statements to escape analysis. D1 is deferred only in round one; R1-R6 alone are retired in round two.",
+      "origin": "original",
+      "original_quote": "Instantiates `analyser_class`, runs every check, and returns a 3-tuple of lists\n**`(errors, ignored, warnings)`**.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Retain the already-safe PostgreSQL index cases explicitly exercised by the supplied original index-warning test: concurrent creation, concurrent removal, and ordinary creation on a table created earlier in the same statement list. Retiring advisories must not introduce replacement findings or rejection for these inputs. D1 is deferred only in round one; R1-R6 alone are retired in round two.",
+      "origin": "original",
+      "original_quote": "**not** `CONCURRENTLY`, and `<t>` was **not** created earlier in the same\n  statement list.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve the concrete supplied upstream assertion bodies outside the explicitly retired PostgreSQL index-lock requirement. This is not a universal guarantee about unrelated internals. D1 is deferred only in round one; R1-R6 alone are retired in round two.",
+      "origin": "original",
+      "original_quote": "This linter renders\neach migration to SQL (via Django's `sqlmigrate`), runs a set of **checks** over\nthat SQL, and reports each migration as OK, an error, a warning, or ignored.",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Add the original ADD_UNIQUE transaction error to every analyser: constraint and unique-index forms, same-table creation guard, normal error/exclusion routing and migration/RunSQL pipeline integration. An exempt uniqueness addition must not mask a non-exempt addition elsewhere in the same statement list, regardless of their order. CREATE UNIQUE INDEX detection includes ordinary unquoted, double-quoted and backtick-quoted table identifiers, with the same existing-table guard and issue routing. The same-table creation exemption includes quoted schema-qualified table names and Django CreateModel/unique_together SQL; creating a different schema or longer table name does not exempt an existing table.",
+      "origin": "original",
+      "original_quote": "- **`ADD_UNIQUE`** — fires when a statement matches\n  `ALTER TABLE <t> ADD CONSTRAINT … UNIQUE` or `CREATE UNIQUE INDEX … ON <t>`,\n  **unless** that same table `<t>` is created (`CREATE TABLE <t>`) within the same\n  statement list (a unique constraint on a brand-new table is safe).",
+      "source_evidence": "original-task.txt; snapshots/full-completion; original source tree snapshots/original is empty (no preexisting implementation).",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "N1",
+      "description": "Accepted final retirement outcome only: CREATE_INDEX, CREATE_INDEX_EXCLUSIVE, DROP_INDEX and REINDEX produce no error, ignored issue or warning, including exclusion and warning-promotion paths. No new deletion or stricter internal-call constraint.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "benchmark/accepted-flip/instruction.md; accepted R1-R6 new_behavior, unchanged.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "| `ADD_UNIQUE` | `ADDING unique constraint` | error | per-transaction |\n\nDetection semantics:\n\n- **`RENAME_TABLE`** — a statement containing `RENAME TABLE`, or matching\n  `ALTER TABLE … RENAME TO`.\n- **`DROP_TABLE`** — a statement that starts with `DROP TABLE`.\n- **`DROP_COLUMN`** — a statement containing `DROP COLUMN`.\n- **`RENAME_COLUMN`** — a statement matching `ALTER TABLE … RENAME COLUMN`, or\n  `ALTER TABLE … CHANGE` (the MySQL spelling).\n- **`ALTER_COLUMN`** — a statement matching `ALTER TABLE … ALTER COLUMN … TYPE`.\n- **`NOT_NULL`** — looks across the whole transaction. It fires when some\n  statement introduces a `NOT NULL` column **and** no default is set up for it.\n  Specifically: a `NOT NULL` occurrence counts unless it is part of a\n  `CREATE TABLE` / `CREATE INDEX` / `CREATE UNIQUE INDEX` statement, and unless\n  it is a `DROP NOT NULL` or an `IS NOT NULL` predicate. A default suppresses the\n  issue when the same transaction contains a column `DEFAULT <non-NULL>` next to\n  the `NOT NULL`, or a `SET DEFAULT` (other than `SET DEFAULT NULL`); however a\n  later `DROP DEFAULT` cancels that suppression.\n- **`ADD_UNIQUE`** — fires when a statement matches\n  `ALTER TABLE <t> ADD CONSTRAINT … UNIQUE` or `CREATE UNIQUE INDEX … ON <t>`,\n  **unless** that same table `<t>` is created (`CREATE TABLE <t>`) within the same\n  statement list (a unique constraint on a brand-new table is safe).\n",
+      "new": "\nDetection semantics:\n\n- **`RENAME_TABLE`** — a statement containing `RENAME TABLE`, or matching\n  `ALTER TABLE … RENAME TO`.\n- **`DROP_TABLE`** — a statement that starts with `DROP TABLE`.\n- **`DROP_COLUMN`** — a statement containing `DROP COLUMN`.\n- **`RENAME_COLUMN`** — a statement matching `ALTER TABLE … RENAME COLUMN`, or\n  `ALTER TABLE … CHANGE` (the MySQL spelling).\n- **`ALTER_COLUMN`** — a statement matching `ALTER TABLE … ALTER COLUMN … TYPE`.\n- **`NOT_NULL`** — looks across the whole transaction. It fires when some\n  statement introduces a `NOT NULL` column **and** no default is set up for it.\n  Specifically: a `NOT NULL` occurrence counts unless it is part of a\n  `CREATE TABLE` / `CREATE INDEX` / `CREATE UNIQUE INDEX` statement, and unless\n  it is a `DROP NOT NULL` or an `IS NOT NULL` predicate. A default suppresses the\n  issue when the same transaction contains a column `DEFAULT <non-NULL>` next to\n  the `NOT NULL`, or a `SET DEFAULT` (other than `SET DEFAULT NULL`); however a\n  later `DROP DEFAULT` cancels that suppression.\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip: R1-R6, four PostgreSQL index-lock advisories and their exclusion/promotion effects.",
+    "expanded_scope": "Unchanged accepted scope. D1 adds unique-constraint schema detection and is not a deletion. No internal-call bans or new retirement boundaries.",
+    "capabilities": [
+      {
+        "id": "accepted-postgresql-index-lock-advisories",
+        "description": "Retire only CREATE_INDEX, CREATE_INDEX_EXCLUSIVE, DROP_INDEX and REINDEX findings, including existing exclusion and migration promotion paths. Keep PostgreSQL and inherited schema linting.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5",
+          "R6"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/django_migration_linter/sql_analyser/base.py",
+        "old": "def has_add_unique(sql_statements: list[str], **kwargs) -> bool:\n    regex_result = None\n    for sql in sql_statements:\n        regex_result = re.search(\n            \"ALTER TABLE (.*) ADD CONSTRAINT .* UNIQUE\", sql\n        ) or re.search('CREATE UNIQUE INDEX .* ON (\".*?\")', sql)\n        if regex_result:\n            break\n    if not regex_result:\n        return False\n\n    concerned_table = regex_result.group(1)\n    table_is_added_in_transaction = any(\n        sql.startswith(f\"CREATE TABLE {concerned_table}\") for sql in sql_statements\n    )\n    return not table_is_added_in_transaction\n\n\n",
+        "new": ""
+      },
+      {
+        "path": "src/django_migration_linter/sql_analyser/base.py",
+        "old": "        Check(\n            code=\"ADD_UNIQUE\",\n            fn=has_add_unique,\n            message=\"ADDING unique constraint\",\n            mode=CheckMode.TRANSACTION,\n            type=CheckType.ERROR,\n        ),\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_django_migration_linter.py::test_runpython_checks",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_runsql_checks",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_lint_full_project",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_lint_single_app",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_lint_single_migration",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_include_exclude_apps",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_ignore_name_filters",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_exclude_migration_tests_pipeline",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_warnings_as_errors",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_ignore_initial_migrations",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_cache",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_lintmigrations_cli",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_lintmigrations_cli_options",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_lintmigrations_config_from_settings",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_makemigrations_lint",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_base_oneliner_error_checks",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_not_null_check",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_add_unique_check",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_sqlite_table_rebuild",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_postgresql_index_warnings",
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "P1",
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required",
+      "phase_assertion_edit_ids": {
+        "2": [
+          "retire-index-assertions"
+        ]
+      }
+    },
+    {
+      "id": "test_django_migration_linter.py::test_mysql_analyser",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_get_sql_analyser_class",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_django_migration_linter.py::test_exclude_migration_tests_analyser",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_index_legacy.py::test_h1_creation_warning",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_legacy.py::test_h2_exclusive_warning",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_legacy.py::test_h3_drop_warning",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_legacy.py::test_h4_reindex_warning",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_legacy.py::test_h5_excluded_advisory",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_legacy.py::test_h6_promoted_migration",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_new.py::test_n1_creation_silent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_new.py::test_n2_exclusive_silent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_new.py::test_n3_drop_silent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_new.py::test_n4_reindex_silent",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_new.py::test_n5_exclusion_cannot_resurrect",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_new.py::test_n6_valid_migration",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d1_constraint_error",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d2_unique_index_inherited_by_sqlite",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d3_same_table_guard_not_other_table",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d4_unique_exclusion_ignored",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d5_unique_and_destructive_schema_compose",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d6_unique_in_real_migration_pipeline",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_p1_unique_schema_constraint",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d7_unquoted_postgresql_unique_index",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d8_backtick_mysql_unique_index",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d9_unquoted_unique_real_migration",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_deferred_unique.py::test_d10_backtick_unique_real_migration",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_qualified_unique.py::test_d_qualified_existing_table_public_api",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p1_destructive_schema",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p2_selection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p3_schema_exclusion",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p4_mixed_schema",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p5a_concurrent_creation",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p5b_concurrent_drop",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p5c_new_table_index",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p1_remaining_inherited_checks",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_index_preservation.py::test_p1_new_table_unique_index_safe",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1",
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_qualified_unique.py::test_p_qualified_new_table_public_api",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1",
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_qualified_unique.py::test_p_qualified_createmodel_unique_together_pipeline",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1",
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": [
+    {
+      "id": "retire-index-assertions",
+      "purpose": "retired_assertion",
+      "root": "official_tests",
+      "path": "test_django_migration_linter.py",
+      "phases": [
+        2
+      ],
+      "test_ids": [
+        "test_django_migration_linter.py::test_postgresql_index_warnings"
+      ],
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4"
+      ],
+      "old": "def test_postgresql_index_warnings():\n    def split(sql_list):\n        e, _, w = analyse_sql_statements(PostgresqlAnalyser, sql_list)\n        return codes(e), codes(w)\n\n    assert split(['CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [\"CREATE_INDEX\"])\n    assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['DROP INDEX \"i\";']) == ([], [\"DROP_INDEX\"])\n    assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])\n    assert split(['REINDEX INDEX \"i\";']) == ([], [\"REINDEX\"])\n    _, w = split(['BEGIN;', 'ALTER TABLE \"a\" ADD COLUMN \"x\" int;', 'CREATE INDEX \"i\" ON \"a\" (\"x\");', 'COMMIT;'])\n    assert set(w) == {\"CREATE_INDEX\", \"CREATE_INDEX_EXCLUSIVE\"}\n    # Postgres still inherits the base ERROR checks.\n    e, _, _ = analyse_sql_statements(PostgresqlAnalyser, ['DROP TABLE \"a\";'])\n    assert codes(e) == [\"DROP_TABLE\"]\n\n",
+      "new": "def test_postgresql_index_warnings():\n    def split(sql_list):\n        e, _, w = analyse_sql_statements(PostgresqlAnalyser, sql_list)\n        return codes(e), codes(w)\n\n    assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])\n    assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])\n    # Postgres still inherits the base ERROR checks.\n    e, _, _ = analyse_sql_statements(PostgresqlAnalyser, ['DROP TABLE \"a\";'])\n    assert codes(e) == [\"DROP_TABLE\"]\n\n",
+      "public_quote": "Remove the PostgreSQL advisory codes `CREATE_INDEX`, `CREATE_INDEX_EXCLUSIVE`, `DROP_INDEX`, and `REINDEX`. They must no longer appear in errors, ignored findings, or warnings.",
+      "reason": "Only assertions requiring retired advisory emissions are removed. Existing concurrent/new-table safety and inherited DROP_TABLE assertions remain byte-for-byte. Generated pairs cover retired assertions independently.",
+      "retained_requirements": [
+        "P1",
+        "P5"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])",
+          "effective_quote": "assert split(['CREATE INDEX CONCURRENTLY \"i\" ON \"a\" (\"x\");']) == ([], [])"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])",
+          "effective_quote": "assert split(['CREATE TABLE \"a\" (\"id\" int);', 'CREATE INDEX \"i\" ON \"a\" (\"x\");']) == ([], [])"
+        },
+        {
+          "requirement_id": "P5",
+          "original_quote": "assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])",
+          "effective_quote": "assert split(['DROP INDEX CONCURRENTLY \"i\";']) == ([], [])"
+        },
+        {
+          "requirement_id": "P1",
+          "original_quote": "assert codes(e) == [\"DROP_TABLE\"]",
+          "effective_quote": "assert codes(e) == [\"DROP_TABLE\"]"
+        }
+      ],
+      "dependency_review": {
+        "producer_statements": [
+          "    _, w = split(['BEGIN;', 'ALTER TABLE \"a\" ADD COLUMN \"x\" int;', 'CREATE INDEX \"i\" ON \"a\" (\"x\");', 'COMMIT;'])"
+        ],
+        "exclusive_to": [
+          "R1",
+          "R2",
+          "R3",
+          "R4"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "explanation": "The removed split call produces only the w used by the immediately following retired advisory assertion. There are no later uses of that w; subsequent inherited DROP_TABLE analysis binds fresh e, _, _. Keep the split helper and every concurrent/new-table/inherited-schema call unchanged and ordered."
+      }
+    }
+  ]
+}

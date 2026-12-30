@@ -1,0 +1,1415 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# Build a Java source-code generation library (JavaPoet)\n\n## Overview\n\nJavaPoet is a library for **generating Java source code programmatically**. Instead of building\nstrings by hand, you assemble an in-memory model of a Java file from small immutable objects and ask\nthe library to render it as correctly-formatted, correctly-imported `.java` source — the kind of tool\nan annotation processor or code generator uses to emit boilerplate. This document is\n**self-contained**; you should not need prior familiarity with the library (package\n`com.squareup.javapoet`).\n\n### A first example\n\nA `HelloWorld` class with a `main` method:\n\n```java\nMethodSpec main = MethodSpec.methodBuilder(\"main\")\n    .addModifiers(Modifier.PUBLIC, Modifier.STATIC)\n    .addParameter(ArrayTypeName.of(ClassName.get(\"java.lang\", \"String\")), \"args\")\n    .addStatement(\"$T.out.println($S)\", ClassName.get(\"java.lang\", \"System\"), \"Hello, JavaPoet!\")\n    .build();\nTypeSpec helloWorld = TypeSpec.classBuilder(\"HelloWorld\")\n    .addModifiers(Modifier.PUBLIC, Modifier.FINAL)\n    .addMethod(main)\n    .build();\nJavaFile file = JavaFile.builder(\"com.example.helloworld\", helloWorld).build();\n```\n\n`file.toString()` produces:\n\n```java\npackage com.example.helloworld;\n\nimport java.lang.String;\nimport java.lang.System;\n\npublic final class HelloWorld {\n  public static void main(String[] args) {\n    System.out.println(\"Hello, JavaPoet!\");\n  }\n}\n```\n\nNotice how `JavaFile` collected the imports and the body used simple names, the `$T`/`$S`\nplaceholders filled in the type and the quoted string, and a method with no explicit return type\nrenders `void`.\n\n### The building blocks\n\nThe model is small and composes bottom-up:\n\n- **`TypeName`** and its subtypes name a Java *type*: `TypeName.INT` (primitive), `ClassName`\n  (class/interface), `ParameterizedTypeName` (generic), `ArrayTypeName`, `WildcardTypeName`,\n  `TypeVariableName`.\n- The immutable **`*Spec`** builders describe *declarations* and **nest**: a **`TypeSpec`** (class,\n  interface, enum, or annotation type) holds **`FieldSpec`**s and **`MethodSpec`**s; a `MethodSpec`\n  holds **`ParameterSpec`**s and a body; **`AnnotationSpec`** is an annotation applied to a spec.\n  Each is built with a fluent `Builder` finished by `build()`.\n- **`CodeBlock`** is a fragment of code — a method body, a field initializer — written with\n  `$`-placeholders instead of concatenation: `$T` a type, `$S` a string literal, `$L` a literal,\n  `$N` a name. E.g. `CodeBlock.of(\"$T name = $S\", ClassName.get(\"java.lang\", \"String\"), \"Lee\")`\n  renders `java.lang.String name = \"Lee\"`.\n- **`JavaFile`** wraps one top-level `TypeSpec` into a compilation unit: it prints the `package` line,\n  **collects and sorts imports** so referenced types render by their simple names, and emits the type.\n\nA couple more specs rendered on their own via `toString()`:\n\n```java\nMethodSpec.methodBuilder(\"add\").addModifiers(Modifier.PUBLIC).returns(TypeName.INT)\n    .addParameter(TypeName.INT, \"a\").addParameter(TypeName.INT, \"b\")\n    .addStatement(\"return a + b\").build()\n//  ->  public int add(int a, int b) {\n//        return a + b;\n//      }\n\nFieldSpec.builder(TypeName.INT, \"count\", Modifier.PRIVATE, Modifier.FINAL).initializer(\"$L\", 0).build()\n//  ->  private final int count = 0;\n```\n\n**One rule runs throughout:** a spec printed **on its own** via `toString()` uses\n**fully-qualified** type names (e.g. `java.util.List<java.lang.String>`); the **same** spec placed\ninside a `JavaFile` is printed with **imports collected + simple names** (as in HelloWorld above). The\nsections below give each construct's exact rendering contract — not a line-by-line blueprint; the\nformatting rules are the observable behavior your output must match, and how you implement them is up\nto you.\n\n## Project layout and build\n\n- Source language: **Java** (source/target 8 or later).\n- All your library code must live as `.java` files under `/app/src/` in the package\n  **`com.squareup.javapoet`**. Provide `/app/setup.sh` that compiles every source into `/app/out`,\n  roughly:\n\n  ```bash\n  mkdir -p /app/out\n  find /app/src -name '*.java' -print0 | xargs -0 javac -d /app/out\n  ```\n\n  The grader then compiles a hidden Java test suite against `/app/out` and runs it.\n- The environment is **offline**: no dependency may be downloaded. JavaPoet has **no external runtime\n  dependencies** — it uses only the JDK (`javax.lang.model.element.Modifier` for modifiers, and the\n  reflection/`java.lang.model` types referenced by the `get(...)` factories). Do not add a\n  Gradle/Maven build.\n- **Your entire `/app/src` must compile.** There is no partial credit for a capability whose harness\n  fails to compile against your classes: a missing or wrongly-typed public method fails every test\n  in that group. Keep the **exact package, type names, and public signatures** given below, because\n  the tests import and call them.\n- Keep no `main` method and no test files under `/app/src`.\n\n## Global rendering contract\n\nIndividual specs render through `toString()`; a whole file renders through `JavaFile`. These rules\nare **observable output contracts** the tests assert on exact strings.\n\n1. **Indentation** is two spaces per level.\n2. **Standalone qualification.** A spec rendered on its own via `toString()` (a `FieldSpec`,\n   `MethodSpec`, `TypeSpec`, `AnnotationSpec`, `CodeBlock`, or any `TypeName`) prints every referenced\n   type by its **fully-qualified canonical name** — e.g. `java.lang.String`, `java.util.List`. Import\n   collection and simple-name emission happen **only** inside a `JavaFile` (see *JavaFile & imports*).\n3. **Trailing newline.** `toString()` of a `FieldSpec`, `MethodSpec`, `TypeSpec`, and of a\n   `CodeBlock` produced by `addStatement`/control-flow ends with a single `\\n`. A `TypeName`, a\n   `ParameterSpec`, an `AnnotationSpec`, and a bare `CodeBlock.of(...)` do **not** add a trailing\n   newline.\n4. **Modifier order** follows the JLS canonical order: `public`/`protected`/`private`, `abstract`,\n   `default`, `static`, `final`, … (e.g. `private final`, `public static`, `static final`).\n5. **Blank lines between members.** Consecutive members of a type body (fields, methods, nested\n   types, initializer blocks) are separated by exactly one blank line; there is no blank line right\n   after the opening `{` or right before the closing `}`.\n6. **Line wrapping at column 100.** A method/constructor declaration is kept within 100 columns.\n   If its single-line form fits, emit it as one line. Otherwise lay it out **greedily, left to\n   right**, breaking only at fixed **wrap points** and putting each break on a **continuation line\n   indented 4 spaces beyond the declaration's own indentation**. All continuation lines of one\n   declaration share that same 4-space-deeper indent (they do not nest progressively deeper). The\n   wrap points are: right after the opening `(` (before the first parameter, or — for an empty\n   parameter list — before the closing `)`), before each later parameter, before the `throws`\n   keyword, and before each exception. Starting from the declaration head\n   (`[modifiers] [<type-vars>] returnType name(`), keep appending the next token while it still fits\n   within 100 columns; when it would exceed 100, break at its wrap point onto a fresh continuation\n   line and keep filling from there.\n   - Every parameter's fit check includes the trailing punctuation that follows it on the same line\n     — the `,` before the next parameter, or the closing `) {` (or the `)` before a `throws` clause)\n     after the last/only parameter. So the **first parameter** stays on the declaration line only\n     when the head *plus* that parameter *plus* that trailing punctuation is within 100 columns;\n     otherwise the declaration line ends right after `(` and the first parameter begins on a 4-space\n     continuation line. For a method with **no parameters** whose head still exceeds 100 columns,\n     the closing `)` itself moves to the continuation line — rendered as `name(` then a newline\n     then `    ) {`.\n   - In the **`throws` clause** the `throws` keyword and each exception are **independent** wrap\n     tokens filled by the same greedy rule. After `)`, ` throws` is appended to the current line\n     when it fits; it moves onto its own 4-space continuation line only when ` throws` alone does\n     not fit after `)`.\n   - The parameter list and the throws list wrap independently. Field declarations and\n     class/interface headers are not auto-wrapped.\n\n## `TypeName` and its subtypes\n\n`TypeName` is the root of the type model; `ClassName`, `ParameterizedTypeName`, `ArrayTypeName`,\n`WildcardTypeName`, and `TypeVariableName` are all **subtypes of `TypeName`** (so `TypeName` must be\nnon-final/extensible). All are immutable and print via `toString()` as their canonical form.\n\n**Primitive & core constants** on `TypeName`: `VOID`, `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`,\n`CHAR`, `FLOAT`, `DOUBLE` (each `toString()` is its keyword, e.g. `TypeName.INT` → `int`), and\n`OBJECT`. Methods: `box()` returns the boxed reference type (`TypeName.INT.box()` →\n`java.lang.Integer`); `unbox()` returns the primitive of a boxed type\n(`ClassName.get(\"java.lang\",\"Integer\").unbox()` → `int`); `isBoxedPrimitive()` returns whether the\ntype is a boxed primitive.\n\n**Type-use annotations** — `annotated(AnnotationSpec... annotations)` returns a copy of the type\ncarrying type-use annotations, and they participate in `toString()`. A type-use annotation renders\nimmediately **before the type's final simple name**, after any package/enclosing qualifier — e.g.\n`java.lang. @com.example.Nullable String` (note the space after the qualifier and the space\nseparating multiple annotations: `java.lang. @A @B String`). As a type argument it renders inside\nthe `<...>` the same way. The distinction on arrays is meaningful: annotating the **component type**\nrenders `@Nullable String[]`, whereas annotating the **`ArrayTypeName` itself** renders after the\ncomponent, before the brackets — `String @Nullable []`.\n\n### `ClassName` — a declared class or interface\n\n- `ClassName.OBJECT` (equals `ClassName.get(\"java.lang\",\"Object\")`).\n- `ClassName.get(Class<?>)`; `ClassName.get(String packageName, String simpleName, String... simpleNames)`\n  (trailing names are nested classes); `ClassName.bestGuess(String)` parses a dotted string, treating\n  segments that start lowercase as the package and the rest as (possibly nested) simple names.\n- `nestedClass(String)` → the named nested class; `peerClass(String)` → a class with the same\n  enclosing scope but a different final simple name; `simpleName()` → the last simple name;\n  `canonicalName()` → dotted fully-qualified name (nested separated by `.`); `reflectionName()` →\n  binary name (nested separated by `$`).\n- `toString()` equals `canonicalName()`.\n\n### `ParameterizedTypeName`\n\n- `ParameterizedTypeName.get(ClassName rawType, TypeName... typeArguments)` → `Raw<A, B>` (type\n  arguments separated by `, `). Arguments may themselves be parameterized, wildcards, or type\n  variables.\n- `nestedClass(String)` on a `ParameterizedTypeName` renders `Outer<A, B>.Inner`.\n\n### `ArrayTypeName`\n\n- `ArrayTypeName.of(TypeName componentType)` → `Component[]`; nesting yields `String[][]`; the\n  component may be parameterized (`java.util.List<java.lang.String>[]`).\n\n### `WildcardTypeName`\n\n- `WildcardTypeName.subtypeOf(TypeName)` → `? extends Bound`, except `subtypeOf(OBJECT)` renders as\n  bare `?`. `WildcardTypeName.supertypeOf(TypeName)` → `? super Bound`. Used as a type argument it\n  renders inside the `<...>`.\n\n### `TypeVariableName`\n\n- `TypeVariableName.get(String name)` → the name (`T`). `TypeVariableName.get(String name, TypeName... bounds)`\n  carries bounds that render **only at a declaration site** (see `MethodSpec`/`TypeSpec`), not in the\n  variable's own `toString()`, which is just the name.\n\n## `CodeBlock` and format placeholders\n\n`CodeBlock` is immutable, created via `CodeBlock.of(String format, Object... args)` or\n`CodeBlock.builder()`. Builder methods: `add(String format, Object... args)`,\n`addNamed(String format, Map<String,?> args)`, `addStatement(String format, Object... args)`,\n`beginControlFlow(String, Object...)`, `nextControlFlow(String, Object...)`, `endControlFlow()`,\n`indent()`, `unindent()`, `build()`. `CodeBlock.join(Iterable<CodeBlock>, String separator)` joins\nblocks with a separator.\n\nFormat placeholders:\n\n- `$L` — a **literal**, emitted via `String.valueOf` with no quoting (numbers, booleans, another\n  `CodeBlock`, a `TypeSpec`, an `AnnotationSpec`, …).\n- `$S` — a **string literal**: the argument is wrapped in double quotes and escaped (`\"` → `\\\"`,\n  `\\t`, `\\b`, `\\r`, `\\f`, and backslash). A `null` argument emits the unquoted word `null`. An\n  embedded newline splits the literal into one double-quoted piece per line, keeping each newline as\n  a trailing `\\n` inside its piece and joining the pieces with `\\n` + two extra indent levels +\n  `+ ` — e.g. `\"line1\\n\"` newline `····+ \"line2\"`.\n- `$T` — a `TypeName` (canonical form standalone; import-aware inside a `JavaFile`).\n- `$N` — a **name**: the simple name of a spec (`FieldSpec`/`MethodSpec`/`ParameterSpec`/`TypeSpec`)\n  or a raw string, emitted verbatim.\n- `$$` — a literal dollar sign.\n- **Positional** args: `$1L`, `$2L`, … reuse the Nth argument (1-based).\n- **Named** args (via `addNamed`): `$name:L`, `$name:S`, etc., keyed into the supplied map.\n\n`addStatement` appends a `;` and a newline. Control flow renders\n`if (x > 0) {` … `} else {` … `}` with the body indented one level; `beginControlFlow` opens `<fmt> {`\nand increases indent, `nextControlFlow` closes then re-opens (`} else {`), `endControlFlow` emits `}`.\n\n## Specs\n\nAll specs are immutable, built through a fluent nested `Builder`; `build()` returns the spec. Common\nbuilder methods across `FieldSpec`, `ParameterSpec`, `MethodSpec`, `TypeSpec`: `addModifiers(Modifier...)`,\n`addAnnotation(ClassName)`/`addAnnotation(AnnotationSpec)`, `addJavadoc(String format, Object... args)`.\nAnnotations render on their own line(s) above the declaration; a `FieldSpec`/`MethodSpec` annotation\ngoes on the preceding line, a `ParameterSpec` annotation stays inline before the type.\n\n### `FieldSpec`\n\n`FieldSpec.builder(TypeName type, String name, Modifier... modifiers)`; `initializer(String format,\nObject... args)`. `toString()` → `[annotations] [modifiers] Type name [= initializer];` + `\\n`\n(e.g. `private int count = 0;`). Javadoc renders as a `/** ... */` block above; a single trailing\nnewline in the javadoc text is absorbed (it does not add a blank line before the closing `*/`).\n\n### `ParameterSpec`\n\n`ParameterSpec.builder(TypeName type, String name, Modifier... modifiers)`. `toString()` →\n`[annotations] [modifiers] Type name` (no newline). An annotation renders inline:\n`@java.lang.Deprecated java.lang.String name`.\n\n### `MethodSpec`\n\nFactories `MethodSpec.methodBuilder(String name)` and `MethodSpec.constructorBuilder()`. Builder:\n`returns(TypeName)`, `addParameter(TypeName type, String name, Modifier... modifiers)` /\n`addParameter(ParameterSpec)`, `addException(TypeName)`, `addTypeVariable(TypeVariableName)`,\n`varargs()`, `addStatement(...)`, `beginControlFlow`/`nextControlFlow`/`endControlFlow`,\n`addCode(...)`, `addAnnotation(...)`.\n\nRendering:\n\n- `[modifiers] [<TypeVars>] returnType name(params)[ throws E1, E2] { body }` + `\\n`. A method with\n  no explicit `returns` renders `void`.\n- An `abstract` (or `native`) method renders with `;` in place of the `{ body }`.\n- Body statements are indented one level; each `addStatement` line ends with `;`.\n- **Type variable bounds** render at the declaration: a single bound renders inline as\n  `<T extends Bound>` (multiple bounds joined by ` & `).\n- **Varargs**: after `varargs()`, the final parameter's array type renders with `...` instead of\n  `[]` (`java.lang.String... names`).\n- **Constructors**: `constructorBuilder()` has no name; because a standalone `toString()` has no\n  enclosing type, the constructor name renders as the placeholder **`Constructor`**\n  (e.g. `public Constructor(int x) { ... }`).\n- The `default` modifier (for interface default methods) renders `default` in canonical position.\n\n### `TypeSpec`\n\nFactories: `classBuilder(String)`, `interfaceBuilder(String)`, `enumBuilder(String)`,\n`annotationBuilder(String)`, `anonymousClassBuilder(String constructorArgsFormat, Object... args)`.\nBuilder: `addModifiers(Modifier...)`, `addField(FieldSpec)` / `addField(TypeName, String, Modifier...)`,\n`addMethod(MethodSpec)`, `addType(TypeSpec)`, `superclass(TypeName)`, `addSuperinterface(TypeName)`,\n`addTypeVariable(TypeVariableName)`, `addEnumConstant(String)` /\n`addEnumConstant(String name, TypeSpec anonymousBody)`, `addStaticBlock(CodeBlock)`,\n`addInitializerBlock(CodeBlock)`, `addAnnotation(...)`.\n\nRendering:\n\n- `[modifiers] class|interface|enum|@interface Name[<TypeVars>][ extends Super][ implements I1, I2] {`\n  … members … `}` + `\\n`. Members are emitted in the order **fields, then static/instance\n  initializer blocks, then methods** (with exactly one blank line between members). A\n  `class`/`interface` with no members still renders an empty `{\\n}\\n` body.\n- **Interfaces**: `@interface` is the annotation-type keyword; a plain interface uses `interface`.\n  Inside an `interface` or `@interface`, modifiers that are **implicit** for its members are elided:\n  a member method drops `public`/`abstract` (e.g. `double area();`, not\n  `public abstract double area();`).\n- **Enums**: constants render one per line separated by a blank line, the last without a trailing\n  comma, e.g. `RED,` blank `GREEN,` blank `BLUE`. A constant with an anonymous body\n  (`addEnumConstant(name, TypeSpec.anonymousClassBuilder(\"\")...)`) renders `NAME {` … body … `}`.\n  When the enum also declares members (fields/methods/constructors), the constant list is terminated\n  with a `;` on the last constant's line (e.g. `EARTH(5.97);`), followed by a blank line and then the\n  members.\n- **Anonymous classes** used as a `$L` argument render `new Super() { ... }` (with `addSuperinterface`\n  choosing the supertype), suitable as a field initializer. The first argument to\n  `anonymousClassBuilder` is a `CodeBlock` format for the **parenthesized constructor/superclass\n  argument list** rendered after the supertype (or the enum-constant name), *not* generic type\n  arguments.\n- **Nested types** render indented in the body; `addStaticBlock` renders a `static { ... }` block and\n  `addInitializerBlock` an instance `{ ... }` block (static block before instance block when both are\n  present).\n\n### `AnnotationSpec`\n\n`AnnotationSpec.builder(ClassName type)`; `addMember(String name, String format, Object... args)`.\nRendering (`toString()`, no trailing newline):\n\n- No members → `@Type`.\n- A **single** member named `value` renders the value only: `@Type(\"unchecked\")`. Any other single\n  member renders `name = value`: `@Type(millis = 1000)`.\n- Multiple **distinct** members render `@Type(a = 1, b = 2)` (comma-space separated, inline).\n- **Repeating the same member name** collects the values into an array: two `addMember(\"value\", ...)`\n  calls render `@Type({\"unchecked\", \"rawtypes\"})`.\n- Class literals and nested annotations are passed via `$T.class` and `$L` respectively\n  (`@Type(type = java.lang.String.class)`, `@Outer(inner = @Inner(\"x\"))`).\n\n### `JavaFile` & imports\n\n`JavaFile.builder(String packageName, TypeSpec typeSpec)`; builder methods `skipJavaLangImports(boolean)`,\n`addStaticImport(ClassName className, String... names)`, `addFileComment(String format, Object... args)`,\n`indent(String)`. `toString()` renders a full compilation unit and enables import collection.\n\n- Layout: optional `// file comment` line(s) (immediately followed by the next section — **no**\n  blank line after the comment); then `package <pkg>;` and a blank line — **both the package line\n  and that blank line are omitted for the empty package**, so a default-package file begins directly\n  with its imports (or, if none, the type); then the import block and a blank line; then the type.\n  The import block lists **static imports first** (`import static pkg.Type.member;`), then a blank\n  line, then **regular imports**, each group sorted lexicographically, one per line. The blank line\n  between the static-import and regular-import groups appears **only when both groups are\n  non-empty** (a file with static imports but no regular imports has a single blank line before the\n  type, not two); the one blank line separating the whole import block from the type is always\n  present.\n- **Import collection.** Every referenced `ClassName` is imported and rendered by simple name,\n  including `java.lang` types (`import java.lang.String;`) — **unless** `skipJavaLangImports(true)`,\n  which drops `java.lang.*` imports while still rendering them by simple name. Types in the file's own\n  package are **not** imported and render by simple name.\n- **Nested types.** A reference to a nested `ClassName` (e.g. `ClassName.get(\"java.util\",\"Map\",\"Entry\")`)\n  imports the **top-level enclosing** class and renders the use site with the enclosing simple name\n  prefix — `import java.util.Map;` and `Map.Entry` at the use site.\n- **Collisions.** When two different classes share a simple name, the **first one encountered** wins\n  the import and renders by simple name; every other colliding class renders by its **fully-qualified\n  name** at the use site (no import). A class in the **file's own package** always wins its simple\n  name (it needs no import), forcing any other same-simple-name class to be fully-qualified. Example:\n  with `java.util.Date` added before `java.sql.Date`, the file imports `java.util.Date` and renders\n  the other as `java.sql.Date`. Collisions are keyed on the **top-level simple name that is actually\n  imported**, not a nested type's leaf `simpleName()`: a nested-type reference reserves its\n  top-level enclosing class's simple name (`Map.Entry` reserves `Map`, see *Nested types* above), so\n  it collides only with another class whose imported top-level simple name is also that name.\n- **Static-import collapse.** A member registered via `addStaticImport(className, names...)` emits\n  `import static <pkg>.<Type>.<member>;` in the static-import group, and every occurrence of that\n  member written as `$T.member` (with `$T` the declaring class) is emitted by its **bare member\n  name** — the declaring class is dropped and is **not** added to the regular imports. Example: with\n  `addStaticImport(Collections, \"emptyList\")`, a body of `$T.emptyList()` (Collections) renders\n  `return emptyList();` and the file imports only `import static java.util.Collections.emptyList;`\n  (no `import java.util.Collections;`).\n- **Custom indent** (`indent(\"    \")`) replaces the two-space unit throughout the file.\n\n## `NameAllocator`\n\n`new NameAllocator()`; `String newName(String suggestion)` and `String newName(String suggestion,\nObject tag)` return a unique Java identifier for suggestions already consisting of legal Java\nidentifier characters with a legal first character (keywords are permitted); `String get(Object tag)`\nlooks up the name allocated for a tag.\n\n- `newName` returns the suggestion unchanged when it is free and legal.\n- **Collisions** get a `_` appended until unique: allocating `foo` twice yields `foo` then `foo_`.\n- A suggestion that is a **Java keyword** (e.g. `public`) is suffixed with `_` → `public_`.\n",
+  "round1_deliverable": "Build the full original Java source-generation library except normalization of arbitrary NameAllocator suggestions. All type/spec/import/formatting duties, including the original 100-column method/constructor wrapping, remain. NameAllocator still supports legal identifier-shaped suggestions, keyword suffixing, collisions and tags; it need not implement arbitrary-string normalization yet.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Accepted retirement: width-dependent 100-column method/constructor signature wrapping; all documented break points, standalone and JavaFile. No removal of declaration support.",
+      "origin": "original",
+      "original_quote": "**Line wrapping at column 100.** A method/constructor declaration is kept within 100 columns.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R2",
+      "description": "Accepted constructor boundary of the same signature-wrapping retirement. Keep constructor builders and naming; this is not another deletion.",
+      "origin": "original",
+      "original_quote": "**Line wrapping at column 100.** A method/constructor declaration is kept within 100 columns.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "R3",
+      "description": "Accepted canonical historical wrapping assertions are retired only where their sole expectation is the R1/R2 behavior. No added product deletion or error contract.",
+      "origin": "original",
+      "original_quote": "**Line wrapping at column 100.** A method/constructor declaration is kept within 100 columns.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "D1",
+      "description": "Defer identifier normalization, including replacement of illegal identifier parts and prefixing a leading non-start identifier part, through toJavaIdentifier and newName. Retain allocation, keyword suffixing, collisions and tags for already identifier-shaped suggestions in round one.",
+      "origin": "original",
+      "original_quote": "- `toJavaIdentifier` replaces each character that is not a legal identifier part with `_`\n  (`a-b c` → `a_b_c`), and prefixes `_` when the first character is not a legal identifier start\n  (`1st` → `_1st`).",
+      "source_evidence": "original-task.txt NameAllocator section; snapshots/original contains no implementation. NameAllocator.java: toJavaIdentifier code-point conversion and its newName caller. No other production class references NameAllocator.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P7"
+      ]
+    },
+    {
+      "id": "N1",
+      "description": "The accepted replacement contract: render supported method and constructor signatures on one physical line without width-dependent continuations, retaining declaration content, explicit newlines and surrounding output.",
+      "origin": "new",
+      "original_quote": "",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6"
+      ]
+    },
+    {
+      "id": "P1",
+      "description": "Preserve short concrete methods, implicit void, declaration contents and public builders.",
+      "origin": "original",
+      "original_quote": "A method with\n  no explicit `returns` renders `void`.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P2",
+      "description": "Preserve constructor support, standalone Constructor naming, enclosing type names and body layout.",
+      "origin": "original",
+      "original_quote": "the constructor name renders as the placeholder **`Constructor`**",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P3",
+      "description": "Preserve abstract/native method semicolon termination.",
+      "origin": "original",
+      "original_quote": "An `abstract` (or `native`) method renders with `;` in place of the `{ body }`.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P4",
+      "description": "Preserve statement and control-flow newlines, indentation, punctuation and body layout; explicit newlines are not retired.",
+      "origin": "original",
+      "original_quote": "Body statements are indented one level; each `addStatement` line ends with `;`.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P5",
+      "description": "Preserve JavaFile import handling, qualification, ordering, file layout and custom indentation.",
+      "origin": "original",
+      "original_quote": "**Custom indent** (`indent(\"    \")`) replaces the two-space unit throughout the file.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P6",
+      "description": "Preserve generic field declarations and inheritance headers, which remain outside this retirement.",
+      "origin": "original",
+      "original_quote": "Field declarations and\n     class/interface headers are not auto-wrapped.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    },
+    {
+      "id": "P7",
+      "description": "Preserve all other original obligations except R1/R2 wrapping and the explicitly deferred D1 normalization. In particular retain TypeName, annotation, spec and CodeBlock semantics and NameAllocator unique allocation, keyword handling and tag lookup for already identifier-shaped suggestions. No limitation of archived original duties to generated examples.",
+      "origin": "original",
+      "original_quote": "- **Collisions** get a `_` appended until unique: allocating `foo` twice yields `foo` then `foo_`.",
+      "source_evidence": "original-task.txt; snapshots/original is an empty base; snapshots/full-completion/src/com/squareup/javapoet contains the original completed library.",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": []
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "## `NameAllocator`\n\n`new NameAllocator()`; `String newName(String suggestion)` and `String newName(String suggestion,\nObject tag)` return a unique, legal Java identifier; `String get(Object tag)` looks up the name\nallocated for a tag; static `String toJavaIdentifier(String)` normalises a string to a legal\nidentifier.\n\n- `newName` returns the suggestion unchanged when it is free and legal.\n- **Collisions** get a `_` appended until unique: allocating `foo` twice yields `foo` then `foo_`.\n- A suggestion that is a **Java keyword** (e.g. `public`) is suffixed with `_` → `public_`.\n- `toJavaIdentifier` replaces each character that is not a legal identifier part with `_`\n  (`a-b c` → `a_b_c`), and prefixes `_` when the first character is not a legal identifier start\n  (`1st` → `_1st`).\n",
+      "new": "## `NameAllocator`\n\n`new NameAllocator()`; `String newName(String suggestion)` and `String newName(String suggestion,\nObject tag)` return a unique Java identifier for suggestions already consisting of legal Java\nidentifier characters with a legal first character (keywords are permitted); `String get(Object tag)`\nlooks up the name allocated for a tag.\n\n- `newName` returns the suggestion unchanged when it is free and legal.\n- **Collisions** get a `_` appended until unique: allocating `foo` twice yields `foo` then `foo_`.\n- A suggestion that is a **Java keyword** (e.g. `public`) is suffixed with `_` → `public_`.\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip: R1 method/constructor width wrapping, R2 constructor boundary, R3 historical assertion retirement classification.",
+    "expanded_scope": "Unchanged accepted deletion scope. No additional removal boundary, error contract or internal-call restriction.",
+    "capabilities": [
+      {
+        "id": "automatic-signature-wrapping",
+        "description": "Only automatic 100-column method/constructor signature continuations, including the accepted constructor boundary and corresponding historical assertions.",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3"
+        ]
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/com/squareup/javapoet/NameAllocator.java",
+        "old": "  public static String toJavaIdentifier(String suggestion) {\n    StringBuilder result = new StringBuilder();\n    for (int i = 0; i < suggestion.length(); ) {\n      int codePoint = suggestion.codePointAt(i);\n      if (i == 0\n          && !Character.isJavaIdentifierStart(codePoint)\n          && Character.isJavaIdentifierPart(codePoint)) {\n        result.append(\"_\");\n      }\n\n      int validCodePoint = Character.isJavaIdentifierPart(codePoint) ? codePoint : '_';\n      result.appendCodePoint(validCodePoint);\n      i += Character.charCount(codePoint);\n    }\n    return result.toString();\n  }\n",
+        "new": "  public static String toJavaIdentifier(String suggestion) {\n    // Round one supports suggestions already satisfying identifier syntax.\n    return suggestion;\n  }\n"
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "ctrf::[null,null,\"tn_primitive_int\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"tn_void\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"tn_box_int\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"tn_unbox_integer\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"tn_is_boxed\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_object\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_get_class\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_nested\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_bestguess_nested\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_peer\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_simplename\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_reflectionname\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cn_canonicalname\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ptn_list_string\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ptn_map_two\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ptn_nested_generic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ptn_inner\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_int\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_string\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_2d\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"array_of_generic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wild_extends\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wild_super\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wild_object\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ptn_wildcard_arg\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"typevar_plain\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"ptn_typevar_arg\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_simple\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_modifiers\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_initializer\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_string_initializer\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_annotation\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_javadoc\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"field_generic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"param_simple\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"param_final\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"param_annotated\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"param_generic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_empty\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_returns\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_public_static\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_params\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_throws\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_abstract\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_constructor\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_varargs\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_typevar\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_typevar_bounded\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_control_flow\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"method_default\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"class_empty\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"class_public_final\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"class_field_method\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"class_extends_implements\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"class_typevar\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"interface_basic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"enum_constants\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"enum_anonymous_body\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"annotation_type\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anonymous_class\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"nested_type\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"static_block\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_literal\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_string\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_string_escape\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_string_newline\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_string_null\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_type\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_name\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_positional\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_named\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_dollar_escape\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_statement\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_control_flow\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_indent\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"cb_join\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_basic_import\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_two_imports_sorted\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_collision_fqn\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_javalang_default\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_skip_javalang\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_same_package_no_import\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_static_import\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_default_package\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_file_comment\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"jf_custom_indent\"]",
+      "requirement_ids": [
+        "P5"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_marker\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_single_member\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_int_member\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_multi_member\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_array\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_class_value\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_nested\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"na_basic\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"na_collision\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"na_keyword\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"na_tag_lookup\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"na_illegal_chars\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"na_leading_digit\"]",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_params_three\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_params_five\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_throws_fill\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_params_and_throws\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_typevars\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"static_import_field_pi\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"static_import_two_members\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"import_nested_entry\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"collision_own_package\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"collision_three_way\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"collision_javalang\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_return_generic\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_annotated_params\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_in_javafile\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_varargs\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_single_long_param\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_return_and_throws\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wrap_nested_generic_param\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_typearg\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_field_type\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_two_on_type\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_array_component\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_on_array\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"collision_nested_vs_top\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_class_array\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"anno_of_annotations\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"enum_with_members\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"two_init_blocks\"]",
+      "requirement_ids": [
+        "P7"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "ctrf::[null,null,\"wg_nested_three_deep\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wg_wildcards\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "ctrf::[null,null,\"wg_bounded_typevar_multi\"]",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_later_parameters",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_indivisible_parameter",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_exception_tokens",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_throws_boundary",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_empty_parameter_list",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_imported_signature",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_type_variable_head",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_varargs",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_annotated_parameters",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_old_long_constructor",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_deferred_illegal_parts",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_deferred_leading_digit",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_deferred_unicode_parts",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_deferred_normalized_tag",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_deferred_normalized_collision",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_deferred_prefixed_collision",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1",
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_empty_method",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_short_parameters",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_short_constructor",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_abstract_method",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_method_control_flow",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_codeblock_control_flow",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_sorted_imports",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_custom_indent",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_generic_field",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_signatures.py::test_preserve_inheritance_header",
+      "group": "p2p",
+      "requirement_ids": [
+        "P6"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

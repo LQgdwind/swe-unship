@@ -1,0 +1,477 @@
+{
+  "reference_edits": [],
+  "reference_create_files": {},
+  "reference_delete_files": [],
+  "test_files": {
+    "tests/test_sweflip_legacy.py": "import json\nimport subprocess\n\n\nCHILD = 'items:\\n  - name: a\\n    extra: yes\\n  - name: b\\n'\nCOMPLEMENT = 'items:\\n  - name: a\\n    optional: yes\\n  - name: b\\n  - name: c\\n    optional: no\\n'\nSCORES = 'scores:\\n  - val: 10\\n  - val: 90\\n  - val: 50\\n'\nCONFIG = 'config:\\n  database: postgres\\n  cache: redis\\n'\nANCESTOR = 'root:\\n  child:\\n    grandchild: value\\n'\nRECORDS = 'records:\\n  - status: active\\n    name: a\\n  - status: inactive\\n    name: b\\n  - status: active\\n    name: c\\n  - status: pending\\n    name: d\\n'\n\n\ndef invoke(tmp_path, document, query):\n    source = tmp_path / 'input.yaml'\n    source.write_text(document, encoding='utf-8')\n    return subprocess.run(['yaml-get', '-p', query, str(source)], capture_output=True, text=True, timeout=30)\n\n\ndef successful_lines(result):\n    assert result.returncode == 0, (result.stdout, result.stderr)\n    return result.stdout.strip().splitlines()\n\n\ndef json_results(result):\n    return [json.loads(line) for line in successful_lines(result)]\n\n\ndef test_h1_named_child(tmp_path):\n    result = invoke(tmp_path, CHILD, 'items[has_child(extra)]')\n    assert json_results(result) == [{'name': 'a', 'extra': 'yes'}]\n\n\ndef test_h2_complement(tmp_path):\n    result = invoke(tmp_path, COMPLEMENT, 'items[!has_child(optional)]')\n    assert json_results(result) == [{'name': 'b'}]\n\n\ndef test_h3_maximum(tmp_path):\n    result = invoke(tmp_path, SCORES, 'scores[max(val)]')\n    assert json_results(result) == [{'val': 90}]\n\n\ndef test_h4_minimum(tmp_path):\n    result = invoke(tmp_path, SCORES, 'scores[min(val)]')\n    assert json_results(result) == [{'val': 10}]\n\n\ndef test_h5_key_projection(tmp_path):\n    result = invoke(tmp_path, CONFIG, 'config.database[name()]')\n    assert successful_lines(result) == ['database']\n\n\ndef test_h6_ancestor_projection(tmp_path):\n    result = invoke(tmp_path, ANCESTOR, 'root.child.grandchild[parent()]')\n    assert json_results(result) == [{'grandchild': 'value'}]\n\n\ndef test_h7_distinct(tmp_path):\n    result = invoke(tmp_path, RECORDS, 'records[distinct(status)]')\n    rows = json_results(result)\n    assert len(rows) == 3\n    assert {row['status'] for row in rows} == {'active', 'inactive', 'pending'}\n\n\ndef test_h8_singletons(tmp_path):\n    result = invoke(tmp_path, RECORDS, 'records[unique(status)]')\n    rows = json_results(result)\n    assert len(rows) == 2\n    assert {row['status'] for row in rows} == {'inactive', 'pending'}\n",
+    "tests/test_sweflip_preservation.py": "import json\nimport subprocess\n\n\ndef invoke(tmp_path, document, query, extra=(), flag='-p'):\n    source = tmp_path / 'input.yaml'\n    source.write_text(document, encoding='utf-8')\n    return subprocess.run(['yaml-get', flag, query, *extra, str(source)], capture_output=True, text=True, timeout=30)\n\n\ndef successful_lines(result):\n    assert result.returncode == 0, (result.stdout, result.stderr)\n    return result.stdout.strip().splitlines()\n\n\ndef json_results(result):\n    return [json.loads(line) for line in successful_lines(result)]\n\n\ndef test_p1_ordinary_keyword_named_keys(tmp_path):\n    values = {'has_child': 'child_value', 'max': 'maximum_value', 'min': 'minimum_value', 'name': 'name_value', 'parent': 'parent_value', 'distinct': 'distinct_value', 'unique': 'unique_value'}\n    document = ''.join(key + ': ' + value + '\\n' for key, value in values.items())\n    for key, value in values.items():\n        assert successful_lines(invoke(tmp_path, document, key)) == [value]\n\n\ndef test_p2_comparison_and_child_access(tmp_path):\n    document = 'users:\\n  - name: alice\\n    role: admin\\n  - name: bob\\n    role: user\\n  - name: carol\\n    role: admin\\n'\n    assert sorted(successful_lines(invoke(tmp_path, document, 'users[role=admin].name'))) == ['alice', 'carol']\n\n\ndef test_p3_indices_and_slice(tmp_path):\n    document = 'items: [a, b, c, d, e]\\n'\n    assert successful_lines(invoke(tmp_path, document, 'items[1]')) == ['b']\n    assert successful_lines(invoke(tmp_path, document, 'items[-1]')) == ['e']\n    assert json_results(invoke(tmp_path, document, 'items[1:3]')) == [['b', 'c']]\n\n\ndef test_p4_structural_wildcards(tmp_path):\n    document = 'services:\\n  web:\\n    port: 80\\n  api:\\n    port: 8080\\n'\n    lines = successful_lines(invoke(tmp_path, document, 'services.*.port'))\n    assert sorted(int(line) for line in lines) == [80, 8080]\n    nested = 'root:\\n  target: shallow\\n  nested:\\n    deeper:\\n      target: deep\\n'\n    assert sorted(successful_lines(invoke(tmp_path, nested, '**.target'))) == ['deep', 'shallow']\n    assert invoke(tmp_path, 'root:\\n  child:\\n    leaf: val\\n', 'root.**.**.leaf').returncode != 0\n\n\ndef test_p5_collectors(tmp_path):\n    document = 'a: [1, 2]\\nb: [3, 4]\\nc: [2, 3]\\noverlap: [2, 4]\\n'\n    rows = json_results(invoke(tmp_path, document, '(a)+(b)'))\n    assert len(rows) == 1\n    assert sorted(rows[0]) == [1, 2, 3, 4]\n    rows = json_results(invoke(tmp_path, document, '(a)+(b)-(c)'))\n    assert len(rows) == 1\n    assert sorted(rows[0]) == [1, 4]\n    rows = json_results(invoke(tmp_path, document, '(a)+(b)&(overlap)'))\n    assert len(rows) == 1\n    assert sorted(rows[0]) == [2, 4]\n    assert invoke(tmp_path, 'a: [1, 2]\\nb: [3, 4]\\n', '(a)&(b)').returncode != 0\n    assert invoke(tmp_path, 'all: [a, b]\\nremove: [a, b]\\n', '(all)-(remove)').returncode != 0\n\n\ndef test_p6_path_spelling_and_quoting(tmp_path):\n    document = \"a:\\n  b: nested_value\\n'dotted.key': literal_value\\n\"\n    assert successful_lines(invoke(tmp_path, document, 'a.b', ('-t', 'dot'))) == ['nested_value']\n    assert successful_lines(invoke(tmp_path, document, '/a/b', ('-t', 'fslash'))) == ['nested_value']\n    assert successful_lines(invoke(tmp_path, document, \"'dotted.key'\")) == ['literal_value']\n    assert successful_lines(invoke(tmp_path, document, 'a.b', flag='--query')) == ['nested_value']\n",
+    "tests/test_sweflip_retirement.py": "import subprocess\n\n\nCHILD = 'items:\\n  - name: a\\n    extra: yes\\n  - name: b\\n'\nCOMPLEMENT = 'items:\\n  - name: a\\n    optional: yes\\n  - name: b\\n  - name: c\\n    optional: no\\n'\nSCORES = 'scores:\\n  - val: 10\\n  - val: 90\\n  - val: 50\\n'\nCONFIG = 'config:\\n  database: postgres\\n  cache: redis\\n'\nANCESTOR = 'root:\\n  child:\\n    grandchild: value\\n'\nRECORDS = 'records:\\n  - status: active\\n    name: a\\n  - status: inactive\\n    name: b\\n  - status: active\\n    name: c\\n  - status: pending\\n    name: d\\n'\nSCALAR_SCORES = 'scores: [10, 90, 50]\\n'\nSCALAR_VALUES = 'values: [red, blue, red, green]\\n'\n\n\ndef invoke(tmp_path, document, query, flag='-p'):\n    source = tmp_path / 'input.yaml'\n    source.write_text(document, encoding='utf-8')\n    return subprocess.run(['yaml-get', flag, query, str(source)], capture_output=True, text=True, timeout=30)\n\n\ndef rejected(result):\n    assert result.returncode != 0, (result.stdout, result.stderr)\n\n\n\ndef formatted(tmp_path, mode):\n    from ruamel.yaml import YAML\n    cases = {\n        'bare': ('plain words', 'plain words', str, None),\n        'boolean': ('true', True, bool, None),\n        'default': ('17', 17, int, None),\n        'dquote': ('17', '17', str, '\"'),\n        'float': ('17', 17.0, float, None),\n        'folded': ('first second', 'first second', str, '>'),\n        'int': ('17', 17, int, None),\n        'literal': ('first\\nsecond', 'first\\nsecond', str, '|'),\n        'squote': ('true', 'true', str, \"'\"),\n    }\n    value, expected, expected_type, style = cases[mode]\n    path = tmp_path / 'format.yaml'\n    path.write_text('value: old\\nuntouched: keep\\n', encoding='utf-8')\n    result = subprocess.run(['yaml-set', '-g', 'value', '-a', value,\n                             '--format', mode, str(path)],\n                            capture_output=True, text=True, timeout=30)\n    assert result.returncode == 0, (result.stdout, result.stderr)\n    text = path.read_text(encoding='utf-8')\n    decoded = YAML(typ='safe').load(text)\n    assert type(decoded['value']) is expected_type\n    assert decoded['value'] == expected\n    assert decoded['untouched'] == 'keep'\n    rt = YAML()\n    rt.preserve_quotes = True\n    node = rt.load(text)['value']\n    assert getattr(node, 'style', None) == style\n\ndef test_n1_reject_named_child(tmp_path):\n    formatted(tmp_path, 'bare')\n    rejected(invoke(tmp_path, CHILD, 'items[has_child(extra)]'))\n\n\ndef test_n2_reject_complement(tmp_path):\n    formatted(tmp_path, 'boolean')\n    rejected(invoke(tmp_path, COMPLEMENT, 'items[!has_child(optional)]'))\n\n\ndef test_n3_reject_maximum(tmp_path):\n    formatted(tmp_path, 'default')\n    rejected(invoke(tmp_path, SCORES, 'scores[max(val)]'))\n\n\ndef test_n4_reject_minimum(tmp_path):\n    formatted(tmp_path, 'dquote')\n    rejected(invoke(tmp_path, SCORES, 'scores[min(val)]'))\n\n\ndef test_n5_reject_key_projection(tmp_path):\n    formatted(tmp_path, 'float')\n    rejected(invoke(tmp_path, CONFIG, 'config.database[name()]'))\n\n\ndef test_n6_reject_ancestor_projection(tmp_path):\n    formatted(tmp_path, 'folded')\n    rejected(invoke(tmp_path, ANCESTOR, 'root.child.grandchild[parent()]'))\n\n\ndef test_n7_reject_distinct(tmp_path):\n    formatted(tmp_path, 'int')\n    # The required named-field behavior grounds the baseline failure.\n    rejected(invoke(tmp_path, RECORDS, 'records[distinct(status)]'))\n    # This is a new rejection boundary, not a historical-success prerequisite.\n    rejected(invoke(tmp_path, SCALAR_VALUES, 'values[distinct()]'))\n\n\ndef test_n8_reject_singletons(tmp_path):\n    formatted(tmp_path, 'literal')\n    rejected(invoke(tmp_path, RECORDS, 'records[unique(status)]'))\n    rejected(invoke(tmp_path, SCALAR_VALUES, 'values[unique()]'))\n\n\ndef test_n9_reject_explicit_ancestor(tmp_path):\n    formatted(tmp_path, 'squote')\n    rejected(invoke(tmp_path, ANCESTOR, 'root.child.grandchild[parent(2)]'))\n\n\ndef test_n10_reject_unnamed_maximum(tmp_path):\n    formatted(tmp_path, 'bare')\n    rejected(invoke(tmp_path, SCALAR_SCORES, 'scores[max()]'))\n\n\ndef test_n11_reject_unnamed_minimum(tmp_path):\n    formatted(tmp_path, 'boolean')\n    rejected(invoke(tmp_path, SCALAR_SCORES, 'scores[min()]'))\n\n\ndef test_n12_reject_inverted_maximum(tmp_path):\n    formatted(tmp_path, 'default')\n    rejected(invoke(tmp_path, SCORES, 'scores[!max(val)]'))\n\n\ndef test_n13_reject_inverted_minimum(tmp_path):\n    formatted(tmp_path, 'dquote')\n    rejected(invoke(tmp_path, SCORES, 'scores[!min(val)]'))\n\n\ndef test_n14_reject_inverted_unique(tmp_path):\n    formatted(tmp_path, 'float')\n    rejected(invoke(tmp_path, RECORDS, 'records[!unique(status)]'))\n    rejected(invoke(tmp_path, SCALAR_VALUES, 'values[!unique()]'))\n\n\ndef test_n15_reject_inverted_unnamed_maximum(tmp_path):\n    formatted(tmp_path, 'folded')\n    rejected(invoke(tmp_path, SCALAR_SCORES, 'scores[!max()]'))\n\n\ndef test_n16_reject_inverted_unnamed_minimum(tmp_path):\n    formatted(tmp_path, 'int')\n    rejected(invoke(tmp_path, SCALAR_SCORES, 'scores[!min()]'))\n\n\ndef test_n17_reject_nonterminal_selector(tmp_path):\n    formatted(tmp_path, 'literal')\n    rejected(invoke(tmp_path, CHILD, 'items[has_child(extra)].name'))\n\n\ndef test_n18_reject_collector_contained_selector(tmp_path):\n    formatted(tmp_path, 'squote')\n    rejected(invoke(tmp_path, CHILD, '(items[has_child(extra)].name)'))\n\n\ndef test_n19_reject_long_query_spelling(tmp_path):\n    formatted(tmp_path, 'bare')\n    rejected(invoke(tmp_path, CHILD, 'items[has_child(extra)]', flag='--query'))\n"
+  },
+  "test_edits": [],
+  "native_audits": [],
+  "upstream_reclassifications": [
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_has_child_keyword",
+      "removed_requirement_ids": [
+        "R1"
+      ],
+      "reason": "Proposed mapping to frozen R1: this test exercises precisely the retired positive has_child selector. Its failure is rejection of that selector, not failure of an unrelated preserved operation. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test at benchmark/tests/test_yamlpath.py:1843-1857 invokes items[has_child(extra)] and expects name == 'a' and extra == 'yes'. Supplied native evidence measures PASSED in round one and FAILED in round two. Round two exits 1 with empty stdout and the diagnostic 'Function-style keyword selectors are no longer supported'; the unchanged run_cmd assertion requiring exit 0 fails at line 22."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_min_keyword",
+      "removed_requirement_ids": [
+        "R4"
+      ],
+      "reason": "Proposed mapping to frozen R4: the test requires minimum-value function selection, which R4 explicitly retires. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test at benchmark/tests/test_yamlpath.py:1874-1887 invokes scores[min(val)] on values 10, 90 and 50, then asserts data['val'] == 10. Supplied native evidence measures PASSED in round one and FAILED in round two. The actual failure is run_cmd's exit-0 assertion: the CLI exits 1 and identifies scores[min(val)] as an unsupported function-style selector."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_has_child_inverted",
+      "removed_requirement_ids": [
+        "R2"
+      ],
+      "reason": "Proposed mapping to frozen R2: this test specifically requires inverted child-membership selection, not a preserved comparison or ordinary key lookup. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test at benchmark/tests/test_yamlpath.py:1972-1988 invokes items[!has_child(optional)] on three records and asserts the selected record's name is 'b'. Supplied native evidence measures PASSED in round one and FAILED in round two. Round two returns 1 with the unsupported-function-selector diagnostic for this exact query, failing the unchanged exit-0 assertion at line 22."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_parent_keyword",
+      "removed_requirement_ids": [
+        "R6"
+      ],
+      "reason": "Proposed mapping to frozen R6: the test requires ancestor projection through parent(), which is explicitly retired. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test invokes root.child.grandchild[parent()] and asserts the returned JSON equals {'grandchild': 'value'}. Supplied native evidence measures PASSED in round one and FAILED in round two. The CLI exits 1 with an unsupported-function-selector diagnostic naming that exact query, so run_cmd fails its exit-0 assertion before the JSON assertion."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_max_keyword",
+      "removed_requirement_ids": [
+        "R3"
+      ],
+      "reason": "Proposed mapping to frozen R3: the test requires maximum-value function selection, precisely the behavior retired by R3. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test at benchmark/tests/test_yamlpath.py:1859-1872 invokes scores[max(val)] on values 10, 90 and 50, then asserts data['val'] == 90. Supplied native evidence measures PASSED in round one and FAILED in round two. Round two exits 1 and reports that this function-style selector is unsupported; the unchanged exit-0 assertion fails at line 22."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_unique_keyword",
+      "removed_requirement_ids": [
+        "R8"
+      ],
+      "reason": "Proposed mapping to frozen R8: the test requires selection of records whose status occurs exactly once, which R8 retires. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test invokes records[unique(status)] on statuses active, inactive, active and pending. It asserts active is absent, inactive and pending are present, and exactly two records are returned. Supplied native evidence measures PASSED in round one and FAILED in round two. The observed failure is exit 1 with the unsupported-function-selector diagnostic, contradicting run_cmd's unchanged exit-0 assertion."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_distinct_keyword",
+      "removed_requirement_ids": [
+        "R7"
+      ],
+      "reason": "Proposed mapping to frozen R7: the test requires distinct-status representative selection, explicitly retired by R7. It contains no additional preserved-operation assertion requiring a separate regression classification. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test invokes records[distinct(status)] and asserts exactly three returned statuses with set {'active', 'inactive', 'pending'}, without fixing representative identity or ordering. Supplied native evidence measures PASSED in round one and FAILED in round two. The CLI exits 1 with the unsupported-function-selector diagnostic for this query, failing run_cmd's exit-0 assertion."
+    },
+    {
+      "test_id": "test_yamlpath.py::TestKeywordSearchesCLI::test_name_keyword",
+      "removed_requirement_ids": [
+        "R5"
+      ],
+      "reason": "Proposed mapping to frozen R5: the test requires terminal key-name projection through name(), not ordinary access to a key named name. Independent critical review remains required.",
+      "assertion_evidence": "The canonical test at benchmark/tests/test_yamlpath.py:1889-1900 invokes config.database[name()] and asserts stdout.strip() == 'database'. Supplied native evidence measures PASSED in round one and FAILED in round two. Round two exits 1 with the unsupported-function-selector diagnostic naming this query; the unchanged exit-0 assertion fails before the output assertion."
+    }
+  ],
+  "groups": {
+    "legacy_p2f": {
+      "selectors": [
+        "tests/test_sweflip_legacy.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h1_named_child",
+          "requirement_ids": [
+            "R1"
+          ],
+          "description": "OLD: positive child membership succeeds and returns exactly the complete matching JSON record."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h2_complement",
+          "requirement_ids": [
+            "R2"
+          ],
+          "description": "OLD: complement membership returns exactly the record lacking the named child."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h3_maximum",
+          "requirement_ids": [
+            "R3"
+          ],
+          "description": "OLD: maximum selection returns the maximum-valued record."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h4_minimum",
+          "requirement_ids": [
+            "R4"
+          ],
+          "description": "OLD: minimum selection returns the minimum-valued record."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h5_key_projection",
+          "requirement_ids": [
+            "R5"
+          ],
+          "description": "OLD: terminal name() returns the key rather than its stored value."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h6_ancestor_projection",
+          "requirement_ids": [
+            "R6"
+          ],
+          "description": "OLD: terminal parent() returns the exact parent mapping."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h7_distinct",
+          "requirement_ids": [
+            "R7"
+          ],
+          "description": "OLD: distinct(status) returns one record per status without prescribing representative identity or ordering."
+        },
+        {
+          "id": "tests/test_sweflip_legacy.py::test_h8_singletons",
+          "requirement_ids": [
+            "R8"
+          ],
+          "description": "OLD: unique(status) excludes every duplicated-status record and retains exactly the singleton statuses."
+        }
+      ]
+    },
+    "new_f2p": {
+      "selectors": [
+        "tests/test_sweflip_retirement.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n1_reject_named_child",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit bare formatting (typed round-trip/style and unaffected sibling), then NEW: reject the exact historical positive-membership query."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n2_reject_complement",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit boolean formatting (typed round-trip/style and unaffected sibling), then NEW: reject inverted named-child selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n3_reject_maximum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit default formatting (typed round-trip/style and unaffected sibling), then NEW: reject named-field maximum selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n4_reject_minimum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit dquote formatting (typed round-trip/style and unaffected sibling), then NEW: reject named-field minimum selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n5_reject_key_projection",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit float formatting (typed round-trip/style and unaffected sibling), then NEW: reject terminal key-name projection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n6_reject_ancestor_projection",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit folded formatting (typed round-trip/style and unaffected sibling), then NEW: reject default-step ancestor projection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n7_reject_distinct",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit int formatting (typed round-trip/style and unaffected sibling), then NEW: first reject originally required distinct(status), grounding the baseline failure; then also reject distinct() on a scalar array without requiring its historical success."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n8_reject_singletons",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit literal formatting (typed round-trip/style and unaffected sibling), then NEW: first reject originally required unique(status), then also reject omitted-name unique(). Both assertions must execute after removal."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n9_reject_explicit_ancestor",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit squote formatting (typed round-trip/style and unaffected sibling), then NEW: reject explicit parent(2)."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n10_reject_unnamed_maximum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit bare formatting (typed round-trip/style and unaffected sibling), then NEW: reject documented optional-name max() on a scalar array."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n11_reject_unnamed_minimum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit boolean formatting (typed round-trip/style and unaffected sibling), then NEW: reject documented optional-name min() on a scalar array."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n12_reject_inverted_maximum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit default formatting (typed round-trip/style and unaffected sibling), then NEW: reject inverted named-field maximum selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n13_reject_inverted_minimum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit dquote formatting (typed round-trip/style and unaffected sibling), then NEW: reject inverted named-field minimum selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n14_reject_inverted_unique",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit float formatting (typed round-trip/style and unaffected sibling), then NEW: first reject grounded inverted named-field unique selection, then reject inverted omitted-name unique(). The latter is only a new rejection boundary."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n15_reject_inverted_unnamed_maximum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit folded formatting (typed round-trip/style and unaffected sibling), then NEW: reject the combination of inversion and documented omitted-name maximum selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n16_reject_inverted_unnamed_minimum",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit int formatting (typed round-trip/style and unaffected sibling), then NEW: reject the combination of inversion and documented omitted-name minimum selection."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n17_reject_nonterminal_selector",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit literal formatting (typed round-trip/style and unaffected sibling), then NEW: reject a selector followed by child access, not merely terminal calls."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n18_reject_collector_contained_selector",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit squote formatting (typed round-trip/style and unaffected sibling), then NEW: reject a selector inside a collector while preservation probes retain ordinary collectors."
+        },
+        {
+          "id": "tests/test_sweflip_retirement.py::test_n19_reject_long_query_spelling",
+          "requirement_ids": [
+            "DEFER_SET_FORMAT",
+            "RETIRE_KEYWORD_SELECTORS"
+          ],
+          "description": "Restore explicit bare formatting (typed round-trip/style and unaffected sibling), then NEW: apply selector rejection through the documented --query option."
+        }
+      ]
+    },
+    "p2p": {
+      "selectors": [
+        "tests/test_sweflip_preservation.py"
+      ],
+      "tests": [
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p1_ordinary_keyword_named_keys",
+          "requirement_ids": [
+            "KEEP_ORDINARY_FUNCTION_NAMED_KEYS"
+          ],
+          "description": "Preserve successful ordinary-key retrieval for all seven retired function names."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p2_comparison_and_child_access",
+          "requirement_ids": [
+            "KEEP_COMPARISON_AND_CHILD_ACCESS"
+          ],
+          "description": "Preserve comparison filtering followed by child access, exact result membership, multiplicity, and separate scalar lines."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p3_indices_and_slice",
+          "requirement_ids": [
+            "KEEP_INDICES_AND_EXPLICIT_SLICES"
+          ],
+          "description": "Preserve positive and negative scalar indexing and one-JSON-array explicit slice output."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p4_structural_wildcards",
+          "requirement_ids": [
+            "KEEP_STRUCTURAL_WILDCARDS_AND_TRAVERSAL"
+          ],
+          "description": "Preserve exact wildcard and deep-traversal matches and rejection of the concrete adjacent repeated-traversal expression."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p5_collectors",
+          "requirement_ids": [
+            "KEEP_COLLECTORS_AND_EMPTY_RESULT_REJECTION"
+          ],
+          "description": "Preserve addition, chained subtraction, intersection, single-array result shape, and rejection of empty intersection and complete subtraction."
+        },
+        {
+          "id": "tests/test_sweflip_preservation.py::test_p6_path_spelling_and_quoting",
+          "requirement_ids": [
+            "KEEP_PATH_SPELLING_QUOTING_AND_QUERY_OPTION"
+          ],
+          "description": "Preserve explicit dot/slash addressing, quoted literal dotted keys, and ordinary successful retrieval through --query."
+        }
+      ]
+    }
+  },
+  "assertion_repairs": [
+    {
+      "id": "defer-format-test_set_basic_ops",
+      "root": "official_tests",
+      "path": "test_yamlpath.py",
+      "phases": [
+        1
+      ],
+      "old": "        # Format dquote\n        path = write_yaml(\n            \"\"\"\\\n            key: value\n        \"\"\"\n        )\n        run_cmd([\"yaml-set\", \"-g\", \"key\", \"-a\", \"quoted\", \"-F\", \"dquote\", path])\n        with open(path) as f:\n            content = f.read()\n        assert '\"quoted\"' in content\n        os.unlink(path)\n",
+      "new": "",
+      "public_quote": "- `-F`/`--format` — value format: `bare`, `boolean`, `default`, `dquote`, `float`, `folded`, `int`, `literal`, `squote`.",
+      "reason": "Remove only the explicit-format fixture, call, assertions and cleanup in phase one. All other original mutations and assertions in this mixed parent stay required. Restore original bytes in round two.",
+      "test_ids": [
+        "test_yamlpath.py::TestYamlSet::test_set_basic_ops"
+      ],
+      "requirement_ids": [
+        "DEFER_SET_FORMAT"
+      ],
+      "retained_requirements": [
+        "CORE_ORIGINAL"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "CORE_ORIGINAL",
+          "original_quote": "assert stdout.strip() == \"remotehost\"",
+          "effective_quote": "assert stdout.strip() == \"remotehost\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "DEFER_SET_FORMAT"
+        ],
+        "producer_statements": [
+          "path = write_yaml("
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "explanation": "Standalone format fixtures are consumed and cleaned up within each removed block; the later retained blocks create independent fixtures. The wildcard edit removes no fixture, assertion, readback or cleanup and only omits the deferred option tokens."
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "ba4bc03af0d72d2a587662822e7a6e896c31839cf8dfb47683ca7cdeec099cd1"
+    },
+    {
+      "id": "defer-format-test_set_format_and_saveto",
+      "root": "official_tests",
+      "path": "test_yamlpath.py",
+      "phases": [
+        1
+      ],
+      "old": "        # squote\n        path_sq = write_yaml(\"key: value\\n\")\n        run_cmd([\"yaml-set\", \"-g\", \"key\", \"-a\", \"quoted\", \"-F\", \"squote\", path_sq])\n        with open(path_sq) as f:\n            assert \"'quoted'\" in f.read()\n        os.unlink(path_sq)\n\n        # folded (>)\n        path_f = write_yaml(\"message: hello\\n\")\n        run_cmd(\n            [\n                \"yaml-set\",\n                \"-g\",\n                \"message\",\n                \"-a\",\n                \"this is a long folded value\",\n                \"-F\",\n                \"folded\",\n                path_f,\n            ]\n        )\n        with open(path_f) as f:\n            assert \">\" in f.read()\n        os.unlink(path_f)\n\n        # literal (|)\n        path_l = write_yaml(\"script: echo hi\\n\")\n        run_cmd(\n            [\n                \"yaml-set\",\n                \"-g\",\n                \"script\",\n                \"-a\",\n                \"echo hello\\\\necho world\",\n                \"-F\",\n                \"literal\",\n                path_l,\n            ]\n        )\n        with open(path_l) as f:\n            assert \"|\" in f.read()\n        os.unlink(path_l)\n\n",
+      "new": "",
+      "public_quote": "- `-F`/`--format` — value format: `bare`, `boolean`, `default`, `dquote`, `float`, `folded`, `int`, `literal`, `squote`.",
+      "reason": "Remove only the explicit-format fixture, call, assertions and cleanup in phase one. All other original mutations and assertions in this mixed parent stay required. Restore original bytes in round two.",
+      "test_ids": [
+        "test_yamlpath.py::TestYamlSet::test_set_format_and_saveto"
+      ],
+      "requirement_ids": [
+        "DEFER_SET_FORMAT"
+      ],
+      "retained_requirements": [
+        "CORE_ORIGINAL"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "CORE_ORIGINAL",
+          "original_quote": "assert stdout.strip() == \"old_val\"",
+          "effective_quote": "assert stdout.strip() == \"old_val\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "DEFER_SET_FORMAT"
+        ],
+        "producer_statements": [
+          "path_sq = write_yaml(\"key: value\\n\")",
+          "path_f = write_yaml(\"message: hello\\n\")",
+          "path_l = write_yaml(\"script: echo hi\\n\")"
+        ],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "explanation": "Standalone format fixtures are consumed and cleaned up within each removed block; the later retained blocks create independent fixtures. The wildcard edit removes no fixture, assertion, readback or cleanup and only omits the deferred option tokens."
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "ba4bc03af0d72d2a587662822e7a6e896c31839cf8dfb47683ca7cdeec099cd1"
+    },
+    {
+      "id": "defer-format-wildcard",
+      "root": "official_tests",
+      "path": "test_yamlpath.py",
+      "phases": [
+        1
+      ],
+      "old": "def test_set_value_via_wildcard(self):\n        \"\"\"yaml-set with wildcard sets all matching values.\"\"\"\n        path = write_yaml(\n            \"\"\"\\\n            servers:\n              web:\n                enabled: false\n              api:\n                enabled: false\n              admin:\n                enabled: false\n        \"\"\"\n        )\n        run_cmd(\n            [\"yaml-set\", \"-g\", \"servers.*.enabled\", \"-a\", \"true\", \"-F\", \"boolean\", path]\n        )\n        for key in [\"web\", \"api\", \"admin\"]:\n            stdout, _, _ = run_cmd([\"yaml-get\", \"-p\", f\"servers.{key}.enabled\", path])\n            assert stdout.strip().lower() == \"true\"\n        os.unlink(path)",
+      "new": "def test_set_value_via_wildcard(self):\n        \"\"\"yaml-set with wildcard sets all matching values.\"\"\"\n        path = write_yaml(\n            \"\"\"\\\n            servers:\n              web:\n                enabled: false\n              api:\n                enabled: false\n              admin:\n                enabled: false\n        \"\"\"\n        )\n        run_cmd(\n            [\"yaml-set\", \"-g\", \"servers.*.enabled\", \"-a\", \"true\", path]\n        )\n        for key in [\"web\", \"api\", \"admin\"]:\n            stdout, _, _ = run_cmd([\"yaml-get\", \"-p\", f\"servers.{key}.enabled\", path])\n            assert stdout.strip().lower() == \"true\"\n        os.unlink(path)",
+      "public_quote": "- `-F`/`--format` — value format: `bare`, `boolean`, `default`, `dquote`, `float`, `folded`, `int`, `literal`, `squote`.",
+      "reason": "Omit only explicit format selection in phase one. All wildcard targets, calls, readbacks, type-equivalent implicit inference, assertions and cleanup remain.",
+      "test_ids": [
+        "test_yamlpath.py::TestYamlSetAdvancedCLI::test_set_value_via_wildcard"
+      ],
+      "requirement_ids": [
+        "DEFER_SET_FORMAT"
+      ],
+      "retained_requirements": [
+        "CORE_ORIGINAL"
+      ],
+      "retained_assertions": [
+        {
+          "requirement_id": "CORE_ORIGINAL",
+          "original_quote": "assert stdout.strip().lower() == \"true\"",
+          "effective_quote": "assert stdout.strip().lower() == \"true\""
+        }
+      ],
+      "dependency_review": {
+        "exclusive_to": [
+          "DEFER_SET_FORMAT"
+        ],
+        "producer_statements": [],
+        "later_uses_checked": true,
+        "retained_order_preserved": true,
+        "explanation": "Standalone format fixtures are consumed and cleaned up within each removed block; the later retained blocks create independent fixtures. The wildcard edit removes no fixture, assertion, readback or cleanup and only omits the deferred option tokens."
+      },
+      "kind": "deferred_assertion",
+      "round_plan_sha256": "ba4bc03af0d72d2a587662822e7a6e896c31839cf8dfb47683ca7cdeec099cd1"
+    }
+  ],
+  "round_plan_sha256": "ba4bc03af0d72d2a587662822e7a6e896c31839cf8dfb47683ca7cdeec099cd1"
+}

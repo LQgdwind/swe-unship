@@ -1,0 +1,1152 @@
+{
+  "schema": "sweflip.round-plan.v1",
+  "mode": "defer_and_delete",
+  "round1_instruction": "# masoniteorm\n\nBuild `masoniteorm`, a SQL query builder with a per-dialect grammar compiler and\nan Active Record-style model layer. The library constructs SQL strings from a\nfluent builder API; queries are compiled (not executed) when inspected via\n`to_sql()` / `to_qmark()`. Three SQL dialects must be supported: SQLite,\nMySQL, and Postgres, each with its own grammar.\n\n## Dependencies\n\nThe environment is fully **offline** — every dependency is already installed and\nthere is no network access. **Do not install, download, or upgrade anything**\n(`pip install` from the index will fail); just implement the package. A\n`setup.sh` installs your package into the environment offline (an editable\ninstall against the pre-baked dependencies) so the tests can import it.\n\n- Python 3.13\n- Pre-installed third-party packages available at runtime: `pendulum`,\n  `inflection`, `faker`, `cleo`. (Date handling on models uses `pendulum`;\n  pluralization of inferred table names uses `inflection`.)\n- No live database server is required or available. SQL is compiled — never\n  executed — in a \"dry\" mode against a stand-in connection object.\n\n## Package structure (import paths)\n\nThe following fully qualified imports must work exactly as written:\n\n- `from masoniteorm.query import QueryBuilder`\n- `from masoniteorm.query.grammars import SQLiteGrammar, MySQLGrammar, PostgresGrammar`\n- `from masoniteorm.models import Model`\n- `from masoniteorm.expressions import JoinClause, Raw`\n- `from masoniteorm.relationships import belongs_to, belongs_to_many` (also\n  `has_one`, `has_many`)\n- `from masoniteorm.connections import ConnectionResolver`\n\n## Configuration / connection resolution\n\n`ConnectionResolver().set_connection_details(details)` registers a connection\ndictionary keyed by connection name, e.g.\n`{\"default\": \"dev\", \"dev\": {\"driver\": \"sqlite\", \"database\": \"orm.sqlite3\", \"prefix\": \"\"}}`.\nEach entry's `driver` selects the grammar (`sqlite`/`mysql`/`postgres`).\n\nModel classes that perform relationship traversal resolve their connection\ndetails by importing a configuration module that exposes a module-level `DB`\nattribute (the value returned by `ConnectionResolver().set_connection_details(...)`).\nThe module is located through the `DB_CONFIG_PATH` environment variable\n(a dotted-or-slashed module path); if unset it defaults to `config/database`.\nThe lookup must read `DB_CONFIG_PATH` at call time.\n\n## QueryBuilder\n\n`QueryBuilder(grammar=None, table=None, connection_class=None, connection=None,\nconnection_details=None, model=None, dry=False, scopes=None)`. The first\npositional argument is the grammar class. A `connection_class` is any object\nexposing `connection_details` and `make_connection()`; in dry mode SQL is built\nwithout contacting it. `table` may be a dotted `schema.table`.\n\nThe builder is fluent: every clause method returns `self` (or, for sub-query\ncallbacks, a fresh related builder). `new()` returns a fresh builder sharing the\nsame grammar/table; `table(name)` and `from_(name)` set the table.\n\n### Example\n\nA query is assembled fluently, then compiled — never executed — by `to_sql()`\nor `to_qmark()`:\n\n```python\nfrom masoniteorm.query import QueryBuilder\nfrom masoniteorm.query.grammars import SQLiteGrammar\n\n# to_sql() inlines values as single-quoted strings:\nQueryBuilder(SQLiteGrammar, table=\"users\").where(\"id\", 1).order_by(\"email\").to_sql()\n# -> SELECT * FROM \"users\" WHERE \"users\".\"id\" = '1' ORDER BY \"email\" ASC\n\n# to_qmark() swaps each bound value for a '?' placeholder and records the\n# ordered binding list on the builder's _bindings attribute:\nb = QueryBuilder(SQLiteGrammar, table=\"users\").where(\"id\", 1)\nb.to_qmark()    # -> SELECT * FROM \"users\" WHERE \"users\".\"id\" = '?'\nb._bindings     # -> [1]\n```\n\nSwapping `SQLiteGrammar` for `MySQLGrammar` / `PostgresGrammar` changes the\ndialect (e.g. MySQL quotes identifiers with backticks: `` `users`.`id` ``).\n\n### Compilation contracts\n\n`to_sql()` returns the compiled SQL string with all values inlined.\n`to_qmark()` returns the SQL string with values replaced by placeholders and\nrecords the ordered binding list on the builder's `_bindings` attribute.\n\n**Identifier quoting** is dialect-specific: SQLite and Postgres wrap identifiers\nin double quotes (`\"users\".\"name\"`), MySQL in backticks (`` `users`.`name` ``).\nColumn references in `select`, `where`, `group_by`, `having`, and join `ON`\nclauses are qualified with the table name. **`order_by` is the exception**: its\ncolumns are quoted but NOT table-qualified — `order_by(\"email\")` compiles to\n`ORDER BY \"email\" ASC`, never `ORDER BY \"users\".\"email\" ASC` (a column written\nwith an explicit `schema.col` dotted form is still qualified). When `table` is a\ndotted `schema.table`, column qualification uses the full prefix, producing three\nquoted segments (e.g. `\"information_schema\".\"columns\".\"table_name\"`).\n\n**Value coercion** (for `to_sql()`): scalar values are emitted as\nsingle-quoted strings regardless of Python type — `where(\"id\", 1)` →\n`\"users\".\"id\" = '1'`. Booleans are special: `True`/`False` are emitted inline as\n`'1'`/`'0'` and are NOT recorded as bindings.\n`where_column(a, b)` treats `b` as a column reference, not a value.\n\n**`to_qmark()` placeholder style**: each bound scalar is replaced by `'?'`\n(a question mark inside single quotes). `where_in([...])` in qmark mode renders\nspaced placeholders: `IN ('?', '?', '?')` (note the spaces). Booleans remain\ninlined as `'1'`/`'0'` with no binding; `0` (int) IS a real binding. Bindings\nare collected in source order;\n`where_raw(sql, bindings)` contributes its bindings ahead of later clauses.\n`between` and `not_between` are **asymmetric** in qmark mode: `between` converts\nits two endpoints to `'?'` placeholders and records both bindings\n(`BETWEEN '?' AND '?'`), but `not_between` does **NOT** — its endpoints stay\ninlined as quoted literals with no bindings (`NOT BETWEEN '18' AND '65'`).\n\n### SELECT clauses\n\n- With no explicit `select()`, the builder compiles a bare `SELECT *` — the\n  implicit/default star is never table-qualified (e.g.\n  `QueryBuilder(table=\"users\").to_sql()` → `SELECT * FROM \"users\"`, and likewise\n  inside correlated `EXISTS` sub-selects). The qualification rule above applies to\n  *named* column references, not the default star.\n- `select(*cols)` (accepts comma-joined strings), `select_raw(sql)`,\n  `add_select(alias, callback)` (inlines a parenthesized correlated sub-select\n  aliased `AS alias`), `distinct()` (`SELECT DISTINCT ...`).\n- Aggregates `sum/max/min/avg/count(col)`: rendered as `FUNC(\"t\".\"col\") AS col`.\n  `count(\"*\")` renders `COUNT(*) AS m_count_reserved`. A column written\n  `\"age as number\"` aliases the aggregate to `number`. **Clause ordering quirk:**\n  plain selected columns are always emitted before aggregate columns in the\n  SELECT list, even when the aggregate method is called first\n  (`max(\"age\").select(\"username\")` →\n  `SELECT \"users\".\"username\", MAX(\"users\".\"age\") AS age FROM \"users\"`).\n- `where(col, value)` / `where(col, op, value)` with operators\n  `=, <, <=, >, >=, !=, like, not like, regexp, not regexp`; bare\n  `where(col, value)` is equality. The word-operators are emitted **uppercased**\n  in the compiled SQL (`like` → `LIKE`, `not like` → `NOT LIKE`,\n  `regexp` → `REGEXP`, `not regexp` → `NOT REGEXP`); the symbol operators render\n  verbatim. `or_where(...)` joins with `OR`.\n  Passing a lambda to `where` produces a parenthesized AND-group\n  `WHERE (... AND ...)`.\n- `where_null` / `where_not_null` → `IS NULL` / `IS NOT NULL`;\n  `or_where_null` joins with `OR`. `where_column(a, b)`. `where_date(col, val)`\n  wraps the column in `DATE(...)`.\n- `where_in(col, list)` / `where_not_in(col, list)`: in `to_sql()` the values\n  are single-quoted and joined by a bare comma with no spaces\n  (`IN ('1','2','3')`). An **empty** `where_in` compiles to the always-false\n  predicate `WHERE 0 = 1`. A `QueryBuilder` or lambda passed instead of a list\n  is inlined as a sub-select. A builder/lambda passed as a `where` value becomes\n  a parenthesized scalar sub-select.\n- `between(col, a, b)` / `not_between(col, a, b)` → `BETWEEN 'a' AND 'b'` /\n  `NOT BETWEEN ...`.\n- `where_exists(x)` / `where_not_exists(x)` where `x` is a builder or lambda →\n  `WHERE EXISTS (...)` / `WHERE NOT EXISTS (...)`.\n- `when(conditional, callback)` applies `callback(self)` only when `conditional`\n  is truthy, otherwise the builder is returned unchanged (a conditional clause\n  gate). `when(True, lambda q: q.where(\"age_restricted\", 1))` adds the where;\n  `when(False, ...)` is a no-op.\n- `group_by(cols)` (comma-joined accepted), `group_by_raw(sql)`,\n  `having(col)` (bare column), `having(col, value)` (equality),\n  `having(col, op, value)`, `having_raw(sql)`.\n- `order_by(spec, direction=\"asc\")`: accepts comma-joined columns and per-column\n  inline directions (`\"email, name desc\"`); the direction is uppercased\n  (`ASC`/`DESC`). `order_by_raw(sql)` passes through verbatim. `latest(col)` →\n  `ORDER BY \"col\" DESC`; `oldest(col)` → `ASC`.\n- `limit(n)`, `offset(n)`, `first(query=True)` (appends `LIMIT 1`). **Offset\n  quirk:** MySQL and Postgres emit a bare `OFFSET n`; SQLite has no bare offset,\n  so an offset without a limit emits `LIMIT -1 OFFSET n`. Combined limit+offset\n  emits `LIMIT n OFFSET m` on all three.\n- Locks (MySQL only): `lock_for_update()` appends `FOR UPDATE`; `shared_lock()`\n  appends `LOCK IN SHARE MODE`. SQLite emits no lock text.\n\n### Joins\n\n`join(table, first, op, second)` → `INNER JOIN`; `left_join(...)` → `LEFT JOIN`;\n`right_join(...)` compiles to `LEFT JOIN` under SQLite and `RIGHT JOIN` under\nMySQL. A table written `\"report_groups as rg\"` is compiled with an aliased\n`AS`. `join` also accepts a `JoinClause` or a lambda receiving one, in\ndifferent argument slots: a pre-built clause is passed **in place of** the\ntable argument — `join(clause)`, and likewise `left_join` / `right_join` —\nsince the clause already carries its own table and alias, whereas the lambda\nform keeps the table first, `join(table, lambda clause: ...)`, and is handed a\nfresh `JoinClause` built for that table.\n`JoinClause(table)` supports `.on(a, op, b)` (column = column),\n`.on_value(a, op, literal)` (column = quoted value), `.on_null(col)` /\n`.on_not_null(col)` (→ `col IS NULL` / `col IS NOT NULL`), and the `or_*`\nvariants. Multiple conditions chain with `AND` (or `OR` for `or_*`).\n`.on` and `.on_value` columns are table-qualified on both sides\n(`\"bgt\".\"fund\" = \"rg\".\"fund\"`, `\"rg\".\"active\" = '1'`), but the `.on_null` /\n`.on_not_null` column is quoted **WITHOUT** table qualification — a clause\n`.on_null(\"rg.deleted_at\")` compiles to `\"deleted_at\" IS NULL` (the bare column\nname only), not `\"rg\".\"deleted_at\" IS NULL`.\n\n### Writes\n\n**Return values.** `create`, `bulk_create`, and `first` with `query=True`\nall return the **builder itself** (not a string) — you then call `.to_sql()` /\n`.to_qmark()` on it. `truncate` returns the compiled SQL **string** directly.\n\n- `create(dict, query=True)` / `create(query=True, **kwargs)` →\n  `INSERT INTO \"t\" (cols) VALUES (vals)` preserving dict insertion order. Both the\n  column list and the values inside a `VALUES (...)` group are joined by a comma\n  followed by a space, in both output modes — the bare no-space join described for\n  `where_in` / `where_not_in` is specific to those two clauses.\n- `bulk_create(list_of_dicts, query=True)`: the column list is the **sorted**\n  union of keys; each row's values are aligned to that sorted column order;\n  rows are comma-joined. In qmark mode each row is one placeholder group\n  `('?'), ('?'), ...`.\nINSERT column lists are quoted but not table-qualified in all three dialects.\n- `truncate(dry=True)`: SQLite compiles to `DELETE FROM \"t\"`.\n\n## Model\n\n`Model` subclasses declare `__connection__` and optionally `__table__`\n(otherwise inferred, pluralized, from the class name). A model instance exposes\nthe builder via attribute delegation, and class-level calls (e.g.\n`Model.where(...)`, `Model.has(...)`) operate through a builder bound to the\nmodel. `Model.hydrate(data)` produces a loaded instance.\n\n### Relationships\n\nDecorators define relationships on methods that return the related model class:\n\n- `@belongs_to(local_key, foreign_key)`\n- `@has_many(local_key, foreign_key)`, `@has_one(local_key, foreign_key)`\n- `@belongs_to_many(local_key, foreign_key, local_owner_key, foreign_owner_key)`\n  through an inferred pivot table: `local_key` / `foreign_key` name the pivot\n  table's columns referencing the owner model and the related model, while\n  `local_owner_key` / `foreign_owner_key` name the owner model's and the related\n  model's own key columns.\n\nCalling a relationship method on an instance returns a builder scoped to the\nrelated table (e.g. `user.profile().where(\"name\", \"Joe\")`). That builder starts\nwith no predicates of its own — the owner instance's key value is never applied\nto it — so only the clauses chained onto it afterwards reach the compiled SQL;\nthe owner/related key correlation is added solely by the relationship-aware\nbuilder methods below.\n\nRelationship-aware builder methods compile to correlated `EXISTS` predicates:\n\n- `has(relation)` → `WHERE EXISTS (SELECT * FROM <related> WHERE <related>.<fk> = <owner>.<lk>)`.\n- `doesnt_have(relation)` → `WHERE NOT EXISTS (...)`.\n- `has` / `doesnt_have` (and their `or_has` / `or_doesnt_have` counterparts)\n  accept **one or more** relation names as positional arguments; each name\n  contributes its own `[NOT] EXISTS` predicate, AND-joined onto the previous one\n  (OR-joined for the `or_*` variants). `has(\"articles\", \"profile\")` is therefore\n  equivalent to `has(\"articles\").has(\"profile\")`.\n- `where_has(relation, callback)` / `where_doesnt_have(relation, callback)` merge\n  the callback's predicates into the EXISTS sub-query with `AND`.\n- The full method family is: `has`, `doesnt_have`, `where_has`,\n  `where_doesnt_have`, and their `OR`-joining counterparts `or_has`,\n  `or_doesnt_have`, `or_where_has`. Each `or_*` variant joins its\n  `[NOT] EXISTS` predicate onto the prior predicate with `OR` (instead of `AND`);\n  the `*_doesnt_have` variants negate to `NOT EXISTS`. These compose by the same\n  rules — e.g. `or_doesnt_have(relation)` → `OR NOT EXISTS (...)`, and\n  `or_where_has(relation, callback)` → `OR EXISTS (... AND <callback predicates>)`.\n- A dotted relation (`has(\"articles.logo\")`) nests a second `EXISTS`, correlated\n  to the first related table.\n- For a **dotted** relation, `where_has` / `where_doesnt_have` (and their `or_*`\n  variants) merge the callback's predicates into the **innermost** nested\n  `EXISTS` — the sub-query over the final related model in the dotted chain —\n  AND-joined after that sub-query's correlating key and qualified to that\n  innermost related table, not the outer `EXISTS`.\n- `joins(relation)` turns a relationship into an `INNER JOIN` on its keys; its `ON`\n  clause follows the same operand convention as the pivot `INNER JOIN` shown for\n  `belongs_to_many` below.\n- `with_count(relation)` inlines a correlated `COUNT(*)` sub-select aliased\n  `<related_table>_count` (and prefixes a `<owner_table>.*` select). For a\n  `belongs_to_many`, the COUNT runs over the pivot table correlated to the owner,\n  e.g. `Permission.with_count(\"role\")` →\n  `SELECT \"permissions\".*, (SELECT COUNT(*) AS m_count_reserved FROM \"permission_role\" WHERE \"permissions\".\"id\" = \"permission_role\".\"permission_id\") AS roles_count FROM \"permissions\"`.\n\nFor `belongs_to_many`, the `EXISTS` sub-query joins the pivot table, e.g.\n`EXISTS (SELECT * FROM \"permissions\" INNER JOIN \"permission_role\" ON \"permissions\".\"id\" = \"permission_role\".\"permission_id\" WHERE \"permission_role\".\"role_id\" = \"roles\".\"id\")`,\nand a `where_has` callback adds an `AND <related>.<id> IN (SELECT ...)` sub-select\ncarrying the callback predicates. The pivot table name is the singular related\nand owner table names joined by `_` in alphabetical order\n(e.g. `permission` + `role` → `permission_role`).\n",
+  "round1_deliverable": "Implement the original SQL builder, all three grammars, joins, subqueries, insert/bulk-insert/truncate, models and complete original relationships. UPDATE, increment/decrement and DELETE compilation are not part of round one. No replacement retirement behavior is added to round one.",
+  "requirements": [
+    {
+      "id": "R1",
+      "description": "Retire original positive/negative and OR relationship-existence filtering, including pivot filtering; preserve the accepted exception and side-effect boundaries through N1. No new deletion boundary.",
+      "origin": "original",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "Relationship-aware builder methods compile to correlated `EXISTS` predicates:"
+    },
+    {
+      "id": "R2",
+      "description": "Retire callback-based relationship filtering through QueryBuilder.where_has, where_doesnt_have, and or_where_has. This includes the formerly supported belongs_to and belongs_to_many compilation forms, not explicit where_exists or ordinary subquery callbacks.",
+      "origin": "original",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "- `where_has(relation, callback)` / `where_doesnt_have(relation, callback)` merge"
+    },
+    {
+      "id": "R3",
+      "description": "Apply the same retirement to supported dotted and multiple-relation calls and to the originally required Model delegation surfaces.",
+      "origin": "original",
+      "round1": true,
+      "round2": false,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "- A dotted relation (`has(\"articles.logo\")`) nests a second `EXISTS`, correlated"
+    },
+    {
+      "id": "P1",
+      "description": "Preserve explicit existence subqueries as the supported replacement for the retired facade. original_requirement_quote: \"`where_exists(x)` / `where_not_exists(x)` where `x` is a builder or lambda → `WHERE EXISTS (...)` / `WHERE NOT EXISTS (...)`.\" QueryBuilder.py retains separate explicit existence methods, and the original TestOperators::test_where_exists_and_not_exists establishes their compilation behavior.",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "- `where_exists(x)` / `where_not_exists(x)` where `x` is a builder or lambda →"
+    },
+    {
+      "id": "P2",
+      "description": "Preserve explicit IN subqueries and projected subqueries independently of relationship filtering. original_requirement_quote: \"A `QueryBuilder` or lambda passed instead of a list is inlined as a sub-select.\" original_requirement_quote: \"`add_select(alias, callback)` (inlines a parenthesized correlated sub-select aliased `AS alias`)\" QueryBuilder.py supplies where_in and add_select, and the original TestSubSelects assertions establish the tested inner predicates, table qualification, and projection aliases.",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "  `add_select(alias, callback)` (inlines a parenthesized correlated sub-select"
+    },
+    {
+      "id": "P3",
+      "description": "Preserve relationship joins rather than disabling all relationship-aware builder operations. original_requirement_quote: \"`joins(relation)` turns a relationship into an `INNER JOIN` on its keys\" QueryBuilder.py has a separate joins entry point, and the original relationship-join assertion supplies the concrete operand convention.",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "- `joins(relation)` turns a relationship into an `INNER JOIN` on its keys; its `ON`"
+    },
+    {
+      "id": "P4",
+      "description": "Preserve the demonstrated instance relationship call that returns an unfiltered related-table builder. original_requirement_quote: \"That builder starts with no predicates of its own — the owner instance's key value is never applied to it\" The supplied original test_callable_belongs_to_returns_related_query establishes this public relationship-call boundary independently of has and where_has.",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "Calling a relationship method on an instance returns a builder scoped to the"
+    },
+    {
+      "id": "P5",
+      "description": "Preserve belongs_to_many relationship count projections and their demonstrated composition with an outer predicate. original_requirement_quote: \"`with_count(relation)` inlines a correlated `COUNT(*)` sub-select aliased `<related_table>_count` (and prefixes a `<owner_table>.*` select).\" QueryBuilder.py retains with_count separately from existence filtering, and the original count tests establish the precise pivot projection and qmark behavior.",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "- `with_count(relation)` inlines a correlated `COUNT(*)` sub-select aliased"
+    },
+    {
+      "id": "P6",
+      "description": "All other original obligations: fluent SELECT construction, value coercion, Raw expressions, joins, aggregates, dialects, INSERT/bulk INSERT/TRUNCATE, model attributes, aliases, soft deletes and dry compilation. Only the explicitly delayed UPDATE/DELETE family is omitted from phase one; only R1-R3 are retired in phase two.",
+      "origin": "original",
+      "round1": true,
+      "round2": true,
+      "round1_dependencies": [],
+      "round2_dependencies": [],
+      "original_quote": "Build `masoniteorm`, a SQL query builder with a per-dialect grammar compiler and\nan Active Record-style model layer. The library constructs SQL strings from a\nfluent builder API; queries are compiled (not executed) when inspected via\n`to_sql()` / `to_qmark()`. Three SQL dialects must be supported: SQLite,\nMySQL, and Postgres, each with its own grammar."
+    },
+    {
+      "id": "D1",
+      "description": "Delayed original mutation compilation: update(dict, dry=True) returns the same chainable builder with dict-ordered assignments; increment/decrement in dry mode return SQL strings; scalar/list/chained DELETE(query=True) returns the builder. Preserve original Raw, dialect-specific write-column qualification, and to_sql/to_qmark conventions. This is independent of relationship-existence filtering. This includes Raw UPDATE SET values emitted verbatim without bindings, and SET bindings preceding WHERE bindings in SQL order. Scalar DELETE equality also applies to falsy non-None scalars, while list predicates and pre-existing WHERE clauses retain their normal composition and binding order in each dialect. Boolean UPDATE SET values compile inline as quoted 1/0 in both SQL modes, without bindings; other SET bindings still precede WHERE bindings. Restored write WHERE booleans, including nested groups and increment/decrement predicates, compile as quoted 1/0 equality in every dialect; SELECT rendering is unchanged. Builder-returning UPDATE/DELETE preserve this in SQL and qmark modes without boolean bindings. Dry increment/decrement are observed through their returned SQL strings, with no post-call recompilation state or action helper required.",
+      "origin": "original",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ],
+      "original_quote": "- `update(dict, dry=True)` → `UPDATE \"t\" SET ... [WHERE ...]`; SET assignments\n  follow dict order.\n- `increment(col, n, dry=True)` / `decrement(col, n, dry=True)` return the compiled\n  SQL string `UPDATE \"t\" SET \"col\" = \"col\" + 'n'` (or `-`) directly (like `truncate`,\n  they accept the same `dry=True` keyword as `update`).\n- `delete(col, value, query=True)` → equality WHERE; `delete(col, list, query=True)`\n  → `WHERE \"col\" IN (...)`; chained `where(...).delete(query=True)` AND-joins.\n"
+    },
+    {
+      "id": "N1",
+      "description": "Retire implicit relationship-existence filtering in favor of explicit subqueries, while retaining relationship joins, related-table builders, and count projections. Keep QueryBuilder.has, doesnt_have, or_has, and or_doesnt_have callable, but make the supported calls tested here raise built-in NotImplementedError. Do not silently omit a filter or replace rejection with AttributeError; no exact exception message is required. For the tested or_has rejection after an ordinary where clause, the previously compiled SQL must remain unchanged. original_requirement_quote: \"Relationship-aware builder methods compile to correlated `EXISTS` predicates:\" The completed source implements these methods in QueryBuilder.py. This is a proposed deletion from the immutable GOLD-COMPLETED baseline, not restoration of an earlier bug or permission to repair unrelated behavior.",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ]
+    },
+    {
+      "id": "N2",
+      "description": "Retire callback-based relationship filtering through QueryBuilder.where_has, where_doesnt_have, and or_where_has. Keep these entry points callable, but reject the supported calls tested here with built-in NotImplementedError without executing their callbacks. This retirement includes the demonstrated belongs_to and belongs_to_many filtering forms; it does not retire ordinary explicit-subquery callbacks. original_requirement_quote: \"`where_has(relation, callback)` / `where_doesnt_have(relation, callback)` merge the callback's predicates into the EXISTS sub-query with `AND`.\" original_requirement_quote: \"a `where_has` callback adds an `AND <related>.<id> IN (SELECT ...)` sub-select carrying the callback predicates.\" QueryBuilder.py supplies the corresponding callback-filtering entry points.",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ]
+    },
+    {
+      "id": "N3",
+      "description": "Apply the same retirement through the originally supported Model delegation surfaces and to the tested dotted and multiple-relation inputs. Class-level has(\"articles.logo\") and instance-delegated has(\"articles\", \"profile\") must raise built-in NotImplementedError. original_requirement_quote: \"A dotted relation (`has(\\\"articles.logo\\\")`) nests a second `EXISTS`, correlated to the first related table.\" original_requirement_quote: \"`has(\\\"articles\\\", \\\"profile\\\")` is therefore equivalent to `has(\\\"articles\\\").has(\\\"profile\\\")`.\" original_requirement_quote: \"A model instance exposes the builder via attribute delegation, and class-level calls (e.g. `Model.where(...)`, `Model.has(...)`) operate through a builder bound to the model.\" Do not add removal obligations for reference-only extras such as or_where_doesnt_have, or introduce malformed-input, reflection-signature, annotation, or unspecified-default contracts.",
+      "origin": "new",
+      "round1": false,
+      "round2": true,
+      "round1_dependencies": [
+        "P6"
+      ],
+      "round2_dependencies": [
+        "P6"
+      ]
+    }
+  ],
+  "round1_omissions": [
+    {
+      "requirement_id": "D1",
+      "old": "**Value coercion** (for `to_sql()`): scalar values are emitted as\nsingle-quoted strings regardless of Python type — `where(\"id\", 1)` →\n`\"users\".\"id\" = '1'`. Booleans are special: `True`/`False` are emitted inline as\n`'1'`/`'0'` and are NOT recorded as bindings. A `Raw(...)` value supplied as an\nUPDATE SET assignment (e.g. `update({\"name\": Raw('\"username\"')})`) is emitted\nverbatim with no quoting — `UPDATE \"users\" SET \"name\" = \"username\"`.\n`where_column(a, b)` treats `b` as a column reference, not a value.\n\n**`to_qmark()` placeholder style**: each bound scalar is replaced by `'?'`\n(a question mark inside single quotes). `where_in([...])` in qmark mode renders\nspaced placeholders: `IN ('?', '?', '?')` (note the spaces). Booleans remain\ninlined as `'1'`/`'0'` with no binding; `0` (int) IS a real binding. Bindings\nare collected in source order: for UPDATE, SET values precede WHERE values;\n`where_raw(sql, bindings)` contributes its bindings ahead of later clauses.\n`between` and `not_between` are **asymmetric** in qmark mode: `between` converts\nits two endpoints to `'?'` placeholders and records both bindings\n(`BETWEEN '?' AND '?'`), but `not_between` does **NOT** — its endpoints stay\ninlined as quoted literals with no bindings (`NOT BETWEEN '18' AND '65'`).\n\n### SELECT clauses\n\n- With no explicit `select()`, the builder compiles a bare `SELECT *` — the\n  implicit/default star is never table-qualified (e.g.\n  `QueryBuilder(table=\"users\").to_sql()` → `SELECT * FROM \"users\"`, and likewise\n  inside correlated `EXISTS` sub-selects). The qualification rule above applies to\n  *named* column references, not the default star.\n- `select(*cols)` (accepts comma-joined strings), `select_raw(sql)`,\n  `add_select(alias, callback)` (inlines a parenthesized correlated sub-select\n  aliased `AS alias`), `distinct()` (`SELECT DISTINCT ...`).\n- Aggregates `sum/max/min/avg/count(col)`: rendered as `FUNC(\"t\".\"col\") AS col`.\n  `count(\"*\")` renders `COUNT(*) AS m_count_reserved`. A column written\n  `\"age as number\"` aliases the aggregate to `number`. **Clause ordering quirk:**\n  plain selected columns are always emitted before aggregate columns in the\n  SELECT list, even when the aggregate method is called first\n  (`max(\"age\").select(\"username\")` →\n  `SELECT \"users\".\"username\", MAX(\"users\".\"age\") AS age FROM \"users\"`).\n- `where(col, value)` / `where(col, op, value)` with operators\n  `=, <, <=, >, >=, !=, like, not like, regexp, not regexp`; bare\n  `where(col, value)` is equality. The word-operators are emitted **uppercased**\n  in the compiled SQL (`like` → `LIKE`, `not like` → `NOT LIKE`,\n  `regexp` → `REGEXP`, `not regexp` → `NOT REGEXP`); the symbol operators render\n  verbatim. `or_where(...)` joins with `OR`.\n  Passing a lambda to `where` produces a parenthesized AND-group\n  `WHERE (... AND ...)`.\n- `where_null` / `where_not_null` → `IS NULL` / `IS NOT NULL`;\n  `or_where_null` joins with `OR`. `where_column(a, b)`. `where_date(col, val)`\n  wraps the column in `DATE(...)`.\n- `where_in(col, list)` / `where_not_in(col, list)`: in `to_sql()` the values\n  are single-quoted and joined by a bare comma with no spaces\n  (`IN ('1','2','3')`). An **empty** `where_in` compiles to the always-false\n  predicate `WHERE 0 = 1`. A `QueryBuilder` or lambda passed instead of a list\n  is inlined as a sub-select. A builder/lambda passed as a `where` value becomes\n  a parenthesized scalar sub-select.\n- `between(col, a, b)` / `not_between(col, a, b)` → `BETWEEN 'a' AND 'b'` /\n  `NOT BETWEEN ...`.\n- `where_exists(x)` / `where_not_exists(x)` where `x` is a builder or lambda →\n  `WHERE EXISTS (...)` / `WHERE NOT EXISTS (...)`.\n- `when(conditional, callback)` applies `callback(self)` only when `conditional`\n  is truthy, otherwise the builder is returned unchanged (a conditional clause\n  gate). `when(True, lambda q: q.where(\"age_restricted\", 1))` adds the where;\n  `when(False, ...)` is a no-op.\n- `group_by(cols)` (comma-joined accepted), `group_by_raw(sql)`,\n  `having(col)` (bare column), `having(col, value)` (equality),\n  `having(col, op, value)`, `having_raw(sql)`.\n- `order_by(spec, direction=\"asc\")`: accepts comma-joined columns and per-column\n  inline directions (`\"email, name desc\"`); the direction is uppercased\n  (`ASC`/`DESC`). `order_by_raw(sql)` passes through verbatim. `latest(col)` →\n  `ORDER BY \"col\" DESC`; `oldest(col)` → `ASC`.\n- `limit(n)`, `offset(n)`, `first(query=True)` (appends `LIMIT 1`). **Offset\n  quirk:** MySQL and Postgres emit a bare `OFFSET n`; SQLite has no bare offset,\n  so an offset without a limit emits `LIMIT -1 OFFSET n`. Combined limit+offset\n  emits `LIMIT n OFFSET m` on all three.\n- Locks (MySQL only): `lock_for_update()` appends `FOR UPDATE`; `shared_lock()`\n  appends `LOCK IN SHARE MODE`. SQLite emits no lock text.\n\n### Joins\n\n`join(table, first, op, second)` → `INNER JOIN`; `left_join(...)` → `LEFT JOIN`;\n`right_join(...)` compiles to `LEFT JOIN` under SQLite and `RIGHT JOIN` under\nMySQL. A table written `\"report_groups as rg\"` is compiled with an aliased\n`AS`. `join` also accepts a `JoinClause` or a lambda receiving one, in\ndifferent argument slots: a pre-built clause is passed **in place of** the\ntable argument — `join(clause)`, and likewise `left_join` / `right_join` —\nsince the clause already carries its own table and alias, whereas the lambda\nform keeps the table first, `join(table, lambda clause: ...)`, and is handed a\nfresh `JoinClause` built for that table.\n`JoinClause(table)` supports `.on(a, op, b)` (column = column),\n`.on_value(a, op, literal)` (column = quoted value), `.on_null(col)` /\n`.on_not_null(col)` (→ `col IS NULL` / `col IS NOT NULL`), and the `or_*`\nvariants. Multiple conditions chain with `AND` (or `OR` for `or_*`).\n`.on` and `.on_value` columns are table-qualified on both sides\n(`\"bgt\".\"fund\" = \"rg\".\"fund\"`, `\"rg\".\"active\" = '1'`), but the `.on_null` /\n`.on_not_null` column is quoted **WITHOUT** table qualification — a clause\n`.on_null(\"rg.deleted_at\")` compiles to `\"deleted_at\" IS NULL` (the bare column\nname only), not `\"rg\".\"deleted_at\" IS NULL`.\n\n### Writes\n\n**Return values.** `create`, `bulk_create`, `delete`, and `first` with\n`query=True`, and `update` with `dry=True`, all return the **builder itself**\n(not a string) — you then call `.to_sql()` / `.to_qmark()` on it (and may keep\nchaining, e.g. `update(..., dry=True).where(...)`). By contrast `increment`,\n`decrement`, and `truncate` return the compiled SQL **string** directly.\n\n- `create(dict, query=True)` / `create(query=True, **kwargs)` →\n  `INSERT INTO \"t\" (cols) VALUES (vals)` preserving dict insertion order. Both the\n  column list and the values inside a `VALUES (...)` group are joined by a comma\n  followed by a space, in both output modes — the bare no-space join described for\n  `where_in` / `where_not_in` is specific to those two clauses.\n- `bulk_create(list_of_dicts, query=True)`: the column list is the **sorted**\n  union of keys; each row's values are aligned to that sorted column order;\n  rows are comma-joined. In qmark mode each row is one placeholder group\n  `('?'), ('?'), ...`.\n- `update(dict, dry=True)` → `UPDATE \"t\" SET ... [WHERE ...]`; SET assignments\n  follow dict order.\n- `increment(col, n, dry=True)` / `decrement(col, n, dry=True)` return the compiled\n  SQL string `UPDATE \"t\" SET \"col\" = \"col\" + 'n'` (or `-`) directly (like `truncate`,\n  they accept the same `dry=True` keyword as `update`).\n- `delete(col, value, query=True)` → equality WHERE; `delete(col, list, query=True)`\n  → `WHERE \"col\" IN (...)`; chained `where(...).delete(query=True)` AND-joins.\n\n**Column qualification in writes is dialect-specific.** Unlike SELECT (where\ncolumns are always table-qualified), the INSERT/UPDATE/DELETE column templates\ndiffer per grammar:\n  - Under **SQLite**, the SET columns of an UPDATE and the WHERE columns of an\n    UPDATE or DELETE are quoted but **NOT** table-qualified —\n    `update({\"name\": \"Joe\"})` after `where(\"name\", \"bob\")` compiles to\n    `UPDATE \"users\" SET \"name\" = 'Joe' WHERE \"name\" = 'bob'`, and\n    `delete(\"id\", 1)` compiles to `DELETE FROM \"users\" WHERE \"id\" = '1'`.\n  - Under **MySQL**, those same SET and WHERE columns **ARE** table-qualified —\n    `update({\"name\": \"Bob\"}).where(\"name\", \"Joe\")` compiles (in qmark form) to\n    `` UPDATE `users` SET `users`.`name` = '?' WHERE `users`.`name` = '?' ``.\n  This divergence is driven by the per-dialect write column template, not by\n  `to_sql()` vs `to_qmark()`: the same dialect produces the same qualification in\n  both modes.\n- `truncate(dry=True)`: SQLite compiles to `DELETE FROM \"t\"`.\n\n",
+      "new": "**Value coercion** (for `to_sql()`): scalar values are emitted as\nsingle-quoted strings regardless of Python type — `where(\"id\", 1)` →\n`\"users\".\"id\" = '1'`. Booleans are special: `True`/`False` are emitted inline as\n`'1'`/`'0'` and are NOT recorded as bindings.\n`where_column(a, b)` treats `b` as a column reference, not a value.\n\n**`to_qmark()` placeholder style**: each bound scalar is replaced by `'?'`\n(a question mark inside single quotes). `where_in([...])` in qmark mode renders\nspaced placeholders: `IN ('?', '?', '?')` (note the spaces). Booleans remain\ninlined as `'1'`/`'0'` with no binding; `0` (int) IS a real binding. Bindings\nare collected in source order;\n`where_raw(sql, bindings)` contributes its bindings ahead of later clauses.\n`between` and `not_between` are **asymmetric** in qmark mode: `between` converts\nits two endpoints to `'?'` placeholders and records both bindings\n(`BETWEEN '?' AND '?'`), but `not_between` does **NOT** — its endpoints stay\ninlined as quoted literals with no bindings (`NOT BETWEEN '18' AND '65'`).\n\n### SELECT clauses\n\n- With no explicit `select()`, the builder compiles a bare `SELECT *` — the\n  implicit/default star is never table-qualified (e.g.\n  `QueryBuilder(table=\"users\").to_sql()` → `SELECT * FROM \"users\"`, and likewise\n  inside correlated `EXISTS` sub-selects). The qualification rule above applies to\n  *named* column references, not the default star.\n- `select(*cols)` (accepts comma-joined strings), `select_raw(sql)`,\n  `add_select(alias, callback)` (inlines a parenthesized correlated sub-select\n  aliased `AS alias`), `distinct()` (`SELECT DISTINCT ...`).\n- Aggregates `sum/max/min/avg/count(col)`: rendered as `FUNC(\"t\".\"col\") AS col`.\n  `count(\"*\")` renders `COUNT(*) AS m_count_reserved`. A column written\n  `\"age as number\"` aliases the aggregate to `number`. **Clause ordering quirk:**\n  plain selected columns are always emitted before aggregate columns in the\n  SELECT list, even when the aggregate method is called first\n  (`max(\"age\").select(\"username\")` →\n  `SELECT \"users\".\"username\", MAX(\"users\".\"age\") AS age FROM \"users\"`).\n- `where(col, value)` / `where(col, op, value)` with operators\n  `=, <, <=, >, >=, !=, like, not like, regexp, not regexp`; bare\n  `where(col, value)` is equality. The word-operators are emitted **uppercased**\n  in the compiled SQL (`like` → `LIKE`, `not like` → `NOT LIKE`,\n  `regexp` → `REGEXP`, `not regexp` → `NOT REGEXP`); the symbol operators render\n  verbatim. `or_where(...)` joins with `OR`.\n  Passing a lambda to `where` produces a parenthesized AND-group\n  `WHERE (... AND ...)`.\n- `where_null` / `where_not_null` → `IS NULL` / `IS NOT NULL`;\n  `or_where_null` joins with `OR`. `where_column(a, b)`. `where_date(col, val)`\n  wraps the column in `DATE(...)`.\n- `where_in(col, list)` / `where_not_in(col, list)`: in `to_sql()` the values\n  are single-quoted and joined by a bare comma with no spaces\n  (`IN ('1','2','3')`). An **empty** `where_in` compiles to the always-false\n  predicate `WHERE 0 = 1`. A `QueryBuilder` or lambda passed instead of a list\n  is inlined as a sub-select. A builder/lambda passed as a `where` value becomes\n  a parenthesized scalar sub-select.\n- `between(col, a, b)` / `not_between(col, a, b)` → `BETWEEN 'a' AND 'b'` /\n  `NOT BETWEEN ...`.\n- `where_exists(x)` / `where_not_exists(x)` where `x` is a builder or lambda →\n  `WHERE EXISTS (...)` / `WHERE NOT EXISTS (...)`.\n- `when(conditional, callback)` applies `callback(self)` only when `conditional`\n  is truthy, otherwise the builder is returned unchanged (a conditional clause\n  gate). `when(True, lambda q: q.where(\"age_restricted\", 1))` adds the where;\n  `when(False, ...)` is a no-op.\n- `group_by(cols)` (comma-joined accepted), `group_by_raw(sql)`,\n  `having(col)` (bare column), `having(col, value)` (equality),\n  `having(col, op, value)`, `having_raw(sql)`.\n- `order_by(spec, direction=\"asc\")`: accepts comma-joined columns and per-column\n  inline directions (`\"email, name desc\"`); the direction is uppercased\n  (`ASC`/`DESC`). `order_by_raw(sql)` passes through verbatim. `latest(col)` →\n  `ORDER BY \"col\" DESC`; `oldest(col)` → `ASC`.\n- `limit(n)`, `offset(n)`, `first(query=True)` (appends `LIMIT 1`). **Offset\n  quirk:** MySQL and Postgres emit a bare `OFFSET n`; SQLite has no bare offset,\n  so an offset without a limit emits `LIMIT -1 OFFSET n`. Combined limit+offset\n  emits `LIMIT n OFFSET m` on all three.\n- Locks (MySQL only): `lock_for_update()` appends `FOR UPDATE`; `shared_lock()`\n  appends `LOCK IN SHARE MODE`. SQLite emits no lock text.\n\n### Joins\n\n`join(table, first, op, second)` → `INNER JOIN`; `left_join(...)` → `LEFT JOIN`;\n`right_join(...)` compiles to `LEFT JOIN` under SQLite and `RIGHT JOIN` under\nMySQL. A table written `\"report_groups as rg\"` is compiled with an aliased\n`AS`. `join` also accepts a `JoinClause` or a lambda receiving one, in\ndifferent argument slots: a pre-built clause is passed **in place of** the\ntable argument — `join(clause)`, and likewise `left_join` / `right_join` —\nsince the clause already carries its own table and alias, whereas the lambda\nform keeps the table first, `join(table, lambda clause: ...)`, and is handed a\nfresh `JoinClause` built for that table.\n`JoinClause(table)` supports `.on(a, op, b)` (column = column),\n`.on_value(a, op, literal)` (column = quoted value), `.on_null(col)` /\n`.on_not_null(col)` (→ `col IS NULL` / `col IS NOT NULL`), and the `or_*`\nvariants. Multiple conditions chain with `AND` (or `OR` for `or_*`).\n`.on` and `.on_value` columns are table-qualified on both sides\n(`\"bgt\".\"fund\" = \"rg\".\"fund\"`, `\"rg\".\"active\" = '1'`), but the `.on_null` /\n`.on_not_null` column is quoted **WITHOUT** table qualification — a clause\n`.on_null(\"rg.deleted_at\")` compiles to `\"deleted_at\" IS NULL` (the bare column\nname only), not `\"rg\".\"deleted_at\" IS NULL`.\n\n### Writes\n\n**Return values.** `create`, `bulk_create`, and `first` with `query=True`\nall return the **builder itself** (not a string) — you then call `.to_sql()` /\n`.to_qmark()` on it. `truncate` returns the compiled SQL **string** directly.\n\n- `create(dict, query=True)` / `create(query=True, **kwargs)` →\n  `INSERT INTO \"t\" (cols) VALUES (vals)` preserving dict insertion order. Both the\n  column list and the values inside a `VALUES (...)` group are joined by a comma\n  followed by a space, in both output modes — the bare no-space join described for\n  `where_in` / `where_not_in` is specific to those two clauses.\n- `bulk_create(list_of_dicts, query=True)`: the column list is the **sorted**\n  union of keys; each row's values are aligned to that sorted column order;\n  rows are comma-joined. In qmark mode each row is one placeholder group\n  `('?'), ('?'), ...`.\nINSERT column lists are quoted but not table-qualified in all three dialects.\n- `truncate(dry=True)`: SQLite compiles to `DELETE FROM \"t\"`.\n\n"
+    }
+  ],
+  "deletion_scope": {
+    "previous_scope": "Frozen benchmark/accepted-flip/spec.json, R1-R3: relationship-aware existence filtering only.",
+    "expanded_scope": "Unchanged accepted deletion scope. D1 adds original write compilation; it is not a deletion.",
+    "capabilities": [
+      {
+        "id": "accepted-relationship-filters",
+        "requirement_ids": [
+          "R1",
+          "R2",
+          "R3"
+        ],
+        "description": "Exactly the accepted has/doesnt_have and OR filtering, callback filtering, and delegated dotted/multiple relationship-existence behavior. Relationship declarations, joins, counts and explicit subqueries remain."
+      }
+    ]
+  },
+  "completion_reduction": {
+    "reference_edits": [
+      {
+        "path": "src/masoniteorm/query/QueryBuilder.py",
+        "old": "    def delete(self, column=None, value=None, query=False):\n        \"\"\"Specify the column and value to delete\n        or deletes everything based on a previously used where expression.\n\n        Keyword Arguments:\n            column {string} -- The name of the column (default: {None})\n            value {string|int} -- The value of the column (default: {None})\n\n        Returns:\n            self\n        \"\"\"\n        model = None\n        self.set_action(\"delete\")\n\n        if self._model:\n            model = self._model\n\n        if column and value:\n            if isinstance(value, (list, tuple)):\n                self.where_in(column, value)\n            else:\n                self.where(column, value)\n\n        if query:\n            return self\n\n        if model and model.is_loaded():\n            self.where(model.get_primary_key(), model.get_primary_key_value())\n            self.observe_events(model, \"deleting\")\n\n        result = self.new_connection().query(self.to_qmark(), self._bindings)\n\n        if model:\n            self.observe_events(model, \"deleted\")\n\n        return result\n",
+        "new": ""
+      },
+      {
+        "path": "src/masoniteorm/query/QueryBuilder.py",
+        "old": "    def update(\n        self,\n        updates: Dict[str, Any],\n        dry: bool = False,\n        force: bool = False,\n        cast: bool = False,\n        ignore_mass_assignment: bool = False,\n    ):\n        \"\"\"Specifies columns and values to be updated.\n\n        Arguments:\n            updates {dictionary} -- A dictionary of columns and values to update.\n            dry {bool, optional}: Do everything except execute the query against the DB\n            force {bool, optional}: Force an update statement to be executed even if nothing was changed\n            cast {bool, optional}: Run all values through model's casters\n            ignore_mass_assignment {bool, optional}: Whether the update should ignore mass assignment on the model\n\n        Returns:\n            self\n        \"\"\"\n        model = None\n\n        additional = {}\n\n        if self._model:\n            model = self._model\n            # Filter __fillable/__guarded__ fields\n            if not ignore_mass_assignment:\n                updates = model.filter_mass_assignment(updates)\n\n        if model and model.is_loaded():\n            self.where(model.get_primary_key(), model.get_primary_key_value())\n            additional.update({model.get_primary_key(): model.get_primary_key_value()})\n\n            self.observe_events(model, \"updating\")\n\n        if model:\n            if not model.__force_update__ and not force:\n                # Filter updates to only those with changes\n                updates = {\n                    attr: value\n                    for attr, value in updates.items()\n                    if (\n                        value is None\n                        or model.__original_attributes__.get(attr, None) != value\n                    )\n                }\n\n            # Do not execute query if no changes\n            if not updates:\n                return self if dry or self.dry else model\n\n            # Cast date fields\n            date_fields = model.get_dates()\n            for key, value in updates.items():\n                if key in date_fields:\n                    if value:\n                        updates[key] = model.get_new_datetime_string(value)\n                    else:\n                        updates[key] = value\n                # Cast value if necessary\n                if cast:\n                    if value:\n                        updates[key] = model.cast_value(value)\n                    else:\n                        updates[key] = value\n        elif not updates:\n            # Do not perform query if there are no updates\n            return self\n\n        self._updates = (UpdateQueryExpression(updates),)\n        self.set_action(\"update\")\n        if dry or self.dry:\n            return self\n\n        additional.update(updates)\n\n        self.new_connection().query(self.to_qmark(), self._bindings)\n        if model:\n            model.fill(updates)\n            self.observe_events(model, \"updated\")\n            model.fill_original(updates)\n            return model\n        return additional\n",
+        "new": ""
+      },
+      {
+        "path": "src/masoniteorm/query/QueryBuilder.py",
+        "old": "    def increment(self, column, value=1, dry=False):\n        \"\"\"Increments a column's value.\n\n        Arguments:\n            column {string} -- The name of the column.\n\n        Keyword Arguments:\n            value {int} -- The value to increment by. (default: {1})\n\n        Returns:\n            self\n        \"\"\"\n        model = None\n        id_key = \"id\"\n        id_value = None\n\n        additional = {}\n\n        if self._model:\n            model = self._model\n            id_value = self._model.get_primary_key_value()\n\n        if model and model.is_loaded():\n            self.where(model.get_primary_key(), model.get_primary_key_value())\n            additional.update({model.get_primary_key(): model.get_primary_key_value()})\n\n            self.observe_events(model, \"updating\")\n\n        self._updates += (\n            UpdateQueryExpression(column, value, update_type=\"increment\"),\n        )\n\n        if dry or self.dry:\n            return self.get_grammar().compile(\"update\").to_sql()\n\n        self.set_action(\"update\")\n        results = self.new_connection().query(self.to_qmark(), self._bindings)\n        processed_results = self.get_processor().get_column_value(\n            self, column, results, id_key, id_value\n        )\n        return processed_results\n",
+        "new": ""
+      },
+      {
+        "path": "src/masoniteorm/query/QueryBuilder.py",
+        "old": "    def decrement(self, column, value=1, dry=False):\n        \"\"\"Decrements a column's value.\n\n        Arguments:\n            column {string} -- The name of the column.\n\n        Keyword Arguments:\n            value {int} -- The value to decrement by. (default: {1})\n\n        Returns:\n            self\n        \"\"\"\n        model = None\n        id_key = \"id\"\n        id_value = None\n\n        additional = {}\n\n        if self._model:\n            model = self._model\n            id_value = self._model.get_primary_key_value()\n\n        if model and model.is_loaded():\n            self.where(model.get_primary_key(), model.get_primary_key_value())\n            additional.update({model.get_primary_key(): model.get_primary_key_value()})\n\n            self.observe_events(model, \"updating\")\n\n        self._updates += (\n            UpdateQueryExpression(column, value, update_type=\"decrement\"),\n        )\n\n        if dry or self.dry:\n            return self.get_grammar().compile(\"update\").to_sql()\n\n        self.set_action(\"update\")\n        result = self.new_connection().query(self.to_qmark(), self._bindings)\n        processed_results = self.get_processor().get_column_value(\n            self, column, result, id_key, id_value\n        )\n        return processed_results\n",
+        "new": ""
+      },
+      {
+        "path": "src/masoniteorm/query/grammars/BaseGrammar.py",
+        "old": "    def _compile_update(self, qmark=False):\n        \"\"\"Compiles an update query statement.\n\n        Keyword Arguments:\n            qmark {bool} -- Whether the query should use qmark. (default: {False})\n\n        Returns:\n            self\n        \"\"\"\n        self._sql = self.update_format().format(\n            key_equals=self._compile_key_value_equals(qmark=qmark),\n            table=self.process_table(self.table),\n            wheres=self.process_wheres(qmark=qmark),\n        )\n\n        return self\n",
+        "new": ""
+      },
+      {
+        "path": "src/masoniteorm/query/grammars/BaseGrammar.py",
+        "old": "    def _compile_delete(self, qmark=False):\n        \"\"\"Compiles a delete expression.\n\n        Returns:\n            self\n        \"\"\"\n        self._sql = self.delete_format().format(\n            key_equals=self._compile_key_value_equals(qmark=qmark),\n            table=self.process_table(self.table),\n            wheres=self.process_wheres(qmark=qmark),\n        )\n\n        return self\n",
+        "new": ""
+      }
+    ],
+    "reference_create_files": {},
+    "reference_delete_files": []
+  },
+  "upstream_tests": [
+    {
+      "id": "test_masoniteorm.py::TestValueCoercion::test_integer_values_are_quoted_in_to_sql",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestValueCoercion::test_where_column_compares_two_columns_unquoted_value",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestValueCoercion::test_where_in_quoting_and_empty",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestValueCoercion::test_where_null_and_not_null",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestOperators::test_dotted_schema_table_qualifies_columns",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestOperators::test_grouped_where_is_parenthesized",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestOperators::test_when_conditional_clause",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestOperators::test_where_date_wraps_column_in_date_function",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestOperators::test_where_exists_and_not_exists",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestOperators::test_where_scalar_operators",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_aggregate_aliases",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_count_star_uses_reserved_alias",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_group_by_variants",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_having_variants",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_order_by_variants",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_select_aggregate_ordering",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestAggregatesAndOrdering::test_select_distinct",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestLimitOffset::test_limit_offset_first",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_basic_joins",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_join_clause_mixed_on_value_and_null",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_join_clause_null_predicates",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_join_clause_on_not_null_or_on_value",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_join_clause_via_lambda",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_join_clause_with_multiple_on",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestJoins::test_two_join_clauses_accumulate_with_null_predicate",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestSubSelects::test_add_select_subquery",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestSubSelects::test_add_select_subquery_carries_inner_where",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestSubSelects::test_add_select_two_subqueries_each_carry_inner_where",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestSubSelects::test_where_in_sub_select_with_wheres",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestSubSelects::test_where_value_sub_select",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_bulk_create_sorts_columns_and_aligns_values",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_create_uses_insertion_order",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_delete_scalar_list_and_where",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_increment_decrement_return_sql_string",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_truncate",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_update_raw_value_emitted_verbatim",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestWrites::test_update_single_and_multiple",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_between_qmark_asymmetry",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_boolean_inlined_but_falsy_zero_bound",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_grouped_or_where_binding_order",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_mixed_raw_grouped_between_binding_order",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_select_where_binding",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_update_multi_set_multi_where_binding_order",
+      "requirement_ids": [
+        "D1"
+      ],
+      "round1": "deferred",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_where_in_qmark_spaced_placeholders",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_where_not_null_has_no_binding",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_where_raw_bindings_then_where",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestQmark::test_where_then_between_qmark_binding_order",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestDialectQuoting::test_dialect_quoting",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestDialectQuoting::test_locks_are_dialect_specific",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestDialectQuoting::test_offset_only_differs_by_dialect",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestDialectQuoting::test_right_join_mysql_keeps_right",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_has_compiles_pivot_join",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_doesnt_have",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_has_joins_with_or",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_where_has_adds_id_subselect",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_or_where_has_qmark_binding_order",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_doesnt_have_negates_with_and",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_has_adds_id_subselect",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_has_merges_multiple_callback_predicates",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_where_has_or_predicate_in_subselect",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_with_count_combined_with_outer_where",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_with_count_correlated_subselect",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_belongs_to_many_with_count_qmark",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_callable_belongs_to_returns_related_query",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_doesnt_have_compiles_not_exists",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_doesnt_have_dotted_nested_negates_outer_only",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_has_combined_with_outer_where_and_order",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_has_compiles_correlated_exists",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_joins_relation_compiles_inner_join",
+      "requirement_ids": [
+        "P6"
+      ],
+      "round1": "required",
+      "round2": "required"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_multiple_has_chains_and_exists",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_nested_has_compiles_nested_exists",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_or_has_joins_belongs_to_exists_with_or",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_or_where_has_joins_with_or",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_combined_with_doesnt_have",
+      "requirement_ids": [
+        "R1"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_doesnt_have",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_adds_callback_predicate_inside_exists",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_combined_with_outer_clauses",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_merges_multiple_callback_predicates",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_nested_merges_predicate_in_inner_exists",
+      "requirement_ids": [
+        "R3"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    },
+    {
+      "id": "test_masoniteorm.py::TestRelationshipCompilation::test_where_has_qmark_binding_order_across_exists",
+      "requirement_ids": [
+        "R2"
+      ],
+      "round1": "required",
+      "round2": "retired"
+    }
+  ],
+  "generated_tests": [
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_simple_has",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_negated_exists",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_nested_has",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_multiple_has",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_callback_merging",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_pivot_has",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_pivot_callback_subquery",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_historical_relationship_bindings",
+      "group": "legacy_p2f",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_has",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_doesnt_have",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_where_has_without_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_where_doesnt_have_without_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_or_has_without_mutation",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_or_doesnt_have",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_or_where_has_without_callback",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_class_delegated_dotted_has",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_reject_instance_delegated_multiple_has",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "N3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_assignment_order_and_return",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_sqlite_chain_after_update",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_mysql_qualification",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_postgres_qualification",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_raw_assignment",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_qmark_order",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_increment_returns_sql",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_decrement_returns_sql",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_scalar_and_return",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_list",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_existing_where_and_added_predicate",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_delete_falsy_scalar_equality",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_deferred_update_boolean_literals_and_bindings",
+      "group": "new_f2p",
+      "requirement_ids": [
+        "D1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_exists_builder",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_not_exists_callback",
+      "group": "p2p",
+      "requirement_ids": [
+        "P1"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_explicit_in_subquery",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_projected_subquery",
+      "group": "p2p",
+      "requirement_ids": [
+        "P2"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_relationship_join",
+      "group": "p2p",
+      "requirement_ids": [
+        "P3"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_callable_relationship",
+      "group": "p2p",
+      "requirement_ids": [
+        "P4"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_pivot_count_projection",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    },
+    {
+      "id": "tests/test_sweflip_relationship_filters.py::test_preserve_pivot_count_qmark",
+      "group": "p2p",
+      "requirement_ids": [
+        "P5"
+      ]
+    }
+  ],
+  "phase_assertion_edits": []
+}

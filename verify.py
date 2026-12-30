@@ -1,4 +1,5 @@
 """Validate the SWE-Unship release offline with Python 3.11+."""
+import argparse
 import csv
 import hashlib
 import json
@@ -25,6 +26,9 @@ def read(name):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--full", action="store_true", help="also verify all packaged files")
+    args = parser.parse_args()
     inventory = read("tasks.csv")
     ids = {t["task_id"] for t in inventory}
     require(len(ids) == len(inventory) == 160, "Expected 160 distinct tasks")
@@ -49,6 +53,16 @@ def main():
         paths.update(str((pkg / path).relative_to(ROOT)) for path in listed)
         if "source_counts" in manifest:
             require(Counter(t["source"] for t in manifest["tasks"]) == manifest["source_counts"], pkg)
+        if args.full:
+            hashes = {}
+            for line in (pkg / "FILES.sha256").read_text().splitlines():
+                digest, name = line.split("  ", 1)
+                require(checksum(pkg / name) == digest, name)
+                hashes[name] = digest
+            native = pkg / "native-inputs.json"
+            if native.is_file():
+                inputs = json.loads(native.read_text())
+                require({k[7:]: v for k, v in hashes.items() if k.startswith("native/")} == inputs, native)
         print(f"{pkg.name}: {len(listed)} tasks")
     require(paths == {t["path"] for t in inventory} and len(paths) == 160, "Package directories differ")
     for task in inventory:
